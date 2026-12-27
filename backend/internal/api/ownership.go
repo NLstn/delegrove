@@ -133,9 +133,9 @@ func (ownershipPolicy) QueryFilter(ctx odata.AuthContext, res odata.ResourceDesc
 	switch res.EntitySetName {
 	case "Profiles":
 		if scope.Local() {
-			return and(eq("TeamID", nil), eq("SharedDefault", false)), nil
+			return and(eq("OwnerID", nil), and(eq("TeamID", nil), eq("SharedDefault", false))), nil
 		}
-		return or(eq("TeamID", scope.Team.String()), and(eq("TeamID", nil), eq("SharedDefault", true))), nil
+		return or(and(eq("OwnerID", nil), or(eq("TeamID", scope.Team.String()), and(eq("TeamID", nil), eq("SharedDefault", true)))), and(eq("OwnerID", scope.Owner.String()), and(eq("TeamID", nil), eq("SharedDefault", false)))), nil
 	case "Sessions", "Executions", "SessionEvents":
 		if scope.Local() {
 			return and(eq("OwnerID", nil), eq("TeamID", nil)), nil

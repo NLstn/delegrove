@@ -52,9 +52,13 @@ func main() {
 	}
 	if len(os.Args) > 1 {
 		if local {
-			log.Fatal("User commands require OIDC mode")
+			log.Fatal("Administration commands require OIDC mode")
 		}
-		if err := updateUser(db, os.Args[1:]); err != nil {
+		command := updateUser
+		if os.Args[1] == "environment" {
+			command = updateEnvironment
+		}
+		if err := command(db, os.Args[1:]); err != nil {
 			log.Fatal(err)
 		}
 		return

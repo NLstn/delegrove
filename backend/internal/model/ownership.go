@@ -77,16 +77,16 @@ func (s Scope) Profiles(db *gorm.DB) *gorm.DB {
 		return db.Where("1 = 0")
 	}
 	if s.Local() {
-		return db.Where("team_id IS NULL AND shared_default = ?", false)
+		return db.Where("owner_id IS NULL AND team_id IS NULL AND shared_default = ?", false)
 	}
-	return db.Where("(team_id = ? OR (team_id IS NULL AND shared_default = ?))", s.Team, true)
+	return db.Where("((owner_id IS NULL AND (team_id = ? OR (team_id IS NULL AND shared_default = ?))) OR (owner_id = ? AND team_id IS NULL AND shared_default = ?))", s.Team, true, s.Owner, false)
 }
 
 // SeedShared creates an explicitly approved non-secret default profile; pre-M1
 // local profiles and legacy sessions are never silently assigned to an account.
 func SeedShared(db *gorm.DB, name, model string) error {
 	var count int64
-	if err := db.Model(&Profile{}).Where("team_id IS NULL AND shared_default = ?", true).Count(&count).Error; err != nil {
+	if err := db.Model(&Profile{}).Where("owner_id IS NULL AND team_id IS NULL AND shared_default = ?", true).Count(&count).Error; err != nil {
 		return err
 	}
 	if count != 0 {
