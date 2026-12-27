@@ -105,7 +105,7 @@ cd ../frontend && npm ci && npm run build
 
 ## Next steps
 
-See [architecture and roadmap](docs/architecture.md). Priorities: multi-user OIDC authorization, real runner isolation, persistent interactive OpenCode sessions, versioned profile bundles, credential broker/LiteLLM virtual keys, GitHub App webhook ingestion and PR publishing. Do not deploy the current unauthenticated API in an enterprise environment.
+See the [roadmap and GitHub milestones](docs/roadmap.md) for the self-hosted pilot, team permissions, compute quotas and LiteLLM integration. The [architecture](docs/architecture.md) describes the current implementation and security boundaries. Do not deploy the current unauthenticated API in an enterprise environment.
 
 ## Contributing
 
