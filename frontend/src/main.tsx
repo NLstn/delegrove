@@ -25,6 +25,7 @@ function App({ team }: { team?: string }) {
     [filter, setFilter] = useState("all");
   const [title, setTitle] = useState(""),
     [repo, setRepo] = useState("https://github.com/NLstn/go-odata"),
+    [repoCommit, setRepoCommit] = useState(""),
     [prompt, setPrompt] = useState(""),
     [profile, setProfile] = useState("");
   const [sizes, setSizes] = useState<EligibleSize[]>([]),
@@ -145,16 +146,26 @@ function App({ team }: { team?: string }) {
           Repository: repo,
           Prompt: prompt,
           ProfileID: profile,
-          ...(team ? { RunnerSize: runnerSize } : {}),
+          ...(team ? { RunnerSize: runnerSize, ...(repoCommit ? { RepositoryCommit: repoCommit } : {}) } : {}),
         },
         team,
       );
       setSessions((old) => [s, ...old.filter((x) => x.ID !== s.ID)]);
+      setTotal((old) => old + 1);
       setSelected(s.ID);
       setTitle("");
       setPrompt("");
       setOffset(0);
       setFilter("all");
+      // Submission succeeded. Refresh the actual first page/count; a
+      // refresh failure must not be reported as a failed submission.
+      try {
+        const page = await api.sessions(team, "all", 0);
+        setSessions(page.value);
+        setTotal(page["@odata.count"] ?? page.value.length);
+      } catch {
+        // The normal polling loop retries the read.
+      }
     } catch (e) {
       setError(String(e));
     } finally {
@@ -417,6 +428,14 @@ function App({ team }: { team?: string }) {
                   </strong>
                   <span>Profile version</span>
                   <strong>{current.ProfileVersion}</strong>
+                  {current.EnvironmentDigest && (<>
+                    <span>Environment</span>
+                    <strong title={current.EnvironmentDigest}>{current.EnvironmentDigest.slice(0, 19)}…</strong>
+                  </>)}
+                  {current.RepositoryCommit && (<>
+                    <span>Repository commit</span>
+                    <strong title={current.RepositoryCommit}>{current.RepositoryCommit.slice(0, 12)}</strong>
+                  </>)}
                   <span>Runner</span>
                   <strong>
                     {current.RunnerMode}
@@ -470,7 +489,7 @@ function App({ team }: { team?: string }) {
                   required
                   type="url"
                   value={repo}
-                  onChange={(e) => setRepo(e.target.value)}
+                  onChange={(e) => { setRepo(e.target.value); setRepoCommit(""); }}
                 />
               </label>
               <label>
@@ -483,12 +502,21 @@ function App({ team }: { team?: string }) {
                   <option value="">Select profile</option>
                   {profiles.map((p) => (
                     <option key={p.ID} value={p.ID}>
-                      {p.Name} · {p.Model}
+                      {p.Name}{p.OwnerID ? " (personal)" : ""} · {team && (!p.OwnerID || p.Model === "policy-default") ? "team policy default" : p.Model}
                     </option>
                   ))}
                 </select>
               </label>
             </div>
+            {team && (
+              <label>
+                Repository commit (optional)
+                <input value={repoCommit} onChange={(e) => setRepoCommit(e.target.value.trim().toLowerCase())}
+                  pattern="[0-9a-f]{40}|[0-9a-f]{64}" maxLength={64}
+                  placeholder="Full Git commit ID" />
+                <small>Use an exact commit to select approved repository preferences. A demo can omit it.</small>
+              </label>
+            )}
             {team && (
               <label>
                 Runner size

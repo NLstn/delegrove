@@ -1,7 +1,8 @@
 # OpenCode environment manifests
 
-The environment compiler is the first part of issue #20. It is not yet attached to
-profile editing, session submission or runtime execution.
+The environment compiler and immutable submission receipts implement the
+configuration foundation of issue #20. A trusted operator can provision
+revisions; browser editing and real runtime execution are not yet enabled.
 
 ## Inputs and precedence
 
@@ -33,9 +34,8 @@ A resolution contains the effective manifest, its SHA-256 digest, and the scope,
 ID, revision, commit (when applicable) and canonical digest of each source. A
 separate resolution digest covers both effective content and provenance.
 Unchanged preferences produce reproducible content; changing a source revision
-changes the provenance digest even if content stays the same. Next, session
-submission must persist this snapshot atomically and revalidate current policy
-before launch.
+changes the provenance digest even if content stays the same. Session submission persists this snapshot atomically and the prelaunch
+check revalidates current policy.
 
 ## Checkout preflight and non-executing preview
 
@@ -58,3 +58,65 @@ preflight alone establishes a runnable or secure environment.
 
 See [verification](verification.md) for the actual CLI fixture. Shared real agent
 execution remains disabled.
+
+## Provisioning and submission
+
+In OIDC mode, a trusted platform operator can apply a strict JSON bundle with:
+
+```sh
+server environment apply approved-bundle.json
+```
+
+Use the server's ordinary administrative database configuration. Bootstrap the
+platform administrator and create the intended users and teams first. This
+command is a local provisioner, not an API for browser users. The bundle may
+contain a platform policy, team policies, personal profile revisions and
+repository revisions in the same transaction. For example (replace the example
+UUIDs and image digest with verified values):
+
+```json
+{
+  "platform": {
+    "id": "platform", "version": 1,
+    "image": "registry.example.test/delegrove/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "cli": "2.2.0", "allowedModels": ["small"], "assets": [],
+    "defaults": {"model": "small"}
+  },
+  "teams": [{"teamId": "11111111-1111-4111-8111-111111111111", "version": 1}],
+  "profiles": [{
+    "profileId": "22222222-2222-4222-8222-222222222222",
+    "ownerId": "33333333-3333-4333-8333-333333333333",
+    "name": "Personal defaults", "version": 1,
+    "preferences": {"defaultAgent": "plan"}
+  }]
+}
+```
+
+Personal profiles belong to one user and may be reused across their teams;
+each selected team's policy still controls what is allowed. To add an approved
+repository layer, provide a `repositories` entry containing `teamId`,
+`repository` (HTTPS GitHub URL), `commit` (full Git object ID), `version` and
+`preferences`. The repository layer is selected only when an OData session
+submission provides that exact repository commit. Without a commit, the
+session can be demonstrated but cannot pass the prelaunch environment check.
+No repository is fetched by this command.
+
+Revisions are append-only and monotonically increasing per scope. The same
+current version can be replayed with exactly the same content. A conflicting
+version, ownership reassignment, unknown scope or invalid approval rejects
+the entire bundle. Once a platform catalog exists, every new shared session
+requires an explicitly configured team policy. The legacy shared demo works
+without a catalog, with no executable manifest. Existing local and shared demo
+sessions are not silently upgraded or given new credentials.
+
+The native OData session creation transaction snapshots the manifest and source
+provenance alongside its execution and initial event. The session exposes
+`EnvironmentDigest` (read-only) and an optional immutable `RepositoryCommit`;
+the detailed receipt, revision payloads and logical credential names are private,
+not OData entities and not granted to the demo worker. A future external
+worker must recheck the exact frozen receipt and current membership, model,
+runtime and asset approvals under the access-policy lock before launch.
+Changed defaults do not rewrite accepted sessions; revoking or replacing an
+approval blocks the affected snapshot. This is a prerequisite, not a fully
+enabled execution path. The profile editor, credential broker, pinned source
+checkout and asset materialization still need separate implementation.

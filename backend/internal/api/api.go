@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/capacity"
+	env "github.com/nlstn/delegrove/backend/internal/environment"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	odata "github.com/nlstn/go-odata"
 	"gorm.io/gorm"
@@ -117,6 +118,8 @@ func newAPI(db *gorm.DB, mode string, shared bool) (http.Handler, error) {
 		}
 		if create && shared {
 			var rejection *capacity.Rejection
+			var environmentRejected bool
+			ctx = model.WithEnvironmentRejection(ctx, func() { environmentRejected = true })
 			ctx = model.WithAdmission(ctx, func(tx *gorm.DB, s *model.Session, scope model.Scope) error {
 				err := capacity.Admit(tx, s, scope)
 				if err != nil {
@@ -128,6 +131,13 @@ func newAPI(db *gorm.DB, mode string, shared bool) (http.Handler, error) {
 			// the typed trusted rejection, after the native transaction rolls back.
 			response := newBufferedResponse()
 			service.ServeHTTP(response, r.WithContext(ctx))
+			if environmentRejected {
+				if v := response.header.Get("OData-Version"); v != "" {
+					w.Header().Set("OData-Version", v)
+				}
+				problem(w, 409, "EnvironmentUnavailable", "The selected profile or its current team approvals do not permit this environment.")
+				return
+			}
 			if rejection != nil {
 				if rejection.RetryAfter > 0 {
 					w.Header().Set("Retry-After", strconv.Itoa(rejection.RetryAfter))
@@ -208,18 +218,25 @@ func validateMutation(w http.ResponseWriter, r *http.Request, db *gorm.DB, scope
 		problem(w, 413, "PayloadTooLarge", "Request body exceeds limit.")
 		return false
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil || fields == nil {
+	fields, err := env.DecodeStrict[map[string]json.RawMessage](bytes.NewReader(body))
+	if err != nil || fields == nil {
 		problem(w, 400, "InvalidInput", "Expected a JSON object.")
 		return false
 	}
 	for k := range fields {
-		if k != "Title" && !(create && (k == "Repository" || k == "Prompt" || k == "ProfileID" || (shared && (k == "TeamID" || k == "RunnerSize")))) {
+		if k != "Title" && !(create && (k == "Repository" || k == "Prompt" || k == "ProfileID" || (shared && (k == "TeamID" || k == "RunnerSize" || k == "RepositoryCommit")))) {
 			problem(w, 400, "ReadOnlyProperty", "Property "+k+" cannot be set by this operation.")
 			return false
 		}
 	}
 	if create && shared {
+		if raw, ok := fields["RepositoryCommit"]; ok {
+			var commit string
+			if json.Unmarshal(raw, &commit) != nil || !env.ValidateCommit(commit) {
+				problem(w, 400, "InvalidRepositoryCommit", "Specify an exact Git commit ID.")
+				return false
+			}
+		}
 		if raw, ok := fields["RunnerSize"]; ok {
 			var name string
 			if string(raw) == "null" || json.Unmarshal(raw, &name) != nil || len(name) > 32 || name == "" {

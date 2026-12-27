@@ -9,12 +9,20 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	env "github.com/nlstn/delegrove/backend/internal/environment"
 	odata "github.com/nlstn/go-odata"
 	"gorm.io/gorm"
 )
 
 type runnerModeContextKey struct{}
 type admissionContextKey struct{}
+type environmentRejectionKey struct{}
+
+// WithEnvironmentRejection lets the HTTP boundary translate only the typed
+// trusted approval rejection after the native creation transaction rolls back.
+func WithEnvironmentRejection(ctx context.Context, reject func()) context.Context {
+	return context.WithValue(ctx, environmentRejectionKey{}, reject)
+}
 
 // WithAdmission installs the trusted, server-owned shared create policy in the
 // native go-odata transaction. The model cannot depend on the quota service.
@@ -48,6 +56,9 @@ func (s *Session) ODataBeforeCreate(ctx context.Context, _ *http.Request) error 
 	scope, ok := RequestScope(ctx)
 	if !ok || !scope.Valid() || (mode == "shared") == scope.Local() {
 		return &odata.HookError{StatusCode: 403, Code: "Forbidden", Message: "Team access required."}
+	}
+	if s.RepositoryCommit != "" && (scope.Local() || !env.ValidateCommit(s.RepositoryCommit)) {
+		return &odata.HookError{StatusCode: 400, Code: "InvalidRepositoryCommit", Message: "Specify an exact Git commit ID."}
 	}
 	if scope.Local() {
 		s.OwnerID = nil
@@ -105,6 +116,17 @@ func (s *Session) BeforeCreate(tx *gorm.DB) error {
 	s.ProfileVersion = profile.Version
 	s.Model = profile.Model
 	s.Status = Queued
+	s.EnvironmentDigest = ""
+	snapshot, err := compileEnvironment(db, s, scope, profile)
+	if err != nil {
+		if errors.Is(err, ErrEnvironmentUnavailable) {
+			if reject, ok := tx.Statement.Context.Value(environmentRejectionKey{}).(func()); ok && reject != nil {
+				reject()
+			}
+		}
+		return err
+	}
+	s.environmentSnapshot = snapshot
 	if scope.Local() {
 		s.CreatedAt = time.Now()
 	}
@@ -116,6 +138,11 @@ func (s *Session) BeforeCreate(tx *gorm.DB) error {
 // the session, execution and event together.
 func (s *Session) AfterCreate(tx *gorm.DB) error {
 	db := tx.Session(&gorm.Session{NewDB: true})
+	if s.environmentSnapshot != nil {
+		if err := quietEnvironmentDB(db).Create(s.environmentSnapshot).Error; err != nil {
+			return err
+		}
+	}
 	e := Execution{ID: ID(), SessionID: s.ID, OwnerID: s.OwnerID, TeamID: s.TeamID, Status: Queued}
 	if err := db.Create(&e).Error; err != nil {
 		return err

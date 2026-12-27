@@ -523,6 +523,11 @@ func TestWorkerRoleBoundary(t *testing.T) {
 	}
 
 	var value string
+	for _, table := range []string{"environment_revisions", "session_environments"} {
+		if err = workerDB.Raw("SELECT payload FROM " + table + " LIMIT 1").Scan(&value).Error; err == nil {
+			t.Fatal("demo worker can read private environment payload")
+		}
+	}
 	if err = workerDB.Raw("SELECT plan_digest FROM external_workloads LIMIT 1").Scan(&value).Error; err == nil {
 		t.Fatal("demo worker can read external workload receipts")
 	}

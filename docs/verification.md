@@ -59,5 +59,29 @@ repository configuration. The test only runs `--version` and
 `debug config --standalone`; it makes no provider request or executes an agent.
 Run it from the backend using
 `DELEGROVE_TEST_OPENCODE=/absolute/path/to/verified/opencode go test ./internal/environment -run '^TestPinnedOpenCodePreview$' -count=1`.
-No profile persistence, broker binding, asset execution or real workload is
+No broker binding, asset execution or real workload is
 enabled by these tests.
+
+### Immutable environment submission
+
+`go test ./internal/auth -run '^TestEnvironmentSubmission$' -count=1` uses the
+actual OData endpoints with disposable OIDC identities, private profiles,
+platform/team policies and commit-specific repository preferences. It verifies
+native creation, exact source and manifest persistence, legacy demo behavior,
+cross-team policy denial, rejected owner/digest/commit spoofing, new revision
+selection, unchanged old receipts, exact replay, conflicting provisioning
+updates, historical source corruption, revocation and rollback on injected
+receipt or event creation failure. The PostgreSQL variant also races two
+conflicting operator revisions. The restricted PostgreSQL demo role cannot
+read environment revision or snapshot payloads. These fixtures do not enable
+provider access, live OpenCode execution or production configuration changes.
+
+The actual server administration binary imported a disposable policy bundle,
+accepted exact replay and rejected a same-version conflict. Actual old/new
+server binaries preserved pre-existing session rows across the schema upgrade
+on both SQLite and PostgreSQL 17.12. Chromium exercised the production frontend
+against loopback TLS and synthetic OIDC identities: select a personal profile
+and exact commit, submit, inspect the frozen environment digest, switch to a
+team whose current policy denies the profile, and verify another team admin
+cannot see the personal profile or session. The controlled browser contacted
+only the local test service.

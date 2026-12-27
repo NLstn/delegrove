@@ -3,11 +3,14 @@ export type Profile = {
   Name: string;
   Model: string;
   Version: number;
+  OwnerID?: string | null;
 };
 export type Session = {
   ID: string;
   Title: string;
   Repository: string;
+  RepositoryCommit?: string;
+  EnvironmentDigest?: string;
   Prompt: string;
   Model: string;
   Status: string;
@@ -157,6 +160,7 @@ export const api = {
       Prompt: string;
       ProfileID: string;
       RunnerSize?: string;
+      RepositoryCommit?: string;
     },
     team?: string,
   ) =>
