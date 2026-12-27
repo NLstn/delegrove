@@ -1,10 +1,10 @@
 # Delegrove
 
-An initial, deliberately small scaffold for a self-hostable OpenCode coding-agent control plane. The API uses **github.com/nlstn/go-odata v1.1.0**, not a hand-written OData imitation.
+An initial, deliberately small scaffold for a self-hostable OpenCode coding-agent control plane. The API uses **github.com/nlstn/go-odata v1.2.0**, not a hand-written OData imitation.
 
 ## What runs today
 
-- Go + GORM + go-odata v1.1.0; PostgreSQL or SQLite.
+- Go + GORM + go-odata v1.2.0; PostgreSQL or SQLite.
 - Native OData session creation and updates, a bound Cancel action, and navigation to profiles, executions, and events. Other entity sets are read-only.
 - A database-backed single-worker scheduler, explicit state transitions, UUIDv7 identities, and session event history.
 - React/TypeScript/Vite dashboard: submit a task, inspect logs, filter sessions, and cancel.
