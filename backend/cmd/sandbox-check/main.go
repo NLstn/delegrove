@@ -14,10 +14,12 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/sandbox/hostlimits"
 	sb "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	core "k8s.io/api/core/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -101,6 +103,7 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 		config := fs.String("kubeconfig", "", "explicit disposable cluster kubeconfig")
 		name := fs.String("context", "", "explicit disposable cluster context")
 		confirm := fs.Bool("confirm-disposable", false, "confirm this is a disposable cluster, namespace and synthetic canaries")
+		hostObs := fs.String("host-limit-observations", "", "protected JSONL from an independent administrator-controlled node observer (never a workload)")
 		var allow, deny addresses
 		fs.Var(&allow, "allow-canary", "approved synthetic IP:port (repeatable)")
 		fs.Var(&deny, "deny-canary", "unapproved synthetic IP:port reachable by trusted verifier (repeatable)")
@@ -129,6 +132,11 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 		if len(p.Routes) == 0 || len(allow) < len(p.Routes) {
 			return fmt.Errorf("configure at least one approved gateway route and a positive canary per route")
 		}
+		if *hostObs != "" {
+			if err := hostlimits.ValidateFile(*hostObs); err != nil {
+				return fmt.Errorf("trusted host observation channel: %w", err)
+			}
+		}
 		loader := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(&clientcmd.ClientConfigLoadingRules{ExplicitPath: *config}, &clientcmd.ConfigOverrides{CurrentContext: *name})
 		cfg, err := loader.ClientConfig()
 		if err != nil {
@@ -155,7 +163,7 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 		if err != nil {
 			return err
 		}
-		v := verifier{core: c, network: n, node: r, priority: priority, policy: p, out: w}
+		v := verifier{core: c, network: n, node: r, priority: priority, policy: p, out: w, hostObservations: *hostObs}
 		return v.verify(ctx, probe)
 	default:
 		return fmt.Errorf("usage: sandbox-check render|verify [flags]")
@@ -167,12 +175,13 @@ func attempt(p sb.Policy, mem, seconds int64) sb.Attempt {
 }
 
 type verifier struct {
-	core     coreclient.CoreV1Interface
-	network  netclient.NetworkingV1Interface
-	node     nodeclient.NodeV1Interface
-	priority schedulingclient.SchedulingV1Interface
-	policy   sb.Policy
-	out      io.Writer
+	core             coreclient.CoreV1Interface
+	network          netclient.NetworkingV1Interface
+	node             nodeclient.NodeV1Interface
+	priority         schedulingclient.SchedulingV1Interface
+	policy           sb.Policy
+	out              io.Writer
+	hostObservations string
 }
 
 func (v verifier) controller(ctx context.Context) (*sb.Controller, error) {
@@ -240,7 +249,7 @@ func (v verifier) verify(ctx context.Context, baseline sb.Probe) error {
 		mem, seconds int64
 		mode, expect string
 	}{
-		{512, 90, "processes", "success"}, {64, 90, "memory", "oom"}, {64, 10, "hold", "deadline"}, {64, 90, "hold", "cancel"},
+		{512, 90, "processes", "success"}, {128, 90, "memory", "oom"}, {64, 10, "hold", "deadline"}, {64, 90, "hold", "cancel"},
 	} {
 		if err := v.runProbe(ctx, attempt(v.policy, tc.mem, tc.seconds), sb.Probe{Mode: tc.mode}, tc.expect); err != nil {
 			var cleaned *cleanedProbeFailure
@@ -293,6 +302,7 @@ func (v verifier) runProbe(ctx context.Context, a sb.Attempt, probe sb.Probe, ex
 	}
 	pctx, stop := context.WithTimeout(ctx, time.Duration(a.Seconds+90)*time.Second)
 	defer stop()
+	started := time.Now().UTC()
 	h, err := c.Prepare(pctx, a, probe)
 	if err != nil {
 		return fmt.Errorf("probe %s preparation not confirmed (inspect pod %s, do not force-delete): %w", probe.Mode, h.Name, err)
@@ -339,13 +349,16 @@ func (v verifier) runProbe(ctx context.Context, a sb.Attempt, probe sb.Probe, ex
 		return err
 	}
 	t := p.Status.ContainerStatuses[0].State.Terminated
-	// Synthetic probe diagnostics only, bounded while the exact Pod still
-	// exists. A nonzero process fixture is never accepted just for failing.
-	if expect == "success" && (p.Status.Phase != core.PodSucceeded || t.ExitCode != 0) {
+	// Synthetic probe diagnostics only. A generic nonzero exit does not
+	// establish PID or memory enforcement, even if cleanup succeeds.
+	var probeLogs string
+	if (expect == "success" && (p.Status.Phase != core.PodSucceeded || t.ExitCode != 0)) ||
+		(expect == "oom" && t.Reason != "OOMKilled") || (v.hostObservations != "" && (probe.Mode == "processes" || probe.Mode == "memory")) {
 		limit := int64(4096)
 		logs, e := v.core.Pods(v.policy.Namespace).GetLogs(h.Name, &core.PodLogOptions{Container: "probe", LimitBytes: &limit}).DoRaw(pctx)
 		if e == nil {
-			fmt.Fprintf(v.out, "synthetic %s exit %d: %s\n", probe.Mode, t.ExitCode, string(logs))
+			probeLogs = string(logs)
+			fmt.Fprintf(v.out, "synthetic %s exit %d: %s\n", probe.Mode, t.ExitCode, probeLogs)
 		}
 	}
 	var expectationErr error
@@ -369,6 +382,12 @@ func (v verifier) runProbe(ctx context.Context, a sb.Attempt, probe sb.Probe, ex
 	default:
 		expectationErr = errors.New("unknown probe expectation")
 	}
+	if v.hostObservations != "" && (probe.Mode == "processes" || probe.Mode == "memory") {
+		// With explicit external evidence, match the real node-level cgroup
+		// event even when gVisor reports ENOMEM or an ordinary error rather
+		// than EAGAIN/OOMKilled. Missing/mismatched evidence never passes.
+		expectationErr = v.verifyHostLimit(pctx, a, probe, p, started, probeLogs)
+	}
 	clean, err := c.ReleaseTerminated(pctx, h)
 	if err != nil || !clean {
 		return fmt.Errorf("probe termination observed but cleanup not confirmed: %w", err)
@@ -378,5 +397,49 @@ func (v verifier) runProbe(ctx context.Context, a sb.Attempt, probe sb.Probe, ex
 		return &cleanedProbeFailure{cause: expectationErr}
 	}
 	fmt.Fprintf(v.out, "%s (%s): passed and cleaned up on node %s\n", probe.Mode, expect, p.Spec.NodeName)
+	return nil
+}
+
+// verifyHostLimit is specific to the fixed synthetic resource probes.
+// In gVisor, guest processes are virtual; the observed pids.max ceiling is
+// the actual host-task allowance, not a promise of an exact guest PID count.
+func (v verifier) verifyHostLimit(ctx context.Context, a sb.Attempt, probe sb.Probe, p *core.Pod, started time.Time, logs string) error {
+	if v.hostObservations == "" || !sb.Terminated(p) || p.Spec.NodeName == "" {
+		return fmt.Errorf("missing trusted host resource observation context")
+	}
+	t := p.Status.ContainerStatuses[0].State.Terminated
+	want := hostlimits.Expectation{PodUID: string(p.UID), Node: p.Spec.NodeName, StartedAt: started}
+	switch probe.Mode {
+	case "processes":
+		if strings.Contains(logs, "process fixture exceeded its configured ceiling") ||
+			!((p.Status.Phase == core.PodSucceeded && t.ExitCode == 0) || (p.Status.Phase == core.PodFailed && t.ExitCode != 0)) {
+			return fmt.Errorf("process fixture exceeded or did not demonstrate resource enforcement")
+		}
+		want.Resource = "pids"
+		want.Event = "max"
+		want.Limit = uint64(v.policy.PIDLimit)
+	case "memory":
+		if p.Status.Phase != core.PodFailed || t.ExitCode == 0 || strings.Contains(logs, "memory cap did not terminate fixture") {
+			return fmt.Errorf("memory fixture survived its bounded allocation")
+		}
+		want.Resource = "memory"
+		want.Event = "oom_kill"
+		want.Limit = uint64(a.MemoryMiB) * 1024 * 1024
+		if overhead, ok := p.Spec.Overhead[core.ResourceMemory]; ok {
+			value := overhead.Value()
+			if value < 0 || uint64(value) > ^uint64(0)-want.Limit {
+				return fmt.Errorf("invalid Pod memory overhead")
+			}
+			want.Limit += uint64(value)
+		}
+	default:
+		return fmt.Errorf("unknown resource observation")
+	}
+	evidence, err := hostlimits.Wait(ctx, v.hostObservations, want)
+	if err != nil {
+		return fmt.Errorf("%s fixture did not prove the configured host limit: %w", probe.Mode, err)
+	}
+	fmt.Fprintf(v.out, "trusted host %s limit %d: %s=%d for exact Pod UID %s on node %s (container %s, exit %d)\n",
+		evidence.Resource, evidence.Limit, evidence.Event, evidence.Count, evidence.PodUID, evidence.Node, t.Reason, t.ExitCode)
 	return nil
 }

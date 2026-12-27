@@ -21,9 +21,13 @@ cleanup() {
   trap - EXIT
   if [[ -n ${observer:-} ]]; then kill "$observer" 2>/dev/null || true; wait "$observer" 2>/dev/null || true; fi
   if [[ -n ${pid_observer:-} ]]; then kill "$pid_observer" 2>/dev/null || true; wait "$pid_observer" 2>/dev/null || true; fi
-  if [[ -s "$tmp/pid-events.log" ]]; then
-    echo "Trusted node cgroup PID limit events (diagnostic, not an automatic pass):"
-    sort -u "$tmp/pid-events.log" | tail -100
+  if [[ -s "$tmp/host-evidence/observations.jsonl" ]]; then
+    echo "Trusted node cgroup observations (exact Pod UID, node, limit and event):"
+    tail -100 "$tmp/host-evidence/observations.jsonl"
+  fi
+  if [[ -s "$tmp/host-observer.stderr" ]]; then
+    echo "Trusted node observer diagnostics:"
+    tail -30 "$tmp/host-observer.stderr"
   fi
   if [[ $result != 0 && -x "$kind" && -f "$KUBECONFIG" ]]; then
     kubectl --kubeconfig "$KUBECONFIG" get pods -A -o wide || true
@@ -38,7 +42,7 @@ trap cleanup EXIT
 
 download() {
   local url="$1" sha="$2" dest="$3"
-  curl --fail --silent --show-error --location --retry 3 "$url" -o "$dest"
+  curl --fail --silent --show-error --location --retry 5 --retry-all-errors --retry-delay 2 --connect-timeout 10 --max-time 120 "$url" -o "$dest"
   printf '%s  %s\n' "$sha" "$dest" | sha256sum --check
 }
 
@@ -71,6 +75,8 @@ image="$registry:5000/delegrove-probe:fixture"
 
 # The actual runsc binary and shim are mounted read-only into the worker node.
 # They are not mounted into workloads. No fallback to the default runtime.
+mkdir -m 700 "$tmp/host-evidence"
+(umask 077; : > "$tmp/host-evidence/observations.jsonl")
 cat > "$tmp/kind.yaml" <<YAML
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
@@ -79,6 +85,10 @@ networking:
   podSubnet: 192.168.0.0/16
 nodes:
 - role: control-plane
+  extraMounts:
+  - hostPath: $tmp/host-evidence
+    containerPath: /var/lib/delegrove-host-evidence
+    readOnly: true
 - role: worker
   extraMounts:
   - hostPath: $tmp/gvisor/runsc
@@ -140,6 +150,7 @@ cd "$root/backend"
 mkdir "$tmp/image-context"
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$tmp/image-context/sandbox-probe" ./cmd/sandbox-probe
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$tmp/sandbox-check" ./cmd/sandbox-check
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$tmp/sandbox-host-observer" ./cmd/sandbox-host-observer
 cp "$root/runner/Dockerfile.sandbox-probe" "$root/runner/root-write-probe" "$tmp/image-context/"
 # Produce one Docker-format platform image, not a multi-platform OCI
 # index with auxiliary attestations that ctr cannot resolve after import.
@@ -225,30 +236,25 @@ docker exec -i "$control" sh -ec 'umask 077; cat >/tmp/delegrove-fixture-policy.
   exit 1
 ) &
 observer=$!
-# Independent node-side observation of actual host cgroup PID limit events.
-# Correlate Pod UID printed by the verifier; do not infer a process-limit
-# pass from a generic container exit code or host event alone.
-docker exec "$worker" timeout 420s sh -ec '
-  while :; do
-    find /sys/fs/cgroup -path "*pod*" -name pids.events -type f 2>/dev/null |
-      while IFS= read -r file; do
-        max="$(cat "${file%/pids.events}/pids.max" 2>/dev/null || true)"
-        count="$(awk "\$1 == \"max\" {print \$2}" "$file" 2>/dev/null || true)"
-        if [ -n "$count" ] && [ "$count" -gt 0 ] 2>/dev/null; then
-          printf "%s limit=%s events.max=%s\n" "$file" "$max" "$count"
-        fi
-      done
-    sleep 0.1
-  done
-' > "$tmp/pid-events.log" 2>/dev/null &
+# Independently observe real host cgroup events on the trusted worker
+# infrastructure node, never inside a workload. The verifier has a read-only
+# mount of the protected observation channel. Exact Pod UID and limits must
+# match; a generic sandbox failure is not accepted.
+docker exec -i "$worker" sh -ec 'umask 077; cat >/usr/local/bin/delegrove-host-observer; chmod 700 /usr/local/bin/delegrove-host-observer' < "$tmp/sandbox-host-observer"
+docker exec "$worker" /usr/local/bin/delegrove-host-observer --node "$worker" \
+  >> "$tmp/host-evidence/observations.jsonl" 2>"$tmp/host-observer.stderr" &
 pid_observer=$!
+sleep 0.3
+kill -0 "$pid_observer"
 docker exec "$control" /usr/local/bin/delegrove-fixture-check verify \
   --policy /tmp/delegrove-fixture-policy.json --kubeconfig /tmp/delegrove-fixture-kubeconfig \
   --context "kind-$cluster" --confirm-disposable \
+  --host-limit-observations /var/lib/delegrove-host-evidence/observations.jsonl \
   --allow-canary "$(podip delegrove-fixtures broker):8443" \
   --allow-canary "$(podip delegrove-fixtures artifact):9443" \
   --deny-canary "$(podip delegrove-fixtures wrong-label):8443" \
   --deny-canary "$(podip delegrove-other wrong-namespace):8443"
+kill -0 "$pid_observer"
 kill "$observer" 2>/dev/null || true
 wait "$observer" 2>/dev/null || true
 test -f "$tmp/runsc-observed"

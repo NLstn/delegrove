@@ -53,6 +53,11 @@ func TestSandboxPolicyAndPod(t *testing.T) {
 	if cpu.MilliValue() != a.CPUMilli || ram.Value() != a.MemoryMiB*1024*1024 || disk.Value() != a.ScratchMiB*1024*1024 || len(s.Volumes) != 1 || s.Volumes[0].EmptyDir == nil || s.Volumes[0].EmptyDir.SizeLimit.Cmp(*disk) != 0 || s.ActiveDeadlineSeconds == nil || *s.ActiveDeadlineSeconds != a.Seconds {
 		t.Fatal("limits not snapshotted")
 	}
+	if s.Resources == nil || s.Resources.Requests.Cpu().MilliValue() != a.CPUMilli ||
+		s.Resources.Limits.Cpu().MilliValue() != a.CPUMilli || s.Resources.Requests.Memory().Value() != a.MemoryMiB*1024*1024 ||
+		s.Resources.Limits.Memory().Value() != a.MemoryMiB*1024*1024 || len(s.Resources.Limits) != 2 {
+		t.Fatal("Pod-level CPU/memory hard ceiling not enforced")
+	}
 	if len(s.ImagePullSecrets)+len(s.InitContainers)+len(s.EphemeralContainers)+len(c.EnvFrom)+len(c.Ports) != 0 || s.DNSPolicy != core.DNSNone {
 		t.Fatal("ambient resource access")
 	}
@@ -209,11 +214,12 @@ func TestAdmissionRejectsMutations(t *testing.T) {
 		"env": func(p *core.Pod) {
 			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, core.EnvVar{Name: "UNEXPECTED", Value: "x"})
 		},
-		"token":     func(p *core.Pod) { p.Spec.AutomountServiceAccountToken = ptr(true) },
-		"image":     func(p *core.Pod) { p.Spec.Containers[0].Image = "unexpected" },
-		"cpu":       func(p *core.Pod) { p.Spec.Containers[0].Resources.Limits[core.ResourceCPU] = resource.MustParse("8") },
-		"owner":     func(p *core.Pod) { p.OwnerReferences = []meta.OwnerReference{{Name: "job"}} },
-		"finalizer": func(p *core.Pod) { p.Finalizers = nil },
+		"token":      func(p *core.Pod) { p.Spec.AutomountServiceAccountToken = ptr(true) },
+		"image":      func(p *core.Pod) { p.Spec.Containers[0].Image = "unexpected" },
+		"pod memory": func(p *core.Pod) { p.Spec.Resources.Limits[core.ResourceMemory] = resource.MustParse("8Gi") },
+		"cpu":        func(p *core.Pod) { p.Spec.Containers[0].Resources.Limits[core.ResourceCPU] = resource.MustParse("8") },
+		"owner":      func(p *core.Pod) { p.OwnerReferences = []meta.OwnerReference{{Name: "job"}} },
+		"finalizer":  func(p *core.Pod) { p.Finalizers = nil },
 	} {
 		t.Run(name, func(t *testing.T) {
 			bad := got.DeepCopy()
