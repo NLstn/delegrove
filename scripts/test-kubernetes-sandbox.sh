@@ -289,6 +289,14 @@ pgid="${DELEGROVE_TEST_PG_CONTAINER_ID:?}"
 [[ "$pgid" =~ ^[0-9a-f]{64}$ ]]
 pgalias="$cluster-postgres"
 docker network connect --alias "$pgalias" kind "$pgid"
+# On hosted runners a published localhost port can disappear when the job
+# service joins the kind bridge. Use the exact private address of this same
+# disposable service, not a new database or an external endpoint.
+pgip="$(docker inspect --format '{{(index .NetworkSettings.Networks "kind").IPAddress}}' "$pgid")"
+[[ "$pgip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+timeout 5 bash -c 'exec 3<>/dev/tcp/"$1"/5432' _ "$pgip"
+export DELEGROVE_TEST_POSTGRES="postgres://delegrove_test:ephemeral-ci-only@$pgip:5432/delegrove_test?sslmode=disable"
+export DELEGROVE_TEST_LIVE_PG_IP="$pgip"
 # Use the narrow rendered controller role, not the administrative kubeconfig,
 # for the worker process. The short-lived fixture token never enters a Pod.
 (umask 077; k -n delegrove-control create token sandbox-check --duration=15m > "$tmp/worker-token")

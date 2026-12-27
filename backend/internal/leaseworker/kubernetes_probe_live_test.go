@@ -40,8 +40,8 @@ func TestExternalCoordinatorLiveSandbox(t *testing.T) {
 	}
 	dbURL, err := url.Parse(os.Getenv("DELEGROVE_TEST_POSTGRES"))
 	if err != nil || dbURL.Scheme != "postgres" || dbURL.User == nil || dbURL.User.Username() != "delegrove_test" ||
-		dbURL.Path != "/delegrove_test" || dbURL.Hostname() != "127.0.0.1" || dbURL.Port() == "" || dbURL.Query().Get("sslmode") != "disable" {
-		t.Fatal("live fixture requires the disposable loopback CI database")
+		dbURL.Path != "/delegrove_test" || dbURL.Hostname() != os.Getenv("DELEGROVE_TEST_LIVE_PG_IP") || net.ParseIP(dbURL.Hostname()) == nil || !net.ParseIP(dbURL.Hostname()).IsPrivate() || dbURL.Port() != "5432" || dbURL.Query().Get("sslmode") != "disable" {
+		t.Fatal("live fixture requires the exact disposable CI service bridge address")
 	}
 	cfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(&clientcmd.ClientConfigLoadingRules{ExplicitPath: path}, &clientcmd.ConfigOverrides{CurrentContext: contextName}).ClientConfig()
 	if err != nil {
