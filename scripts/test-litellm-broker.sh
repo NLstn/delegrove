@@ -100,6 +100,11 @@ if [[ "$docker_fixture" == 1 ]]; then
  # Published image is digest-pinned; explicit host-network loopback is
  # only for this disposable fixture's local DB and deterministic model.
  # No real model credentials, Docker socket, or workspace mount.
+ # The container has no DAC override capability. These three synthetic
+ # fixture files are individually bind-mounted; the host directory stays
+ # private (0700), so no other host user can traverse to them.
+ test "$(stat -c %a "$tmp")" = 700
+ chmod 0444 "$tmp/config.yaml" "$tmp/tls.crt" "$tmp/tls.key"
  gateway_container="delegrove-litellm-fixture-$(openssl rand -hex 8)"
  docker run -d --name "$gateway_container" --network host --user 0:0 \
   --cap-drop=ALL --security-opt=no-new-privileges \
