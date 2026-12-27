@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/access"
@@ -14,6 +15,10 @@ import (
 
 func (s *Service) AccessHandler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /access/teams", s.accessRead(s.listTeams))
+	mux.HandleFunc("GET /access/users", s.accessRead(s.listUsers))
+	mux.HandleFunc("GET /access/teams/{team}/members", s.accessRead(s.listMembers))
+	mux.HandleFunc("PUT /access/users/{user}/suspension", s.accessMutation(s.setSuspended))
 	mux.HandleFunc("POST /access/teams", s.accessMutation(s.createTeam))
 	mux.HandleFunc("PUT /access/teams/{team}/members/{user}", s.accessMutation(s.setMembership))
 	mux.HandleFunc("PUT /access/users/{user}/platform-admin", s.accessMutation(s.setPlatformAdmin))
@@ -129,4 +134,90 @@ func accessError(w http.ResponseWriter, status int, message string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": message}})
+}
+
+func (s *Service) accessRead(next func(http.ResponseWriter, *http.Request, uuid.UUID)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		u, err := s.currentUser(r)
+		switch {
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			accessError(w, 401, "Sign in to manage access.")
+		case err != nil:
+			accessError(w, 503, "Unable to check access.")
+		default:
+			next(w, r, u.ID)
+		}
+	}
+}
+func directoryParams(w http.ResponseWriter, r *http.Request) (string, int, bool) {
+	offset := 0
+	var err error
+	if raw := r.URL.Query().Get("offset"); raw != "" {
+		offset, err = strconv.Atoi(raw)
+	}
+	if err != nil {
+		writeAccessError(w, access.ErrInvalid)
+		return "", 0, false
+	}
+	return r.URL.Query().Get("q"), offset, true
+}
+func directoryResponse(w http.ResponseWriter, result any, err error) {
+	if err != nil {
+		writeAccessError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(result)
+}
+func (s *Service) listTeams(w http.ResponseWriter, r *http.Request, actor uuid.UUID) {
+	q, o, ok := directoryParams(w, r)
+	if !ok {
+		return
+	}
+	p, err := s.access.AdminTeams(r.Context(), actor, q, o)
+	directoryResponse(w, p, err)
+}
+func (s *Service) listUsers(w http.ResponseWriter, r *http.Request, actor uuid.UUID) {
+	q, o, ok := directoryParams(w, r)
+	if !ok {
+		return
+	}
+	p, err := s.access.AdminUsers(r.Context(), actor, q, o)
+	directoryResponse(w, p, err)
+}
+func (s *Service) listMembers(w http.ResponseWriter, r *http.Request, actor uuid.UUID) {
+	team, err := uuid.Parse(r.PathValue("team"))
+	if err != nil {
+		writeAccessError(w, access.ErrInvalid)
+		return
+	}
+	q, o, ok := directoryParams(w, r)
+	if !ok {
+		return
+	}
+	p, err := s.access.TeamMembers(r.Context(), actor, team, q, o)
+	directoryResponse(w, p, err)
+}
+func (s *Service) setSuspended(w http.ResponseWriter, r *http.Request, actor uuid.UUID) {
+	target, err := uuid.Parse(r.PathValue("user"))
+	if err != nil {
+		writeAccessError(w, access.ErrInvalid)
+		return
+	}
+	var input struct {
+		Suspended *bool `json:"suspended"`
+	}
+	if !decodeAccess(w, r, &input) {
+		return
+	}
+	if input.Suspended == nil {
+		writeAccessError(w, access.ErrInvalid)
+		return
+	}
+	if err = s.access.SetAccountSuspended(r.Context(), actor, target, *input.Suspended); err != nil {
+		writeAccessError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

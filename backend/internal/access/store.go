@@ -205,23 +205,27 @@ func (s *Store) SetSuspended(ctx context.Context, operator, issuer, subject stri
 		if err := tx.Take(&user, "issuer = ? AND subject = ?", issuer, subject).Error; err != nil {
 			return notFound(err)
 		}
-		if user.Suspended == suspend {
-			return nil
-		}
-		updates := map[string]any{"suspended": suspend, "access_reset_at": time.Now()}
-		before, after := "suspended", "active"
-		if suspend {
-			before, after = after, before
-			updates["session_version"] = gorm.Expr("session_version + 1")
-			if err := clearManaged(tx, "operator:"+operator, &user.ID); err != nil {
-				return err
-			}
-		}
-		if err := tx.Model(&user).Updates(updates).Error; err != nil {
+		return setSuspended(tx, "operator:"+operator, user, suspend)
+	})
+}
+
+func setSuspended(tx *gorm.DB, actor string, user model.User, suspend bool) error {
+	if user.Suspended == suspend {
+		return nil
+	}
+	updates := map[string]any{"suspended": suspend, "access_reset_at": time.Now()}
+	before, after := "suspended", "active"
+	if suspend {
+		before, after = after, before
+		updates["session_version"] = gorm.Expr("session_version + 1")
+		if err := clearManaged(tx, actor, &user.ID); err != nil {
 			return err
 		}
-		return record(tx, "operator:"+operator, &user.ID, nil, "account_status", before, after, suspend)
-	})
+	}
+	if err := tx.Model(&user).Updates(updates).Error; err != nil {
+		return err
+	}
+	return record(tx, actor, &user.ID, nil, "account_status", before, after, suspend)
 }
 
 func (s *Store) change(ctx context.Context, apply func(*gorm.DB, model.AccessPolicy) error) error {
