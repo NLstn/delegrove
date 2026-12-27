@@ -83,7 +83,7 @@ type Credential struct {
 
 func Migrate(db *gorm.DB) error {
 	return db.AutoMigrate(&Profile{}, &Session{}, &Execution{}, &SessionEvent{}, &Credential{}, &User{},
-		&BrowserSession{}, &LoginAttempt{}, &Team{}, &Membership{}, &AccessPolicy{}, &AccessEvent{}, &WorkerLease{})
+		&BrowserSession{}, &LoginAttempt{}, &Team{}, &Membership{}, &AccessPolicy{}, &AccessEvent{}, &WorkerLease{}, &PlatformQuota{}, &TeamQuota{}, &UserQuota{}, &MemberQuota{})
 }
 
 func Seed(db *gorm.DB, name, model string) error {

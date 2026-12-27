@@ -109,6 +109,14 @@ Create a session with `POST /odata/Sessions`, including `TeamID` matching the se
 
 `$batch`, `$all`, `$crossjoin`, arbitrary path aliases, asynchronous responses and unsupported navigation paths are disabled. Direct session navigation to `Profile`, `Executions`, and `Events`, supported filters, `$expand`, `$count`, and scoped aggregations are available. The dashboard scopes task lists and status filters to the selected team. Real shared task execution awaits isolated runners.
 
+#### Compute policy preview
+
+Use **Administration → Compute quota policies** for named runner sizes (millicores, memory and scratch MiB, process limit), platform hard ceilings, team ceilings/member defaults, cross-team user ceilings and expiring member exceptions. The workspace's **Your effective compute policy** view shows the binding value and its source for every dimension and the eligibility reason for each size. This configures policy only; actual queue admission, rate limits and atomic resource reservation are implemented separately in #17.
+
+Numeric `null` or absent values inherit; `0` is an explicit prohibition; negatives and out-of-range values are invalid. An absent/null size list inherits, `[]` allows no sizes. Disabled sizes cannot be selected. A member exception replaces only the specified member-default dimensions, expires at the provided timestamp and never widens the hard platform, shared team or cross-team user ceilings. Removing a membership clears its exception. Platform ceilings can be tightened without changing existing defaults; the smaller effective limit wins. The member, team and cross-team user limits remain separate scopes for scheduling. Runtime, submission rate and concurrent/queued jobs are separate dimensions.
+
+Authenticated read-only effective view: `GET /access/quotas/effective?team=<team-id>`. Admin GET/PUT configuration endpoints are `/access/quotas/platform`, `/access/quotas/teams/<team-id>`, `/access/quotas/users/<user-id>`, and `/access/quotas/teams/<team-id>/members/<user-id>`. Every PUT replaces the corresponding configuration; use null/absent fields to inherit and a null expiration with empty limits to clear an exception. Only platform administrators edit global or cross-team user policy; team administrators edit only their own teams and member exceptions, within the platform ceiling. Policy changes are audited.
+
 #### Shared simulation worker (PostgreSQL only)
 
 The API never launches the shared worker. Start the API first to migrate the database, and provision a separate PostgreSQL login for the trusted worker process. Use a direct PostgreSQL connection or session pooling (transaction pooling cannot preserve advisory locks). For a preview database using the `public` schema, an administrator can adapt the following grants for the dedicated login. Set a password with your normal secret provisioning process; do not reuse the API's migration credentials.

@@ -285,6 +285,11 @@ func membership(db *gorm.DB, userID, teamID uuid.UUID) (model.Membership, error)
 func saveMembership(db *gorm.DB, grant *model.Membership) error {
 	key := db.Where("user_id = ? AND team_id = ?", grant.UserID, grant.TeamID)
 	if grant.ManualRole == "" && grant.ManagedRole == "" {
+		// A removed membership must not silently recover its old exception
+		// if the person later rejoins the team.
+		if err := db.Where("user_id = ? AND team_id = ?", grant.UserID, grant.TeamID).Delete(&model.MemberQuota{}).Error; err != nil {
+			return err
+		}
 		return key.Delete(&model.Membership{}).Error
 	}
 	return db.Clauses(clause.OnConflict{

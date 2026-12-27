@@ -1,3 +1,4 @@
+import { EffectiveQuotaView } from "./quotas";
 import { useEffect, useState, type ReactNode } from "react";
 import { api, type BrowserSession, type TeamRole } from "./api";
 import { TeamAdmin } from "./team-admin";
@@ -176,6 +177,9 @@ export function SignInGate({
               Tasks are private to your account.
             </span>
           </div>
+        )}
+        {selected && (
+          <EffectiveQuotaView key={selected.id} team={selected.id} />
         )}
         {adminView ? (
           <TeamAdmin

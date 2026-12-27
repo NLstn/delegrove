@@ -15,6 +15,7 @@ import (
 
 func (s *Service) AccessHandler() http.Handler {
 	mux := http.NewServeMux()
+	s.registerQuotas(mux)
 	mux.HandleFunc("GET /access/teams", s.accessRead(s.listTeams))
 	mux.HandleFunc("GET /access/users", s.accessRead(s.listUsers))
 	mux.HandleFunc("GET /access/teams/{team}/members", s.accessRead(s.listMembers))
