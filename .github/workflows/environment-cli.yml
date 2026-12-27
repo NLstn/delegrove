@@ -1,0 +1,52 @@
+name: Environment CLI
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'backend/internal/environment/**'
+      - 'runner/Dockerfile'
+      - '.github/workflows/environment-cli.yml'
+  pull_request:
+    paths:
+      - 'backend/internal/environment/**'
+      - 'runner/Dockerfile'
+      - '.github/workflows/environment-cli.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: environment-cli-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pinned-opencode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - name: Verify the pinned CLI configuration in a disposable HOME
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$(mktemp -d)"
+          trap 'rm -rf -- "$fixture"' EXIT
+          curl --fail --silent --show-error --location --retry 3 --max-time 180 \
+            https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.2.0.tgz \
+            --output "$fixture/cli.tgz"
+          printf '%s  %s\n' \
+            '5d31854e265382e829b3aae04d7a7898f8ce33c925b1ae6e1e7fd285c9acda8de4d5b8d20374a097a3b8c89e3ccb5f165b19fd332e4fc6dec929c2c80fb2ce1e' \
+            "$fixture/cli.tgz" | sha512sum --check --strict
+          tar -xzf "$fixture/cli.tgz" -C "$fixture" package/bin/opencode
+          chmod 755 "$fixture/package/bin/opencode"
+          DELEGROVE_TEST_OPENCODE="$fixture/package/bin/opencode" \
+            go test ./internal/environment -run '^TestPinnedOpenCodePreview$' -count=1

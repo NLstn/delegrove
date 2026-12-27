@@ -47,3 +47,17 @@ The PostgreSQL tests exercise the external probe lifecycle under actual atomic r
 The combined actual API/PostgreSQL test passed three consecutive runs, including static policy drift rejection before launch and cleanup under subsequent policy drift, exact namespace UID validation, and recovery after the real API Pod disappeared with a previously persisted synthetic terminal receipt. The full Go race suite against disposable PostgreSQL 17.12, vet and separately executed restricted demo-worker command also passed. No node, kubelet or real workload was involved in the combined API fixture.
 
 The separate disposable gVisor/Calico runtime fixture checks actual approved/denied TCP routes, fresh workspaces and exact cleanup, host PID and memory limits, deadline and cancellation. The trusted node observer reads Pod-level cgroup v2 counters and supplies protected JSONL to the verifier, which requires exact UID/node, configured numeric ceiling and a positive relevant event. A generic failed container, memory pressure counter or unrelated/stale Pod observation is not accepted. The proof does not claim an exact gVisor guest process count or all production network paths.
+
+### Environment manifest compiler
+
+`go test ./internal/environment -count=1` checks deterministic four-layer
+resolution, independent platform/team approval, revocation, strict imports,
+content and provenance digests, non-executing preview, and checkout discovery
+preflight. A separate pinned CLI fixture tests the same preview using the actual
+OpenCode 2.2.0 Linux x64 package with a disposable HOME and unapproved synthetic
+repository configuration. The test only runs `--version` and
+`debug config --standalone`; it makes no provider request or executes an agent.
+Run it from the backend using
+`DELEGROVE_TEST_OPENCODE=/absolute/path/to/verified/opencode go test ./internal/environment -run '^TestPinnedOpenCodePreview$' -count=1`.
+No profile persistence, broker binding, asset execution or real workload is
+enabled by these tests.
