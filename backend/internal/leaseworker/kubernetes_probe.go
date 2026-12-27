@@ -28,9 +28,17 @@ type probeProvider interface {
 type kubernetesProbeProvider struct {
 	controller   *sb.Controller
 	installation sb.InstallationReader
+	// Only the disposable live integration fixture selects hold. The
+	// ordinary fixed synthetic workload is always demo.
+	holdFixture bool
 }
 
-var syntheticProbe = sb.Probe{Mode: "demo"}
+func (p kubernetesProbeProvider) probeSpec() sb.Probe {
+	if p.holdFixture {
+		return sb.Probe{Mode: "hold"}
+	}
+	return sb.Probe{Mode: "demo"}
+}
 
 func (p kubernetesProbeProvider) namespace(ctx context.Context) (string, error) {
 	if p.controller == nil || p.installation.Namespaces == nil {
@@ -69,7 +77,7 @@ func (p kubernetesProbeProvider) plan(ctx context.Context, c *Claim) (ExternalPl
 		seconds = 3600
 	}
 	a := attemptFor(c, c.Lease.Fence, seconds)
-	name, digest, err := p.controller.PlanIdentity(a, syntheticProbe)
+	name, digest, err := p.controller.PlanIdentity(a, p.probeSpec())
 	if err != nil {
 		return ExternalPlan{}, err
 	}
@@ -85,7 +93,7 @@ func (p kubernetesProbeProvider) verifyPlan(ctx context.Context, c *Claim, w *mo
 		return sb.Attempt{}, ErrExternalUncertain
 	}
 	a := attemptFor(c, w.LaunchFence, w.RunSeconds)
-	name, digest, err := p.controller.PlanIdentity(a, syntheticProbe)
+	name, digest, err := p.controller.PlanIdentity(a, p.probeSpec())
 	if err != nil || name != w.Name || digest != w.PlanDigest {
 		return sb.Attempt{}, ErrExternalUncertain
 	}
@@ -107,7 +115,7 @@ func (p kubernetesProbeProvider) prepare(ctx context.Context, c *Claim, w *model
 	if err != nil {
 		return ExternalIdentity{}, err
 	}
-	h, err := p.controller.Prepare(ctx, a, syntheticProbe)
+	h, err := p.controller.Prepare(ctx, a, p.probeSpec())
 	return p.bind(ctx, w, h, err)
 }
 func (p kubernetesProbeProvider) adopt(ctx context.Context, c *Claim, w *model.ExternalWorkload) (ExternalIdentity, error) {
@@ -115,7 +123,7 @@ func (p kubernetesProbeProvider) adopt(ctx context.Context, c *Claim, w *model.E
 	if err != nil {
 		return ExternalIdentity{}, err
 	}
-	h, err := p.controller.AdoptPrepared(ctx, a, syntheticProbe)
+	h, err := p.controller.AdoptPrepared(ctx, a, p.probeSpec())
 	return p.bind(ctx, w, h, err)
 }
 func podHandle(w *model.ExternalWorkload) sb.Handle {
@@ -126,7 +134,7 @@ func (p kubernetesProbeProvider) activate(ctx context.Context, c *Claim, w *mode
 	if err != nil {
 		return err
 	}
-	if err = p.controller.Activate(ctx, podHandle(w), a, syntheticProbe); err != nil {
+	if err = p.controller.Activate(ctx, podHandle(w), a, p.probeSpec()); err != nil {
 		return err
 	}
 	return p.namespaceMatches(ctx, w)
