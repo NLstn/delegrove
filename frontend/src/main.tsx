@@ -439,6 +439,7 @@ function App({ team }: { team?: string }) {
                   <span>Runner</span>
                   <strong>
                     {current.RunnerMode}
+                    {current.ExecutionAdapter === "kubernetes-probe" ? " / Kubernetes synthetic probe" : ""}
                     {current.RunnerSize ? ` / ${current.RunnerSize}` : ""}
                   </strong>
                   {current.Status === "queued" && current.QueueReason && (

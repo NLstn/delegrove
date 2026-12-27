@@ -108,7 +108,11 @@ func (f fixture) request(t *testing.T, method, path, body string, status int) *h
 }
 func (f fixture) queueProbe(t *testing.T, title string) (model.Session, model.Execution) {
 	t.Helper()
-	h, err := api.NewSharedWithAdapter(f.db, model.KubernetesProbeAdapter)
+	return f.queueBoundProbe(t, title, fixtureBinding)
+}
+func (f fixture) queueBoundProbe(t *testing.T, title, binding string) (model.Session, model.Execution) {
+	t.Helper()
+	h, err := api.NewSharedWithAdapter(f.db, model.KubernetesProbeAdapter, binding)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -467,10 +471,11 @@ func TestWorkerRoleBoundary(t *testing.T) {
 	})
 	grants := []string{
 		"GRANT USAGE ON SCHEMA " + schema + " TO " + role,
-		"GRANT SELECT (id,owner_id,team_id,status,runner_mode,execution_adapter,created_at,runner_size,cpu_milli,memory_mib,scratch_mib,processes,queue_reason), UPDATE (status,updated_at,runner_size,cpu_milli,memory_mib,scratch_mib,processes,queue_reason) ON sessions TO " + role,
+		"GRANT SELECT (id,owner_id,team_id,status,runner_mode,execution_adapter,execution_binding,created_at,runner_size,cpu_milli,memory_mib,scratch_mib,processes,queue_reason), UPDATE (status,updated_at,runner_size,cpu_milli,memory_mib,scratch_mib,processes,queue_reason) ON sessions TO " + role,
 		"GRANT SELECT, UPDATE (status,started_at,finished_at,updated_at) ON executions TO " + role,
 		"GRANT INSERT, SELECT (id) ON session_events TO " + role,
-		"GRANT SELECT, INSERT, UPDATE ON worker_leases, scheduling_cursors TO " + role,
+		"GRANT SELECT, INSERT, UPDATE (holder_id,fence,phase,expires_at,result,output_count) ON worker_leases TO " + role,
+		"GRANT SELECT, INSERT, UPDATE ON scheduling_cursors TO " + role,
 		"GRANT SELECT ON platform_quota, team_quota, user_quota, member_quota TO " + role,
 		"GRANT SELECT (id,suspended) ON users TO " + role,
 		"GRANT SELECT ON memberships TO " + role,
@@ -532,6 +537,9 @@ func TestWorkerRoleBoundary(t *testing.T) {
 	}
 
 	var value string
+	if err = workerDB.Exec("UPDATE worker_leases SET binding = '' WHERE FALSE").Error; err == nil {
+		t.Fatal("demo role can rewrite installation binding")
+	}
 	for _, table := range []string{"environment_revisions", "session_environments"} {
 		if err = workerDB.Raw("SELECT payload FROM " + table + " LIMIT 1").Scan(&value).Error; err == nil {
 			t.Fatal("demo worker can read private environment payload")

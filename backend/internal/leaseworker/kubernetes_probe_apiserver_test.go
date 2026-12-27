@@ -21,6 +21,7 @@ import (
 	netclient "k8s.io/client-go/kubernetes/typed/networking/v1"
 	nodeclient "k8s.io/client-go/kubernetes/typed/node/v1"
 	schedulingclient "k8s.io/client-go/kubernetes/typed/scheduling/v1"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 )
 
@@ -66,7 +67,6 @@ func TestExternalProviderAPIServer(t *testing.T) {
 	}
 	db, _ := pgDB(t)
 	f := newFixture(t, db)
-	session, execution := f.queueProbe(t, "actual API and ledger fixture")
 	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 	p := sb.Policy{Namespace: "delegrove-sandbox-" + suffix, RuntimeClass: "delegrove-gvisor-" + suffix, Handler: "runsc", Pool: "fixture",
 		ProbeImage: "registry.example.test/delegrove/probe@sha256:" + strings.Repeat("a", 64), PIDLimit: 64}
@@ -103,8 +103,16 @@ func TestExternalProviderAPIServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	provider := kubernetesProbeProvider{controller: controller, installation: sb.InstallationReader{Namespaces: c.Namespaces(), ServiceAccounts: c.ServiceAccounts(p.Namespace), NetworkPolicies: n.NetworkPolicies(p.Namespace), RuntimeClasses: r.RuntimeClasses(), PriorityClasses: pcclient.PriorityClasses()}}
-	a, b := externalStore(t, db), externalStore(t, db)
+	if err = rest.LoadTLSFiles(cfg); err != nil {
+		t.Fatal(err)
+	}
+	binding, err := sb.InstallationBinding(p, string(ns.UID), cfg.CAData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, execution := f.queueBoundProbe(t, "actual API and ledger fixture", binding)
+	provider := kubernetesProbeProvider{binding: binding, controller: controller, installation: sb.InstallationReader{Namespaces: c.Namespaces(), ServiceAccounts: c.ServiceAccounts(p.Namespace), NetworkPolicies: n.NetworkPolicies(p.Namespace), RuntimeClasses: r.RuntimeClasses(), PriorityClasses: pcclient.PriorityClasses()}}
+	a, b := externalStoreBound(t, db, binding), externalStoreBound(t, db, binding)
 	cl, g := claimExternal(t, a)
 	defer g.Close()
 	plan, err := provider.plan(ctx, cl)

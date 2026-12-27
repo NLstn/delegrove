@@ -167,6 +167,7 @@ mkdir "$tmp/image-context"
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$tmp/image-context/sandbox-probe" ./cmd/sandbox-probe
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$tmp/sandbox-check" ./cmd/sandbox-check
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$tmp/sandbox-host-observer" ./cmd/sandbox-host-observer
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$tmp/sandbox-worker" ./cmd/worker
 cp "$root/runner/Dockerfile.sandbox-probe" "$root/runner/root-write-probe" "$tmp/image-context/"
 # Produce one Docker-format platform image, not a multi-platform OCI
 # index with auxiliary attestations that ctr cannot resolve after import.
@@ -269,7 +270,9 @@ docker exec "$control" /usr/local/bin/delegrove-fixture-check verify \
   --allow-canary "$(podip delegrove-fixtures broker):8443" \
   --allow-canary "$(podip delegrove-fixtures artifact):9443" \
   --deny-canary "$(podip delegrove-fixtures wrong-label):8443" \
-  --deny-canary "$(podip delegrove-other wrong-namespace):8443"
+  --deny-canary "$(podip delegrove-other wrong-namespace):8443" | tee "$tmp/sandbox-verification.log"
+binding="$(awk '$1 == "installation" && $2 == "binding:" { print $3 }' "$tmp/sandbox-verification.log")"
+[[ "$binding" =~ ^sha256:[0-9a-f]{64}$ ]]
 kill -0 "$pid_observer"
 kill "$observer" 2>/dev/null || true
 wait "$observer" 2>/dev/null || true
@@ -279,8 +282,30 @@ test "$(k -n delegrove-sandbox-ci get pods -o json | jq '.items | length')" = 0
 # receipt -> Kubernetes provider lifecycle using the CI PostgreSQL service.
 # The unique generated API kubeconfig is reachable from the hosted runner.
 test -n "${DELEGROVE_TEST_POSTGRES:-}"
-DELEGROVE_TEST_LIVE_SANDBOX_KUBECONFIG="$KUBECONFIG" \
+# Exercise the actual separately provisioned worker binary inside the
+# trusted controller network. Connect only this hosted job's disposable
+# PostgreSQL service to the kind network. The workload has no DB credentials.
+pgid="${DELEGROVE_TEST_PG_CONTAINER_ID:?}"
+[[ "$pgid" =~ ^[0-9a-f]{64}$ ]]
+pgalias="$cluster-postgres"
+docker network connect --alias "$pgalias" kind "$pgid"
+# Use the narrow rendered controller role, not the administrative kubeconfig,
+# for the worker process. The short-lived fixture token never enters a Pod.
+(umask 077; k -n delegrove-control create token sandbox-check --duration=15m > "$tmp/worker-token")
+(umask 077; kubectl --kubeconfig "$tmp/internal-kubeconfig" config view --raw -o json |
+ jq --rawfile fixtureToken "$tmp/worker-token" '
+   .users = [{"name":"fixture-controller","user":{"token":($fixtureToken | rtrimstr("\n"))}}] |
+   .contexts |= map(.context.user = "fixture-controller")
+ ' > "$tmp/worker-kubeconfig")
+docker exec -i "$control" sh -ec 'umask 077; cat >/tmp/delegrove-worker-kubeconfig' < "$tmp/worker-kubeconfig"
+docker exec -i "$control" sh -ec 'umask 077; cat >/usr/local/bin/delegrove-fixture-worker; chmod 700 /usr/local/bin/delegrove-fixture-worker' < "$tmp/sandbox-worker"
+DELEGROVE_TEST_LIVE_WORKER_NODE="$control" \
+  DELEGROVE_TEST_LIVE_WORKER_PG_HOST="$pgalias" \
+  DELEGROVE_TEST_LIVE_WORKER_ALLOW="$(podip delegrove-fixtures broker):8443,$(podip delegrove-fixtures artifact):9443" \
+  DELEGROVE_TEST_LIVE_WORKER_DENY="$(podip delegrove-fixtures wrong-label):8443,$(podip delegrove-other wrong-namespace):8443" \
+  DELEGROVE_TEST_LIVE_SANDBOX_KUBECONFIG="$KUBECONFIG" \
   DELEGROVE_TEST_LIVE_SANDBOX_POLICY="$tmp/policy.json" \
+  DELEGROVE_TEST_LIVE_SANDBOX_BINDING="$binding" \
   go test ./internal/leaseworker -run '^TestExternalCoordinatorLiveSandbox$' -count=1 -v -timeout=5m
 test "$(k -n delegrove-sandbox-ci get pods -o json | jq '.items | length')" = 0
 echo "Actual gVisor + Calico synthetic fixture and durable coordinator passed; no production installation was touched."

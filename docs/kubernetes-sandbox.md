@@ -86,7 +86,7 @@ Repeat canary flags as needed; replace the placeholders before running. The chec
 
 ## Durable external probe lifecycle
 
-The PostgreSQL scheduler's existing atomic capacity reservation is reused for the internal `kubernetes-probe` adapter. The ordinary worker still only calls the demo adapter. An external probe record is private database state, not an OData entity. No task prompt, provider credential, repository contents or output enters it.
+The PostgreSQL scheduler's existing atomic capacity reservation is reused for the explicit fixed-synthetic `kubernetes-probe` adapter. The ordinary default worker still calls the demo adapter. An external probe record is private database state, not an OData entity. No task prompt, provider credential, repository contents or output enters it.
 
 1. Reserve capacity and fence the attempt in PostgreSQL. Freeze the original launch fence, exact namespace UID, desired Pod name, plan digest and runtime budget. Recheck live static installation objects, membership and deadline.
 2. Commit a one-shot create intent before a provider Create request; if the reply is ambiguous, never repeat Create. Recover by reading the original still-gated Pod and comparing its admitted spec and immutable plan. Bind its UID without replacing a previously bound identity.
@@ -94,19 +94,86 @@ The PostgreSQL scheduler's existing atomic capacity reservation is reused for th
 4. Keep the reservation through cancellation, expiry and provider failure. Observe exact UID/container terminal evidence, and persist the digest and positive evidence **before** removing the finalizer. Revalidate the namespace incarnation and check the same terminal status if the Pod still exists. Absence after a *durable matching terminal receipt* can complete recovery; absence after ambiguous create cannot.
 5. Persist confirmed cleanup, then atomically finalize execution/session, terminal event and capacity release. DB event failure rolls the transaction back. A fence takeover preserves the original launch identity and receipts, never retries an abandoned execution or releases an uncertain workload. A never-requested create can safely finish; a request with unknown outcome or a gated/unscheduled Pod without positive termination proof remains held for operator reconciliation.
 
-The coordinator is tested with a synthetic provider and the real node-free Kubernetes API plus disposable PostgreSQL. It does not expose a worker command or permit real OpenCode launches. The demo DB role cannot read/write the receipt table. A future explicitly verified external worker will require a separately provisioned restricted role (including receipt insertion/update, not deletion), adapter-specific admission/worker selection and protection against using a different cluster or runtime configuration. Do not mix independently configured demo/external workers before that policy exists. Live runtime and CNI verification is separate; an uncertain cleanup can leave capacity charged rather than risking a duplicate execution.
+The coordinator is tested with a synthetic provider, real node-free Kubernetes API plus disposable PostgreSQL, and the actual hosted gVisor/Calico sandbox. The dedicated synthetic worker command requires actual verification before claims and an exact installation binding. The demo DB role cannot read/write the receipt table; the separate probe role gets only necessary lifecycle fields. An uncertain cleanup can leave capacity charged rather than risking a duplicate execution.
 
 ## Current limitations
 
-- The CLI and driver are for installation probes only; the worker is intentionally **not integrated** with external workloads.
+- The installed adapter is intentionally **synthetic only**. It does not execute user prompts, clone repositories, materialize assets or call model providers.
 - The development workspace itself has no live runtime or CNI. The separate disposable GitHub-hosted gVisor/Calico smoke is used for real runtime checks; unit/API tests alone exercise the requested spec, admission and exact UID lifecycle, but cannot prove isolation, real memory/PID enforcement or network enforcement.
-- The durable lifecycle and fixed probe adapter exist internally; enabling the external worker, actual per-pool runtime/network/storage verification, execution-scoped broker grants and real OpenCode invocation remain prerequisites. Keep issue #18 open until the runner-specific prerequisites are met.
+- Actual per-pool runtime/network/storage verification, pinned source checkout, approved asset materialization, execution-scoped broker grants and real OpenCode invocation remain prerequisites for real workloads. A single verified disposable sample is not a production attestation.
 
-Adapter partitioning is server-owned: a new shared session records its selected
-execution adapter, and leases, claims and reconciliation require the same
-partition. Demo remains the default; the shared server command does not yet
-enable external execution. Existing demo roles must receive
-`GRANT SELECT (execution_adapter) ON sessions TO delegrove_worker` when the
-schema gains this column. The separate external role and explicit cluster /
-installation verification are still required before enabling the external
-worker command. Existing shared demo tasks remain assigned to the demo adapter.
+Adapter and installation partitioning are server-owned: a new session freezes its
+execution adapter and, for the synthetic Kubernetes preview, an installation
+binding. The scheduler, lease and immutable workload receipt must agree.
+Demo remains the default. Existing demo tasks retain that assignment.
+Upgrade the API schema and workers together. Existing demo roles must receive
+`GRANT SELECT (execution_adapter, execution_binding) ON sessions TO delegrove_worker`.
+Replace an older table-wide worker lease update grant with the restricted
+column grant in the README (revoke the old table-level UPDATE first). Do not
+silently relabel old queue entries or uncertain workload receipts.
+
+## Explicit disposable synthetic worker preview
+
+This mode exercises the real Kubernetes path, but **runs a fixed harmless
+probe instead of the user's task**. Do not use it to run private code or as
+a production attestation. Before starting either process, use the rendered
+dedicated namespace/policies/trusted controller role, and the real disposable
+installation verifier described above. Provide the controller's explicitly
+trusted kubeconfig with static authentication and a non-empty CA bundle, plus
+the protected independent host-limit observations and reachable positive/negative
+synthetic canary endpoints. The verifier prints an `installation binding:
+sha256:…` only after successful real checks. This identity hashes the exact
+policy, CA certificate set and namespace UID (the internal/external API endpoint
+may differ); it is not itself proof.
+
+To accept synthetic submissions on that one installation, set on the OIDC API:
+
+```sh
+SHARED_EXECUTION_ADAPTER=kubernetes-probe
+SHARED_EXECUTION_BINDING=sha256:<verified-installation-binding>
+SHARED_CONFIRM_SYNTHETIC_PROBE=1
+```
+
+Use a **separate** trusted worker login. Provision the same limited grants as
+the demo login in the README, but to the separate probe role; additionally
+allow only the following receipt operations (adjust the schema/role name):
+
+```sql
+GRANT SELECT, INSERT, UPDATE (
+  create_requested_at, pod_uid, bound_at, activation_requested_at,
+  activated_at, terminal_observed_at, terminal_digest, container_id,
+  container_started_at, container_finished_at, container_phase,
+  container_reason, container_exit_code, cleanup_confirmed_at
+) ON external_workloads TO delegrove_probe_worker;
+```
+
+Do not grant either worker access to task prompts, sessions' repository inputs,
+environment revision/receipt payloads, browser tokens, or provider credentials;
+do not give the workload a database login or controller kubeconfig.
+
+Set the worker's own PostgreSQL URL securely via `WORKER_DATABASE_URL`, then
+start the same worker binary with the explicitly trusted operator settings:
+
+```sh
+RUNNER_MODE=kubernetes-probe
+SANDBOX_CONFIRM_DISPOSABLE=1
+SANDBOX_BINDING=sha256:<verified-installation-binding>
+SANDBOX_POLICY_PATH=/path/to/approved-sandbox-policy.json
+SANDBOX_KUBECONFIG=/path/to/trusted-controller-kubeconfig
+SANDBOX_CONTEXT=disposable-context
+SANDBOX_ALLOW_CANARIES=<approved-ip:port,other-approved-ip:port>
+SANDBOX_DENY_CANARIES=<denied-ip:port,other-denied-ip:port>
+SANDBOX_HOST_LIMIT_OBSERVATIONS=/protected/host-observations.jsonl
+```
+
+These settings are environment variables for the respective processes, not
+request properties. The worker repeats the actual checks in its own process;
+a supplied binding or old verification message is never sufficient. It checks
+current static policy before claiming and before provider create/activation,
+and refuses mismatched installation identities. A recovered attempt may
+observe/cancel/clean only the original recorded workload; it cannot start a
+replacement. If startup verification fails, no new probe is claimed; any
+uncertain prior capacity remains reserved until a trusted matching worker can
+recover. Stop and reverify after runtime/network/node/policy changes. The
+fixed synthetic workload has no user prompt, repository, credential or model
+access. The default local/shared demo does not need Kubernetes.

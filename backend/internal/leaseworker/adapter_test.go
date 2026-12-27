@@ -72,3 +72,61 @@ func TestAdapterPartition(t *testing.T) {
 		t.Fatal("adapter not observable")
 	}
 }
+
+func TestInstallationPartition(t *testing.T) {
+	db, _ := pgDB(t)
+	f := newFixture(t, db)
+	bindingB := "sha256:" + strings.Repeat("b", 64)
+	a, b := externalStore(t, db), externalStoreBound(t, db, bindingB)
+	// An older session in another installation must not be claimed by A.
+	sb, _ := f.queueBoundProbe(t, "installation B", bindingB)
+	sa, ea := f.queueProbe(t, "installation A")
+	c, g := claimExternal(t, a)
+	defer g.Close()
+	if c.Session.ID != sa.ID || c.Session.ExecutionBinding != fixtureBinding || c.Lease.Binding != fixtureBinding {
+		t.Fatal("installation-specific claim mismatch")
+	}
+	other, og := claimExternal(t, b)
+	defer og.Close()
+	if other.Session.ID != sb.ID || other.Lease.Binding != bindingB {
+		t.Fatal("other installation misrouted")
+	}
+	// Even a worker supplied with the original holder ID cannot act under a
+	// different installation binding. Neither can a mismatched provider plan.
+	wrong, err := NewProbeStore(db, a.holder, a.ttl, a.timeout, bindingB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = wrong.planExternal(t.Context(), c, externalPlan(c)); !errors.Is(err, ErrStale) {
+		t.Fatal("foreign binding accepted")
+	}
+	bad := externalPlan(c)
+	bad.Binding = bindingB
+	if err = a.planExternal(t.Context(), c, bad); !errors.Is(err, ErrExternalUncertain) {
+		t.Fatal("foreign plan binding accepted")
+	}
+	if err = a.planExternal(t.Context(), c, externalPlan(c)); err != nil {
+		t.Fatal(err)
+	}
+	// Recover only the matching installation, even after expiry.
+	expireExternal(t, db, c)
+	g.Close()
+	if x, guard, e := b.recoverExternal(t.Context()); x != nil || !errors.Is(e, ErrIdle) {
+		if guard != nil {
+			guard.Close()
+		}
+		t.Fatalf("foreign installation took over: %v", e)
+	}
+	cur, guard := recoverExternal(t, a)
+	defer guard.Close()
+	if cur.Execution.ID != ea.ID || cur.Lease.Binding != fixtureBinding || cur.Lease.Fence != 2 {
+		t.Fatal("wrong recovery partition")
+	}
+	if err = a.finishExternal(t.Context(), cur); err != nil {
+		t.Fatal(err)
+	}
+	f.request(t, "PATCH", "/odata/Sessions("+sb.ID.String()+")", `{"ExecutionBinding":"`+fixtureBinding+`"}`, 400)
+	if _, err = NewProbeStore(db, a.holder, a.ttl, a.timeout, ""); err == nil {
+		t.Fatal("empty installation binding accepted")
+	}
+}

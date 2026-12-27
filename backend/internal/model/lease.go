@@ -14,6 +14,7 @@ type WorkerLease struct {
 	HolderID          uuid.UUID  `gorm:"type:uuid;not null"`
 	Fence             int64      `gorm:"not null"`
 	Adapter           string     `gorm:"not null"`
+	Binding           string     `gorm:"not null;default:''"`
 	Phase             string     `gorm:"not null;index:idx_lease_expiry;index:idx_lease_owner_phase,priority:2;index:idx_lease_team_phase,priority:2"`
 	ExpiresAt         time.Time  `gorm:"not null;index:idx_lease_expiry"`
 	Deadline          time.Time  `gorm:"not null"`
@@ -35,11 +36,12 @@ type SchedulingCursor struct {
 }
 
 // ExternalWorkload is private durable evidence for a single Kubernetes probe
-// attempt. The original launch fence and identity survive worker takeover.
+// attempt. The installation binding, original launch fence and identity survive worker takeover.
 // It deliberately contains no task prompt, provider credential or output.
 type ExternalWorkload struct {
 	ExecutionID           uuid.UUID `gorm:"type:uuid;primaryKey"`
 	SessionID             uuid.UUID `gorm:"type:uuid;not null;index"`
+	Binding               string    `gorm:"not null;default:''"`
 	LaunchFence           int64     `gorm:"not null"`
 	Namespace             string    `gorm:"not null"`
 	NamespaceUID          string    `gorm:"not null;uniqueIndex:idx_external_name,priority:1;uniqueIndex:idx_external_uid,priority:1,where:pod_uid <> ''"`

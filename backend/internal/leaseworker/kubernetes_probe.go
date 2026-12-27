@@ -14,7 +14,7 @@ import (
 
 // The provider boundary is narrow and internal. Only a fixed synthetic demo
 // is supported; no user prompt, repository, credential, or arbitrary command
-// is read. None of these methods are selectable from the worker command yet.
+// is read. The production-style preview uses a live-verified synthetic worker.
 type probeProvider interface {
 	plan(context.Context, *Claim) (ExternalPlan, error)
 	prepare(context.Context, *Claim, *model.ExternalWorkload) (ExternalIdentity, error)
@@ -28,6 +28,7 @@ type probeProvider interface {
 type kubernetesProbeProvider struct {
 	controller   *sb.Controller
 	installation sb.InstallationReader
+	binding      string
 	// Only the disposable live integration fixture selects hold. The
 	// ordinary fixed synthetic workload is always demo.
 	holdFixture bool
@@ -51,7 +52,7 @@ func (p kubernetesProbeProvider) namespace(ctx context.Context) (string, error) 
 	return string(ns.UID), nil
 }
 func (p kubernetesProbeProvider) namespaceMatches(ctx context.Context, w *model.ExternalWorkload) error {
-	if w == nil || p.controller == nil || w.Namespace != p.controller.Namespace() {
+	if w == nil || p.controller == nil || !model.ValidExecutionBinding(p.binding) || w.Binding != p.binding || w.Namespace != p.controller.Namespace() {
 		return ErrExternalUncertain
 	}
 	id, err := p.namespace(ctx)
@@ -65,7 +66,7 @@ func attemptFor(c *Claim, fence, seconds int64) sb.Attempt {
 		ScratchMiB: c.Session.ScratchMiB, Processes: c.Session.Processes, Seconds: seconds}
 }
 func (p kubernetesProbeProvider) plan(ctx context.Context, c *Claim) (ExternalPlan, error) {
-	if p.controller == nil {
+	if p.controller == nil || c == nil || !model.ValidExecutionBinding(p.binding) || c.Lease.Binding != p.binding {
 		return ExternalPlan{}, ErrExternalUncertain
 	}
 	id, err := p.controller.RecheckInstallation(ctx, p.installation)
@@ -81,10 +82,13 @@ func (p kubernetesProbeProvider) plan(ctx context.Context, c *Claim) (ExternalPl
 	if err != nil {
 		return ExternalPlan{}, err
 	}
-	return ExternalPlan{Namespace: p.controller.Namespace(), NamespaceUID: id, Name: name, Digest: digest, RunSeconds: seconds}, nil
+	return ExternalPlan{Binding: p.binding, Namespace: p.controller.Namespace(), NamespaceUID: id, Name: name, Digest: digest, RunSeconds: seconds}, nil
 }
 
 func (p kubernetesProbeProvider) verifyPlan(ctx context.Context, c *Claim, w *model.ExternalWorkload) (sb.Attempt, error) {
+	if c == nil || c.Lease.Binding != p.binding {
+		return sb.Attempt{}, ErrExternalUncertain
+	}
 	if err := p.namespaceMatches(ctx, w); err != nil {
 		return sb.Attempt{}, err
 	}
@@ -211,7 +215,7 @@ func (p kubernetesProbeProvider) cleanup(ctx context.Context, w *model.ExternalW
 }
 
 // probeCoordinator implements only the trusted synthetic loop. It is not
-// connected to any command, OData endpoint, or shared execution mode.
+// allowed to run actual user tasks; the synthetic worker is the only command caller.
 type probeCoordinator struct {
 	store    *Store
 	provider probeProvider

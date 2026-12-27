@@ -20,6 +20,7 @@ import (
 	netclient "k8s.io/client-go/kubernetes/typed/networking/v1"
 	nodeclient "k8s.io/client-go/kubernetes/typed/node/v1"
 	schedulingclient "k8s.io/client-go/kubernetes/typed/scheduling/v1"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 )
 
@@ -92,10 +93,20 @@ func TestExternalCoordinatorLiveSandbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	provider := kubernetesProbeProvider{controller: controller, installation: sb.InstallationReader{Namespaces: c.Namespaces(), ServiceAccounts: c.ServiceAccounts(p.Namespace), NetworkPolicies: n.NetworkPolicies(p.Namespace), RuntimeClasses: r.RuntimeClasses(), PriorityClasses: pc.PriorityClasses()}}
-	if _, err = controller.RecheckInstallation(ctx, provider.installation); err != nil {
+	uid, err := controller.RecheckInstallation(ctx, provider.installation)
+	if err != nil {
 		t.Fatal(err)
 	}
-	db, _ := pgDB(t)
+	if err = rest.LoadTLSFiles(cfg); err != nil {
+		t.Fatal(err)
+	}
+	binding, err := sb.InstallationBinding(p, uid, cfg.CAData)
+	if err != nil || binding != os.Getenv("DELEGROVE_TEST_LIVE_SANDBOX_BINDING") {
+		t.Fatal("actual live verification binding mismatch", err)
+	}
+	provider.binding = binding
+
+	db, dsn := pgDB(t)
 	fixture := newFixture(t, db)
 	setPlatform(t, db, func(q *model.PlatformQuotaConfig) {
 		q.Sizes[0] = model.RunnerSize{Name: "small", Enabled: true, CPUMilli: 500, MemoryMiB: 128, ScratchMiB: 64, Processes: 128}
@@ -103,11 +114,11 @@ func TestExternalCoordinatorLiveSandbox(t *testing.T) {
 		q.UserCeiling.Active = n64(1)
 		q.UserCeiling.RuntimeSeconds = n64(120)
 	})
-	a, b := externalStore(t, db), externalStore(t, db)
+	a, b := externalStoreBound(t, db, binding), externalStoreBound(t, db, binding)
 	assertReceipt := func(session model.Session, execution model.Execution, want string, wantFence int64) model.ExternalWorkload {
 		t.Helper()
 		var receipt model.ExternalWorkload
-		if err := db.Take(&receipt, "execution_id = ?", execution.ID).Error; err != nil || receipt.SessionID != session.ID || receipt.PodUID == "" ||
+		if err := db.Take(&receipt, "execution_id = ?", execution.ID).Error; err != nil || receipt.SessionID != session.ID || receipt.Binding != binding || receipt.PodUID == "" ||
 			receipt.ActivatedAt == nil || receipt.CleanupConfirmedAt == nil || receipt.TerminalObservedAt == nil ||
 			!strings.HasPrefix(receipt.ContainerID, "containerd://") {
 			t.Fatalf("missing actual terminal/cleanup receipt: %v %+v", err, receipt)
@@ -116,7 +127,7 @@ func TestExternalCoordinatorLiveSandbox(t *testing.T) {
 			t.Fatal(err)
 		}
 		var lease model.WorkerLease
-		if err := db.Take(&lease, "execution_id = ?", execution.ID).Error; err != nil || lease.Phase != Terminal || lease.Result != want || lease.Fence != wantFence {
+		if err := db.Take(&lease, "execution_id = ?", execution.ID).Error; err != nil || lease.Phase != Terminal || lease.Result != want || lease.Fence != wantFence || lease.Binding != binding {
 			t.Fatal("wrong durable result", err, lease)
 		}
 		assertStatus(t, db, session.ID, execution.ID, want)
@@ -129,7 +140,7 @@ func TestExternalCoordinatorLiveSandbox(t *testing.T) {
 	}
 
 	// Actual native OData submission and real gVisor workload success.
-	success, execSuccess := fixture.queueProbe(t, "live synthetic success")
+	success, execSuccess := fixture.queueBoundProbe(t, "live synthetic success", binding)
 	if err = (probeCoordinator{a, provider}).runOne(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +150,7 @@ func TestExternalCoordinatorLiveSandbox(t *testing.T) {
 
 	// Actual terminal evidence gets persisted before a real finalizer removal
 	// and confirmed absence. Inject only a lost response, not a status.
-	lost, execLost := fixture.queueProbe(t, "live lost cleanup acknowledgment")
+	lost, execLost := fixture.queueBoundProbe(t, "live lost cleanup acknowledgment", binding)
 	wrap := &liveLostCleanup{probeProvider: provider}
 	if err = (probeCoordinator{a, wrap}).runOne(ctx); !errors.Is(err, ErrExternalUncertain) || !wrap.lost {
 		t.Fatal("expected only lost cleanup response", err)
@@ -152,7 +163,7 @@ func TestExternalCoordinatorLiveSandbox(t *testing.T) {
 	if err != nil || len(pods.Items) != 0 {
 		t.Fatal("actual pod not removed before lost response", err)
 	}
-	session, execution := fixture.queueProbe(t, "live cancellation")
+	session, execution := fixture.queueBoundProbe(t, "live cancellation", binding)
 	c0, g0, e0 := b.claimKubernetesProbe(ctx)
 	if g0 != nil {
 		g0.Close()
@@ -227,6 +238,11 @@ func TestExternalCoordinatorLiveSandbox(t *testing.T) {
 	var count int64
 	if err = db.Model(&model.ExternalWorkload{}).Count(&count).Error; err != nil || count != 3 {
 		t.Fatal("incorrect number of durable external receipts", err)
+	}
+	testLiveWorkerCommand(t, ctx, fixture, dsn, binding, contextName)
+	pods, err = namespace.List(ctx, meta.ListOptions{})
+	if err != nil || len(pods.Items) != 0 {
+		t.Fatal("actual worker command left sandbox pods", err)
 	}
 }
 func n64(v int64) *int64 { return &v }

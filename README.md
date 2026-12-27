@@ -107,7 +107,7 @@ Every shared OData request must carry the authenticated browser session cookie a
 
 Create a session with `POST /odata/Sessions`, including `TeamID` matching the selected team, `Title`, `Repository`, `Prompt`, and an available `ProfileID` from `GET /odata/Profiles`. The authenticated owner is assigned by the server, not the payload. Ownership and team cannot be changed through PATCH. Profiles are currently limited to the server's non-secret shared default and profiles explicitly assigned to that team. Local profiles and old sessions without ownership are never adopted or exposed to OIDC users. The loopback development mode only sees its own unowned records; its workers do not process shared sessions. Keep preview and development databases separate.
 
-`$batch`, `$all`, `$crossjoin`, arbitrary path aliases, asynchronous responses and unsupported navigation paths are disabled. Direct session navigation to `Profile`, `Executions`, and `Events`, supported filters, `$expand`, `$count`, and scoped aggregations are available. The dashboard scopes task lists and status filters to the selected team. Real shared task execution awaits isolated runners.
+`$batch`, `$all`, `$crossjoin`, arbitrary path aliases, asynchronous responses and unsupported navigation paths are disabled. Direct session navigation to `Profile`, `Executions`, and `Events`, supported filters, `$expand`, `$count`, and scoped aggregations are available. The dashboard scopes task lists and status filters to the selected team. Real shared OpenCode tasks await credential, source and runtime integration.
 
 #### Compute quotas and admission
 
@@ -125,13 +125,14 @@ The API never launches the shared worker. Start the API first to migrate the dat
 CREATE ROLE delegrove_worker LOGIN;
 -- Set its password securely, e.g. with psql's \password delegrove_worker.
 GRANT USAGE ON SCHEMA public TO delegrove_worker;
-GRANT SELECT (id, owner_id, team_id, status, runner_mode, execution_adapter, created_at,
+GRANT SELECT (id, owner_id, team_id, status, runner_mode, execution_adapter, execution_binding, created_at,
               runner_size, cpu_milli, memory_mib, scratch_mib, processes, queue_reason),
       UPDATE (status, updated_at, runner_size, cpu_milli, memory_mib, scratch_mib, processes, queue_reason) ON sessions TO delegrove_worker;
 GRANT SELECT, UPDATE (status, started_at, finished_at, updated_at)
       ON executions TO delegrove_worker;
 GRANT INSERT, SELECT (id) ON session_events TO delegrove_worker;
-GRANT SELECT, INSERT, UPDATE ON worker_leases, scheduling_cursors TO delegrove_worker;
+GRANT SELECT, INSERT, UPDATE (holder_id, fence, phase, expires_at, result, output_count) ON worker_leases TO delegrove_worker;
+GRANT SELECT, INSERT, UPDATE ON scheduling_cursors TO delegrove_worker;
 GRANT SELECT ON platform_quota, team_quota, user_quota, member_quota TO delegrove_worker;
 GRANT SELECT (id, suspended) ON users TO delegrove_worker;
 GRANT SELECT ON memberships TO delegrove_worker;
@@ -146,11 +147,11 @@ go run ./cmd/worker
 
 Stop previous shared workers before upgrading the API schema and worker together; an older active lease without a capacity snapshot blocks new claims until it reaches terminal state or reconciles.
 
-The process runs only the resource-free demo simulation. It does not read task prompts, credentials or browser session tokens, clone code, start subprocesses, or contact a model. Multiple demo workers can claim separate attempts. A persisted fencing generation, database-clock expiry and held advisory lock prevent duplicate active attempts and reject stale writes. On expiry, a live advisory lock prevents recovery; after it is released, an abandoned demo attempt is finalized as failed (or cancelled) exactly once, never automatically retried. Cancellation and access removal stop a running demo; repeated accepted cancellations are idempotent. The shared simulation scheduler rotates persisted turns across teams and then members. Jobs waiting at least two minutes get oldest-first preference; older feasible jobs awaiting busy capacity hold conflicting scopes from newer jobs until space drains. Shared real workloads remain disabled: external container/VM cleanup confirmation and stronger isolation must land before running private code or exposing provider access. The old loopback-only Docker adapter is unchanged and does not receive these shared-worker guarantees.
+By default the process runs only the resource-free demo simulation. It does not read task prompts, credentials or browser session tokens, clone code, start subprocesses, or contact a model. Multiple demo workers can claim separate attempts. A persisted fencing generation, database-clock expiry and held advisory lock prevent duplicate active attempts and reject stale writes. On expiry, a live advisory lock prevents recovery; after it is released, an abandoned demo attempt is finalized as failed (or cancelled) exactly once, never automatically retried. Cancellation and access removal stop a running demo; repeated accepted cancellations are idempotent. The shared simulation scheduler rotates persisted turns across teams and then members. Jobs waiting at least two minutes get oldest-first preference; older feasible jobs awaiting busy capacity hold conflicting scopes from newer jobs until space drains. Shared real OpenCode workloads remain disabled; the isolated Kubernetes adapter executes only a fixed synthetic probe, with no private code or provider access. The old loopback-only Docker adapter is unchanged and does not receive these shared-worker guarantees.
 
 ### Kubernetes isolation preview
 
-The [Kubernetes sandbox contract and verifier](docs/kubernetes-sandbox.md) render restricted, digest-pinned ephemeral Pods and test synthetic installation fixtures. An internal synthetic coordinator persists one-shot launch intent, exact namespace/Pod identity and terminal/cleanup receipts, but no external worker mode is enabled. Real shared execution remains disabled until actual isolation and worker provisioning are verified. No Kubernetes cluster is required for the local demo.
+The [Kubernetes sandbox contract and verifier](docs/kubernetes-sandbox.md) render restricted, digest-pinned ephemeral Pods. An explicitly configured disposable synthetic Kubernetes worker performs actual runtime and network verification before claiming an installation-bound session, persists one-shot launch intent, exact namespace/Pod identity and terminal/cleanup receipts, and runs only a fixed harmless probe. No real OpenCode tasks or private data are loaded. No Kubernetes cluster is required for the default local/shared demo.
 
 ### API examples
 

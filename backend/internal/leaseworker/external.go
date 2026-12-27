@@ -1,5 +1,5 @@
 // The external probe ledger is a fail-closed persistence boundary. The public
-// worker still runs demo only. A future trusted coordinator must record intent
+// worker defaults to demo; the synthetic coordinator must record intent
 // before contacting Kubernetes, bind the observed immutable UID, persist
 // terminal evidence before removing the finalizer, and confirm absence before
 // releasing scheduler capacity. No user request can write these records.
@@ -34,6 +34,7 @@ var namespacePattern = regexp.MustCompile(`^delegrove-sandbox-[a-z0-9]([a-z0-9-]
 // reconciliation must reconstruct and verify that exact plan, not current
 // configuration or arbitrary workload-provided labels.
 type ExternalPlan struct {
+	Binding      string
 	Namespace    string
 	NamespaceUID string
 	Name         string
@@ -44,6 +45,7 @@ type ExternalPlan struct {
 // ExternalIdentity is the trusted Kubernetes API namespace and Pod UID,
 // coupled with the original launch fence and immutable plan digest.
 type ExternalIdentity struct {
+	Binding      string
 	ExecutionID  uuid.UUID
 	LaunchFence  int64
 	Namespace    string
@@ -116,17 +118,17 @@ func externalRow(tx *gorm.DB, id uuid.UUID) (*model.ExternalWorkload, error) {
 }
 
 func identity(w *model.ExternalWorkload) ExternalIdentity {
-	return ExternalIdentity{ExecutionID: w.ExecutionID, LaunchFence: w.LaunchFence, Namespace: w.Namespace, NamespaceUID: w.NamespaceUID, Name: w.Name, PlanDigest: w.PlanDigest, PodUID: w.PodUID}
+	return ExternalIdentity{Binding: w.Binding, ExecutionID: w.ExecutionID, LaunchFence: w.LaunchFence, Namespace: w.Namespace, NamespaceUID: w.NamespaceUID, Name: w.Name, PlanDigest: w.PlanDigest, PodUID: w.PodUID}
 }
 func samePlan(w *model.ExternalWorkload, l *model.WorkerLease, p ExternalPlan) bool {
-	return w.SessionID == l.SessionID && w.ExecutionID == l.ExecutionID && w.LaunchFence == l.Fence && w.Namespace == p.Namespace && w.NamespaceUID == p.NamespaceUID && w.Name == p.Name && w.PlanDigest == p.Digest && w.RunSeconds == p.RunSeconds
+	return w.Binding == l.Binding && p.Binding == l.Binding && w.SessionID == l.SessionID && w.ExecutionID == l.ExecutionID && w.LaunchFence == l.Fence && w.Namespace == p.Namespace && w.NamespaceUID == p.NamespaceUID && w.Name == p.Name && w.PlanDigest == p.Digest && w.RunSeconds == p.RunSeconds
 }
 func externalWith(tx *gorm.DB, l *model.WorkerLease) (*model.ExternalWorkload, error) {
 	w, err := externalRow(tx, l.ExecutionID)
 	if err != nil {
 		return nil, err
 	}
-	if w == nil || w.SessionID != l.SessionID || w.LaunchFence < 1 || w.LaunchFence > l.Fence {
+	if w == nil || w.Binding != l.Binding || w.SessionID != l.SessionID || w.LaunchFence < 1 || w.LaunchFence > l.Fence {
 		return nil, ErrExternalUncertain
 	}
 	return w, nil
@@ -145,14 +147,17 @@ func canLaunch(tx *gorm.DB, session model.Session, l *model.WorkerLease, now tim
 	return nil
 }
 
-// claimKubernetesProbe is intentionally not called by either production
-// worker entry point. This reuses the same atomic reservation scheduler.
+// claimKubernetesProbe reuses the atomic reservation scheduler for one
+// exact installation binding, never the default demo queue.
 func (s *Store) claimKubernetesProbe(ctx context.Context) (*Claim, *Guard, error) {
 	return s.claimNextForAdapter(ctx, KubernetesProbeAdapter)
 }
 
 func (s *Store) planExternal(ctx context.Context, c *Claim, p ExternalPlan) error {
-	if c == nil || len(p.Namespace) > 63 || !namespacePattern.MatchString(p.Namespace) || !validIdentity(p.NamespaceUID) ||
+	if c == nil || c.Lease.Adapter != KubernetesProbeAdapter {
+		return ErrStale
+	}
+	if !model.ValidExecutionBinding(p.Binding) || p.Binding != c.Lease.Binding || len(p.Namespace) > 63 || !namespacePattern.MatchString(p.Namespace) || !validIdentity(p.NamespaceUID) ||
 		!digestPattern.MatchString(p.Digest) || p.RunSeconds < 1 || p.RunSeconds > 3600 || p.Name != expectedPodName(c.Execution.ID, c.Lease.Fence) {
 		return ErrExternalUncertain
 	}
@@ -173,7 +178,7 @@ func (s *Store) planExternal(ctx context.Context, c *Claim, p ExternalPlan) erro
 			}
 			return ErrExternalUncertain
 		}
-		return tx.Create(&model.ExternalWorkload{ExecutionID: l.ExecutionID, SessionID: l.SessionID, LaunchFence: l.Fence,
+		return tx.Create(&model.ExternalWorkload{Binding: l.Binding, ExecutionID: l.ExecutionID, SessionID: l.SessionID, LaunchFence: l.Fence,
 			Namespace: p.Namespace, NamespaceUID: p.NamespaceUID, Name: p.Name, PlanDigest: p.Digest, RunSeconds: p.RunSeconds, PlannedAt: now}).Error
 	})
 }
@@ -379,7 +384,7 @@ func (s *Store) finishExternal(ctx context.Context, c *Claim) error {
 			return err
 		}
 		if w != nil {
-			if w.SessionID != l.SessionID || w.LaunchFence < 1 || w.LaunchFence > l.Fence {
+			if w.Binding != l.Binding || w.SessionID != l.SessionID || w.LaunchFence < 1 || w.LaunchFence > l.Fence {
 				return ErrExternalUncertain
 			}
 			if w.CreateRequestedAt != nil {
@@ -414,9 +419,13 @@ func (s *Store) finishExternal(ctx context.Context, c *Claim) error {
 // or activates an external pod. The caller must reconcile through the trusted
 // provider; a missing Pod after ambiguous create still holds capacity.
 func (s *Store) recoverExternal(ctx context.Context) (*Claim, *Guard, error) {
+	binding, err := s.bindingFor(KubernetesProbeAdapter)
+	if err != nil {
+		return nil, nil, err
+	}
 	var candidates []candidate
-	err := s.db.WithContext(ctx).Table("worker_leases").Select("session_id,execution_id").
-		Where("adapter = ? AND phase <> ? AND expires_at <= clock_timestamp()", KubernetesProbeAdapter, Terminal).
+	err = s.db.WithContext(ctx).Table("worker_leases").Select("session_id,execution_id").
+		Where("adapter = ? AND binding = ? AND phase <> ? AND expires_at <= clock_timestamp()", KubernetesProbeAdapter, binding, Terminal).
 		Order("expires_at,execution_id").Limit(64).Scan(&candidates).Error
 	if err != nil {
 		return nil, nil, err
@@ -443,7 +452,7 @@ func (s *Store) recoverExternal(ctx context.Context) (*Claim, *Guard, error) {
 			if err != nil {
 				return err
 			}
-			if l.Adapter != KubernetesProbeAdapter || l.Phase == Terminal || now.Before(l.ExpiresAt) || session.RunnerMode != "shared" || session.ExecutionAdapter != KubernetesProbeAdapter ||
+			if l.Adapter != KubernetesProbeAdapter || l.Binding != binding || l.Phase == Terminal || now.Before(l.ExpiresAt) || session.RunnerMode != "shared" || session.ExecutionAdapter != KubernetesProbeAdapter || session.ExecutionBinding != binding ||
 				(session.Status != model.Running && session.Status != model.CancelRequested) {
 				return ErrIdle
 			}
@@ -454,6 +463,9 @@ func (s *Store) recoverExternal(ctx context.Context) (*Claim, *Guard, error) {
 			w, err := externalRow(tx, l.ExecutionID)
 			if err != nil {
 				return err
+			}
+			if w != nil && (w.Binding != l.Binding || w.SessionID != l.SessionID) {
+				return ErrExternalUncertain
 			}
 			if w != nil && w.SessionID == l.SessionID && w.TerminalObservedAt != nil && validResult(l.Result) {
 				result = l.Result
@@ -494,7 +506,7 @@ func (s *Store) inspectExternal(ctx context.Context, c *Claim) (*model.ExternalW
 		if err != nil {
 			return err
 		}
-		if w != nil && (w.SessionID != l.SessionID || w.LaunchFence < 1 || w.LaunchFence > l.Fence) {
+		if w != nil && (w.Binding != l.Binding || w.SessionID != l.SessionID || w.LaunchFence < 1 || w.LaunchFence > l.Fence) {
 			return ErrExternalUncertain
 		}
 		return nil

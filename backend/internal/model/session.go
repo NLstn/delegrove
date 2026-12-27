@@ -16,17 +16,21 @@ import (
 
 type runnerModeContextKey struct{}
 type executionAdapterContextKey struct{}
+type executionAssignment struct{ Adapter, Binding string }
 
 const DemoAdapter = "demo"
 const KubernetesProbeAdapter = "kubernetes-probe"
 
-func ValidSharedAdapter(adapter string) bool {
-	return adapter == DemoAdapter || adapter == KubernetesProbeAdapter
+var sandboxBindingPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+func ValidExecutionBinding(binding string) bool { return sandboxBindingPattern.MatchString(binding) }
+func ValidSharedAssignment(adapter, binding string) bool {
+	return (adapter == DemoAdapter && binding == "") || (adapter == KubernetesProbeAdapter && ValidExecutionBinding(binding))
 }
 
 // WithExecutionAdapter assigns a trusted server-selected queue partition.
-func WithExecutionAdapter(ctx context.Context, adapter string) context.Context {
-	return context.WithValue(ctx, executionAdapterContextKey{}, adapter)
+func WithExecutionAdapter(ctx context.Context, adapter, binding string) context.Context {
+	return context.WithValue(ctx, executionAdapterContextKey{}, executionAssignment{adapter, binding})
 }
 
 type admissionContextKey struct{}
@@ -86,12 +90,14 @@ func (s *Session) ODataBeforeCreate(ctx context.Context, _ *http.Request) error 
 	}
 	s.RunnerMode = mode
 	s.ExecutionAdapter = mode
+	s.ExecutionBinding = ""
 	if mode == "shared" {
-		adapter, ok := ctx.Value(executionAdapterContextKey{}).(string)
-		if !ok || !ValidSharedAdapter(adapter) {
+		assignment, ok := ctx.Value(executionAdapterContextKey{}).(executionAssignment)
+		if !ok || !ValidSharedAssignment(assignment.Adapter, assignment.Binding) {
 			return &odata.HookError{StatusCode: 500, Code: "RunnerUnavailable", Message: "Shared execution adapter is not configured."}
 		}
-		s.ExecutionAdapter = adapter
+		s.ExecutionAdapter = assignment.Adapter
+		s.ExecutionBinding = assignment.Binding
 	}
 	return nil
 }
@@ -105,7 +111,7 @@ func (s *Session) BeforeCreate(tx *gorm.DB) error {
 	db := tx.Session(&gorm.Session{NewDB: true})
 	scope := Scope{}
 	if s.RunnerMode == "shared" {
-		if !ValidSharedAdapter(s.ExecutionAdapter) {
+		if !ValidSharedAssignment(s.ExecutionAdapter, s.ExecutionBinding) {
 			return errors.New("invalid shared execution adapter")
 		}
 		if s.OwnerID == nil || s.TeamID == nil {

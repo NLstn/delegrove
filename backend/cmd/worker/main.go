@@ -1,5 +1,6 @@
 // The shared preview worker is separately provisioned and authenticates to
-// PostgreSQL using its own database role. It can execute only the simulation.
+// PostgreSQL using its own database role. It can execute only the local
+// demo or an explicitly verified disposable fixed synthetic sandbox probe.
 package main
 
 import (
@@ -12,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/leaseworker"
+	"github.com/nlstn/delegrove/backend/internal/model"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -22,8 +24,17 @@ func main() {
 	if dsn == "" {
 		log.Fatal("WORKER_DATABASE_URL is required")
 	}
-	if mode := os.Getenv("RUNNER_MODE"); mode != "" && mode != "demo" {
-		log.Fatal("shared worker supports only the deterministic demo")
+	mode := os.Getenv("RUNNER_MODE")
+	if mode == "" {
+		mode = model.DemoAdapter
+	}
+	if mode != model.DemoAdapter && mode != model.KubernetesProbeAdapter {
+		log.Fatal("shared worker supports only deterministic synthetic execution")
+	}
+	if mode == model.KubernetesProbeAdapter {
+		if _, err := probeConfiguration(os.Getenv); err != nil {
+			log.Fatal(err)
+		}
 	}
 	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
@@ -39,12 +50,18 @@ func main() {
 	if !db.Migrator().HasTable("worker_leases") {
 		log.Fatal("run the API schema migration before starting the worker")
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if mode == model.KubernetesProbeAdapter {
+		if err := runProbeWorker(ctx, db, os.Getenv, os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	store, err := leaseworker.NewStore(db, uuid.New(), 15*time.Second, 30*time.Minute)
 	if err != nil {
 		log.Fatal("invalid worker configuration")
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	log.Print("Shared simulation worker started; no source or model provider will be contacted")
 	(leaseworker.Worker{Store: store}).Run(ctx)
 }

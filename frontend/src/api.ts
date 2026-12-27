@@ -15,6 +15,8 @@ export type Session = {
   Model: string;
   Status: string;
   RunnerMode: string;
+  ExecutionAdapter?: string;
+  ExecutionBinding?: string;
   RunnerSize: string;
   CPUMilli: number;
   MemoryMiB: number;

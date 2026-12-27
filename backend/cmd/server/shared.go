@@ -15,8 +15,24 @@ import (
 	"gorm.io/gorm"
 )
 
+// A shared API never accepts an adapter or installation from a browser.
+// The operator must explicitly opt in to a fixed synthetic probe partition;
+// the ordinary server is still demo-only unless configured this way.
+func sharedAssignment(get func(string) string) (string, string, error) {
+	adapter, binding := get("SHARED_EXECUTION_ADAPTER"), get("SHARED_EXECUTION_BINDING")
+	if adapter == "" {
+		adapter = model.DemoAdapter
+	}
+	if !model.ValidSharedAssignment(adapter, binding) || (adapter == model.KubernetesProbeAdapter && get("SHARED_CONFIRM_SYNTHETIC_PROBE") != "1") {
+		return "", "", errors.New("invalid shared execution assignment; Kubernetes probe requires explicit synthetic-only confirmation and verified installation binding")
+	}
+	return adapter, binding, nil
+}
 func validateMode(local bool, addr string) error {
 	if local {
+		if os.Getenv("SHARED_EXECUTION_ADAPTER") != "" || os.Getenv("SHARED_EXECUTION_BINDING") != "" {
+			return errors.New("shared adapter configuration cannot be combined with local development")
+		}
 		if os.Getenv("OIDC_ISSUER_URL") != "" || os.Getenv("PUBLIC_ORIGIN") != "" {
 			return errors.New("ALLOW_LOCAL_DEV=1 cannot be combined with OIDC_ISSUER_URL or PUBLIC_ORIGIN")
 		}
@@ -29,9 +45,10 @@ func validateMode(local bool, addr string) error {
 		return errors.New("configure OIDC_ISSUER_URL for OIDC mode or set ALLOW_LOCAL_DEV=1 for the loopback demo")
 	}
 	if env("RUNNER_MODE", "demo") != "demo" {
-		return errors.New("runner execution requires local development mode")
+		return errors.New("real runner execution requires local development mode")
 	}
-	return nil
+	_, _, err := sharedAssignment(os.Getenv)
+	return err
 }
 
 func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error, error) {
@@ -61,12 +78,17 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
-	// Shared execution is demo-only in a separate worker; no real runner starts here.
+	// Shared execution remains synthetic; the operator may explicitly select a verified probe partition.
 	if err := model.SeedShared(db, "Shared default profile", env("AGENT_MODEL", "openai/gpt-4.1-mini")); err != nil {
 		_ = frontend.Close()
 		return nil, nil, err
 	}
-	tasks, err := api.NewShared(db)
+	adapter, binding, err := sharedAssignment(os.Getenv)
+	if err != nil {
+		_ = frontend.Close()
+		return nil, nil, err
+	}
+	tasks, err := api.NewSharedWithAdapter(db, adapter, binding)
 	if err != nil {
 		_ = frontend.Close()
 		return nil, nil, err
@@ -78,7 +100,7 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 		w.Header().Set("Cache-Control", "no-cache")
 		http.ServeFileFS(w, r, frontend.FS(), "index.html")
 	})
-	log.Print("OIDC mode enabled. Optional separate PostgreSQL worker runs only demo simulations.")
+	log.Printf("OIDC mode enabled. Shared execution adapter: %s (synthetic only).", adapter)
 	return mux, frontend.Close, nil
 }
 

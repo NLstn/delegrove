@@ -96,9 +96,7 @@ the real Kubernetes provider. It checks success, a deliberately lost response
 after real Pod cleanup (capacity must remain reserved until fenced recovery),
 and cancellation of a fixed synthetic hold after actual Running status.
 It requires real container terminal status and exact UID/receipt/absence; no
-Kubernetes status is injected. Only GitHub-hosted CI with the matching
-disposable context and loopback fixture database is accepted. The command-line
-shared external worker and real OpenCode execution remain disabled.
+Kubernetes status is injected. Only GitHub-hosted CI with the matching disposable context and loopback fixture database is accepted. It also checks the actual separately provisioned fixed-synthetic worker command. Real OpenCode execution remains disabled.
 
 ### Adapter-specific queue selection
 
@@ -109,5 +107,27 @@ read-only to clients, and each adapter uses the shared quota/reservation
 ledger while reconciling only its own attempts. The full PostgreSQL role
 fixture passed with the additional metadata-column grant. Actual previous/new
 server binaries preserved preexisting session rows with the default demo
-adapter on SQLite and PostgreSQL 17.12. The shared server and worker commands
-remain demo-only.
+adapter on SQLite and PostgreSQL 17.12. The default shared server and worker commands remain the demo. The explicit disposable synthetic adapter requires an installation binding and actual verification.
+
+### Verified installation binding and command
+
+`TestInstallationBinding` checks the canonical CA certificate set, namespace
+incarnation and exact policy identity. `TestInstallationPartition` tests
+claims, fenced recovery and immutable plan assignments for two different
+bindings under PostgreSQL. `sandbox-check verify` and the explicitly
+configured synthetic worker use the same live verifier. The worker does not
+accept configuration alone, a previous verification log or the binding string
+as proof. A binding mismatch is rejected before the installation probes.
+The hosted live fixture checks its internal/external TLS kubeconfigs compute
+the same binding.
+
+After the direct live coordinator tests, the workflow provisions a separate
+restricted PostgreSQL login and narrow Kubernetes controller credential on
+the disposable installation. It launches the actual compiled worker command
+inside the trusted control network, verifies that the role cannot read prompt,
+credential, browser or environment payloads or rewrite installation bindings
+or erase receipts, and requires positive actual terminal and cleanup evidence
+for a native OData probe submission. The worker re-runs actual network and
+resource verification using its own process and the protected host observation
+channel before claiming anything. No real OpenCode execution, private code,
+provider credentials or production cluster is involved.
