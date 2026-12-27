@@ -9,7 +9,7 @@ An initial, deliberately small scaffold for a self-hostable OpenCode coding-agen
 - A database-backed single-worker scheduler, explicit state transitions, UUIDv7 identities, and session event history.
 - React/TypeScript/Vite dashboard: submit a task, inspect logs, filter sessions, and cancel.
 - Default **demo runner**, which simulates work without cloning a repository, contacting a model, or creating PRs.
-- OIDC sign-in and account suspension in a separate identity-only mode.
+- OIDC sign-in, team membership, account suspension, and owner-scoped task API. Shared execution is not yet enabled.
 - Optional experimental Docker/OpenCode adapter for public GitHub repositories with a development-provider key. No GitHub writes or automated PRs.
 - Model for credential references (not a credential vault implementation), not exposed through OData.
 
@@ -46,7 +46,7 @@ The example credentials are for local development only.
 
 ### OIDC identity preview
 
-The identity preview supports sign-in, sign-out and team access. Shared task data and execution become available after [session ownership](https://github.com/NLstn/delegrove/issues/13) is implemented.
+The identity preview supports sign-in, sign-out, team access and owner-scoped task API requests. The browser task dashboard is still local-only until team selection and administration are implemented. Shared sessions can be queued and cancelled, but no worker executes them yet.
 
 1. Register a confidential web client with your OIDC provider. Enable authorization code flow with S256 PKCE and the `openid` and `email` scopes. Register the exact redirect URI `https://delegrove.example.com/auth/callback`. For new users the provider must include a verified email in the ID token.
 2. Run `npm ci` and `npm run build` in `frontend`. Keep the built files in `frontend/dist` or set `FRONTEND_DIR` to their location.
@@ -94,6 +94,14 @@ export OIDC_TEAM_GROUP_MAPPINGS='[{"group":"engineering-group-id","team":"engine
 Restart with the mapping. Users can select **Refresh team access** to start a new sign-in and pick up current group grants. Managed grants expire with the ID token that supplied them. A fresh token without a group removes that grant, and older sign-in attempts cannot restore it. Changing the mapping clears previous managed grants. Manual grants can coexist and remain effective independently. Use account suspension when access must end immediately without waiting for the identity provider.
 
 Access changes record the actor, target, time and role change in the database. Scheduler and broker integrations can consume the ordered revocation events to recheck affected access as those shared services are added.
+
+#### Shared task API
+
+Every shared OData request must carry the authenticated browser session cookie and `X-Delegrove-Team: <team-id>` for one current membership (read `GET /auth/session` to obtain the IDs). Mutations also require `Origin` matching `PUBLIC_ORIGIN`. A team administrator or platform administrator cannot access another member's tasks. The API scopes sessions, executions, events, and their counts and supported aggregations to the signed-in user and selected team. Access outside that scope returns no data, and a keyed request returns 404.
+
+Create a session with `POST /odata/Sessions`, including `TeamID` matching the selected team, `Title`, `Repository`, `Prompt`, and an available `ProfileID` from `GET /odata/Profiles`. The authenticated owner is assigned by the server, not the payload. Ownership and team cannot be changed through PATCH. Profiles are currently limited to the server's non-secret shared default and profiles explicitly assigned to that team. Local profiles and old sessions without ownership are never adopted or exposed to OIDC users. The loopback development mode only sees its own unowned records; its workers do not process shared sessions. Keep preview and development databases separate.
+
+`$batch`, `$all`, `$crossjoin`, arbitrary path aliases, asynchronous responses and unsupported navigation paths are disabled. Direct session navigation to `Profile`, `Executions`, and `Events`, supported filters, `$expand`, `$count`, and scoped aggregations are available. The next milestone adds the team-selection and admin UI; shared task execution awaits isolated runners.
 
 ### API examples
 

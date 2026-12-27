@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	odata "github.com/nlstn/go-odata"
 	"gorm.io/gorm"
@@ -17,6 +18,13 @@ import (
 var sessionPath = regexp.MustCompile(`^/odata/Sessions\([0-9a-fA-F-]{36}\)$`)
 
 func New(db *gorm.DB, mode string) (http.Handler, error) {
+	return newAPI(db, mode, false)
+}
+
+// NewShared must be mounted behind authenticated team scope middleware.
+func NewShared(db *gorm.DB) (http.Handler, error) { return newAPI(db, "shared", true) }
+
+func newAPI(db *gorm.DB, mode string, shared bool) (http.Handler, error) {
 	service, err := odata.NewServiceWithConfig(db, odata.ServiceConfig{MaxPageSize: 100, RequestTimeout: 15 * time.Second, MaxExpandDepth: 2})
 	if err != nil {
 		return nil, err
@@ -47,6 +55,9 @@ func New(db *gorm.DB, mode string) (http.Handler, error) {
 		return nil, err
 	}
 
+	if err := service.SetPolicy(ownershipPolicy{}); err != nil {
+		return nil, err
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -55,7 +66,21 @@ func New(db *gorm.DB, mode string) (http.Handler, error) {
 	mux.Handle("/odata/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Restrict mutations to the entity collection, single entity PATCH and the
 		// bound action. No batch, deep writes, reference writes or other mutations.
-		// This guard is not tenant authorization; the scaffold remains local-only.
+		// Shared requests must possess a server-verified scope.
+		scope := model.Scope{}
+		if shared {
+			var ok bool
+			scope, ok = model.RequestScope(r.Context())
+			if !ok || scope.Local() || !scope.Valid() {
+				problem(w, 403, "Forbidden", "Team access required.")
+				return
+			}
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		if strings.Contains(strings.ToLower(r.Header.Get("Prefer")), "respond-async") {
+			problem(w, 405, "MethodNotAllowed", "Asynchronous requests are not supported.")
+			return
+		}
 		path := r.URL.Path
 		create := r.Method == http.MethodPost && path == "/odata/Sessions"
 		patch := r.Method == http.MethodPatch && sessionPath.MatchString(path)
@@ -64,17 +89,30 @@ func New(db *gorm.DB, mode string) (http.Handler, error) {
 			problem(w, 405, "MethodNotAllowed", "This operation is not supported.")
 			return
 		}
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions) && !allowRead(w, r, db, scope) {
+			return
+		}
+		if patch || cancel {
+			key := strings.SplitN(path, "(", 2)[1][:36]
+			if !checkKey(w, r, db, scope, "Sessions", key) {
+				return
+			}
+		}
 		if create || patch {
 			// Limit allowed payload fields to prevent deep insert/update and
 			// @odata.bind from bypassing the entity's write invariants.
-			if !validateMutation(w, r, create) {
+			if !validateMutation(w, r, db, scope, create, shared) {
 				return
 			}
 		}
 		if cancel {
 			r.Body = http.MaxBytesReader(w, r.Body, 32*1024)
 		}
-		service.ServeHTTP(w, r.WithContext(model.WithRunnerMode(r.Context(), mode)))
+		ctx := model.WithRunnerMode(scopeContext(r.Context(), scope), mode)
+		if patch {
+			ctx = model.WithTitlePatch(ctx)
+		}
+		service.ServeHTTP(w, r.WithContext(ctx))
 	}))
 	return mux, nil
 }
@@ -86,6 +124,10 @@ func cancelSession(w http.ResponseWriter, r *http.Request, binding any, _ map[st
 	}
 	conflict := func() error {
 		return &odata.ODataError{StatusCode: 409, Code: odata.ErrorCodeConflict, Message: "Session cannot be cancelled in its current state."}
+	}
+	scope, verified := model.RequestScope(r.Context())
+	if !verified || !scope.Owns(s) || scope.CheckMembership(tx.Session(&gorm.Session{NewDB: true}), true) != nil {
+		return &odata.ODataError{StatusCode: 403, Code: "Forbidden", Message: "Access denied"}
 	}
 	if s.Status != model.Running && s.Status != model.Queued {
 		return conflict()
@@ -117,7 +159,7 @@ func cancelSession(w http.ResponseWriter, r *http.Request, binding any, _ map[st
 	return nil
 }
 
-func validateMutation(w http.ResponseWriter, r *http.Request, create bool) bool {
+func validateMutation(w http.ResponseWriter, r *http.Request, db *gorm.DB, scope model.Scope, create, shared bool) bool {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32*1024))
 	if err != nil {
 		problem(w, 413, "PayloadTooLarge", "Request body exceeds limit.")
@@ -129,8 +171,31 @@ func validateMutation(w http.ResponseWriter, r *http.Request, create bool) bool 
 		return false
 	}
 	for k := range fields {
-		if k != "Title" && !(create && (k == "Repository" || k == "Prompt" || k == "ProfileID")) {
+		if k != "Title" && !(create && (k == "Repository" || k == "Prompt" || k == "ProfileID" || (shared && k == "TeamID"))) {
 			problem(w, 400, "ReadOnlyProperty", "Property "+k+" cannot be set by this operation.")
+			return false
+		}
+	}
+	if create && shared {
+		var id uuid.UUID
+		if json.Unmarshal(fields["TeamID"], &id) != nil || id != scope.Team {
+			problem(w, 400, "InvalidInput", "Select your current team.")
+			return false
+		}
+	}
+	if create {
+		var id uuid.UUID
+		if json.Unmarshal(fields["ProfileID"], &id) != nil || id == uuid.Nil {
+			problem(w, 400, "InvalidInput", "Select an available profile.")
+			return false
+		}
+		var count int64
+		if err := scope.Profiles(db.WithContext(r.Context()).Model(&model.Profile{})).Where("id = ?", id).Count(&count).Error; err != nil {
+			problem(w, 500, "Unavailable", "Unable to verify profile access.")
+			return false
+		}
+		if count != 1 {
+			problem(w, 400, "InvalidInput", "Select an available profile.")
 			return false
 		}
 	}
