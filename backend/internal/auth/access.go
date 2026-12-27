@@ -1,0 +1,132 @@
+package auth
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+
+	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/access"
+	"github.com/nlstn/delegrove/backend/internal/model"
+	"gorm.io/gorm"
+)
+
+func (s *Service) AccessHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /access/teams", s.accessMutation(s.createTeam))
+	mux.HandleFunc("PUT /access/teams/{team}/members/{user}", s.accessMutation(s.setMembership))
+	mux.HandleFunc("PUT /access/users/{user}/platform-admin", s.accessMutation(s.setPlatformAdmin))
+	return mux
+}
+
+func (s *Service) accessMutation(next func(http.ResponseWriter, *http.Request, uuid.UUID)) http.HandlerFunc {
+	return s.sameOrigin(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		user, err := s.currentUser(r)
+		switch {
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			accessError(w, http.StatusUnauthorized, "Sign in to manage access.")
+		case err != nil:
+			accessError(w, http.StatusServiceUnavailable, "Unable to check access.")
+		default:
+			next(w, r, user.ID)
+		}
+	})
+}
+
+func (s *Service) createTeam(w http.ResponseWriter, r *http.Request, actor uuid.UUID) {
+	var input struct {
+		Slug string `json:"slug"`
+		Name string `json:"name"`
+	}
+	if !decodeAccess(w, r, &input) {
+		return
+	}
+	team, err := s.access.CreateTeam(r.Context(), actor, input.Slug, input.Name)
+	if err != nil {
+		writeAccessError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(team)
+}
+
+func (s *Service) setMembership(w http.ResponseWriter, r *http.Request, actor uuid.UUID) {
+	team, teamErr := uuid.Parse(r.PathValue("team"))
+	user, userErr := uuid.Parse(r.PathValue("user"))
+	if teamErr != nil || userErr != nil {
+		writeAccessError(w, access.ErrInvalid)
+		return
+	}
+	var input struct {
+		Role *model.TeamRole `json:"role"`
+	}
+	if !decodeAccess(w, r, &input) {
+		return
+	}
+	if input.Role == nil {
+		writeAccessError(w, access.ErrInvalid)
+		return
+	}
+	if err := s.access.SetManualRole(r.Context(), actor, team, user, *input.Role); err != nil {
+		writeAccessError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Service) setPlatformAdmin(w http.ResponseWriter, r *http.Request, actor uuid.UUID) {
+	user, err := uuid.Parse(r.PathValue("user"))
+	if err != nil {
+		writeAccessError(w, access.ErrInvalid)
+		return
+	}
+	var input struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if !decodeAccess(w, r, &input) {
+		return
+	}
+	if input.Enabled == nil {
+		writeAccessError(w, access.ErrInvalid)
+		return
+	}
+	if err := s.access.SetPlatformAdmin(r.Context(), actor, user, *input.Enabled); err != nil {
+		writeAccessError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func decodeAccess(w http.ResponseWriter, r *http.Request, input any) bool {
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	d.DisallowUnknownFields()
+	if err := d.Decode(input); err != nil || d.Decode(new(json.RawMessage)) != io.EOF {
+		accessError(w, http.StatusBadRequest, "Expected one JSON object with the supported fields.")
+		return false
+	}
+	return true
+}
+
+func writeAccessError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, access.ErrDenied):
+		accessError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, access.ErrNotFound):
+		accessError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, access.ErrInvalid):
+		accessError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, access.ErrConflict), errors.Is(err, access.ErrLastAdmin):
+		accessError(w, http.StatusConflict, err.Error())
+	default:
+		accessError(w, http.StatusServiceUnavailable, "Unable to update access. Try again.")
+	}
+}
+
+func accessError(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": message}})
+}

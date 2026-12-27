@@ -46,7 +46,7 @@ The example credentials are for local development only.
 
 ### OIDC identity preview
 
-The identity preview supports sign-in and sign-out. Shared task data and execution become available after [session ownership](https://github.com/NLstn/delegrove/issues/13) is implemented.
+The identity preview supports sign-in, sign-out and team access. Shared task data and execution become available after [session ownership](https://github.com/NLstn/delegrove/issues/13) is implemented.
 
 1. Register a confidential web client with your OIDC provider. Enable authorization code flow with S256 PKCE and the `openid` and `email` scopes. Register the exact redirect URI `https://delegrove.example.com/auth/callback`. For new users the provider must include a verified email in the ID token.
 2. Run `npm ci` and `npm run build` in `frontend`. Keep the built files in `frontend/dist` or set `FRONTEND_DIR` to their location.
@@ -72,6 +72,28 @@ go run ./cmd/server user restore 'OIDC_SUBJECT'
 ```
 
 Suspension invalidates the account’s Delegrove sessions. Restoration requires a fresh sign-in. Sign-out ends the Delegrove browser session. The identity provider manages its own SSO session.
+
+#### Configure team access
+
+Have the first administrator sign in, then run `go run ./cmd/server user bootstrap-admin 'OIDC_SUBJECT'` with the same issuer and database settings. The command is available when there are zero active platform administrators, including after an operator suspends the last one.
+
+The access API uses the signed-in browser session and requires the configured origin on writes. `GET /auth/session` returns the account ID and current team roles with their grant sources. Use the account ID for membership changes.
+
+| Request | JSON body | Permission |
+| --- | --- | --- |
+| `POST /access/teams` | `{"slug":"engineering","name":"Engineering"}` | Platform administrator |
+| `PUT /access/teams/<team-id>/members/<user-id>` | `{"role":"member"}`, `{"role":"team_admin"}` or `{"role":""}` to remove the manual grant | Platform administrator, or a team administrator managing manual member grants in their own team |
+| `PUT /access/users/<user-id>/platform-admin` | `{"enabled":true}` or `{"enabled":false}` | Platform administrator |
+
+Once teams exist, supply only the approved IdP groups you want to map. Configure the provider to include stable group identifiers in the ID token's `groups` array.
+
+```sh
+export OIDC_TEAM_GROUP_MAPPINGS='[{"group":"engineering-group-id","team":"engineering","role":"member"}]'
+```
+
+Restart with the mapping. Users can select **Refresh team access** to start a new sign-in and pick up current group grants. Managed grants expire with the ID token that supplied them. A fresh token without a group removes that grant, and older sign-in attempts cannot restore it. Changing the mapping clears previous managed grants. Manual grants can coexist and remain effective independently. Use account suspension when access must end immediately without waiting for the identity provider.
+
+Access changes record the actor, target, time and role change in the database. Scheduler and broker integrations can consume the ordered revocation events to recheck affected access as those shared services are added.
 
 ### API examples
 
