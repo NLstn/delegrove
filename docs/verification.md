@@ -96,7 +96,7 @@ the real Kubernetes provider. It checks success, a deliberately lost response
 after real Pod cleanup (capacity must remain reserved until fenced recovery),
 and cancellation of a fixed synthetic hold after actual Running status.
 It requires real container terminal status and exact UID/receipt/absence; no
-Kubernetes status is injected. Only GitHub-hosted CI with the matching disposable context and loopback fixture database is accepted. It also checks the actual separately provisioned fixed-synthetic worker command. Real OpenCode execution remains disabled.
+Kubernetes status is injected. Only GitHub-hosted CI with the matching disposable context and isolated CI service database is accepted. It also checks the actual separately provisioned fixed-synthetic worker command. Real OpenCode execution remains disabled.
 
 ### Adapter-specific queue selection
 
