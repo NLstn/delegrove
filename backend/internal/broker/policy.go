@@ -1,0 +1,219 @@
+// Package broker manages write-only personal connections and trusted,
+// execution-fenced operations. It never gives reusable secrets to callers.
+package broker
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	env "github.com/nlstn/delegrove/backend/internal/environment"
+	"github.com/nlstn/delegrove/backend/internal/model"
+)
+
+var (
+	ErrDenied      = errors.New("connection access denied")
+	ErrInvalid     = errors.New("invalid connection request")
+	ErrConflict    = errors.New("connection changed; refresh and try again")
+	ErrUnavailable = errors.New("connection service unavailable")
+	ErrIdentity    = errors.New("credential identity or audience could not be verified")
+)
+
+var namePattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
+var pathPattern = regexp.MustCompile(`^(/[A-Za-z0-9_-]+)+$`)
+
+// An operator-controlled mapping, never a browser request. Identity is
+// authenticated by a fixed upstream HTTPS endpoint. The adapter contract is
+// a verified subject, team, and audience; provider-specific adapters (e.g.
+// LiteLLM) may be added without trusting user-supplied identity assertions.
+type Mapping struct {
+	OwnerID uuid.UUID `json:"ownerId"`
+	TeamID  uuid.UUID `json:"teamId"`
+	Subject string    `json:"subject"`
+	Team    string    `json:"upstreamTeam"`
+}
+type Binding struct {
+	MCPBinding string `json:"mcpBinding"`
+	Name       string `json:"name"`
+	Label      string `json:"label"`
+	// Audience is the exact origin to which this bearer may be sent.
+	Audience     string            `json:"audience"`
+	IdentityPath string            `json:"identityPath"`
+	Operations   map[string]string `json:"operations"`
+	Mappings     []Mapping         `json:"mappings"`
+}
+type Policy struct {
+	Bindings []Binding `json:"bindings"`
+}
+type Identity struct {
+	Subject  string `json:"subject"`
+	Team     string `json:"team"`
+	Audience string `json:"audience"`
+}
+type approved struct {
+	binding  Binding
+	identity Identity
+	digest   string
+}
+
+func validText(s string, max int) bool {
+	if len(s) == 0 || len(s) > max || strings.TrimSpace(s) != s {
+		return false
+	}
+	for _, r := range s {
+		if r < 32 || r == 127 {
+			return false
+		}
+	}
+	return true
+}
+func validSecret(s string) bool {
+	if len(s) == 0 || len(s) > 4096 {
+		return false
+	}
+	for _, r := range s {
+		if r < 33 || r > 126 {
+			return false
+		}
+	}
+	return true
+}
+func origin(s string) bool {
+	u, e := url.Parse(s)
+	return e == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.Opaque == "" && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && u.Path == "" && u.RawPath == "" && u.String() == s
+}
+func (p Policy) validate() error {
+	if len(p.Bindings) > 64 {
+		return ErrInvalid
+	}
+	seen := map[string]bool{}
+	for _, b := range p.Bindings {
+		if !namePattern.MatchString(b.Name) || !namePattern.MatchString(b.MCPBinding) || seen[b.Name] || !validText(b.Label, 100) || !origin(b.Audience) || !pathPattern.MatchString(b.IdentityPath) || len(b.Operations) == 0 || len(b.Operations) > 32 || len(b.Mappings) > 500 {
+			return ErrInvalid
+		}
+		seen[b.Name] = true
+		for op, path := range b.Operations {
+			if !namePattern.MatchString(op) || !pathPattern.MatchString(path) || path == b.IdentityPath {
+				return ErrInvalid
+			}
+		}
+		scopes := map[model.Scope]bool{}
+		for _, m := range b.Mappings {
+			scope := model.Scope{Owner: m.OwnerID, Team: m.TeamID}
+			if scope.Local() || !scope.Valid() || scopes[scope] || !validText(m.Subject, 256) || !validText(m.Team, 256) {
+				return ErrInvalid
+			}
+			scopes[scope] = true
+		}
+	}
+	return nil
+}
+func (p Policy) approval(scope model.Scope, name string) (approved, error) {
+	for _, b := range p.Bindings {
+		if b.Name != name {
+			continue
+		}
+		for _, m := range b.Mappings {
+			if m.OwnerID != scope.Owner || m.TeamID != scope.Team {
+				continue
+			}
+			identity := Identity{Subject: m.Subject, Team: m.Team, Audience: b.Audience}
+			// Changes to the caller's mapping, audience or allowed operation paths
+			// invalidate both existing connection and short-lived grant.
+			copy := b
+			copy.Mappings = []Mapping{m}
+			raw, e := json.Marshal(copy)
+			if e != nil {
+				return approved{}, ErrUnavailable
+			}
+			sum := sha256.Sum256(raw)
+			return approved{binding: b, identity: identity, digest: hex.EncodeToString(sum[:])}, nil
+		}
+	}
+	return approved{}, ErrDenied
+}
+
+// Direct outbound connections only; no environment proxy, redirects or
+// caller-supplied URL, header, method, query string or arbitrary body.
+func trustedTransport(roots *x509.CertPool) http.RoundTripper {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = nil
+	t.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	return t
+}
+func client(transport http.RoundTripper) *http.Client {
+	if transport == nil {
+		transport = trustedTransport(nil)
+	}
+	return &http.Client{Transport: transport, Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+func upstream(ctx context.Context, h *http.Client, a approved, path, secret string) (*http.Response, error) {
+	if !validSecret(secret) {
+		return nil, ErrUnavailable
+	}
+	req, e := http.NewRequestWithContext(ctx, http.MethodGet, a.binding.Audience+path, nil)
+	if e != nil {
+		return nil, ErrUnavailable
+	}
+	req.Header.Set("Authorization", "Bearer "+secret)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Cache-Control", "no-store")
+	res, e := h.Do(req)
+	if e != nil {
+		return nil, ErrUnavailable
+	}
+	if res.StatusCode != http.StatusOK {
+		res.Body.Close()
+		return nil, ErrIdentity
+	}
+	return res, nil
+}
+func verifyIdentity(ctx context.Context, h *http.Client, a approved, secret string) error {
+	res, e := upstream(ctx, h, a, a.binding.IdentityPath, secret)
+	if e != nil {
+		return e
+	}
+	defer res.Body.Close()
+	b, e := io.ReadAll(io.LimitReader(res.Body, 4097))
+	if e != nil || len(b) > 4096 {
+		return ErrIdentity
+	}
+	// The strict parser rejects duplicate and case-variant keys and
+	// unknown fields. Never expose upstream response or parse errors.
+	id, e := env.DecodeStrict[Identity](bytes.NewReader(b))
+	if e != nil || id != a.identity {
+		return ErrIdentity
+	}
+	return nil
+}
+func runApproved(ctx context.Context, h *http.Client, a approved, operation, secret string) error {
+	path, ok := a.binding.Operations[operation]
+	if !ok {
+		return ErrDenied
+	}
+	res, e := upstream(ctx, h, a, path, secret)
+	if e != nil {
+		return ErrUnavailable
+	}
+	// Do not forward upstream bodies or headers. Each future provider adapter
+	// must define a bounded typed response contract. This read-only probe
+	// returns success only, not a generic arbitrary proxy.
+	res.Body.Close()
+	return nil
+}
+func (p Policy) String() string {
+	return fmt.Sprintf("connection policy (%d bindings)", len(p.Bindings))
+}
