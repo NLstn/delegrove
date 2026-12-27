@@ -22,13 +22,23 @@ import (
 var sessionPath = regexp.MustCompile(`^/odata/Sessions\([0-9a-fA-F-]{36}\)$`)
 
 func New(db *gorm.DB, mode string) (http.Handler, error) {
-	return newAPI(db, mode, false)
+	return newAPI(db, mode, false, mode)
 }
 
 // NewShared must be mounted behind authenticated team scope middleware.
-func NewShared(db *gorm.DB) (http.Handler, error) { return newAPI(db, "shared", true) }
+func NewShared(db *gorm.DB) (http.Handler, error) { return NewSharedWithAdapter(db, model.DemoAdapter) }
 
-func newAPI(db *gorm.DB, mode string, shared bool) (http.Handler, error) {
+// NewSharedWithAdapter binds every native submission to one trusted server-selected
+// synthetic adapter. Client payloads cannot select or change it. The external
+// worker mode is not exposed by the server command yet.
+func NewSharedWithAdapter(db *gorm.DB, adapter string) (http.Handler, error) {
+	if !model.ValidSharedAdapter(adapter) {
+		return nil, errors.New("invalid shared adapter")
+	}
+	return newAPI(db, "shared", true, adapter)
+}
+
+func newAPI(db *gorm.DB, mode string, shared bool, adapter string) (http.Handler, error) {
 	service, err := odata.NewServiceWithConfig(db, odata.ServiceConfig{MaxPageSize: 100, RequestTimeout: 15 * time.Second, MaxExpandDepth: 2})
 	if err != nil {
 		return nil, err
@@ -112,7 +122,7 @@ func newAPI(db *gorm.DB, mode string, shared bool) (http.Handler, error) {
 		if cancel {
 			r.Body = http.MaxBytesReader(w, r.Body, 32*1024)
 		}
-		ctx := model.WithRunnerMode(scopeContext(r.Context(), scope), mode)
+		ctx := model.WithExecutionAdapter(model.WithRunnerMode(scopeContext(r.Context(), scope), mode), adapter)
 		if patch {
 			ctx = model.WithTitlePatch(ctx)
 		}

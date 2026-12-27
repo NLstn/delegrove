@@ -66,7 +66,7 @@ func TestExternalProviderAPIServer(t *testing.T) {
 	}
 	db, _ := pgDB(t)
 	f := newFixture(t, db)
-	session, execution := f.queue(t, "actual API and ledger fixture")
+	session, execution := f.queueProbe(t, "actual API and ledger fixture")
 	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 	p := sb.Policy{Namespace: "delegrove-sandbox-" + suffix, RuntimeClass: "delegrove-gvisor-" + suffix, Handler: "runsc", Pool: "fixture",
 		ProbeImage: "registry.example.test/delegrove/probe@sha256:" + strings.Repeat("a", 64), PIDLimit: 64}

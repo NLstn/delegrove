@@ -15,6 +15,20 @@ import (
 )
 
 type runnerModeContextKey struct{}
+type executionAdapterContextKey struct{}
+
+const DemoAdapter = "demo"
+const KubernetesProbeAdapter = "kubernetes-probe"
+
+func ValidSharedAdapter(adapter string) bool {
+	return adapter == DemoAdapter || adapter == KubernetesProbeAdapter
+}
+
+// WithExecutionAdapter assigns a trusted server-selected queue partition.
+func WithExecutionAdapter(ctx context.Context, adapter string) context.Context {
+	return context.WithValue(ctx, executionAdapterContextKey{}, adapter)
+}
+
 type admissionContextKey struct{}
 type environmentRejectionKey struct{}
 
@@ -71,6 +85,14 @@ func (s *Session) ODataBeforeCreate(ctx context.Context, _ *http.Request) error 
 		s.TeamID = &scope.Team
 	}
 	s.RunnerMode = mode
+	s.ExecutionAdapter = mode
+	if mode == "shared" {
+		adapter, ok := ctx.Value(executionAdapterContextKey{}).(string)
+		if !ok || !ValidSharedAdapter(adapter) {
+			return &odata.HookError{StatusCode: 500, Code: "RunnerUnavailable", Message: "Shared execution adapter is not configured."}
+		}
+		s.ExecutionAdapter = adapter
+	}
 	return nil
 }
 
@@ -83,6 +105,9 @@ func (s *Session) BeforeCreate(tx *gorm.DB) error {
 	db := tx.Session(&gorm.Session{NewDB: true})
 	scope := Scope{}
 	if s.RunnerMode == "shared" {
+		if !ValidSharedAdapter(s.ExecutionAdapter) {
+			return errors.New("invalid shared execution adapter")
+		}
 		if s.OwnerID == nil || s.TeamID == nil {
 			return errors.New("shared session requires owner and team")
 		}

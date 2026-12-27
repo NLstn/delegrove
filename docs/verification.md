@@ -99,3 +99,15 @@ It requires real container terminal status and exact UID/receipt/absence; no
 Kubernetes status is injected. Only GitHub-hosted CI with the matching
 disposable context and loopback fixture database is accepted. The command-line
 shared external worker and real OpenCode execution remain disabled.
+
+### Adapter-specific queue selection
+
+`TestAdapterPartition` creates demo and Kubernetes-probe submissions through
+the native OData handlers configured by a trusted server adapter factory. It
+asserts cross-adapter claims and lease operations are refused, the adapter is
+read-only to clients, and each adapter uses the shared quota/reservation
+ledger while reconciling only its own attempts. The full PostgreSQL role
+fixture passed with the additional metadata-column grant. Actual previous/new
+server binaries preserved preexisting session rows with the default demo
+adapter on SQLite and PostgreSQL 17.12. The shared server and worker commands
+remain demo-only.
