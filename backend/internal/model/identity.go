@@ -1,0 +1,37 @@
+package model
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// User identifies an account by the trusted provider's issuer and immutable subject.
+type User struct {
+	ID             uuid.UUID `gorm:"type:uuid;primaryKey"`
+	Issuer         string    `gorm:"not null;uniqueIndex:idx_user_identity"`
+	Subject        string    `gorm:"not null;uniqueIndex:idx_user_identity"`
+	Email          string    `gorm:"not null"`
+	Suspended      bool      `gorm:"not null;default:false"`
+	SessionVersion uint64    `gorm:"not null;default:0"`
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+// BrowserSession stores a digest of the opaque cookie and binds it to the
+// account's current session version so suspension invalidates existing cookies.
+type BrowserSession struct {
+	TokenDigest    string    `gorm:"primaryKey"`
+	UserID         uuid.UUID `gorm:"type:uuid;not null;index"`
+	SessionVersion uint64    `gorm:"not null"`
+	ExpiresAt      time.Time `gorm:"not null;index"`
+}
+
+// LoginAttempt contains the one-use values for the authorization code exchange.
+type LoginAttempt struct {
+	TokenDigest string    `gorm:"primaryKey"`
+	State       string    `gorm:"not null"`
+	Nonce       string    `gorm:"not null"`
+	Verifier    string    `gorm:"not null"`
+	ExpiresAt   time.Time `gorm:"not null;index"`
+}

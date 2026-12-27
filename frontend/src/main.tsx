@@ -1,6 +1,7 @@
 import React,{useEffect,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {api,Profile,Session,SessionEvent} from './api';
+import {SignInGate} from './sign-in';
 import './style.css';
 
 const label=(s:string)=>s.replaceAll('_',' ');
@@ -35,4 +36,4 @@ function App(){
   </main>
  </div>
 }
-createRoot(document.getElementById('root')!).render(<App/>);
+createRoot(document.getElementById('root')!).render(<SignInGate><App/></SignInGate>);
