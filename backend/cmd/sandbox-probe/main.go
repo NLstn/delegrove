@@ -71,13 +71,18 @@ func run(args []string) error {
 		if e != nil || n < 64 || n > 160 {
 			return fmt.Errorf("invalid bounded allocation")
 		}
+		fmt.Printf("synthetic memory fixture touching %d MiB\n", n)
 		buf := make([]byte, n*1024*1024)
 		for i := 0; i < len(buf); i += 4096 {
-			buf[i] = 1
+			buf[i] = byte(1 + (i/4096)%251)
 		}
 		time.Sleep(5 * time.Second)
+		var checksum uint64
+		for i := 0; i < len(buf); i += 4096 {
+			checksum += uint64(buf[i])
+		}
 		runtime.KeepAlive(buf)
-		return fmt.Errorf("memory cap did not terminate fixture")
+		return fmt.Errorf("memory cap did not terminate fixture (touched %d MiB, checksum %d)", n, checksum)
 	case "processes":
 		if len(args) != 2 {
 			return fmt.Errorf("process ceiling required")

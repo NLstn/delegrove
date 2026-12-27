@@ -130,7 +130,7 @@ export function EffectiveQuotaView({ team }: { team: string }) {
                 <tr>
                   <th>Size</th>
                   <th>CPU / RAM</th>
-                  <th>Scratch / PIDs</th>
+                  <th>Scratch / host PIDs</th>
                   <th>Eligibility</th>
                 </tr>
               </thead>
@@ -449,7 +449,7 @@ export function QuotaAdmin({
                           ] as const
                         ).map((k) => (
                           <label key={k}>
-                            {k}
+                            {k === "processes" ? "Host PID ceiling" : k}
                             <input
                               type="number"
                               required

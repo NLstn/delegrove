@@ -106,12 +106,16 @@ func BuildProbePod(p Policy, a Attempt, probe Probe) (*core.Pod, error) {
 	mem := *resource.NewQuantity(a.MemoryMiB*1024*1024, resource.BinarySI)
 	scratch := *resource.NewQuantity(a.ScratchMiB*1024*1024, resource.BinarySI)
 	res := core.ResourceList{core.ResourceCPU: cpu, core.ResourceMemory: mem, core.ResourceEphemeralStorage: scratch}
+	podRes := core.ResourceList{core.ResourceCPU: cpu, core.ResourceMemory: mem}
 	return &core.Pod{
 		TypeMeta: meta.TypeMeta{APIVersion: "v1", Kind: "Pod"},
 		ObjectMeta: meta.ObjectMeta{Namespace: p.Namespace, Name: name,
 			Labels:     map[string]string{WorkloadLabel: "sandbox", ExecutionLabel: a.ExecutionID.String(), FenceLabel: strconv.FormatInt(a.Fence, 10)},
 			Finalizers: []string{Finalizer}},
 		Spec: core.PodSpec{
+			// Bound the entire sandbox cgroup as well as the sole container.
+			Resources:          &core.ResourceRequirements{Requests: podRes.DeepCopy(), Limits: podRes.DeepCopy()},
+			OS:                 &core.PodOS{Name: core.Linux},
 			RuntimeClassName:   ptr(p.RuntimeClass),
 			NodeSelector:       map[string]string{PoolLabel: p.Pool, "kubernetes.io/os": "linux"},
 			SchedulingGates:    []core.PodSchedulingGate{{Name: ScheduleGate}},
