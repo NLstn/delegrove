@@ -68,13 +68,19 @@ func run(args []string) error {
 			return fmt.Errorf("memory amount required")
 		}
 		n, e := strconv.Atoi(args[1])
-		if e != nil || n < 64 || n > 160 {
+		if e != nil || n < 128 || n > 512 {
 			return fmt.Errorf("invalid bounded allocation")
 		}
 		fmt.Printf("synthetic memory fixture touching %d MiB\n", n)
 		buf := make([]byte, n*1024*1024)
-		for i := 0; i < len(buf); i += 4096 {
-			buf[i] = byte(1 + (i/4096)%251)
+		// Dirty the entire bounded working set with a changing pattern,
+		// so sparse/zero-page tricks are not mistaken for allocation.
+		var state uint64 = 0x5ca1ab1e
+		for i := range buf {
+			state ^= state << 13
+			state ^= state >> 7
+			state ^= state << 17
+			buf[i] = byte(state)
 		}
 		time.Sleep(5 * time.Second)
 		var checksum uint64
