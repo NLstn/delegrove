@@ -1,0 +1,18 @@
+export type Profile={ID:string;Name:string;Model:string;Version:number};
+export type Session={ID:string;Title:string;Repository:string;Prompt:string;Model:string;Status:string;RunnerMode:string;CreatedAt:string;UpdatedAt:string;ProfileID:string;ProfileVersion:number};
+export type SessionEvent={ID:string;SessionID:string;Kind:string;Message:string;CreatedAt:string};
+type Collection<T>={value:T[]};
+async function request<T>(path:string,init?:RequestInit):Promise<T>{
+ const response=await fetch(path,{...init,headers:{Accept:'application/json',...(init?.body?{'Content-Type':'application/json'}:{}),...init?.headers}});
+ if(!response.ok){const body=await response.json().catch(()=>null);throw new Error(body?.error?.message??`Request failed (${response.status})`)}
+ if(response.status===204)return undefined as T;
+ return response.json();
+}
+export const api={
+ health:()=>request<{status:string;runnerMode:string}>('/healthz'),
+ profiles:()=>request<Collection<Profile>>('/odata/Profiles?$orderby=Name'),
+ sessions:()=>request<Collection<Session>>('/odata/Sessions?$orderby=CreatedAt%20desc&$top=100'),
+ events:(id:string)=>request<Collection<SessionEvent>>('/odata/SessionEvents?'+new URLSearchParams({'$filter':`SessionID eq ${id}`,'$orderby':'CreatedAt desc','$top':'100'})),
+ start:(data:{Title:string;Repository:string;Prompt:string;ProfileID:string})=>request<Session>('/odata/StartSession',{method:'POST',body:JSON.stringify(data)}),
+ cancel:(id:string)=>request<void>('/odata/CancelSession',{method:'POST',body:JSON.stringify({SessionID:id})})
+};
