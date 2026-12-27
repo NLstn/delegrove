@@ -14,6 +14,15 @@ import (
 )
 
 type runnerModeContextKey struct{}
+type admissionContextKey struct{}
+
+// WithAdmission installs the trusted, server-owned shared create policy in the
+// native go-odata transaction. The model cannot depend on the quota service.
+type AdmissionFunc func(*gorm.DB, *Session, Scope) error
+
+func WithAdmission(ctx context.Context, admit AdmissionFunc) context.Context {
+	return context.WithValue(ctx, admissionContextKey{}, admit)
+}
 
 // WithRunnerMode attaches trusted server configuration, never a client claim.
 func WithRunnerMode(ctx context.Context, mode string) context.Context {
@@ -75,11 +84,30 @@ func (s *Session) BeforeCreate(tx *gorm.DB) error {
 	if err := scope.Profiles(db).First(&profile, "id = ?", s.ProfileID).Error; err != nil {
 		return err
 	}
+	if !scope.Local() {
+		admit, ok := tx.Statement.Context.Value(admissionContextKey{}).(AdmissionFunc)
+		if !ok || admit == nil {
+			return errors.New("shared admission is not configured")
+		}
+		if err := admit(db, s, scope); err != nil {
+			return err
+		}
+	} else {
+		// Local development does not consume shared capacity.
+		s.RunnerSize = ""
+		s.CPUMilli = 0
+		s.MemoryMiB = 0
+		s.ScratchMiB = 0
+		s.Processes = 0
+		s.QueueReason = ""
+	}
 	s.ID = ID()
 	s.ProfileVersion = profile.Version
 	s.Model = profile.Model
 	s.Status = Queued
-	s.CreatedAt = time.Now()
+	if scope.Local() {
+		s.CreatedAt = time.Now()
+	}
 	s.UpdatedAt = s.CreatedAt
 	return nil
 }

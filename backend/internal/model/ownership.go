@@ -36,12 +36,8 @@ func (s Scope) CheckMembership(tx *gorm.DB, lock bool) error {
 		return errors.New("invalid scope")
 	}
 	if lock {
-		result := tx.Model(&AccessPolicy{}).Where("id = ?", 1).UpdateColumn("revision", gorm.Expr("revision"))
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected != 1 {
-			return errors.New("access unavailable")
+		if err := LockAccessPolicy(tx); err != nil {
+			return err
 		}
 	}
 	var count int64
@@ -51,6 +47,19 @@ func (s Scope) CheckMembership(tx *gorm.DB, lock bool) error {
 	}
 	if count != 1 {
 		return ErrTeamAccessDenied
+	}
+	return nil
+}
+
+// LockAccessPolicy serializes admission, claims, and authorization/policy edits.
+// The caller must own the database transaction.
+func LockAccessPolicy(tx *gorm.DB) error {
+	result := tx.Model(&AccessPolicy{}).Where("id = ?", 1).UpdateColumn("revision", gorm.Expr("revision"))
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return errors.New("access unavailable")
 	}
 	return nil
 }

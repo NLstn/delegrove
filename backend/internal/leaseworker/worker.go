@@ -58,7 +58,12 @@ func (w Worker) Step(ctx context.Context) error {
 		w.phase(Executing)
 		// A bounded context is a second deadline guard; database time remains the
 		// authority in heartbeat, output and finalization transactions.
-		deadlineCtx, deadlineCancel := context.WithTimeout(runCtx, w.Store.timeout)
+		// Bound by the persisted admitted runtime (database clock remains authoritative).
+		elapsedBudget := c.RunBudget
+		if elapsedBudget > w.Store.timeout {
+			elapsedBudget = w.Store.timeout
+		}
+		deadlineCtx, deadlineCancel := context.WithTimeout(runCtx, elapsedBudget)
 		defer deadlineCancel()
 		done := make(chan error, 1)
 		go func() {

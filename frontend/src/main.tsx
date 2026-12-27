@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { api, Profile, Session, SessionEvent } from "./api";
+import { api, Profile, Session, SessionEvent, EligibleSize } from "./api";
 import { SignInGate } from "./sign-in";
 import "./style.css";
 
@@ -27,6 +27,44 @@ function App({ team }: { team?: string }) {
     [repo, setRepo] = useState("https://github.com/NLstn/go-odata"),
     [prompt, setPrompt] = useState(""),
     [profile, setProfile] = useState("");
+  const [sizes, setSizes] = useState<EligibleSize[]>([]),
+    [runnerSize, setRunnerSize] = useState(""),
+    [sizeError, setSizeError] = useState("");
+  useEffect(() => {
+    if (!team) return;
+    let alive = true;
+    async function load() {
+      try {
+        const result = await api.eligibleSizes(team!);
+        if (alive) {
+          setSizes(result.sizes);
+          setRunnerSize((old) =>
+            result.sizes.some((s) => s.allowed && s.name === old)
+              ? old
+              : (result.sizes
+                  .filter((s) => s.allowed)
+                  .sort(
+                    (a, b) =>
+                      a.cpuMilli - b.cpuMilli || a.memoryMiB - b.memoryMiB,
+                  )[0]?.name ?? ""),
+          );
+          setSizeError("");
+        }
+      } catch (e) {
+        if (alive) {
+          setSizes([]);
+          setRunnerSize("");
+          setSizeError(String(e));
+        }
+      }
+    }
+    void load();
+    const timer = setInterval(load, 5000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [team]);
   const [editTitle, setEditTitle] = useState<string | null>(null);
   const [total, setTotal] = useState(0),
     [offset, setOffset] = useState(0);
@@ -102,7 +140,13 @@ function App({ team }: { team?: string }) {
     setError("");
     try {
       const s = await api.createSession(
-        { Title: title, Repository: repo, Prompt: prompt, ProfileID: profile },
+        {
+          Title: title,
+          Repository: repo,
+          Prompt: prompt,
+          ProfileID: profile,
+          ...(team ? { RunnerSize: runnerSize } : {}),
+        },
         team,
       );
       setSessions((old) => [s, ...old.filter((x) => x.ID !== s.ID)]);
@@ -374,7 +418,16 @@ function App({ team }: { team?: string }) {
                   <span>Profile version</span>
                   <strong>{current.ProfileVersion}</strong>
                   <span>Runner</span>
-                  <strong>{current.RunnerMode}</strong>
+                  <strong>
+                    {current.RunnerMode}
+                    {current.RunnerSize ? ` / ${current.RunnerSize}` : ""}
+                  </strong>
+                  {current.Status === "queued" && current.QueueReason && (
+                    <>
+                      <span>Queue reason</span>
+                      <strong>{current.QueueReason}</strong>
+                    </>
+                  )}
                 </div>
                 <h4>Execution log</h4>
                 <div className="terminal" role="log" aria-live="polite">
@@ -436,9 +489,38 @@ function App({ team }: { team?: string }) {
                 </select>
               </label>
             </div>
+            {team && (
+              <label>
+                Runner size
+                <select
+                  aria-label="Runner size"
+                  required
+                  value={runnerSize}
+                  onChange={(e) => setRunnerSize(e.target.value)}
+                >
+                  <option value="">Select permitted size</option>
+                  {sizes.map((s) => (
+                    <option key={s.name} value={s.name} disabled={!s.allowed}>
+                      {s.name} · {s.cpuMilli / 1000} CPU · {s.memoryMiB / 1024}{" "}
+                      GiB{" "}
+                      {s.allowed
+                        ? ""
+                        : `(unavailable: ${s.blockedBy.join(", ")})`}
+                    </option>
+                  ))}
+                </select>
+                {sizeError && <small role="alert">{sizeError}</small>}
+                {!sizeError && !sizes.some((s) => s.allowed) && (
+                  <small>
+                    No runner size is currently permitted by policy.
+                  </small>
+                )}
+              </label>
+            )}
             <label>
               Task
               <textarea
+                aria-label="Task"
                 required
                 maxLength={16000}
                 rows={3}
@@ -447,7 +529,10 @@ function App({ team }: { team?: string }) {
                 placeholder="Investigate the issue, implement a fix, and run tests…"
               />
             </label>
-            <button className="primary" disabled={busy || !profile || !mode}>
+            <button
+              className="primary"
+              disabled={busy || !profile || !mode || (!!team && !runnerSize)}
+            >
               {busy
                 ? "Submitting…"
                 : team
