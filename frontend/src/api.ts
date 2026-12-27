@@ -1,6 +1,7 @@
 export type Profile={ID:string;Name:string;Model:string;Version:number};
 export type Session={ID:string;Title:string;Repository:string;Prompt:string;Model:string;Status:string;RunnerMode:string;CreatedAt:string;UpdatedAt:string;ProfileID:string;ProfileVersion:number};
 export type SessionEvent={ID:string;SessionID:string;Kind:string;Message:string;CreatedAt:string};
+export type BrowserSession = { mode: 'development' | 'oidc'; user: { id: string; email: string } | null };
 type Collection<T>={value:T[]};
 async function request<T>(path:string,init?:RequestInit):Promise<T>{
  const response=await fetch(path,{...init,headers:{Accept:'application/json',...(init?.body?{'Content-Type':'application/json'}:{}),...init?.headers}});
@@ -9,6 +10,7 @@ async function request<T>(path:string,init?:RequestInit):Promise<T>{
  return response.json();
 }
 export const api={
+ browserSession:()=>request<BrowserSession>('/auth/session'),
  health:()=>request<{status:string;runnerMode:string}>('/healthz'),
  profiles:()=>request<Collection<Profile>>('/odata/Profiles?$orderby=Name'),
  sessions:()=>request<Collection<Session>>('/odata/Sessions?$orderby=CreatedAt%20desc&$top=100'),

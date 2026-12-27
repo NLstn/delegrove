@@ -9,6 +9,7 @@ An initial, deliberately small scaffold for a self-hostable OpenCode coding-agen
 - A database-backed single-worker scheduler, explicit state transitions, UUIDv7 identities, and session event history.
 - React/TypeScript/Vite dashboard: submit a task, inspect logs, filter sessions, and cancel.
 - Default **demo runner**, which simulates work without cloning a repository, contacting a model, or creating PRs.
+- OIDC sign-in and account suspension in a separate identity-only mode.
 - Optional experimental Docker/OpenCode adapter for public GitHub repositories with a development-provider key. No GitHub writes or automated PRs.
 - Model for credential references (not a credential vault implementation), not exposed through OData.
 
@@ -31,7 +32,7 @@ npm ci
 npm run dev
 ```
 
-Open http://127.0.0.1:5173. The UI proxies requests to the backend at http://127.0.0.1:8080. The backend defaults to SQLite, a persisted database in its working directory, and the simulated runner. Both services intentionally bind only to loopback. **No authentication is implemented; never expose this scaffold to a network, proxy it publicly, or use sensitive repositories.**
+Open http://127.0.0.1:5173. The UI proxies requests to the backend at http://127.0.0.1:8080. The backend defaults to SQLite, a persisted database in its working directory, and the simulated runner. The unauthenticated development dashboard is for loopback use with disposable data.
 
 ### PostgreSQL
 
@@ -42,6 +43,35 @@ ALLOW_LOCAL_DEV=1 DATABASE_URL='postgres://agent:local-dev-only@localhost:54329/
 ```
 
 The example credentials are for local development only.
+
+### OIDC identity preview
+
+The identity preview supports sign-in and sign-out. Shared task data and execution become available after [session ownership](https://github.com/NLstn/delegrove/issues/13) is implemented.
+
+1. Register a confidential web client with your OIDC provider. Enable authorization code flow with S256 PKCE and the `openid` and `email` scopes. Register the exact redirect URI `https://delegrove.example.com/auth/callback`. For new users the provider must include a verified email in the ID token.
+2. Run `npm ci` and `npm run build` in `frontend`. Keep the built files in `frontend/dist` or set `FRONTEND_DIR` to their location.
+3. Configure an HTTPS reverse proxy for the origin below. Forward requests to the backend listener at `127.0.0.1:8080`. Preserve the browser’s `Origin` header and omit callback query strings from access logs.
+
+From `backend`, set the deployment values and supply `OIDC_CLIENT_SECRET` through your secret configuration.
+
+```sh
+export ALLOW_LOCAL_DEV=0
+export OIDC_ISSUER_URL=https://identity.example.com
+export OIDC_CLIENT_ID=delegrove
+export PUBLIC_ORIGIN=https://delegrove.example.com
+export OIDC_ALLOWED_EMAILS=alice@example.com,bob@example.com
+export SQLITE_PATH=identity-preview.db
+go run ./cmd/server
+```
+
+The allowlist applies at first sign-in. Delegrove keys the account by the issuer and subject, so a later verified email change keeps the same account. Removing an allowlisted email blocks future onboarding with that address. To revoke access for an existing account, use the subject from the configured issuer and the same database configuration.
+
+```sh
+go run ./cmd/server user suspend 'OIDC_SUBJECT'
+go run ./cmd/server user restore 'OIDC_SUBJECT'
+```
+
+Suspension invalidates the account’s Delegrove sessions. Restoration requires a fresh sign-in. Sign-out ends the Delegrove browser session. The identity provider manages its own SSO session.
 
 ### API examples
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nlstn/delegrove/backend/internal/api"
+	"github.com/nlstn/delegrove/backend/internal/auth"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	"github.com/nlstn/delegrove/backend/internal/runner"
 	"github.com/nlstn/delegrove/backend/internal/worker"
@@ -27,8 +29,10 @@ func env(name, fallback string) string {
 	return fallback
 }
 func main() {
-	if os.Getenv("ALLOW_LOCAL_DEV") != "1" {
-		log.Fatal("Set ALLOW_LOCAL_DEV=1 for this single-user, unauthenticated development scaffold. Never expose it publicly.")
+	local := os.Getenv("ALLOW_LOCAL_DEV") == "1"
+	addr := env("LISTEN_ADDR", "127.0.0.1:8080")
+	if err := validateMode(local, addr); err != nil {
+		log.Fatal(err)
 	}
 	var db *gorm.DB
 	var err error
@@ -46,6 +50,29 @@ func main() {
 	if err = model.Migrate(db); err != nil {
 		log.Fatal(err)
 	}
+	if len(os.Args) > 1 {
+		if local {
+			log.Fatal("User commands require OIDC mode")
+		}
+		if err := updateUser(db, os.Args[1:]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if !local {
+		handler, closeFrontend, err := sharedHandler(ctx, db)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer closeFrontend()
+		if err := serve(ctx, addr, handler); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
 	var engine runner.Runner = runner.Demo{}
 	switch env("RUNNER_MODE", "demo") {
 	case "demo":
@@ -64,24 +91,39 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /auth/session", auth.DevelopmentStatus)
+	mux.Handle("/", handler)
 	workerDone := make(chan struct{})
 	go func() {
 		defer close(workerDone)
 		worker.Worker{DB: db, Runner: engine, Timeout: 30 * time.Minute}.Run(ctx)
 	}()
-	server := &http.Server{Addr: env("LISTEN_ADDR", "127.0.0.1:8080"), Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 30 * time.Second}
+	log.Printf("Local development on %s (%s runner)", addr, engine.Mode())
+	err = serve(ctx, addr, mux)
+	stop()
+	<-workerDone
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+func serve(ctx context.Context, addr string, handler http.Handler) error {
+	server := &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 30 * time.Second}
 	go func() {
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		_ = server.Shutdown(shutdown)
 	}()
-	log.Printf("LOCAL DEVELOPMENT ONLY: %s (%s runner)", server.Addr, engine.Mode())
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatal(err)
+		return err
 	}
-	stop()
-	<-workerDone
+	return nil
+}
+
+func loopbackAddress(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	ip := net.ParseIP(host)
+	return err == nil && ip != nil && ip.IsLoopback()
 }
