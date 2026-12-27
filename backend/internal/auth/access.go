@@ -16,6 +16,7 @@ import (
 func (s *Service) AccessHandler() http.Handler {
 	mux := http.NewServeMux()
 	s.registerQuotas(mux)
+	mux.HandleFunc("GET /access/usage", s.accessRead(s.usage))
 	mux.HandleFunc("GET /access/teams", s.accessRead(s.listTeams))
 	mux.HandleFunc("GET /access/users", s.accessRead(s.listUsers))
 	mux.HandleFunc("GET /access/teams/{team}/members", s.accessRead(s.listMembers))
@@ -221,4 +222,13 @@ func (s *Service) setSuspended(w http.ResponseWriter, r *http.Request, actor uui
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Service) usage(w http.ResponseWriter, r *http.Request, actor uuid.UUID) {
+	team, ok := quotaID(w, r.URL.Query().Get("team"))
+	if !ok {
+		return
+	}
+	v, err := s.access.Usage(r.Context(), actor, team)
+	directoryResponse(w, v, err)
 }

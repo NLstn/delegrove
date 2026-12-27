@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nlstn/delegrove/backend/internal/model"
+	"github.com/nlstn/delegrove/backend/internal/sandbox/hostlimits"
 	"github.com/nlstn/delegrove/backend/internal/sandbox/verification"
 )
 
@@ -19,7 +20,7 @@ type ProbeWorker struct {
 	coordinator probeCoordinator
 }
 
-func NewProbeWorker(ctx context.Context, store *Store, verified *verification.Verified) (*ProbeWorker, error) {
+func NewProbeWorker(ctx context.Context, store *Store, verified *verification.Verified, usageObservations string) (*ProbeWorker, error) {
 	if store == nil || verified == nil || verified.Binding() == "" || verified.Binding() != store.probeBinding {
 		return nil, ErrExternalUncertain
 	}
@@ -27,7 +28,12 @@ func NewProbeWorker(ctx context.Context, store *Store, verified *verification.Ve
 	if err != nil {
 		return nil, err
 	}
-	provider := kubernetesProbeProvider{controller: c, installation: r, binding: verified.Binding()}
+	if usageObservations != "" {
+		if err := hostlimits.ValidateFile(usageObservations); err != nil {
+			return nil, err
+		}
+	}
+	provider := kubernetesProbeProvider{controller: c, installation: r, binding: verified.Binding(), usageObservations: usageObservations}
 	return &ProbeWorker{verified: verified, coordinator: probeCoordinator{store: store, provider: provider}}, nil
 }
 

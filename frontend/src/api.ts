@@ -18,6 +18,8 @@ export type Session = {
   ExecutionAdapter?: string;
   ExecutionBinding?: string;
   RunnerSize: string;
+  RunnerSizeRevision?: string;
+  RunnerWeightMilli?: number;
   CPUMilli: number;
   MemoryMiB: number;
   QueueReason: string;
@@ -35,6 +37,7 @@ export type EligibleSize = {
   memoryMiB: number;
   scratchMiB: number;
   processes: number;
+  weightMilli?: number;
   allowed: boolean;
   blockedBy: string[];
 };
@@ -344,3 +347,47 @@ export const environments = {
       team,
     ),
 };
+
+export type UsageSummary = {
+  executions: number;
+  failedStarts: number;
+  infrastructureFailures: number;
+  allocationKnown: number;
+  weightedKnown: number;
+  queueKnown: number;
+  cpuObserved: number;
+  memoryObserved: number;
+  allocatedSeconds: number | null;
+  weightedMinutes: number | null;
+  queueWaitSeconds: number | null;
+  measuredCPUSeconds: number | null;
+  peakMemoryBytes: number | null;
+};
+export type UsageEntry = {
+  executionId: string;
+  sessionId: string;
+  adapter: string;
+  sizeName: string;
+  sizeRevision: string;
+  weightMilli: number;
+  legacySize: boolean;
+  releasedAt: string;
+  allocatedSeconds: number | null;
+  weightedMinutes: number | null;
+  queueWaitSeconds: number | null;
+  measuredCPUSeconds: number | null;
+  peakMemoryBytes: number | null;
+  outcome: string;
+  endReason: string;
+  failedStart: boolean;
+  infrastructureFailure: boolean;
+};
+export type UsageView = {
+  from: string;
+  through: string;
+  personal: UsageSummary;
+  team?: UsageSummary;
+  recent: UsageEntry[];
+};
+export const usage = (team: string) =>
+  request<UsageView>("/access/usage?" + new URLSearchParams({ team }));

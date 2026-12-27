@@ -29,7 +29,7 @@ func limits(sizes []string, active, queued, rate, runtime, cpu, memory int64) mo
 }
 func DefaultPlatformQuota() model.PlatformQuotaConfig {
 	return model.PlatformQuotaConfig{
-		Sizes:       []model.RunnerSize{{Name: "small", Enabled: true, CPUMilli: 1000, MemoryMiB: 2048, ScratchMiB: 5120, Processes: 128}, {Name: "medium", Enabled: true, CPUMilli: 2000, MemoryMiB: 4096, ScratchMiB: 10240, Processes: 256}, {Name: "large", Enabled: false, CPUMilli: 4000, MemoryMiB: 8192, ScratchMiB: 20480, Processes: 512}},
+		Sizes:       []model.RunnerSize{{Name: "small", Enabled: true, CPUMilli: 1000, MemoryMiB: 2048, ScratchMiB: 5120, Processes: 128, WeightMilli: 1000}, {Name: "medium", Enabled: true, CPUMilli: 2000, MemoryMiB: 4096, ScratchMiB: 10240, Processes: 256, WeightMilli: 2000}, {Name: "large", Enabled: false, CPUMilli: 4000, MemoryMiB: 8192, ScratchMiB: 20480, Processes: 512, WeightMilli: 4000}},
 		UserCeiling: limits([]string{"small", "medium"}, 3, 15, 5, 3600, 6000, 12288), TeamCeiling: limits([]string{"small", "medium", "large"}, 10, 40, 20, 3600, 24000, 49152), MemberDefault: limits([]string{"small", "medium"}, 2, 5, 5, 1800, 4000, 8192),
 	}
 }
@@ -204,7 +204,7 @@ func validatePlatform(p model.PlatformQuotaConfig) error {
 	}
 	known := map[string]bool{}
 	for _, s := range p.Sizes {
-		if !teamSlug.MatchString(s.Name) || len(s.Name) > 32 || known[s.Name] || s.CPUMilli <= 0 || s.CPUMilli > 1000000 || s.MemoryMiB <= 0 || s.MemoryMiB > 100000000 || s.ScratchMiB <= 0 || s.ScratchMiB > 1000000000 || s.Processes <= 0 || s.Processes > 1000000 {
+		if !teamSlug.MatchString(s.Name) || len(s.Name) > 32 || known[s.Name] || s.CPUMilli <= 0 || s.CPUMilli > 1000000 || s.MemoryMiB <= 0 || s.MemoryMiB > 100000000 || s.ScratchMiB <= 0 || s.ScratchMiB > 1000000000 || s.Processes <= 0 || s.Processes > 1000000 || s.WeightMilli < 0 || s.WeightMilli > 100000 {
 			return ErrInvalid
 		}
 		known[s.Name] = true

@@ -88,7 +88,7 @@ func dbNow(tx *gorm.DB) (time.Time, error) {
 
 // The shared simulation needs no prompt, repository URL, profile, or model.
 func sessionMetadata(tx *gorm.DB) *gorm.DB {
-	return tx.Select("id", "owner_id", "team_id", "status", "runner_mode", "execution_adapter", "execution_binding", "runner_size", "cpu_milli", "memory_mib", "scratch_mib", "processes", "queue_reason")
+	return tx.Select("id", "owner_id", "team_id", "status", "runner_mode", "execution_adapter", "execution_binding", "created_at", "runner_size", "runner_size_revision", "runner_weight_milli", "cpu_milli", "memory_mib", "scratch_mib", "processes", "queue_reason")
 }
 
 func scopeOf(s model.Session) (model.Scope, error) {
@@ -322,7 +322,7 @@ func (s *Store) claimCandidate(tx *gorm.DB, c candidate, now time.Time, holds []
 	}
 	q, err := access.ResolveQuota(tx.Session(&gorm.Session{NewDB: true}), scope, now)
 	if errors.Is(err, access.ErrDenied) {
-		return nil, true, nil, scope, finishRows(tx, session, execution.ID, model.Cancelled, "Team access removed before execution", now)
+		return nil, true, nil, scope, finishRows(tx, session, execution.ID, model.Cancelled, "Team access removed before execution", now, model.UsageEnd{Reason: model.UsageAccessRevokedBeforeClaim})
 	}
 	if err != nil {
 		return nil, false, nil, scope, err
@@ -344,7 +344,7 @@ func (s *Store) claimCandidate(tx *gorm.DB, c candidate, now time.Time, holds []
 	}
 	if session.RunnerSize == "" { // Legacy unallocated preview sessions get their first snapshot under the current policy.
 		capacity.Snapshot(&session, size)
-		if err = tx.Model(&model.Session{}).Where("id = ? AND status = ?", session.ID, model.Queued).Updates(map[string]any{"runner_size": size.Name, "cpu_milli": size.CPUMilli, "memory_mib": size.MemoryMiB, "scratch_mib": size.ScratchMiB, "processes": size.Processes}).Error; err != nil {
+		if err = tx.Model(&model.Session{}).Where("id = ? AND status = ?", session.ID, model.Queued).Updates(map[string]any{"runner_size": size.Name, "runner_size_revision": session.RunnerSizeRevision, "runner_weight_milli": session.RunnerWeightMilli, "cpu_milli": size.CPUMilli, "memory_mib": size.MemoryMiB, "scratch_mib": size.ScratchMiB, "processes": size.Processes}).Error; err != nil {
 			return nil, false, nil, scope, err
 		}
 	} else if !capacity.Matches(session, size) {
@@ -425,25 +425,41 @@ func (s *Store) withLeaseAdapter(ctx context.Context, c *Claim, adapter string, 
 		return change(tx, session, &lease, now)
 	})
 }
-func stopReason(tx *gorm.DB, session model.Session, lease *model.WorkerLease, now time.Time) (string, error) {
+func stopDisposition(tx *gorm.DB, session model.Session, lease *model.WorkerLease, now time.Time) (string, string, error) {
 	if session.Status == model.CancelRequested {
-		return model.Cancelled, nil
+		return model.Cancelled, model.UsageCancelled, nil
 	}
 	scope, err := scopeOf(session)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	err = scope.CheckMembership(tx.Session(&gorm.Session{NewDB: true}), false)
 	if errors.Is(err, model.ErrTeamAccessDenied) {
-		return model.Cancelled, nil
+		return model.Cancelled, model.UsageAccessRevoked, nil
 	}
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if !now.Before(lease.Deadline) {
-		return model.Failed, nil
+		return model.Failed, model.UsageDeadline, nil
 	}
-	return "", nil
+	return "", "", nil
+}
+func stopReason(tx *gorm.DB, session model.Session, lease *model.WorkerLease, now time.Time) (string, error) {
+	status, _, err := stopDisposition(tx, session, lease, now)
+	return status, err
+}
+func defaultUsageReason(result string, started bool) string {
+	switch result {
+	case model.Succeeded:
+		return model.UsageCompleted
+	case model.Cancelled:
+		return model.UsageCancelled
+	}
+	if !started {
+		return model.UsageFailedStart
+	}
+	return model.UsageExecutionFailed
 }
 func (s *Store) Start(ctx context.Context, c *Claim) (string, error) {
 	var stop string
@@ -459,7 +475,7 @@ func (s *Store) Start(ctx context.Context, c *Claim) (string, error) {
 		if stop != "" {
 			return nil
 		}
-		return tx.Model(l).Updates(map[string]any{"phase": Executing, "expires_at": now.Add(s.ttl)}).Error
+		return tx.Model(l).Updates(map[string]any{"phase": Executing, "work_started_at": now, "expires_at": now.Add(s.ttl)}).Error
 	})
 	return stop, err
 }
@@ -507,14 +523,17 @@ func (s *Store) BeginCleanup(ctx context.Context, c *Claim, result string) error
 		if l.Phase != Starting && l.Phase != Executing {
 			return ErrStale
 		}
-		stop, err := stopReason(tx, session, l, now)
+		stop, reason, err := stopDisposition(tx, session, l, now)
 		if err != nil {
 			return err
 		}
 		if stop != "" {
 			result = stop
 		}
-		return tx.Model(l).Updates(map[string]any{"phase": Cleaning, "result": result, "expires_at": now.Add(s.ttl)}).Error
+		if reason == "" {
+			reason = defaultUsageReason(result, l.WorkStartedAt != nil)
+		}
+		return tx.Model(l).Updates(map[string]any{"phase": Cleaning, "result": result, "end_reason": reason, "expires_at": now.Add(s.ttl)}).Error
 	})
 }
 
@@ -527,23 +546,33 @@ func (s *Store) Finish(ctx context.Context, c *Claim) error {
 			return ErrStale
 		}
 		result := l.Result
-		stop, err := stopReason(tx, session, l, now)
+		stop, reason, err := stopDisposition(tx, session, l, now)
 		if err != nil {
 			return err
 		}
 		if stop != "" {
 			result = stop
 		}
+		if reason == "" {
+			reason = l.EndReason
+		}
+		if reason == "" {
+			reason = defaultUsageReason(result, l.WorkStartedAt != nil)
+		}
 		if result != model.Succeeded && result != model.Failed && result != model.Cancelled {
 			return errors.New("invalid final result")
 		}
-		if err = tx.Model(l).Updates(map[string]any{"phase": Terminal, "result": result}).Error; err != nil {
+		if err = tx.Model(l).Updates(map[string]any{"phase": Terminal, "result": result, "end_reason": reason}).Error; err != nil {
 			return err
 		}
-		return finishRows(tx, session, c.Execution.ID, result, "Demo execution "+result, now)
+		return finishRows(tx, session, c.Execution.ID, result, "Demo execution "+result, now, model.UsageEnd{Reserved: true, WorkStartedAt: l.WorkStartedAt, Reason: reason})
 	})
 }
-func finishRows(tx *gorm.DB, session model.Session, executionID uuid.UUID, status, message string, now time.Time) error {
+func finishRows(tx *gorm.DB, session model.Session, executionID uuid.UUID, status, message string, now time.Time, end model.UsageEnd) error {
+	var execution model.Execution
+	if err := tx.Session(&gorm.Session{NewDB: true}).Take(&execution, "id = ? AND session_id = ?", executionID, session.ID).Error; err != nil {
+		return err
+	}
 	result := tx.Model(&model.Session{}).Where("id = ? AND status = ?", session.ID, session.Status).Updates(map[string]any{"status": status, "queue_reason": ""})
 	if result.Error != nil {
 		return result.Error
@@ -557,6 +586,11 @@ func finishRows(tx *gorm.DB, session model.Session, executionID uuid.UUID, statu
 	}
 	if result.RowsAffected != 1 {
 		return ErrStale
+	}
+	end.At = now
+	end.Outcome = status
+	if err := model.RecordExecutionUsage(tx, session, execution, end); err != nil {
+		return err
 	}
 	return model.Event(tx, session.ID, executionID, "status", message)
 }
@@ -604,18 +638,21 @@ func (s *Store) reconcile(ctx context.Context, c candidate) error {
 		if lease.Adapter != "demo" || lease.Binding != "" || lease.Phase == Terminal || now.Before(lease.ExpiresAt) || session.RunnerMode != "shared" || session.ExecutionAdapter != model.DemoAdapter || session.ExecutionBinding != "" || (session.Status != model.Running && session.Status != model.CancelRequested) {
 			return ErrIdle
 		}
-		reason, err := stopReason(tx, session, &lease, now)
+		stop, reason, err := stopDisposition(tx, session, &lease, now)
 		if err != nil {
 			return err
 		}
 		status := model.Failed
-		if reason == model.Cancelled {
+		if stop == model.Cancelled {
 			status = model.Cancelled
 		}
+		if reason == "" {
+			reason = model.UsageWorkerLost
+		}
 		// This is a new fencing generation. Do not retain an expired worker's result.
-		if err = tx.Model(&lease).Updates(map[string]any{"phase": Terminal, "fence": gorm.Expr("fence + 1"), "holder_id": s.holder, "result": status}).Error; err != nil {
+		if err = tx.Model(&lease).Updates(map[string]any{"phase": Terminal, "fence": gorm.Expr("fence + 1"), "holder_id": s.holder, "result": status, "end_reason": reason}).Error; err != nil {
 			return err
 		}
-		return finishRows(tx, session, c.ExecutionID, status, fmt.Sprintf("Abandoned demo execution reconciled (%s); no workload to clean up", status), now)
+		return finishRows(tx, session, c.ExecutionID, status, fmt.Sprintf("Abandoned demo execution reconciled (%s); no workload to clean up", status), now, model.UsageEnd{Reserved: true, WorkStartedAt: lease.WorkStartedAt, Reason: reason})
 	})
 }

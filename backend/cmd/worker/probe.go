@@ -65,7 +65,7 @@ func runProbeWorker(ctx context.Context, db *gorm.DB, get func(string) string, o
 	if err != nil {
 		return errors.New("synthetic sandbox live verification failed; no shared workload claimed")
 	}
-	worker, err := leaseworker.NewProbeWorker(ctx, store, v)
+	worker, err := leaseworker.NewProbeWorker(ctx, store, v, get("SANDBOX_USAGE_OBSERVATIONS"))
 	if err != nil {
 		return errors.New("verified sandbox assignment is unavailable")
 	}

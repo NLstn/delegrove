@@ -53,12 +53,13 @@ func testLiveWorkerCommand(t *testing.T, ctx context.Context, f fixture, dsn, bi
 	}()
 	for _, grant := range []string{
 		"GRANT USAGE ON SCHEMA " + schema + " TO " + role,
-		"GRANT SELECT (id,owner_id,team_id,status,runner_mode,execution_adapter,execution_binding,created_at,runner_size,cpu_milli,memory_mib,scratch_mib,processes,queue_reason), UPDATE (status,updated_at,runner_size,cpu_milli,memory_mib,scratch_mib,processes,queue_reason) ON sessions TO " + role,
+		"GRANT SELECT (id,owner_id,team_id,status,runner_mode,execution_adapter,execution_binding,created_at,runner_size,runner_size_revision,runner_weight_milli,cpu_milli,memory_mib,scratch_mib,processes,queue_reason), UPDATE (status,updated_at,runner_size,runner_size_revision,runner_weight_milli,cpu_milli,memory_mib,scratch_mib,processes,queue_reason) ON sessions TO " + role,
 		"GRANT SELECT, UPDATE (status,started_at,finished_at,updated_at) ON executions TO " + role,
 		"GRANT INSERT, SELECT (id) ON session_events TO " + role,
-		"GRANT SELECT, INSERT, UPDATE (holder_id,fence,phase,expires_at,result,output_count) ON worker_leases TO " + role,
+		"GRANT INSERT, SELECT (execution_id) ON execution_usage TO " + role,
+		"GRANT SELECT, INSERT, UPDATE (holder_id,fence,phase,expires_at,result,output_count,work_started_at,end_reason) ON worker_leases TO " + role,
 		"GRANT SELECT, INSERT, UPDATE ON scheduling_cursors TO " + role,
-		"GRANT SELECT, INSERT, UPDATE (create_requested_at,pod_uid,bound_at,activation_requested_at,activated_at,terminal_observed_at,terminal_digest,container_id,container_started_at,container_finished_at,container_phase,container_reason,container_exit_code,cleanup_confirmed_at) ON external_workloads TO " + role,
+		"GRANT SELECT, INSERT, UPDATE (create_requested_at,pod_uid,bound_at,activation_requested_at,activated_at,terminal_observed_at,terminal_digest,container_id,container_started_at,container_finished_at,container_phase,container_reason,container_exit_code,container_node,measured_cpu_usec,peak_memory_bytes,usage_observed_at,cleanup_confirmed_at) ON external_workloads TO " + role,
 		"GRANT SELECT ON platform_quota, team_quota, user_quota, member_quota TO " + role,
 		"GRANT SELECT (id,suspended) ON users TO " + role,
 		"GRANT SELECT ON memberships TO " + role,
@@ -93,6 +94,9 @@ func testLiveWorkerCommand(t *testing.T, ctx context.Context, f fixture, dsn, bi
 	if err = restricted.Exec("UPDATE external_workloads SET binding = '' WHERE FALSE").Error; err == nil {
 		t.Fatal("restricted role can rewrite receipt binding")
 	}
+	if err = restricted.Exec("DELETE FROM execution_usage WHERE FALSE").Error; err == nil {
+		t.Fatal("restricted role can erase usage receipts")
+	}
 	if err = restricted.Exec("DELETE FROM external_workloads WHERE FALSE").Error; err == nil {
 		t.Fatal("restricted role can erase receipts")
 	}
@@ -111,7 +115,7 @@ func testLiveWorkerCommand(t *testing.T, ctx context.Context, f fixture, dsn, bi
 		"-e", "SANDBOX_BINDING="+binding, "-e", "SANDBOX_CONFIRM_DISPOSABLE=1", "-e", "SANDBOX_POLICY_PATH=/tmp/delegrove-fixture-policy.json",
 		"-e", "SANDBOX_KUBECONFIG=/tmp/delegrove-worker-kubeconfig", "-e", "SANDBOX_CONTEXT="+contextName,
 		"-e", "SANDBOX_ALLOW_CANARIES="+os.Getenv("DELEGROVE_TEST_LIVE_WORKER_ALLOW"), "-e", "SANDBOX_DENY_CANARIES="+os.Getenv("DELEGROVE_TEST_LIVE_WORKER_DENY"),
-		"-e", "SANDBOX_HOST_LIMIT_OBSERVATIONS=/var/lib/delegrove-host-evidence/observations.jsonl", node,
+		"-e", "SANDBOX_HOST_LIMIT_OBSERVATIONS=/var/lib/delegrove-host-evidence/observations.jsonl", "-e", "SANDBOX_USAGE_OBSERVATIONS=/var/lib/delegrove-host-evidence/usage.jsonl", node,
 		"sh", "-ec", `umask 077; echo $$ > "$1"; exec /usr/local/bin/delegrove-fixture-worker`, "fixture", pidFile)
 	// Pass the generated fixture-only password by environment, not argument.
 	cmd.Env = append(os.Environ(), "WORKER_DATABASE_URL="+parsed.String())
@@ -183,6 +187,11 @@ func testLiveWorkerCommand(t *testing.T, ctx context.Context, f fixture, dsn, bi
 			if !strings.Contains(logs, "installation binding: "+binding) || !strings.Contains(logs, "Verified disposable synthetic Kubernetes worker started") {
 				t.Fatal("worker never proved live verification")
 			}
+			var usage model.ExecutionUsage
+			if err = f.db.Take(&usage, "execution_id = ?", execution.ID).Error; err != nil || usage.AllocatedMicros == nil || usage.ReservedAt == nil {
+				t.Fatal("missing actual usage receipt", err)
+			}
+			t.Logf("Actual worker usage receipt: allocated %d microseconds, CPU observed=%t, memory peak observed=%t", *usage.AllocatedMicros, usage.MeasuredCPUUsec != nil, usage.PeakMemoryBytes != nil)
 			stop()
 			t.Log(fmt.Sprintf("Actual separately provisioned worker completed execution %s, Pod UID %s, verified binding and restricted role, durable cleanup.", execution.ID, receipt.PodUID))
 			return

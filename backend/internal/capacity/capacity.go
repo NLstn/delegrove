@@ -102,6 +102,8 @@ func SelectSize(q access.EffectiveQuota, name string) (model.RunnerSize, error) 
 }
 func Snapshot(s *model.Session, size model.RunnerSize) {
 	s.RunnerSize = size.Name
+	s.RunnerSizeRevision = size.RevisionDigest()
+	s.RunnerWeightMilli = size.EffectiveWeightMilli()
 	s.CPUMilli = size.CPUMilli
 	s.MemoryMiB = size.MemoryMiB
 	s.ScratchMiB = size.ScratchMiB

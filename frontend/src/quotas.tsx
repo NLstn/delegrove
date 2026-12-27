@@ -20,6 +20,7 @@ type Size = {
   memoryMiB: number;
   scratchMiB: number;
   processes: number;
+  weightMilli?: number;
 };
 type Platform = {
   sizes: Size[];
@@ -131,6 +132,7 @@ export function EffectiveQuotaView({ team }: { team: string }) {
                   <th>Size</th>
                   <th>CPU / RAM</th>
                   <th>Scratch / host PIDs</th>
+                  <th>Weight</th>
                   <th>Eligibility</th>
                 </tr>
               </thead>
@@ -144,6 +146,7 @@ export function EffectiveQuotaView({ team }: { team: string }) {
                     <td>
                       {s.scratchMiB} MiB / {s.processes}
                     </td>
+                    <td>{(s.weightMilli || 1000) / 1000}×</td>
                     <td>{s.allowed ? "Allowed" : s.blockedBy.join(", ")}</td>
                   </tr>
                 ))}
@@ -446,16 +449,22 @@ export function QuotaAdmin({
                             "memoryMiB",
                             "scratchMiB",
                             "processes",
+                            "weightMilli",
                           ] as const
                         ).map((k) => (
                           <label key={k}>
-                            {k === "processes" ? "Host PID ceiling" : k}
+                            {k === "processes"
+                              ? "Host PID ceiling"
+                              : k === "weightMilli"
+                                ? "Compute weight (1000 = 1×)"
+                                : k}
                             <input
                               type="number"
                               required
                               min="1"
+                              max={k === "weightMilli" ? 100000 : undefined}
                               step="1"
-                              value={s[k]}
+                              value={k === "weightMilli" ? s[k] || 1000 : s[k]}
                               onChange={(e) =>
                                 setConfig({
                                   ...c,
@@ -501,6 +510,7 @@ export function QuotaAdmin({
                             memoryMiB: 2048,
                             scratchMiB: 5120,
                             processes: 128,
+                            weightMilli: 1000,
                           },
                         ],
                       })
