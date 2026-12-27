@@ -1,3 +1,4 @@
+import { QuotaAdmin } from "./quotas";
 import { useEffect, useRef, useState } from "react";
 import {
   api,
@@ -430,6 +431,12 @@ export function TeamAdmin({
           />
         </section>
       )}
+      <QuotaAdmin
+        platform={platform}
+        team={team}
+        members={membersFor === team ? members.items : []}
+        users={users.items}
+      />
     </main>
   );
 }
