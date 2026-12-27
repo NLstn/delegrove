@@ -152,3 +152,21 @@ file, exact local Markdown skill digest matching without transmitting its
 contents, rollback as a new revision, and a repo/commit-specific preview
 followed by native OData submission. Team switches correctly show policy
 conflict for an owned profile whose assets are not permitted in that team.
+
+
+### Durable compute usage
+
+`TestUsageExactWeightedMinutes` verifies exact integer allocation accounting
+(ten allocated minutes at factor 2 = twenty weighted minutes), optional
+measured values, duplicate refusal and a legacy zero-allocation cancellation.
+`TestUsageLedgerLifecycle` exercises native OData admission, a later changed
+weight, queue vs reservation time, failed event rollback, exactly-once
+finalization, a pre-claim cancellation, failed start, expired worker
+reconciliation, and owner/team aggregate authorization in disposable
+PostgreSQL. `TestExternalUsageReceiptMeasurement` checks a trusted synthetic
+measurement is persisted once and not overwritten by later terminal status
+polling. The host usage sample tests reject stale/foreign/writable journals and
+preserve missing metrics as unknown. The real hosted sandbox/worker fixture
+also reads allocation receipts and reports actual CPU/memory availability;
+a missing post-terminal host sample is intentionally not claimed as a
+measurement.

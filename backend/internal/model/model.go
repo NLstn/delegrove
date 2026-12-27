@@ -30,29 +30,31 @@ type Profile struct {
 }
 
 type Session struct {
-	ID                uuid.UUID  `json:"ID" gorm:"type:uuid;primaryKey" odata:"key,auto"`
-	OwnerID           *uuid.UUID `json:"OwnerID" gorm:"type:uuid;index:idx_session_owner_team;index:idx_session_owner_submit,priority:1" odata:"auto"`
-	TeamID            *uuid.UUID `json:"TeamID" gorm:"type:uuid;index:idx_session_owner_team;index:idx_session_team_submit,priority:1" odata:"annotation:Core.Immutable"`
-	ProfileID         uuid.UUID  `json:"ProfileID" gorm:"type:uuid;index" odata:"required,annotation:Core.Immutable"`
-	ProfileVersion    int        `json:"ProfileVersion" odata:"auto"`
-	Title             string     `json:"Title" odata:"required,maxlength=200"`
-	Repository        string     `json:"Repository" odata:"required,maxlength=250,annotation:Core.Immutable"`
-	RepositoryCommit  string     `json:"RepositoryCommit" gorm:"not null;default:''" odata:"maxlength=64,annotation:Core.Immutable"`
-	EnvironmentDigest string     `json:"EnvironmentDigest" gorm:"not null;default:''" odata:"auto,maxlength=71"`
-	Prompt            string     `json:"Prompt" odata:"required,maxlength=16000,annotation:Core.Immutable"`
-	Model             string     `json:"Model" odata:"auto"`
-	Status            string     `json:"Status" gorm:"index;index:idx_session_queue,priority:2" odata:"auto"`
-	ExecutionBinding  string     `json:"ExecutionBinding" gorm:"not null;default:''" odata:"auto,maxlength=71"`
-	ExecutionAdapter  string     `json:"ExecutionAdapter" gorm:"not null;default:'demo';index" odata:"auto"`
-	RunnerMode        string     `json:"RunnerMode" gorm:"index:idx_session_queue,priority:1" odata:"auto"`
-	RunnerSize        string     `json:"RunnerSize" gorm:"not null;default:''" odata:"annotation:Core.Immutable"`
-	CPUMilli          int64      `json:"CPUMilli" gorm:"column:cpu_milli;not null;default:0" odata:"auto"`
-	MemoryMiB         int64      `json:"MemoryMiB" gorm:"column:memory_mib;not null;default:0" odata:"auto"`
-	ScratchMiB        int64      `json:"ScratchMiB" gorm:"column:scratch_mib;not null;default:0" odata:"auto"`
-	Processes         int64      `json:"Processes" gorm:"not null;default:0" odata:"auto"`
-	QueueReason       string     `json:"QueueReason" gorm:"not null;default:''" odata:"auto"`
-	CreatedAt         time.Time  `json:"CreatedAt" gorm:"index:idx_session_queue,priority:3;index:idx_session_owner_submit,priority:2;index:idx_session_team_submit,priority:2" odata:"auto"`
-	UpdatedAt         time.Time  `json:"UpdatedAt" odata:"auto"`
+	ID                 uuid.UUID  `json:"ID" gorm:"type:uuid;primaryKey" odata:"key,auto"`
+	OwnerID            *uuid.UUID `json:"OwnerID" gorm:"type:uuid;index:idx_session_owner_team;index:idx_session_owner_submit,priority:1" odata:"auto"`
+	TeamID             *uuid.UUID `json:"TeamID" gorm:"type:uuid;index:idx_session_owner_team;index:idx_session_team_submit,priority:1" odata:"annotation:Core.Immutable"`
+	ProfileID          uuid.UUID  `json:"ProfileID" gorm:"type:uuid;index" odata:"required,annotation:Core.Immutable"`
+	ProfileVersion     int        `json:"ProfileVersion" odata:"auto"`
+	Title              string     `json:"Title" odata:"required,maxlength=200"`
+	Repository         string     `json:"Repository" odata:"required,maxlength=250,annotation:Core.Immutable"`
+	RepositoryCommit   string     `json:"RepositoryCommit" gorm:"not null;default:''" odata:"maxlength=64,annotation:Core.Immutable"`
+	EnvironmentDigest  string     `json:"EnvironmentDigest" gorm:"not null;default:''" odata:"auto,maxlength=71"`
+	Prompt             string     `json:"Prompt" odata:"required,maxlength=16000,annotation:Core.Immutable"`
+	Model              string     `json:"Model" odata:"auto"`
+	Status             string     `json:"Status" gorm:"index;index:idx_session_queue,priority:2" odata:"auto"`
+	ExecutionBinding   string     `json:"ExecutionBinding" gorm:"not null;default:''" odata:"auto,maxlength=71"`
+	ExecutionAdapter   string     `json:"ExecutionAdapter" gorm:"not null;default:'demo';index" odata:"auto"`
+	RunnerMode         string     `json:"RunnerMode" gorm:"index:idx_session_queue,priority:1" odata:"auto"`
+	RunnerSizeRevision string     `json:"RunnerSizeRevision" gorm:"not null;default:''" odata:"auto,maxlength=71"`
+	RunnerWeightMilli  int64      `json:"RunnerWeightMilli" gorm:"not null;default:0" odata:"auto"`
+	RunnerSize         string     `json:"RunnerSize" gorm:"not null;default:''" odata:"annotation:Core.Immutable"`
+	CPUMilli           int64      `json:"CPUMilli" gorm:"column:cpu_milli;not null;default:0" odata:"auto"`
+	MemoryMiB          int64      `json:"MemoryMiB" gorm:"column:memory_mib;not null;default:0" odata:"auto"`
+	ScratchMiB         int64      `json:"ScratchMiB" gorm:"column:scratch_mib;not null;default:0" odata:"auto"`
+	Processes          int64      `json:"Processes" gorm:"not null;default:0" odata:"auto"`
+	QueueReason        string     `json:"QueueReason" gorm:"not null;default:''" odata:"auto"`
+	CreatedAt          time.Time  `json:"CreatedAt" gorm:"index:idx_session_queue,priority:3;index:idx_session_owner_submit,priority:2;index:idx_session_team_submit,priority:2" odata:"auto"`
+	UpdatedAt          time.Time  `json:"UpdatedAt" odata:"auto"`
 
 	environmentSnapshot *SessionEnvironment `gorm:"-" json:"-"`
 
@@ -96,7 +98,7 @@ type Credential struct {
 
 func Migrate(db *gorm.DB) error {
 	return db.AutoMigrate(&Profile{}, &Session{}, &Execution{}, &SessionEvent{}, &Credential{}, &User{},
-		&BrowserSession{}, &LoginAttempt{}, &Team{}, &Membership{}, &AccessPolicy{}, &AccessEvent{}, &WorkerLease{}, &ExternalWorkload{}, &PlatformQuota{}, &TeamQuota{}, &UserQuota{}, &MemberQuota{}, &SchedulingCursor{}, &EnvironmentRevision{}, &SessionEnvironment{})
+		&BrowserSession{}, &LoginAttempt{}, &Team{}, &Membership{}, &AccessPolicy{}, &AccessEvent{}, &WorkerLease{}, &ExternalWorkload{}, &PlatformQuota{}, &TeamQuota{}, &UserQuota{}, &MemberQuota{}, &SchedulingCursor{}, &EnvironmentRevision{}, &SessionEnvironment{}, &ExecutionUsage{})
 }
 
 func Seed(db *gorm.DB, name, model string) error {

@@ -126,12 +126,13 @@ CREATE ROLE delegrove_worker LOGIN;
 -- Set its password securely, e.g. with psql's \password delegrove_worker.
 GRANT USAGE ON SCHEMA public TO delegrove_worker;
 GRANT SELECT (id, owner_id, team_id, status, runner_mode, execution_adapter, execution_binding, created_at,
-              runner_size, cpu_milli, memory_mib, scratch_mib, processes, queue_reason),
-      UPDATE (status, updated_at, runner_size, cpu_milli, memory_mib, scratch_mib, processes, queue_reason) ON sessions TO delegrove_worker;
+              runner_size, runner_size_revision, runner_weight_milli, cpu_milli, memory_mib, scratch_mib, processes, queue_reason),
+      UPDATE (status, updated_at, runner_size, runner_size_revision, runner_weight_milli, cpu_milli, memory_mib, scratch_mib, processes, queue_reason) ON sessions TO delegrove_worker;
 GRANT SELECT, UPDATE (status, started_at, finished_at, updated_at)
       ON executions TO delegrove_worker;
 GRANT INSERT, SELECT (id) ON session_events TO delegrove_worker;
-GRANT SELECT, INSERT, UPDATE (holder_id, fence, phase, expires_at, result, output_count) ON worker_leases TO delegrove_worker;
+GRANT INSERT, SELECT (execution_id) ON execution_usage TO delegrove_worker;
+GRANT SELECT, INSERT, UPDATE (holder_id, fence, phase, expires_at, result, output_count, work_started_at, end_reason) ON worker_leases TO delegrove_worker;
 GRANT SELECT, INSERT, UPDATE ON scheduling_cursors TO delegrove_worker;
 GRANT SELECT ON platform_quota, team_quota, user_quota, member_quota TO delegrove_worker;
 GRANT SELECT (id, suspended) ON users TO delegrove_worker;
@@ -220,3 +221,29 @@ See [architecture and roadmap](docs/architecture.md). Priorities: multi-user OID
 ## Contributing
 
 See [contribution guidelines](CONTRIBUTING.md) and the [security policy](SECURITY.md).
+
+### Compute usage preview
+
+The **Usage** tab reports the last 30 days of finalized compute receipts for
+the current user and, for authorized team/platform admins in the selected
+team, team totals. Each named size has a weight in thousandths (1000 = 1×,
+2000 = 2×). The exact size revision and weight freeze at submission. Ten
+allocated minutes at weight 2× are twenty weighted minutes; queue time is not
+allocated and a reservation remains charged until terminal cleanup and
+capacity release. These are engineering usage units, not a monetary charge.
+
+The receipt is created once in the same terminal transaction as the execution,
+event and reservation release. Failed starts and infrastructure/worker-loss
+causes are identified separately. Historical completed executions from before
+metering are not estimated. CPU and memory peak are nullable unless a trusted
+provider reports a corresponding final sample. Optional synthetic Kubernetes
+host measurement uses a separate protected Pod-level cgroup usage journal;
+see [sandbox verification](docs/kubernetes-sandbox.md).
+
+When upgrading previously provisioned worker roles, grant read access to
+`created_at, runner_size_revision, runner_weight_milli` on sessions (and the
+size snapshot update columns for legacy queued rows), update access to
+`work_started_at, end_reason` on worker leases, and insert plus key-only
+select on `execution_usage`. The external role additionally needs the
+restricted terminal measurement columns below. Do not grant UPDATE or DELETE
+on finalized usage receipts.

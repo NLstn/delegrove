@@ -18,6 +18,7 @@ import (
 
 func main() {
 	node := flag.String("node", "", "exact Kubernetes node name")
+	usage := flag.Bool("usage-samples", false, "emit optional cumulative CPU/peak memory samples to a separate protected journal")
 	flag.Parse()
 	if flag.NArg() != 0 || !hostlimits.ValidNode(*node) {
 		fmt.Fprintln(os.Stderr, "a valid --node is required")
@@ -25,7 +26,11 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := observe(ctx, *node, os.Stdout); err != nil {
+	run := observe
+	if *usage {
+		run = observeUsage
+	}
+	if err := run(ctx, *node, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -57,6 +62,28 @@ func observe(ctx context.Context, node string, out io.Writer) error {
 			}
 		}
 		previous = current
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
+
+func observeUsage(ctx context.Context, node string, out io.Writer) error {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	enc := json.NewEncoder(out)
+	for {
+		samples, err := hostlimits.ScanUsage("/sys/fs/cgroup", node, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		for _, sample := range samples {
+			if err = enc.Encode(sample); err != nil {
+				return err
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return nil

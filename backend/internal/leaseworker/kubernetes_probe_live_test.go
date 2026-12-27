@@ -105,6 +105,7 @@ func TestExternalCoordinatorLiveSandbox(t *testing.T) {
 		t.Fatal("actual live verification binding mismatch", err)
 	}
 	provider.binding = binding
+	provider.usageObservations = os.Getenv("DELEGROVE_TEST_LIVE_USAGE_OBSERVATIONS")
 
 	db, dsn := pgDB(t)
 	fixture := newFixture(t, db)
@@ -131,6 +132,11 @@ func TestExternalCoordinatorLiveSandbox(t *testing.T) {
 			t.Fatal("wrong durable result", err, lease)
 		}
 		assertStatus(t, db, session.ID, execution.ID, want)
+		var usage model.ExecutionUsage
+		if err = db.Take(&usage, "execution_id = ?", execution.ID).Error; err != nil || usage.AllocatedMicros == nil {
+			t.Fatal("missing actual finalized usage receipt", err)
+		}
+		t.Logf("Actual allocation receipt: allocated %d microseconds, CPU observed=%t, memory peak observed=%t", *usage.AllocatedMicros, usage.MeasuredCPUUsec != nil, usage.PeakMemoryBytes != nil)
 		pods, err := namespace.List(ctx, meta.ListOptions{})
 		if err != nil || len(pods.Items) != 0 {
 			t.Fatal("unexpected remaining or recreated pod", err)

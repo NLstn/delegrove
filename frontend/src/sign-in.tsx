@@ -1,3 +1,4 @@
+import { UsageDashboard } from "./usage";
 import { ProfileEditor } from "./profile-editor";
 import { EffectiveQuotaView } from "./quotas";
 import { useEffect, useState, type ReactNode } from "react";
@@ -31,7 +32,7 @@ export function SignInGate({
   const [session, setSession] = useState<BrowserSession>();
   const [loadFailed, setLoadFailed] = useState(false);
   const [pickedTeam, setPickedTeam] = useState("");
-  const [view, setView] = useState<"sessions" | "admin" | "profiles">(
+  const [view, setView] = useState<"sessions" | "admin" | "profiles" | "usage">(
     "sessions",
   );
   const [refresh, setRefresh] = useState(0);
@@ -141,6 +142,15 @@ export function SignInGate({
                 Profiles
               </button>
             )}
+            {selected && (
+              <button
+                className="outline"
+                aria-pressed={view === "usage"}
+                onClick={() => setView("usage")}
+              >
+                Usage
+              </button>
+            )}
             {canAdmin && (
               <button
                 className="outline"
@@ -206,7 +216,12 @@ export function SignInGate({
             onChanged={() => setRefresh((n) => n + 1)}
           />
         ) : selected ? (
-          view === "profiles" ? (
+          view === "usage" ? (
+            <UsageDashboard
+              key={user.id + ":" + selected.id + ":" + selected.role + ":" + user.access.platformAdmin}
+              team={selected.id}
+            />
+          ) : view === "profiles" ? (
             <ProfileEditor
               key={user.id + ":" + selected.id}
               team={selected.id}

@@ -9,15 +9,17 @@ import (
 // WorkerLease is internal scheduler state, deliberately not registered with OData.
 // A lease belongs to one concrete execution attempt, not a browser session.
 type WorkerLease struct {
-	ExecutionID       uuid.UUID  `gorm:"type:uuid;primaryKey"`
-	SessionID         uuid.UUID  `gorm:"type:uuid;not null;index"`
-	HolderID          uuid.UUID  `gorm:"type:uuid;not null"`
-	Fence             int64      `gorm:"not null"`
-	Adapter           string     `gorm:"not null"`
-	Binding           string     `gorm:"not null;default:''"`
-	Phase             string     `gorm:"not null;index:idx_lease_expiry;index:idx_lease_owner_phase,priority:2;index:idx_lease_team_phase,priority:2"`
-	ExpiresAt         time.Time  `gorm:"not null;index:idx_lease_expiry"`
-	Deadline          time.Time  `gorm:"not null"`
+	ExecutionID       uuid.UUID `gorm:"type:uuid;primaryKey"`
+	SessionID         uuid.UUID `gorm:"type:uuid;not null;index"`
+	HolderID          uuid.UUID `gorm:"type:uuid;not null"`
+	Fence             int64     `gorm:"not null"`
+	Adapter           string    `gorm:"not null"`
+	Binding           string    `gorm:"not null;default:''"`
+	Phase             string    `gorm:"not null;index:idx_lease_expiry;index:idx_lease_owner_phase,priority:2;index:idx_lease_team_phase,priority:2"`
+	ExpiresAt         time.Time `gorm:"not null;index:idx_lease_expiry"`
+	Deadline          time.Time `gorm:"not null"`
+	WorkStartedAt     *time.Time
+	EndReason         string     `gorm:"not null;default:''"`
 	Result            string     `gorm:"not null;default:''"`
 	OutputCount       int        `gorm:"not null;default:0"`
 	OwnerID           *uuid.UUID `gorm:"type:uuid;index;index:idx_lease_owner_phase,priority:1"`
@@ -61,6 +63,10 @@ type ExternalWorkload struct {
 	ContainerFinishedAt   *time.Time
 	ContainerPhase        string `gorm:"not null;default:''"`
 	ContainerReason       string `gorm:"not null;default:''"`
-	ContainerExitCode     int32  `gorm:"not null;default:0"`
+	ContainerNode         string `gorm:"not null;default:''"`
+	MeasuredCPUUsec       *int64
+	PeakMemoryBytes       *int64
+	UsageObservedAt       *time.Time
+	ContainerExitCode     int32 `gorm:"not null;default:0"`
 	CleanupConfirmedAt    *time.Time
 }

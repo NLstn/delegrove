@@ -29,6 +29,7 @@ cleanup() {
   trap - EXIT
   if [[ -n ${observer:-} ]]; then kill "$observer" 2>/dev/null || true; wait "$observer" 2>/dev/null || true; fi
   if [[ -n ${pid_observer:-} ]]; then kill "$pid_observer" 2>/dev/null || true; wait "$pid_observer" 2>/dev/null || true; fi
+  if [[ -n ${usage_observer:-} ]]; then kill "$usage_observer" 2>/dev/null || true; wait "$usage_observer" 2>/dev/null || true; fi
   if [[ -s "$tmp/host-evidence/observations.jsonl" ]]; then
     echo "Trusted node cgroup observations (exact Pod UID, node, limit and event):"
     tail -100 "$tmp/host-evidence/observations.jsonl"
@@ -84,7 +85,7 @@ image="$registry:5000/delegrove-probe:fixture"
 # The actual runsc binary and shim are mounted read-only into the worker node.
 # They are not mounted into workloads. No fallback to the default runtime.
 mkdir -m 700 "$tmp/host-evidence"
-(umask 077; : > "$tmp/host-evidence/observations.jsonl")
+(umask 077; : > "$tmp/host-evidence/observations.jsonl"; : > "$tmp/host-evidence/usage.jsonl")
 cat > "$tmp/kind.yaml" <<YAML
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
@@ -261,7 +262,10 @@ docker exec -i "$worker" sh -ec 'umask 077; cat >/usr/local/bin/delegrove-host-o
 docker exec "$worker" /usr/local/bin/delegrove-host-observer --node "$worker" \
   >> "$tmp/host-evidence/observations.jsonl" 2>"$tmp/host-observer.stderr" &
 pid_observer=$!
+docker exec "$worker" /usr/local/bin/delegrove-host-observer --node "$worker" --usage-samples >> "$tmp/host-evidence/usage.jsonl" 2>"$tmp/usage-observer.stderr" &
+usage_observer=$!
 sleep 0.3
+kill -0 "$usage_observer"
 kill -0 "$pid_observer"
 docker exec "$control" /usr/local/bin/delegrove-fixture-check verify \
   --policy /tmp/delegrove-fixture-policy.json --kubeconfig /tmp/delegrove-fixture-kubeconfig \
@@ -314,6 +318,9 @@ DELEGROVE_TEST_LIVE_WORKER_NODE="$control" \
   DELEGROVE_TEST_LIVE_SANDBOX_KUBECONFIG="$KUBECONFIG" \
   DELEGROVE_TEST_LIVE_SANDBOX_POLICY="$tmp/policy.json" \
   DELEGROVE_TEST_LIVE_SANDBOX_BINDING="$binding" \
+  DELEGROVE_TEST_LIVE_USAGE_OBSERVATIONS="$tmp/host-evidence/usage.jsonl" \
   go test ./internal/leaseworker -run '^TestExternalCoordinatorLiveSandbox$' -count=1 -v -timeout=5m
 test "$(k -n delegrove-sandbox-ci get pods -o json | jq '.items | length')" = 0
+kill -0 "$usage_observer"
+test -s "$tmp/host-evidence/usage.jsonl"
 echo "Actual gVisor + Calico synthetic fixture and durable coordinator passed; no production installation was touched."

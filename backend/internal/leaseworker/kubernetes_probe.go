@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nlstn/delegrove/backend/internal/model"
+	"github.com/nlstn/delegrove/backend/internal/sandbox/hostlimits"
 	sb "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	core "k8s.io/api/core/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,9 +27,10 @@ type probeProvider interface {
 }
 
 type kubernetesProbeProvider struct {
-	controller   *sb.Controller
-	installation sb.InstallationReader
-	binding      string
+	controller        *sb.Controller
+	installation      sb.InstallationReader
+	binding           string
+	usageObservations string
 	// Only the disposable live integration fixture selects hold. The
 	// ordinary fixed synthetic workload is always demo.
 	holdFixture bool
@@ -158,8 +160,27 @@ func (p kubernetesProbeProvider) observe(ctx context.Context, w *model.ExternalW
 		return nil, nil
 	}
 	t := pod.Status.ContainerStatuses[0].State.Terminated
-	return &TerminalEvidence{Identity: identity(w), ContainerID: t.ContainerID, StartedAt: t.StartedAt.Time,
-		FinishedAt: t.FinishedAt.Time, Phase: string(pod.Status.Phase), Reason: t.Reason, ExitCode: t.ExitCode}, nil
+	node := pod.Spec.NodeName
+	// Older terminal receipts did not include a node name. Keep their exact
+	// digest format on cleanup; never attach retrospective usage.
+	if w.TerminalObservedAt != nil && w.ContainerNode == "" {
+		node = ""
+	}
+	e := &TerminalEvidence{Identity: identity(w), ContainerID: t.ContainerID, NodeName: node, StartedAt: t.StartedAt.Time, FinishedAt: t.FinishedAt.Time, Phase: string(pod.Status.Phase), Reason: t.Reason, ExitCode: t.ExitCode}
+	// The finalizer retains identity while a trusted observer samples the
+	// Pod-level cgroup after terminal observation. Missing telemetry must
+	// never obstruct cleanup or fabricate zero. Cleanup revalidation uses
+	// the terminal status digest, not a changing sequence of samples.
+	if w.TerminalObservedAt == nil && p.usageObservations != "" && pod.Spec.NodeName != "" {
+		after := time.Now().UTC()
+		bound, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		sample, err := hostlimits.WaitUsageAfter(bound, p.usageObservations, string(pod.UID), pod.Spec.NodeName, after)
+		cancel()
+		if err == nil {
+			e.Usage = &sample
+		}
+	}
+	return e, nil
 }
 func (p kubernetesProbeProvider) cancel(ctx context.Context, w *model.ExternalWorkload) error {
 	if err := p.namespaceMatches(ctx, w); err != nil {
@@ -171,7 +192,7 @@ func persistedTerminal(w *model.ExternalWorkload) (TerminalEvidence, error) {
 	if w == nil || w.TerminalObservedAt == nil || w.ContainerStartedAt == nil || w.ContainerFinishedAt == nil {
 		return TerminalEvidence{}, ErrExternalUncertain
 	}
-	e := TerminalEvidence{Identity: identity(w), ContainerID: w.ContainerID, StartedAt: *w.ContainerStartedAt, FinishedAt: *w.ContainerFinishedAt,
+	e := TerminalEvidence{Identity: identity(w), ContainerID: w.ContainerID, NodeName: w.ContainerNode, StartedAt: *w.ContainerStartedAt, FinishedAt: *w.ContainerFinishedAt,
 		Phase: w.ContainerPhase, Reason: w.ContainerReason, ExitCode: w.ContainerExitCode}
 	d, err := e.digest()
 	if err != nil || d != w.TerminalDigest {

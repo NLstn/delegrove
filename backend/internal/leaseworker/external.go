@@ -19,6 +19,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/model"
+	"github.com/nlstn/delegrove/backend/internal/sandbox/hostlimits"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -62,6 +63,8 @@ type ExternalIdentity struct {
 type TerminalEvidence struct {
 	Identity    ExternalIdentity
 	ContainerID string
+	NodeName    string                       `json:",omitempty"`
+	Usage       *hostlimits.UsageObservation `json:"-"` // optional independently trusted final sample; not part of terminal status proof
 	StartedAt   time.Time
 	FinishedAt  time.Time
 	Phase       string
@@ -70,7 +73,7 @@ type TerminalEvidence struct {
 }
 
 func (e TerminalEvidence) digest() (string, error) {
-	if e.ContainerID == "" || len(e.ContainerID) > 512 || e.StartedAt.IsZero() || e.FinishedAt.IsZero() || e.FinishedAt.Before(e.StartedAt) ||
+	if e.ContainerID == "" || len(e.ContainerID) > 512 || (e.NodeName != "" && !hostlimits.ValidNode(e.NodeName)) || e.StartedAt.IsZero() || e.FinishedAt.IsZero() || e.FinishedAt.Before(e.StartedAt) ||
 		(e.Phase != "Succeeded" && e.Phase != "Failed") || e.Reason == "ContainerStatusUnknown" || e.Reason == "Unknown" || e.Reason == "NodeLost" || len(e.Reason) > 128 ||
 		(e.Phase == "Succeeded" && e.ExitCode != 0) {
 		return "", ErrExternalUncertain
@@ -295,12 +298,20 @@ func (s *Store) beginExternalCleanup(ctx context.Context, c *Claim, result strin
 		if l.Phase != Starting && l.Phase != Executing {
 			return ErrStale
 		}
-		if stop, err := stopReason(tx, session, l, now); err != nil {
+		stop, reason, err := stopDisposition(tx, session, l, now)
+		if err != nil {
 			return err
 		} else if stop != "" {
 			result = stop
 		}
-		return tx.Model(l).Updates(map[string]any{"phase": Cleaning, "result": result, "expires_at": now.Add(s.ttl)}).Error
+		if reason == "" {
+			if l.Phase == Starting && result == model.Failed {
+				reason = model.UsageFailedStart
+			} else {
+				reason = defaultUsageReason(result, true)
+			}
+		}
+		return tx.Model(l).Updates(map[string]any{"phase": Cleaning, "result": result, "end_reason": reason, "expires_at": now.Add(s.ttl)}).Error
 	})
 }
 
@@ -335,16 +346,36 @@ func (s *Store) recordExternalTermination(ctx context.Context, c *Claim, e Termi
 		if !validResult(result) {
 			return ErrStale
 		}
-		if stop, err := stopReason(tx, session, l, now); err != nil {
+		stop, reason, err := stopDisposition(tx, session, l, now)
+		if err != nil {
 			return err
 		} else if stop != "" {
 			result = stop
 		}
-		if err = tx.Model(w).Updates(map[string]any{"terminal_observed_at": now, "terminal_digest": digest, "container_id": e.ContainerID,
-			"container_started_at": e.StartedAt.UTC().Truncate(time.Microsecond), "container_finished_at": e.FinishedAt.UTC().Truncate(time.Microsecond), "container_phase": e.Phase, "container_reason": e.Reason, "container_exit_code": e.ExitCode}).Error; err != nil {
+		if reason == "" {
+			reason = l.EndReason
+		}
+		if reason == "" {
+			if e.Reason == "OOMKilled" && result == model.Failed {
+				reason = model.UsageResourceLimit
+			} else {
+				reason = defaultUsageReason(result, true)
+			}
+		}
+		if reason == model.UsageFailedStart {
+			reason = model.UsageInfrastructureFailure
+		}
+		updates := map[string]any{"terminal_observed_at": now, "terminal_digest": digest, "container_id": e.ContainerID, "container_node": e.NodeName,
+			"container_started_at": e.StartedAt.UTC().Truncate(time.Microsecond), "container_finished_at": e.FinishedAt.UTC().Truncate(time.Microsecond), "container_phase": e.Phase, "container_reason": e.Reason, "container_exit_code": e.ExitCode}
+		if sample := e.Usage; sample != nil && sample.PodUID == e.Identity.PodUID && sample.Node == e.NodeName && !sample.ObservedAt.Before(e.FinishedAt) && !sample.ObservedAt.After(now.Add(time.Second)) && (sample.CPUUsec == nil || *sample.CPUUsec >= 0) && (sample.MemoryPeakBytes == nil || *sample.MemoryPeakBytes >= 0) && (sample.CPUUsec != nil || sample.MemoryPeakBytes != nil) {
+			updates["measured_cpu_usec"] = sample.CPUUsec
+			updates["peak_memory_bytes"] = sample.MemoryPeakBytes
+			updates["usage_observed_at"] = sample.ObservedAt.UTC().Truncate(time.Microsecond)
+		}
+		if err = tx.Model(w).Updates(updates).Error; err != nil {
 			return err
 		}
-		return tx.Model(l).Updates(map[string]any{"phase": Cleaning, "result": result, "expires_at": now.Add(s.ttl)}).Error
+		return tx.Model(l).Updates(map[string]any{"phase": Cleaning, "result": result, "end_reason": reason, "expires_at": now.Add(s.ttl)}).Error
 	})
 	if err != nil {
 		return "", err
@@ -402,15 +433,39 @@ func (s *Store) finishExternal(ctx context.Context, c *Claim) error {
 		if result == model.Succeeded && (w == nil || w.CreateRequestedAt == nil) {
 			return ErrExternalUncertain
 		}
-		if stop, err := stopReason(tx, session, l, now); err != nil {
+		stop, reason, err := stopDisposition(tx, session, l, now)
+		if err != nil {
 			return err
 		} else if stop != "" {
 			result = stop
 		}
-		if err = tx.Model(l).Updates(map[string]any{"phase": Terminal, "result": result}).Error; err != nil {
+		var started *time.Time
+		if w != nil {
+			started = w.ContainerStartedAt
+		}
+		if reason == "" {
+			reason = l.EndReason
+		}
+		if reason == "" {
+			reason = defaultUsageReason(result, started != nil)
+		}
+		if reason == model.UsageFailedStart && started != nil {
+			reason = model.UsageInfrastructureFailure
+		}
+		if err = tx.Model(l).Updates(map[string]any{"phase": Terminal, "result": result, "end_reason": reason}).Error; err != nil {
 			return err
 		}
-		return finishRows(tx, session, l.ExecutionID, result, "External probe "+result+"; cleanup confirmed or never requested", now)
+		end := model.UsageEnd{Reserved: true, WorkStartedAt: started, Reason: reason}
+		if w != nil && w.UsageObservedAt != nil && w.ContainerFinishedAt != nil && w.TerminalObservedAt != nil &&
+			hostlimits.ValidNode(w.ContainerNode) && !w.UsageObservedAt.Before(*w.ContainerFinishedAt) && !w.UsageObservedAt.After(w.TerminalObservedAt.Add(time.Second)) {
+			if w.MeasuredCPUUsec != nil && *w.MeasuredCPUUsec >= 0 {
+				end.MeasuredCPUUsec = w.MeasuredCPUUsec
+			}
+			if w.PeakMemoryBytes != nil && *w.PeakMemoryBytes >= 0 {
+				end.PeakMemoryBytes = w.PeakMemoryBytes
+			}
+		}
+		return finishRows(tx, session, l.ExecutionID, result, "External probe "+result+"; cleanup confirmed or never requested", now, end)
 	})
 }
 
@@ -460,6 +515,7 @@ func (s *Store) recoverExternal(ctx context.Context) (*Claim, *Guard, error) {
 				return fmt.Errorf("external fence exhausted")
 			}
 			result := model.Failed
+			reason := model.UsageWorkerLost
 			w, err := externalRow(tx, l.ExecutionID)
 			if err != nil {
 				return err
@@ -469,18 +525,25 @@ func (s *Store) recoverExternal(ctx context.Context) (*Claim, *Guard, error) {
 			}
 			if w != nil && w.SessionID == l.SessionID && w.TerminalObservedAt != nil && validResult(l.Result) {
 				result = l.Result
+				reason = l.EndReason
+				if reason == "" {
+					reason = defaultUsageReason(result, w.ContainerStartedAt != nil)
+				}
 			}
-			if stop, err := stopReason(tx, session, &l, now); err != nil {
+			stop, cause, err := stopDisposition(tx, session, &l, now)
+			if err != nil {
 				return err
 			} else if stop != "" {
 				result = stop
+				reason = cause
 			}
 			l.Fence++
 			l.HolderID = s.holder
 			l.Phase = Cleaning
 			l.Result = result
+			l.EndReason = reason
 			l.ExpiresAt = now.Add(s.ttl)
-			if err = tx.Model(&l).Updates(map[string]any{"fence": l.Fence, "holder_id": l.HolderID, "phase": l.Phase, "result": l.Result, "expires_at": l.ExpiresAt}).Error; err != nil {
+			if err = tx.Model(&l).Updates(map[string]any{"fence": l.Fence, "holder_id": l.HolderID, "phase": l.Phase, "result": l.Result, "end_reason": reason, "expires_at": l.ExpiresAt}).Error; err != nil {
 				return err
 			}
 			recovered = &Claim{Session: session, Execution: model.Execution{ID: v.ExecutionID, SessionID: v.SessionID}, Lease: l}

@@ -213,7 +213,14 @@ func cancelSession(w http.ResponseWriter, r *http.Request, binding any, _ map[st
 		return err
 	}
 	if next == model.Cancelled {
-		if err := tx.Model(&e).Updates(map[string]any{"status": next, "finished_at": time.Now()}).Error; err != nil {
+		now, err := capacity.Now(tx)
+		if err != nil {
+			return err
+		}
+		if err := tx.Model(&e).Updates(map[string]any{"status": next, "finished_at": now}).Error; err != nil {
+			return err
+		}
+		if err = model.RecordExecutionUsage(tx, *s, e, model.UsageEnd{At: now, Outcome: model.Cancelled, Reason: model.UsageCancelledBeforeClaim}); err != nil {
 			return err
 		}
 	}

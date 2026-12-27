@@ -143,7 +143,8 @@ GRANT SELECT, INSERT, UPDATE (
   create_requested_at, pod_uid, bound_at, activation_requested_at,
   activated_at, terminal_observed_at, terminal_digest, container_id,
   container_started_at, container_finished_at, container_phase,
-  container_reason, container_exit_code, cleanup_confirmed_at
+  container_reason, container_exit_code, container_node, measured_cpu_usec,
+  peak_memory_bytes, usage_observed_at, cleanup_confirmed_at
 ) ON external_workloads TO delegrove_probe_worker;
 ```
 
@@ -177,3 +178,21 @@ uncertain prior capacity remains reserved until a trusted matching worker can
 recover. Stop and reverify after runtime/network/node/policy changes. The
 fixed synthetic workload has no user prompt, repository, credential or model
 access. The default local/shared demo does not need Kubernetes.
+
+### Optional trusted host usage measurement
+
+On the dedicated sandbox node, a second administrator-controlled observer can
+run `sandbox-host-observer --node <exact-node> --usage-samples` and write the
+JSONL output to a separate protected, bounded journal. Supply its read-only
+path to the synthetic worker as `SANDBOX_USAGE_OBSERVATIONS`. Rotate the
+journal externally to keep it under the verifier's 8 MiB bound; workers do
+not write or repair it. The optional measurements are Pod-level host cgroup
+`cpu.stat usage_usec` and `memory.peak`, including runtime overhead, not
+estimated guest process values or model usage. A terminal receipt accepts only
+an exact UID/node sample after positive terminal status was observed. If the
+cgroup has already disappeared, a metric is unavailable, the journal is
+stale/corrupt, or the observer is absent, the metric is unknown. A missing
+sample does not block actual cleanup. The first matching durable sample is
+never replaced by later polling or recovery; the status/cleanup proof remains
+independent of optional telemetry. No observer or database credentials enter
+the workload.

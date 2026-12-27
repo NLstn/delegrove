@@ -1,6 +1,9 @@
 package model
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"github.com/google/uuid"
 	"time"
 )
@@ -17,12 +20,13 @@ type QuotaLimits struct {
 	MemoryMiB      *int64   `json:"memoryMiB"`
 }
 type RunnerSize struct {
-	Name       string `json:"name"`
-	Enabled    bool   `json:"enabled"`
-	CPUMilli   int64  `json:"cpuMilli"`
-	MemoryMiB  int64  `json:"memoryMiB"`
-	ScratchMiB int64  `json:"scratchMiB"`
-	Processes  int64  `json:"processes"`
+	Name        string `json:"name"`
+	Enabled     bool   `json:"enabled"`
+	CPUMilli    int64  `json:"cpuMilli"`
+	MemoryMiB   int64  `json:"memoryMiB"`
+	ScratchMiB  int64  `json:"scratchMiB"`
+	Processes   int64  `json:"processes"`
+	WeightMilli int64  `json:"weightMilli,omitempty"`
 }
 type PlatformQuotaConfig struct {
 	Sizes         []RunnerSize `json:"sizes"`
@@ -56,4 +60,23 @@ type MemberQuota struct {
 	UserID uuid.UUID         `gorm:"type:uuid;primaryKey"`
 	TeamID uuid.UUID         `gorm:"type:uuid;primaryKey;index"`
 	Config MemberQuotaConfig `gorm:"serializer:json;type:text;not null"`
+}
+
+// The allocation weight is an integer thousandth of a normal compute minute.
+// Zero is the backwards-compatible spelling of one for existing policies,
+// never zero usage. Weight changes apply to new submissions, not old receipts.
+func (s RunnerSize) EffectiveWeightMilli() int64 {
+	if s.WeightMilli == 0 {
+		return 1000
+	}
+	return s.WeightMilli
+}
+func (s RunnerSize) RevisionDigest() string {
+	// The allocation definition excludes the availability toggle.
+	raw, _ := json.Marshal(struct {
+		Name                                         string
+		CPU, Memory, Scratch, Processes, WeightMilli int64
+	}{s.Name, s.CPUMilli, s.MemoryMiB, s.ScratchMiB, s.Processes, s.EffectiveWeightMilli()})
+	hash := sha256.Sum256(raw)
+	return "sha256:" + hex.EncodeToString(hash[:])
 }
