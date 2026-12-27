@@ -1,39 +1,469 @@
-import React,{useEffect,useState} from 'react';
-import {createRoot} from 'react-dom/client';
-import {api,Profile,Session,SessionEvent} from './api';
-import {SignInGate} from './sign-in';
-import './style.css';
+import React, { useEffect, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { api, Profile, Session, SessionEvent } from "./api";
+import { SignInGate } from "./sign-in";
+import "./style.css";
 
-const label=(s:string)=>s.replaceAll('_',' ');
-const active=(s:string)=>['queued','running','cancel_requested'].includes(s);
-const time=(s:string)=>new Date(s).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'});
-function App(){
- const [sessions,setSessions]=useState<Session[]>([]),[profiles,setProfiles]=useState<Profile[]>([]),[events,setEvents]=useState<SessionEvent[]>([]);
- const [selected,setSelected]=useState(''),[mode,setMode]=useState(''),[error,setError]=useState(''),[connectionError,setConnectionError]=useState(''),[busy,setBusy]=useState(false),[filter,setFilter]=useState('all');
- const [title,setTitle]=useState(''),[repo,setRepo]=useState('https://github.com/NLstn/go-odata'),[prompt,setPrompt]=useState(''),[profile,setProfile]=useState('');
- const [editTitle,setEditTitle]=useState<string|null>(null);
- const current=sessions.find(s=>s.ID===selected);
- useEffect(()=>{let alive=true;const load=async()=>{try{const [s,p,h]=await Promise.all([api.sessions(),api.profiles(),api.health()]);if(!alive)return;setSessions(s.value);setProfiles(p.value);setMode(h.runnerMode);setProfile(v=>v||p.value[0]?.ID||'');setSelected(v=>v||s.value[0]?.ID||'');setConnectionError('')}catch(e){if(alive)setConnectionError(String(e))}};void load();const timer=setInterval(load,1500);return()=>{alive=false;clearInterval(timer)}},[]);
- useEffect(()=>{setEditTitle(null)},[selected]);
- useEffect(()=>{setEvents([]);if(!selected)return;let alive=true;const load=async()=>{try{const e=await api.events(selected);if(alive)setEvents(e.value.slice().reverse())}catch(e){if(alive)setError(String(e))}};void load();const timer=setInterval(load,1200);return()=>{alive=false;clearInterval(timer)}},[selected]);
- async function start(e:React.FormEvent){e.preventDefault();setBusy(true);setError('');try{const s=await api.createSession({Title:title,Repository:repo,Prompt:prompt,ProfileID:profile});setSessions(old=>[s,...old.filter(x=>x.ID!==s.ID)]);setSelected(s.ID);setTitle('');setPrompt('');setFilter('all')}catch(e){setError(String(e))}finally{setBusy(false)}}
- async function cancel(){if(!current)return;setBusy(true);try{await api.cancel(current.ID);setSessions((await api.sessions()).value)}catch(e){setError(String(e))}finally{setBusy(false)}}
- async function rename(e:React.FormEvent){e.preventDefault();if(!current||editTitle===null)return;setBusy(true);setError('');try{await api.rename(current.ID,editTitle);setSessions((await api.sessions()).value);setEditTitle(null)}catch(e){setError(String(e))}finally{setBusy(false)}}
- const shown=sessions.filter(s=>filter==='all'||(filter==='active'?active(s.Status):s.Status===filter));
- return <div className="shell">
-  <aside className="rail"><div className="brand"><div className="mark">↗</div><div>Delegrove<small>Development workspace</small></div></div><div className="nav-label">WORKSPACE</div><button className="nav current">▤ <span>Sessions</span></button><div className="rail-bottom"><span className={'dot '+(mode?'online':'')}></span><div>{mode?mode+' runner':'Connecting…'}<small>Local development</small></div></div></aside>
-  <main><header><div><div className="eyebrow">EXECUTION CONTROL</div><h1>Agent sessions</h1><p>Delegate repository tasks and monitor isolated execution.</p></div><a className="outline" href="/odata/$metadata" target="_blank" rel="noreferrer">OData metadata ↗</a></header>
-   {mode==='demo'&&<div className="notice">Demo mode — sessions are simulated. No source code or model provider is contacted.</div>}
-   {(error||connectionError)&&<div className="error" role="alert">{error||connectionError}</div>}
-   <div className="stats">{[{text:'Queued',count:sessions.filter(s=>s.Status==='queued').length},{text:'Running',count:sessions.filter(s=>s.Status==='running').length},{text:'Succeeded',count:sessions.filter(s=>s.Status==='succeeded').length},{text:'Failed',count:sessions.filter(s=>s.Status==='failed').length}].map(s=><div className="stat" key={s.text}><span>{s.text}</span><strong>{s.count}</strong></div>)}</div>
-   <div className="work">
-    <section className="panel list"><div className="panel-head"><h2>Sessions</h2><select aria-label="Filter sessions" value={filter} onChange={e=>setFilter(e.target.value)}><option value="all">All statuses</option><option value="active">Active</option><option value="succeeded">Succeeded</option><option value="failed">Failed</option><option value="cancelled">Cancelled</option></select></div>
-     {shown.length===0?<div className="empty">No sessions here yet. Start a repository task to get going.</div>:shown.map(s=><button key={s.ID} className={'session '+(selected===s.ID?'selected':'')} onClick={()=>setSelected(s.ID)}><div className="session-top"><strong>{s.Title}</strong><span className={'badge '+s.Status}>{label(s.Status)}</span></div><span className="repo">{s.Repository.replace('https://github.com/','')}</span><small>{s.Model} · {new Date(s.CreatedAt).toLocaleString()}</small></button>)}
-    </section>
-    <section className="panel detail"><div className="panel-head"><h2>Execution details</h2>{current&&active(current.Status)&&<button disabled={busy||current.Status==='cancel_requested'} className="outline danger" onClick={cancel}>Cancel</button>}</div>{current?<><div>{editTitle===null?<><h3>{current.Title}</h3><button className="outline" disabled={busy} onClick={()=>setEditTitle(current.Title)}>Rename</button></>:<form onSubmit={rename}><label>Session title<input required maxLength={200} value={editTitle} onChange={e=>setEditTitle(e.target.value)}/></label><button className="outline" disabled={busy||!editTitle.trim()}>Save</button> <button type="button" className="outline" disabled={busy} onClick={()=>setEditTitle(null)}>Discard</button></form>}</div><span className={'badge '+current.Status}>{label(current.Status)}</span><p className="prompt">{current.Prompt}</p><div className="meta"><span>Repository</span><strong>{current.Repository.replace('https://github.com/','')}</strong><span>Profile version</span><strong>{current.ProfileVersion}</strong><span>Runner</span><strong>{current.RunnerMode}</strong></div><h4>Execution log</h4><div className="terminal" role="log" aria-live="polite">{events.length===0?'Waiting for events…':events.map(e=><div key={e.ID}><span>{time(e.CreatedAt)}</span> {e.Message}</div>)}</div></>:<div className="empty">Select a session to see its execution log.</div>}</section>
-   </div>
-   <section className="panel create"><div className="panel-head"><h2>New session</h2><span className="hint">OData entity</span></div><form onSubmit={start}><div className="form-grid"><label>Title<input required maxLength={200} placeholder="Fix failing integration test" value={title} onChange={e=>setTitle(e.target.value)}/></label><label>Repository<input required type="url" value={repo} onChange={e=>setRepo(e.target.value)}/></label><label>OpenCode profile<select required value={profile} onChange={e=>setProfile(e.target.value)}><option value="">Select profile</option>{profiles.map(p=><option key={p.ID} value={p.ID}>{p.Name} · {p.Model}</option>)}</select></label></div><label>Task<textarea required maxLength={16000} rows={3} value={prompt} onChange={e=>setPrompt(e.target.value)} placeholder="Investigate the issue, implement a fix, and run tests…"/></label><button className="primary" disabled={busy||!profile||!mode}>{busy?'Submitting…':'Start session →'}</button></form></section>
-  </main>
- </div>
+const label = (s: string) => s.replaceAll("_", " ");
+const active = (s: string) =>
+  ["queued", "running", "cancel_requested"].includes(s);
+const time = (s: string) =>
+  new Date(s).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+function App({ team }: { team?: string }) {
+  const [sessions, setSessions] = useState<Session[]>([]),
+    [profiles, setProfiles] = useState<Profile[]>([]),
+    [events, setEvents] = useState<SessionEvent[]>([]);
+  const [selected, setSelected] = useState(""),
+    [mode, setMode] = useState(""),
+    [error, setError] = useState(""),
+    [connectionError, setConnectionError] = useState(""),
+    [busy, setBusy] = useState(false),
+    [filter, setFilter] = useState("all");
+  const [title, setTitle] = useState(""),
+    [repo, setRepo] = useState("https://github.com/NLstn/go-odata"),
+    [prompt, setPrompt] = useState(""),
+    [profile, setProfile] = useState("");
+  const [editTitle, setEditTitle] = useState<string | null>(null);
+  const [total, setTotal] = useState(0),
+    [offset, setOffset] = useState(0);
+  const current = sessions.find((s) => s.ID === selected);
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      try {
+        const [s, p, h] = await Promise.all([
+          api.sessions(team, filter, offset),
+          api.profiles(team),
+          team ? Promise.resolve({ runnerMode: "shared" }) : api.health(),
+        ]);
+        if (!alive) return;
+        setSessions(s.value);
+        setTotal(s["@odata.count"] ?? s.value.length);
+        setProfiles(p.value);
+        setMode(h.runnerMode);
+        setProfile((v) =>
+          p.value.some((x) => x.ID === v) ? v : p.value[0]?.ID || "",
+        );
+        setSelected((v) =>
+          s.value.some((x) => x.ID === v) ? v : s.value[0]?.ID || "",
+        );
+        setConnectionError("");
+      } catch (e) {
+        if (alive) {
+          setSessions([]);
+          setProfiles([]);
+          setEvents([]);
+          setSelected("");
+          setTotal(0);
+          setMode("");
+          setConnectionError(String(e));
+        }
+      }
+    };
+    void load();
+    const timer = setInterval(load, 1500);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [team, filter, offset]);
+  useEffect(() => {
+    setEditTitle(null);
+  }, [selected]);
+  useEffect(() => {
+    setEvents([]);
+    if (!selected) return;
+    let alive = true;
+    const load = async () => {
+      try {
+        const e = await api.events(selected, team);
+        if (alive) setEvents(e.value.slice().reverse());
+      } catch (e) {
+        if (alive) {
+          setEvents([]);
+          setError(String(e));
+        }
+      }
+    };
+    void load();
+    const timer = setInterval(load, 1200);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [selected, team]);
+  async function start(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      const s = await api.createSession(
+        { Title: title, Repository: repo, Prompt: prompt, ProfileID: profile },
+        team,
+      );
+      setSessions((old) => [s, ...old.filter((x) => x.ID !== s.ID)]);
+      setSelected(s.ID);
+      setTitle("");
+      setPrompt("");
+      setOffset(0);
+      setFilter("all");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function cancel() {
+    if (!current) return;
+    setBusy(true);
+    try {
+      await api.cancel(current.ID, team);
+      setSessions((await api.sessions(team, filter, offset)).value);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function rename(e: React.FormEvent) {
+    e.preventDefault();
+    if (!current || editTitle === null) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api.rename(current.ID, editTitle, team);
+      setSessions((await api.sessions(team, filter, offset)).value);
+      setEditTitle(null);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  const shown = sessions.filter(
+    (s) =>
+      filter === "all" ||
+      (filter === "active" ? active(s.Status) : s.Status === filter),
+  );
+  return (
+    <div className="shell">
+      <aside className="rail">
+        <div className="brand">
+          <div className="mark">↗</div>
+          <div>
+            Delegrove
+            <small>{team ? "Team workspace" : "Development workspace"}</small>
+          </div>
+        </div>
+        <div className="nav-label">WORKSPACE</div>
+        <button className="nav current">
+          ▤ <span>Sessions</span>
+        </button>
+        <div className="rail-bottom">
+          <span className={"dot " + (mode ? "online" : "")}></span>
+          <div>
+            {mode ? mode + " runner" : "Connecting…"}
+            <small>{team ? "Shared preview" : "Local development"}</small>
+          </div>
+        </div>
+      </aside>
+      <main>
+        <header>
+          <div>
+            <div className="eyebrow">EXECUTION CONTROL</div>
+            <h1>Agent sessions</h1>
+            <p>Delegate repository tasks and monitor isolated execution.</p>
+          </div>
+          {!team && (
+            <a
+              className="outline"
+              href="/odata/$metadata"
+              target="_blank"
+              rel="noreferrer"
+            >
+              OData metadata ↗
+            </a>
+          )}
+        </header>
+        {mode === "shared" && (
+          <div className="notice">
+            Shared preview: queue and cancel tasks. Isolated execution is not
+            enabled yet.
+          </div>
+        )}
+        {mode === "demo" && (
+          <div className="notice">
+            Demo mode — sessions are simulated. No source code or model provider
+            is contacted.
+          </div>
+        )}
+        {(error || connectionError) && (
+          <div className="error" role="alert">
+            {error || connectionError}
+          </div>
+        )}
+        <p className="session-total">
+          Showing {sessions.length ? offset + 1 : 0}–{offset + sessions.length}{" "}
+          of {total} matching sessions · counts below reflect this page
+        </p>
+        <div className="stats">
+          {[
+            {
+              text: "Queued",
+              count: sessions.filter((s) => s.Status === "queued").length,
+            },
+            {
+              text: "Running",
+              count: sessions.filter((s) => s.Status === "running").length,
+            },
+            {
+              text: "Succeeded",
+              count: sessions.filter((s) => s.Status === "succeeded").length,
+            },
+            {
+              text: "Failed",
+              count: sessions.filter((s) => s.Status === "failed").length,
+            },
+          ].map((s) => (
+            <div className="stat" key={s.text}>
+              <span>{s.text}</span>
+              <strong>{s.count}</strong>
+            </div>
+          ))}
+        </div>
+        <div className="work">
+          <section className="panel list">
+            <div className="panel-head">
+              <h2>Sessions</h2>
+              <select
+                aria-label="Filter sessions"
+                value={filter}
+                onChange={(e) => {
+                  setFilter(e.target.value);
+                  setOffset(0);
+                  setSessions([]);
+                  setSelected("");
+                }}
+              >
+                <option value="all">All statuses</option>
+                <option value="active">Active</option>
+                <option value="succeeded">Succeeded</option>
+                <option value="failed">Failed</option>
+                <option value="cancelled">Cancelled</option>
+              </select>
+            </div>
+            {shown.length === 0 ? (
+              <div className="empty">
+                No sessions here yet. Start a repository task to get going.
+              </div>
+            ) : (
+              shown.map((s) => (
+                <button
+                  key={s.ID}
+                  className={"session " + (selected === s.ID ? "selected" : "")}
+                  onClick={() => setSelected(s.ID)}
+                >
+                  <div className="session-top">
+                    <strong>{s.Title}</strong>
+                    <span className={"badge " + s.Status}>
+                      {label(s.Status)}
+                    </span>
+                  </div>
+                  <span className="repo">
+                    {s.Repository.replace("https://github.com/", "")}
+                  </span>
+                  <small>
+                    {s.Model} · {new Date(s.CreatedAt).toLocaleString()}
+                  </small>
+                </button>
+              ))
+            )}
+            <div className="row-actions">
+              <button
+                className="outline"
+                disabled={!offset}
+                onClick={() => {
+                  setOffset(Math.max(0, offset - 100));
+                  setSessions([]);
+                  setSelected("");
+                }}
+              >
+                Previous
+              </button>
+              <button
+                className="outline"
+                disabled={offset + sessions.length >= total}
+                onClick={() => {
+                  setOffset(offset + 100);
+                  setSessions([]);
+                  setSelected("");
+                }}
+              >
+                Next
+              </button>
+            </div>
+          </section>
+          <section className="panel detail">
+            <div className="panel-head">
+              <h2>Execution details</h2>
+              {current && active(current.Status) && (
+                <button
+                  disabled={busy || current.Status === "cancel_requested"}
+                  className="outline danger"
+                  onClick={cancel}
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
+            {current ? (
+              <>
+                <div>
+                  {editTitle === null ? (
+                    <>
+                      <h3>{current.Title}</h3>
+                      <button
+                        className="outline"
+                        disabled={busy}
+                        onClick={() => setEditTitle(current.Title)}
+                      >
+                        Rename
+                      </button>
+                    </>
+                  ) : (
+                    <form onSubmit={rename}>
+                      <label>
+                        Session title
+                        <input
+                          required
+                          maxLength={200}
+                          value={editTitle}
+                          onChange={(e) => setEditTitle(e.target.value)}
+                        />
+                      </label>
+                      <button
+                        className="outline"
+                        disabled={busy || !editTitle.trim()}
+                      >
+                        Save
+                      </button>{" "}
+                      <button
+                        type="button"
+                        className="outline"
+                        disabled={busy}
+                        onClick={() => setEditTitle(null)}
+                      >
+                        Discard
+                      </button>
+                    </form>
+                  )}
+                </div>
+                <span className={"badge " + current.Status}>
+                  {label(current.Status)}
+                </span>
+                <p className="prompt">{current.Prompt}</p>
+                <div className="meta">
+                  <span>Repository</span>
+                  <strong>
+                    {current.Repository.replace("https://github.com/", "")}
+                  </strong>
+                  <span>Profile version</span>
+                  <strong>{current.ProfileVersion}</strong>
+                  <span>Runner</span>
+                  <strong>{current.RunnerMode}</strong>
+                </div>
+                <h4>Execution log</h4>
+                <div className="terminal" role="log" aria-live="polite">
+                  {events.length === 0
+                    ? "Waiting for events…"
+                    : events.map((e) => (
+                        <div key={e.ID}>
+                          <span>{time(e.CreatedAt)}</span> {e.Message}
+                        </div>
+                      ))}
+                </div>
+              </>
+            ) : (
+              <div className="empty">
+                Select a session to see its execution log.
+              </div>
+            )}
+          </section>
+        </div>
+        <section className="panel create">
+          <div className="panel-head">
+            <h2>New session</h2>
+            <span className="hint">OData entity</span>
+          </div>
+          <form onSubmit={start}>
+            <div className="form-grid">
+              <label>
+                Title
+                <input
+                  required
+                  maxLength={200}
+                  placeholder="Fix failing integration test"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                />
+              </label>
+              <label>
+                Repository
+                <input
+                  required
+                  type="url"
+                  value={repo}
+                  onChange={(e) => setRepo(e.target.value)}
+                />
+              </label>
+              <label>
+                OpenCode profile
+                <select
+                  required
+                  value={profile}
+                  onChange={(e) => setProfile(e.target.value)}
+                >
+                  <option value="">Select profile</option>
+                  {profiles.map((p) => (
+                    <option key={p.ID} value={p.ID}>
+                      {p.Name} · {p.Model}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <label>
+              Task
+              <textarea
+                required
+                maxLength={16000}
+                rows={3}
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                placeholder="Investigate the issue, implement a fix, and run tests…"
+              />
+            </label>
+            <button className="primary" disabled={busy || !profile || !mode}>
+              {busy
+                ? "Submitting…"
+                : team
+                  ? "Queue session →"
+                  : "Start session →"}
+            </button>
+          </form>
+        </section>
+      </main>
+    </div>
+  );
 }
-createRoot(document.getElementById('root')!).render(<SignInGate><App/></SignInGate>);
+createRoot(document.getElementById("root")!).render(
+  <SignInGate>
+    {(team, account) => (
+      <App key={`${account ?? "local"}:${team ?? "local"}`} team={team} />
+    )}
+  </SignInGate>,
+);

@@ -1,27 +1,47 @@
-import { useEffect, useState, type ReactNode } from 'react';
-import { api, type BrowserSession, type TeamRole } from './api';
+import { useEffect, useState, type ReactNode } from "react";
+import { api, type BrowserSession, type TeamRole } from "./api";
+import { TeamAdmin } from "./team-admin";
 
 const authMessages = new Map([
-  ['expired', 'This sign-in attempt expired or was interrupted. Start again from this tab.'],
-  ['provider', 'Your identity provider could not complete sign-in. Try again or contact your administrator.'],
-  ['denied', 'This account does not have access to Delegrove. Contact your administrator.'],
-  ['unavailable', 'Delegrove could not complete the request. Please try again.'],
+  [
+    "expired",
+    "This sign-in attempt expired or was interrupted. Start again from this tab.",
+  ],
+  [
+    "provider",
+    "Your identity provider could not complete sign-in. Try again or contact your administrator.",
+  ],
+  [
+    "denied",
+    "This account does not have access to Delegrove. Contact your administrator.",
+  ],
+  [
+    "unavailable",
+    "Delegrove could not complete the request. Please try again.",
+  ],
 ]);
 
-export function SignInGate({ children }: { children: ReactNode }) {
+export function SignInGate({
+  children,
+}: {
+  children: (team?: string, account?: string) => ReactNode;
+}) {
   const [session, setSession] = useState<BrowserSession>();
   const [loadFailed, setLoadFailed] = useState(false);
-  const [submitting, setSubmitting] = useState<'login' | 'logout'>();
+  const [pickedTeam, setPickedTeam] = useState("");
+  const [view, setView] = useState<"sessions" | "admin">("sessions");
+  const [refresh, setRefresh] = useState(0);
+  const [submitting, setSubmitting] = useState<"login" | "logout">();
   const [message] = useState(() => {
-    const code = new URLSearchParams(location.search).get('auth');
-    return authMessages.get(code ?? '');
+    const code = new URLSearchParams(location.search).get("auth");
+    return authMessages.get(code ?? "");
   });
 
   useEffect(() => {
     const url = new URL(location.href);
-    if (url.searchParams.has('auth')) {
-      url.searchParams.delete('auth');
-      history.replaceState(history.state, '', url);
+    if (url.searchParams.has("auth")) {
+      url.searchParams.delete("auth");
+      history.replaceState(history.state, "", url);
     }
 
     let active = true;
@@ -34,7 +54,7 @@ export function SignInGate({ children }: { children: ReactNode }) {
         if (active && request === latest) {
           setSession(status);
           setLoadFailed(false);
-          if (status.mode === 'oidc' && interval === undefined) {
+          if (status.mode === "oidc" && interval === undefined) {
             interval = window.setInterval(() => {
               if (!document.hidden) void checkSession();
             }, 12000);
@@ -45,78 +65,189 @@ export function SignInGate({ children }: { children: ReactNode }) {
       }
     }
     void checkSession();
-    window.addEventListener('focus', checkSession);
+    window.addEventListener("focus", checkSession);
     function onPageShow(event: PageTransitionEvent) {
       if (event.persisted) {
         setSubmitting(undefined);
         void checkSession();
       }
     }
-    window.addEventListener('pageshow', onPageShow);
+    window.addEventListener("pageshow", onPageShow);
     return () => {
       active = false;
       window.clearInterval(interval);
-      window.removeEventListener('focus', checkSession);
-      window.removeEventListener('pageshow', onPageShow);
+      window.removeEventListener("focus", checkSession);
+      window.removeEventListener("pageshow", onPageShow);
     };
-  }, []);
+  }, [refresh]);
 
-  if (session?.mode === 'development') return children;
+  if (session?.mode === "development" && !loadFailed) return children();
 
   const user = session?.user;
+  if (user && !loadFailed) {
+    const teams = user.access.teams;
+    const selected = teams.find((t) => t.id === pickedTeam) ?? teams[0];
+    const canAdmin =
+      user.access.platformAdmin || teams.some((t) => t.role === "team_admin");
+    const adminView = canAdmin && (view === "admin" || !selected);
+    return (
+      <>
+        <div className="account-bar">
+          <div className="account-info">
+            <strong>{user.email}</strong>
+            <small>Account ID: {user.id}</small>
+            {user.access.platformAdmin && (
+              <span className="badge">Platform administrator</span>
+            )}
+          </div>
+          <div className="account-controls">
+            {teams.length > 0 && (
+              <label>
+                Team
+                <select
+                  value={selected?.id ?? ""}
+                  onChange={(e) => {
+                    setPickedTeam(e.target.value);
+                    setView("sessions");
+                  }}
+                >
+                  {teams.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {selected && (
+              <button
+                className="outline"
+                aria-pressed={!adminView}
+                onClick={() => setView("sessions")}
+              >
+                Sessions
+              </button>
+            )}
+            {canAdmin && (
+              <button
+                className="outline"
+                aria-pressed={adminView}
+                onClick={() => setView("admin")}
+              >
+                Administration
+              </button>
+            )}
+            {user.access.groupSync && (
+              <form
+                action="/auth/login"
+                method="post"
+                onSubmit={() => setSubmitting("login")}
+              >
+                <button className="outline" disabled={!!submitting}>
+                  {user.access.refreshGroups
+                    ? "Refresh expired grants"
+                    : "Refresh team access"}
+                </button>
+              </form>
+            )}
+            <form
+              action="/auth/logout"
+              method="post"
+              onSubmit={() => setSubmitting("logout")}
+            >
+              <button className="outline" disabled={!!submitting}>
+                {submitting === "logout" ? "Signing out…" : "Sign out"}
+              </button>
+            </form>
+          </div>
+        </div>
+        {selected && (
+          <div className="effective-role">
+            <strong>
+              {selected.name}: {roleLabel(selected.role)}
+            </strong>
+            <span>
+              {selected.manualRole
+                ? `Manual: ${roleLabel(selected.manualRole)} (${selected.manualRole === "team_admin" || selected.managedRole ? "platform administrator" : "team or platform administrator"} can change). `
+                : ""}
+              {selected.managedRole
+                ? `Identity provider: ${roleLabel(selected.managedRole)}${selected.managedUntil ? ` until ${new Date(selected.managedUntil).toLocaleString()}` : ""} (managed by identity provider). `
+                : ""}
+              Tasks are private to your account.
+            </span>
+          </div>
+        )}
+        {adminView ? (
+          <TeamAdmin
+            key={
+              user.id +
+              ":" +
+              user.access.platformAdmin +
+              ":" +
+              teams.map((t) => `${t.id}:${t.role}`).join(",")
+            }
+            account={user}
+            onChanged={() => setRefresh((n) => n + 1)}
+          />
+        ) : selected ? (
+          children(selected.id, user.id)
+        ) : (
+          <main>
+            <section className="panel">
+              <h1>No teams assigned</h1>
+              <p>
+                Share your account ID above with your administrator to request
+                access.
+              </p>
+            </section>
+          </main>
+        )}
+      </>
+    );
+  }
   return (
     <main className="sign-in">
       <section className="panel sign-in-panel" aria-labelledby="sign-in-title">
-        <div className="brand"><div className="mark" aria-hidden="true">↗</div><div>Delegrove</div></div>
-        <h1 id="sign-in-title">{user ? 'You’re signed in' : 'Sign in to Delegrove'}</h1>
-        {message && <div className="error" role="alert">{message}</div>}
+        <div className="brand">
+          <div className="mark" aria-hidden="true">
+            ↗
+          </div>
+          <div>Delegrove</div>
+        </div>
+        <h1 id="sign-in-title">
+          {user ? "You’re signed in" : "Sign in to Delegrove"}
+        </h1>
+        {message && (
+          <div className="error" role="alert">
+            {message}
+          </div>
+        )}
         {loadFailed ? (
           <>
             <p role="alert">Delegrove couldn’t check your sign-in status.</p>
-            <button type="button" className="outline" onClick={() => location.reload()}>Retry</button>
+            <button
+              type="button"
+              className="outline"
+              onClick={() => location.reload()}
+            >
+              Retry
+            </button>
           </>
         ) : !session ? (
           <p role="status">Checking sign-in status…</p>
-        ) : user ? (
-          <>
-            <p className="account-email">{user.email}</p>
-            {user.access.platformAdmin && <span className="badge">Platform administrator</span>}
-            <section className="team-access" aria-labelledby="team-access-title">
-              <h2 id="team-access-title">Your teams</h2>
-              {user.access.teams.length === 0 ? <p>No teams assigned.</p> : (
-                <ul>
-                  {user.access.teams.map(team => (
-                    <li key={team.id}>
-                      <strong>{team.name}</strong>
-                      <span>{roleLabel(team.role)}</span>
-                      <small>
-                        {team.manualRole && team.managedRole
-                          ? `Manual · ${roleLabel(team.manualRole)} / Identity provider · ${roleLabel(team.managedRole)}`
-                          : team.managedRole ? 'Identity provider grant' : 'Manual grant'}
-                      </small>
-                    </li>
-                  ))}
-                </ul>
-              )}
-              {user.access.groupSync && (
-                <form action="/auth/login" method="post" onSubmit={() => setSubmitting('login')}>
-                  {user.access.refreshGroups && <p>Your identity provider grants have expired.</p>}
-                  <button className="outline" disabled={!!submitting}>
-                    {submitting === 'login' ? 'Connecting…' : 'Refresh team access'}
-                  </button>
-                </form>
-              )}
-            </section>
-            <p>Shared task sessions will be available when session ownership is enabled.</p>
-            <form action="/auth/logout" method="post" onSubmit={() => setSubmitting('logout')}>
-              <button className="outline" disabled={!!submitting}>{submitting === 'logout' ? 'Signing out…' : 'Sign out'}</button>
-            </form>
-          </>
         ) : (
           <>
             <p>Use the work account approved by your administrator.</p>
-            <form action="/auth/login" method="post" onSubmit={() => setSubmitting('login')}>
-              <button className="primary" disabled={!!submitting}>{submitting === 'login' ? 'Connecting…' : 'Continue with your identity provider'}</button>
+            <form
+              action="/auth/login"
+              method="post"
+              onSubmit={() => setSubmitting("login")}
+            >
+              <button className="primary" disabled={!!submitting}>
+                {submitting === "login"
+                  ? "Connecting…"
+                  : "Continue with your identity provider"}
+              </button>
             </form>
           </>
         )}
@@ -126,5 +257,5 @@ export function SignInGate({ children }: { children: ReactNode }) {
 }
 
 function roleLabel(role: TeamRole) {
-  return role === 'team_admin' ? 'Team administrator' : 'Member';
+  return role === "team_admin" ? "Team administrator" : "Member";
 }

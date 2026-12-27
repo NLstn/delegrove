@@ -46,7 +46,7 @@ The example credentials are for local development only.
 
 ### OIDC identity preview
 
-The identity preview supports sign-in, sign-out, team access and owner-scoped task API requests. The browser task dashboard is still local-only until team selection and administration are implemented. Shared sessions can be queued and cancelled, but no worker executes them yet.
+The identity preview supports sign-in, sign-out, team access and owner-scoped task API requests. The shared dashboard offers team selection, private sessions and administrator tools. Shared sessions can be queued and cancelled, but no worker executes them yet.
 
 1. Register a confidential web client with your OIDC provider. Enable authorization code flow with S256 PKCE and the `openid` and `email` scopes. Register the exact redirect URI `https://delegrove.example.com/auth/callback`. For new users the provider must include a verified email in the ID token.
 2. Run `npm ci` and `npm run build` in `frontend`. Keep the built files in `frontend/dist` or set `FRONTEND_DIR` to their location.
@@ -77,10 +77,16 @@ Suspension invalidates the account’s Delegrove sessions. Restoration requires 
 
 Have the first administrator sign in, then run `go run ./cmd/server user bootstrap-admin 'OIDC_SUBJECT'` with the same issuer and database settings. The command is available when there are zero active platform administrators, including after an operator suspends the last one.
 
+Open **Administration** from the signed-in dashboard to search teams, inspect effective and source grants, and manage members. Platform administrators can search the account directory, create teams, change platform roles, and suspend or restore accounts; the last active platform administrator cannot be suspended or demoted through the UI. Team administrators see only teams they administer and their members; new member assignments require the recipient’s account ID (shown at sign-in). No administrator gets access to another user’s tasks.
+
 The access API uses the signed-in browser session and requires the configured origin on writes. `GET /auth/session` returns the account ID and current team roles with their grant sources. Use the account ID for membership changes.
 
 | Request | JSON body | Permission |
 | --- | --- | --- |
+| `GET /access/teams?q=&offset=0` | – | Teams the actor administers |
+| `GET /access/teams/<team-id>/members?q=&offset=0` | – | Platform administrator or administrator of that team |
+| `GET /access/users?q=&offset=0` | – | Platform administrator |
+| `PUT /access/users/<user-id>/suspension` | `{"suspended":true}` or `{"suspended":false}` | Platform administrator |
 | `POST /access/teams` | `{"slug":"engineering","name":"Engineering"}` | Platform administrator |
 | `PUT /access/teams/<team-id>/members/<user-id>` | `{"role":"member"}`, `{"role":"team_admin"}` or `{"role":""}` to remove the manual grant | Platform administrator, or a team administrator managing manual member grants in their own team |
 | `PUT /access/users/<user-id>/platform-admin` | `{"enabled":true}` or `{"enabled":false}` | Platform administrator |
@@ -101,7 +107,7 @@ Every shared OData request must carry the authenticated browser session cookie a
 
 Create a session with `POST /odata/Sessions`, including `TeamID` matching the selected team, `Title`, `Repository`, `Prompt`, and an available `ProfileID` from `GET /odata/Profiles`. The authenticated owner is assigned by the server, not the payload. Ownership and team cannot be changed through PATCH. Profiles are currently limited to the server's non-secret shared default and profiles explicitly assigned to that team. Local profiles and old sessions without ownership are never adopted or exposed to OIDC users. The loopback development mode only sees its own unowned records; its workers do not process shared sessions. Keep preview and development databases separate.
 
-`$batch`, `$all`, `$crossjoin`, arbitrary path aliases, asynchronous responses and unsupported navigation paths are disabled. Direct session navigation to `Profile`, `Executions`, and `Events`, supported filters, `$expand`, `$count`, and scoped aggregations are available. The next milestone adds the team-selection and admin UI; shared task execution awaits isolated runners.
+`$batch`, `$all`, `$crossjoin`, arbitrary path aliases, asynchronous responses and unsupported navigation paths are disabled. Direct session navigation to `Profile`, `Executions`, and `Events`, supported filters, `$expand`, `$count`, and scoped aggregations are available. The dashboard scopes task lists and status filters to the selected team. Shared task execution awaits isolated runners.
 
 ### API examples
 
