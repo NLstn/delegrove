@@ -1,6 +1,7 @@
 package kubernetes
 
 import (
+	"context"
 	"fmt"
 
 	core "k8s.io/api/core/v1"
@@ -103,4 +104,67 @@ func (p Policy) CheckStatic(ns *core.Namespace, sa *core.ServiceAccount, policie
 		}
 	}
 	return nil
+}
+
+// InstallationReader contains only the read permissions required to verify
+// live Kubernetes installation objects. It never writes cluster policy.
+type InstallationReader struct {
+	Namespaces interface {
+		Get(context.Context, string, meta.GetOptions) (*core.Namespace, error)
+	}
+	ServiceAccounts interface {
+		Get(context.Context, string, meta.GetOptions) (*core.ServiceAccount, error)
+	}
+	NetworkPolicies interface {
+		List(context.Context, meta.ListOptions) (*netv1.NetworkPolicyList, error)
+	}
+	RuntimeClasses interface {
+		Get(context.Context, string, meta.GetOptions) (*nodev1.RuntimeClass, error)
+	}
+	PriorityClasses interface {
+		Get(context.Context, string, meta.GetOptions) (*scheduling.PriorityClass, error)
+	}
+}
+
+// RecheckInstallation verifies current admission and network-policy objects
+// before a new external create or activation. It does NOT prove actual
+// runtime/CNI/host enforcement; the separate installation probe is required.
+// Cleanup of previously bound workloads must not depend on these policies
+// still matching, only on the persisted namespace/Pod identity.
+func (c *Controller) RecheckInstallation(ctx context.Context, r InstallationReader) (string, error) {
+	if r.Namespaces == nil || r.ServiceAccounts == nil || r.NetworkPolicies == nil || r.RuntimeClasses == nil || r.PriorityClasses == nil {
+		return "", ErrUncertain
+	}
+	p := c.policy
+	ns, err := r.Namespaces.Get(ctx, p.Namespace, meta.GetOptions{})
+	if err != nil {
+		return "", err
+	}
+	sa, err := r.ServiceAccounts.Get(ctx, ServiceAccount, meta.GetOptions{})
+	if err != nil {
+		return "", err
+	}
+	ps, err := r.NetworkPolicies.List(ctx, meta.ListOptions{})
+	if err != nil {
+		return "", err
+	}
+	rc, err := r.RuntimeClasses.Get(ctx, p.RuntimeClass, meta.GetOptions{})
+	if err != nil {
+		return "", err
+	}
+	pc, err := r.PriorityClasses.Get(ctx, p.PriorityClass().Name, meta.GetOptions{})
+	if err != nil {
+		return "", err
+	}
+	if ps == nil {
+		return "", ErrUncertain
+	}
+	if err = p.CheckStatic(ns, sa, ps.Items, rc, pc); err != nil {
+		return "", err
+	}
+	if ns.UID == "" || rc.UID != c.runtime.UID || rc.DeletionTimestamp != nil ||
+		!apiequality.Semantic.DeepEqual(rc.Scheduling, c.runtime.Scheduling) || !apiequality.Semantic.DeepEqual(rc.Overhead, c.runtime.Overhead) {
+		return "", ErrUncertain
+	}
+	return string(ns.UID), nil
 }

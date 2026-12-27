@@ -28,6 +28,13 @@ func run(args []string) error {
 	switch args[0] {
 	case "basics":
 		return basics(args[1:])
+	case "demo":
+		if len(args) != 1 {
+			return fmt.Errorf("unexpected demo arguments")
+		}
+		time.Sleep(2 * time.Second)
+		fmt.Println("Synthetic sandbox demo completed; no user task or provider contacted")
+		return nil
 	case "hold":
 		if len(args) != 1 {
 			return fmt.Errorf("unexpected hold arguments")

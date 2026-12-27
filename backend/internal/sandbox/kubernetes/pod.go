@@ -74,11 +74,11 @@ func (p Probe) args(a Attempt, policy Policy) ([]string, error) {
 			return nil, fmt.Errorf("memory probe requires a small 32–128 MiB disposable allocation")
 		}
 		return []string{"memory", strconv.FormatInt(a.MemoryMiB+32, 10)}, nil
-	case "hold":
+	case "hold", "demo":
 		if len(p.Allow)+len(p.Deny) != 0 {
 			return nil, fmt.Errorf("unexpected canaries")
 		}
-		return []string{"hold"}, nil
+		return []string{p.Mode}, nil
 	default:
 		return nil, fmt.Errorf("unknown synthetic probe")
 	}

@@ -2,6 +2,8 @@ package kubernetes
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -263,4 +265,68 @@ func (c *Controller) ReleaseTerminated(ctx context.Context, h Handle) (bool, err
 		case <-ticker.C:
 		}
 	}
+}
+
+// Namespace returns the configured exclusive namespace. The durable worker
+// separately checks its immutable API UID before each provider operation.
+func (c *Controller) Namespace() string { return c.policy.Namespace }
+
+// PlanIdentity hashes the canonical non-secret desired Pod, cluster runtime
+// class identity/scheduling, and exact gateway policy. Recovery must reproduce
+// this digest before adopting a possibly-created, still-gated Pod.
+func (c *Controller) PlanIdentity(a Attempt, probe Probe) (string, string, error) {
+	expected, err := BuildProbePod(c.policy, a, probe)
+	if err != nil {
+		return "", "", err
+	}
+	raw, err := json.Marshal(struct {
+		Pod        *core.Pod
+		RuntimeUID types.UID
+		Handler    string
+		Scheduling *nodev1.Scheduling
+		Overhead   *nodev1.Overhead
+		Policy     Policy
+	}{expected, c.runtime.UID, c.runtime.Handler, c.runtime.Scheduling, c.runtime.Overhead, c.policy})
+	if err != nil {
+		return "", "", err
+	}
+	digest := sha256.Sum256(raw)
+	return expected.Name, hex.EncodeToString(digest[:]), nil
+}
+
+// AdoptPrepared is the recovery-only read operation. It intentionally never
+// issues a create request; NotFound cannot prove that a previous create
+// request did not succeed or will not still arrive.
+func (c *Controller) AdoptPrepared(ctx context.Context, a Attempt, probe Probe) (Handle, error) {
+	expected, err := BuildProbePod(c.policy, a, probe)
+	if err != nil {
+		return Handle{}, err
+	}
+	h := Handle{Name: expected.Name}
+	p, err := c.pods.Get(ctx, h.Name, meta.GetOptions{})
+	if err != nil || p == nil {
+		return h, ErrUncertain
+	}
+	h.UID = p.UID
+	if err = ValidateAdmission(expected, p, c.runtime); err != nil {
+		return h, fmt.Errorf("%w: %v", ErrUncertain, err)
+	}
+	return h, nil
+}
+
+// Absent reports an API observation only, NOT cleanup proof. The durable
+// worker may consume it only after committing exact terminal evidence and
+// revalidating the namespace incarnation. A replacement UID is uncertain.
+func (c *Controller) Absent(ctx context.Context, h Handle) (bool, error) {
+	if h.Name == "" || h.UID == "" {
+		return false, ErrUncertain
+	}
+	p, err := c.pods.Get(ctx, h.Name, meta.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return true, nil
+	}
+	if err != nil || p == nil || p.Name != h.Name || p.UID != h.UID || p.Namespace != c.policy.Namespace {
+		return false, ErrUncertain
+	}
+	return false, nil
 }
