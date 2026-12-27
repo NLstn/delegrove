@@ -25,6 +25,8 @@ running -> cancel_requested -> cancelled
 
 The shared demo worker claims by conditional state transition inside a PostgreSQL transaction, with an internal `WorkerLease` row per execution (startup, executing, cleaning, terminal). Mutations require the matching worker identity, fencing generation and unexpired database-clock lease. A dedicated PostgreSQL session advisory lock blocks reconciliation while the claim is still guarded. Cancellation and membership removal stop the simulation. An expired abandoned simulation with a released guard is finalized once, never retried. The simulation owns no external workload or workspace; these guarantees are not sufficient for real containers or VMs. Future sandbox drivers must prove execution-ID-specific cleanup before capacity release or retry. The old loopback-only Docker adapter is unchanged and may need manual cleanup on host crashes.
 
+The initial [Kubernetes sandbox contract](kubernetes-sandbox.md) uses one standalone Pod per execution ID/fence rather than Job-controller retries, checks the admitted spec before scheduling, and keeps a finalizer until positive termination evidence. It is currently available only for synthetic installation verification; it is not connected to the shared worker.
+
 ## Target security design
 
 - Authenticate using OIDC; derive organization/user identity from validated token claims, never request bodies.

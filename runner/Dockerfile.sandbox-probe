@@ -1,0 +1,5 @@
+FROM scratch
+COPY --chmod=0555 sandbox-probe /sandbox-probe
+COPY --chmod=0666 root-write-probe /root-write-probe
+USER 10001:10001
+ENTRYPOINT ["/sandbox-probe"]

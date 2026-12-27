@@ -148,6 +148,10 @@ Stop previous shared workers before upgrading the API schema and worker together
 
 The process runs only the resource-free demo simulation. It does not read task prompts, credentials or browser session tokens, clone code, start subprocesses, or contact a model. Multiple demo workers can claim separate attempts. A persisted fencing generation, database-clock expiry and held advisory lock prevent duplicate active attempts and reject stale writes. On expiry, a live advisory lock prevents recovery; after it is released, an abandoned demo attempt is finalized as failed (or cancelled) exactly once, never automatically retried. Cancellation and access removal stop a running demo; repeated accepted cancellations are idempotent. The shared simulation scheduler rotates persisted turns across teams and then members. Jobs waiting at least two minutes get oldest-first preference; older feasible jobs awaiting busy capacity hold conflicting scopes from newer jobs until space drains. Shared real workloads remain disabled: external container/VM cleanup confirmation and stronger isolation must land before running private code or exposing provider access. The old loopback-only Docker adapter is unchanged and does not receive these shared-worker guarantees.
 
+### Kubernetes isolation preview
+
+The [Kubernetes sandbox contract and verifier](docs/kubernetes-sandbox.md) render restricted, digest-pinned ephemeral Pods and test synthetic installation fixtures. Real shared execution is still disabled until actual isolation and durable cleanup/recovery are verified. No Kubernetes cluster is required for the local demo.
+
 ### API examples
 
 ```sh
