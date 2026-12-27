@@ -1,0 +1,46 @@
+name: Sandbox smoke
+on:
+  pull_request:
+    paths:
+      - 'backend/internal/sandbox/**'
+      - 'backend/cmd/sandbox-*/**'
+      - 'backend/go.mod'
+      - 'backend/go.sum'
+      - 'runner/Dockerfile.sandbox-probe'
+      - 'runner/root-write-probe'
+      - 'scripts/test-kubernetes-sandbox.sh'
+      - '.github/workflows/sandbox-smoke.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'backend/internal/sandbox/**'
+      - 'backend/cmd/sandbox-*/**'
+      - 'backend/go.mod'
+      - 'backend/go.sum'
+      - 'runner/Dockerfile.sandbox-probe'
+      - 'runner/root-write-probe'
+      - 'scripts/test-kubernetes-sandbox.sh'
+      - '.github/workflows/sandbox-smoke.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sandbox-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gvisor-calico:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - name: Verify isolation in a disposable kind cluster
+        run: bash scripts/test-kubernetes-sandbox.sh

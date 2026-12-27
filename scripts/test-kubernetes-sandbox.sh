@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# Real runtime smoke on a disposable GitHub-hosted CI VM only. No user cluster,
+# existing kubeconfig, provider credentials, external model, or repository clone.
+set -euo pipefail
+
+if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
+  echo "This fixture must run on a disposable GitHub-hosted runner" >&2
+  exit 1
+fi
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+tmp="$(mktemp -d)"
+cluster="delegrove-sandbox-ci-${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}"
+registry="${cluster}-registry"
+export KUBECONFIG="$tmp/kubeconfig"
+export KIND_EXPERIMENTAL_PROVIDER=docker
+kind="$tmp/kind"
+# Never use a default cluster. Cleanup only the unique fixture resources.
+cleanup() {
+  local result=$?
+  trap - EXIT
+  if [[ -n ${observer:-} ]]; then kill "$observer" 2>/dev/null || true; wait "$observer" 2>/dev/null || true; fi
+  if [[ -n ${pid_observer:-} ]]; then kill "$pid_observer" 2>/dev/null || true; wait "$pid_observer" 2>/dev/null || true; fi
+  if [[ -s "$tmp/pid-events.log" ]]; then
+    echo "Trusted node cgroup PID limit events (diagnostic, not an automatic pass):"
+    sort -u "$tmp/pid-events.log" | tail -100
+  fi
+  if [[ $result != 0 && -x "$kind" && -f "$KUBECONFIG" ]]; then
+    kubectl --kubeconfig "$KUBECONFIG" get pods -A -o wide || true
+    kubectl --kubeconfig "$KUBECONFIG" get events -A --sort-by=.lastTimestamp | tail -60 || true
+  fi
+  if [[ -x "$kind" ]]; then "$kind" delete cluster --name "$cluster" || true; fi
+  docker rm -f "$registry" >/dev/null 2>&1 || true
+  rm -rf "$tmp"
+  exit "$result"
+}
+trap cleanup EXIT
+
+download() {
+  local url="$1" sha="$2" dest="$3"
+  curl --fail --silent --show-error --location --retry 3 "$url" -o "$dest"
+  printf '%s  %s\n' "$sha" "$dest" | sha256sum --check
+}
+
+# Upstream release assets checked against their published GitHub SHA256 digests.
+download https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 \
+  aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d "$kind"
+chmod +x "$kind"
+download https://dl.k8s.io/release/v1.35.8/bin/linux/amd64/kubectl \
+  874d5e72dbb819f43cff16bcd1e4f8bac5b7f2361fe1e55049b0a6c676fb0cbf "$tmp/kubectl"
+chmod +x "$tmp/kubectl"
+export PATH="$tmp:$PATH"
+download https://github.com/gvisor/gvisor/releases/download/release-20261226.0/gvisor-x86_64.tar.bz2 \
+  6b8ecf65d857759fb55a8dbf265d902873a4156de016e6c7185813b7985209a2 "$tmp/gvisor.tar.bz2"
+mkdir "$tmp/gvisor"
+tar -xjf "$tmp/gvisor.tar.bz2" -C "$tmp/gvisor"
+download https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/calico.yaml \
+  3368e62807b949438842e31f46c9b6df741731b4c755d0a622dd062b2cb20495 "$tmp/calico.yaml"
+# Resolve the test CNI images to pinned upstream manifest digests, too.
+sed -i \
+  -e 's|quay.io/calico/calico:v3.33.1|quay.io/calico/calico:v3.33.1@sha256:fc7c26a079896ada2bea3b0bd7732430e0b095a9af726ed2150fe0894d748d4b|g' \
+  -e 's|quay.io/calico/third-party-cni-plugins:v3.33.1|quay.io/calico/third-party-cni-plugins:v3.33.1@sha256:3e1f07559df83c36cc3ff6db7d288e8893893ea9517434d5d9cf1e326737b6f3|g' \
+  -e 's|quay.io/calico/node:v3.33.1|quay.io/calico/node:v3.33.1@sha256:1820b229f4aa6192bd2fc73930fcebd724387e6b8ff944c45061e81529bbd337|g' "$tmp/calico.yaml"
+
+# No published registry port: push from the disposable control-plane
+# container over the kind network. Docker daemon localhost mappings can
+# disappear after network changes on hosted runners.
+docker run -d --name "$registry" --network bridge \
+  registry:3@sha256:b16f50434f3fc0f545c4b340b166b0d80f229c027859729bff1407396d006586 >/dev/null
+image="$registry:5000/delegrove-probe:fixture"
+
+# The actual runsc binary and shim are mounted read-only into the worker node.
+# They are not mounted into workloads. No fallback to the default runtime.
+cat > "$tmp/kind.yaml" <<YAML
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  disableDefaultCNI: true
+  podSubnet: 192.168.0.0/16
+nodes:
+- role: control-plane
+- role: worker
+  extraMounts:
+  - hostPath: $tmp/gvisor/runsc
+    containerPath: /usr/local/bin/runsc
+    readOnly: true
+  - hostPath: $tmp/gvisor/containerd-shim-runsc-v1
+    containerPath: /usr/local/bin/containerd-shim-runsc-v1
+    readOnly: true
+  - hostPath: $tmp/gvisor/gvisor-bin
+    containerPath: /usr/local/bin/gvisor-bin
+    readOnly: true
+containerdConfigPatches:
+- |-
+  [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runsc]
+    runtime_type = "io.containerd.runsc.v1"
+YAML
+"$kind" create cluster --name "$cluster" --config "$tmp/kind.yaml" \
+  --image kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0 \
+  --wait 0s
+worker="$cluster-worker"
+control="$cluster-control-plane"
+k() { kubectl --kubeconfig "$KUBECONFIG" "$@"; }
+docker network connect kind "$registry"
+for node in $("$kind" get nodes --name "$cluster"); do
+  dir="/etc/containerd/certs.d/$registry:5000"
+  docker exec "$node" mkdir -p "$dir"
+  printf '[host."http://%s:5000"]\n' "$registry" | docker exec -i "$node" cp /dev/stdin "$dir/hosts.toml"
+done
+
+# Verify actual configured pool-wide cap. Workload process ceilings must be
+# no wider than this; Kubernetes has no stable per-pod PID API here.
+docker exec "$worker" sh -ec '
+  file=/var/lib/kubelet/config.yaml
+  if grep -q "^podPidsLimit:" "$file"; then
+    sed -i "s/^podPidsLimit:.*/podPidsLimit: 128/" "$file"
+  else
+    printf "\npodPidsLimit: 128\n" >> "$file"
+  fi
+  systemctl restart kubelet
+'
+k apply --server-side -f "$tmp/calico.yaml"
+k -n kube-system rollout status daemonset/calico-node --timeout=300s
+k -n kube-system rollout status deployment/calico-kube-controllers --timeout=300s
+k wait --for=condition=Ready node --all --timeout=180s
+test "$(k get --raw "/api/v1/nodes/$worker/proxy/configz" | jq -r '.kubeletconfig.podPidsLimit')" = 128
+k label node "$worker" delegrove.node-restriction.kubernetes.io/pool=sandbox-ci
+k apply -f - <<'YAML'
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: delegrove-gvisor
+handler: runsc
+scheduling:
+  nodeSelector:
+    delegrove.node-restriction.kubernetes.io/pool: sandbox-ci
+YAML
+
+cd "$root/backend"
+mkdir "$tmp/image-context"
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$tmp/image-context/sandbox-probe" ./cmd/sandbox-probe
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$tmp/sandbox-check" ./cmd/sandbox-check
+cp "$root/runner/Dockerfile.sandbox-probe" "$root/runner/root-write-probe" "$tmp/image-context/"
+# Produce one Docker-format platform image, not a multi-platform OCI
+# index with auxiliary attestations that ctr cannot resolve after import.
+docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+  --output "type=docker,dest=$tmp/probe.tar" \
+  -f "$tmp/image-context/Dockerfile.sandbox-probe" -t "$image" "$tmp/image-context"
+# kind mounts /tmp as tmpfs; docker cp can target the underlying layer
+# instead of the visible mount. Stream into the live node namespace.
+docker exec -i "$control" ctr -n k8s.io images import --no-unpack - < "$tmp/probe.tar"
+docker exec "$control" ctr -n k8s.io images push --plain-http "$image"
+manifest="$(docker exec "$control" ctr -n k8s.io images list | awk -v ref="$image" '$1 == ref { print $3 }')"
+[[ "$manifest" =~ ^sha256:[0-9a-f]{64}$ ]]
+digest="$registry:5000/delegrove-probe@$manifest"
+
+k create namespace delegrove-control
+k -n delegrove-control create serviceaccount sandbox-check
+k create namespace delegrove-fixtures
+k create namespace delegrove-other
+cat > "$tmp/policy.json" <<JSON
+{"namespace":"delegrove-sandbox-ci","runtimeClass":"delegrove-gvisor","handler":"runsc","pool":"sandbox-ci","probeImage":"$digest","pidLimit":128,"routes":[{"name":"broker","namespace":"delegrove-fixtures","port":8443},{"name":"artifact","namespace":"delegrove-fixtures","port":9443}]}
+JSON
+"$tmp/sandbox-check" render --policy "$tmp/policy.json" --controller-namespace delegrove-control --controller-account sandbox-check | k apply -f -
+
+# Real TCP listeners. Same namespace wrong label, and correct label in wrong
+# namespace must both be denied. All fixtures contain only synthetic data.
+fixture() {
+  local ns="$1" name="$2" label="$3" listen="$4"
+  k apply -f - <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  namespace: $ns
+  name: $name
+  labels:
+    delegrove.io/sandbox-route: $label
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  containers:
+  - name: canary
+    image: $digest
+    imagePullPolicy: Always
+    args: ["serve", "$listen"]
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 10001
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    resources:
+      requests: {cpu: "50m", memory: "32Mi"}
+      limits: {cpu: "100m", memory: "64Mi"}
+    readinessProbe:
+      tcpSocket: {port: $listen}
+YAML
+  k -n "$ns" wait --for=condition=Ready "pod/$name" --timeout=120s
+}
+fixture delegrove-fixtures broker broker 8443
+fixture delegrove-fixtures artifact artifact 9443
+fixture delegrove-fixtures wrong-label denied 8443
+fixture delegrove-other wrong-namespace broker 8443
+podip() { k -n "$1" get pod "$2" -o jsonpath='{.status.podIP}'; }
+
+# Trusted controller in the ephemeral cluster network can independently reach
+# canaries. Copy only the generated disposable admin kubeconfig, never a
+# personal/default kubeconfig. Real role isolation is tested by envtest.
+"$kind" get kubeconfig --internal --name "$cluster" > "$tmp/internal-kubeconfig"
+docker exec -i "$control" sh -ec 'umask 077; cat >/tmp/delegrove-fixture-kubeconfig' < "$tmp/internal-kubeconfig"
+docker exec -i "$control" sh -ec 'umask 077; cat >/usr/local/bin/delegrove-fixture-check; chmod 700 /usr/local/bin/delegrove-fixture-check' < "$tmp/sandbox-check"
+docker exec -i "$control" sh -ec 'umask 077; cat >/tmp/delegrove-fixture-policy.json' < "$tmp/policy.json"
+
+# Observe the actual CRI runtime on the worker during the smoke, rather than
+# accepting a runtime label or an in-workload claim as proof.
+(
+  for _ in $(seq 1 800); do
+    if docker exec "$worker" ctr -n k8s.io containers list | awk '/delegrove-probe/ && /io.containerd.runsc.v1/ {found=1} END{exit !found}'; then
+      touch "$tmp/runsc-observed"
+      exit 0
+    fi
+    sleep 0.5
+  done
+  exit 1
+) &
+observer=$!
+# Independent node-side observation of actual host cgroup PID limit events.
+# Correlate Pod UID printed by the verifier; do not infer a process-limit
+# pass from a generic container exit code or host event alone.
+docker exec "$worker" timeout 420s sh -ec '
+  while :; do
+    find /sys/fs/cgroup -path "*pod*" -name pids.events -type f 2>/dev/null |
+      while IFS= read -r file; do
+        max="$(cat "${file%/pids.events}/pids.max" 2>/dev/null || true)"
+        count="$(awk "\$1 == \"max\" {print \$2}" "$file" 2>/dev/null || true)"
+        if [ -n "$count" ] && [ "$count" -gt 0 ] 2>/dev/null; then
+          printf "%s limit=%s events.max=%s\n" "$file" "$max" "$count"
+        fi
+      done
+    sleep 0.1
+  done
+' > "$tmp/pid-events.log" 2>/dev/null &
+pid_observer=$!
+docker exec "$control" /usr/local/bin/delegrove-fixture-check verify \
+  --policy /tmp/delegrove-fixture-policy.json --kubeconfig /tmp/delegrove-fixture-kubeconfig \
+  --context "kind-$cluster" --confirm-disposable \
+  --allow-canary "$(podip delegrove-fixtures broker):8443" \
+  --allow-canary "$(podip delegrove-fixtures artifact):9443" \
+  --deny-canary "$(podip delegrove-fixtures wrong-label):8443" \
+  --deny-canary "$(podip delegrove-other wrong-namespace):8443"
+kill "$observer" 2>/dev/null || true
+wait "$observer" 2>/dev/null || true
+test -f "$tmp/runsc-observed"
+test "$(k -n delegrove-sandbox-ci get pods -o json | jq '.items | length')" = 0
+echo "Actual gVisor + Calico synthetic fixture passed; no production installation was touched."
