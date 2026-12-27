@@ -48,7 +48,7 @@ The worker claims by conditional status update; the bound Cancel action and fina
 
 ## Decisions
 
-- Pin go-odata v1.1.0 and toolchain Go 1.26.12, using the documented action registration and custom base path API.
+- Pin go-odata v1.2.0 and toolchain Go 1.26.12, using the documented action registration and custom base path API.
 - Single tenant, local-only defaults, demo mode first. No fake production auth or claims of strong container isolation.
 - Use OData CRUD, navigation and bound lifecycle actions; internal worker protocol need not be OData.
 - UI polls rather than implementing a misleading event-stream stub.
