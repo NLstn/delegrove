@@ -29,3 +29,44 @@
 .sign-in-panel .outline[type="button"] {
   margin-top: 16px;
 }
+
+.team-access {
+  border-block: 1px solid var(--line);
+  margin: 18px 0;
+  padding: 14px 0;
+}
+
+.team-access h2 {
+  margin-bottom: 8px;
+}
+
+.team-access ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.team-access li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  gap: 5px 12px;
+  padding: 10px 0;
+  overflow-wrap: anywhere;
+}
+
+.team-access li + li {
+  border-top: 1px solid var(--line);
+}
+
+.team-access small {
+  grid-column: 1 / -1;
+}
+
+.team-access small,
+.team-access li span {
+  color: var(--muted);
+}
+
+.team-access form button {
+  margin-top: 8px;
+}

@@ -6,9 +6,10 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/user"
 
+	"github.com/nlstn/delegrove/backend/internal/access"
 	"github.com/nlstn/delegrove/backend/internal/auth"
-	"github.com/nlstn/delegrove/backend/internal/model"
 	"gorm.io/gorm"
 )
 
@@ -33,11 +34,12 @@ func validateMode(local bool, addr string) error {
 
 func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error, error) {
 	service, err := auth.New(ctx, db, auth.Config{
-		Issuer:       os.Getenv("OIDC_ISSUER_URL"),
-		ClientID:     os.Getenv("OIDC_CLIENT_ID"),
-		ClientSecret: os.Getenv("OIDC_CLIENT_SECRET"),
-		Origin:       os.Getenv("PUBLIC_ORIGIN"),
-		AllowEmails:  os.Getenv("OIDC_ALLOWED_EMAILS"),
+		Issuer:        os.Getenv("OIDC_ISSUER_URL"),
+		ClientID:      os.Getenv("OIDC_CLIENT_ID"),
+		ClientSecret:  os.Getenv("OIDC_CLIENT_SECRET"),
+		Origin:        os.Getenv("PUBLIC_ORIGIN"),
+		AllowEmails:   os.Getenv("OIDC_ALLOWED_EMAILS"),
+		GroupMappings: os.Getenv("OIDC_TEAM_GROUP_MAPPINGS"),
 	})
 	if err != nil {
 		return nil, nil, err
@@ -53,6 +55,7 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 
 	mux := http.NewServeMux()
 	mux.Handle("/auth/", service.Handler())
+	mux.Handle("/access/", service.AccessHandler())
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -73,21 +76,26 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 }
 
 func updateUser(db *gorm.DB, args []string) error {
-	if len(args) != 3 || args[0] != "user" || (args[1] != "suspend" && args[1] != "restore") || args[2] == "" {
-		return errors.New("usage: server user {suspend|restore} OIDC_SUBJECT")
+	if len(args) != 3 || args[0] != "user" || args[2] == "" {
+		return errors.New("usage: server user {bootstrap-admin|suspend|restore} OIDC_SUBJECT")
 	}
-	suspend := args[1] == "suspend"
-	updates := map[string]any{"suspended": suspend}
-	if suspend {
-		updates["session_version"] = gorm.Expr("session_version + 1")
+	operator, err := user.Current()
+	if err != nil {
+		return err
 	}
-	result := db.Model(&model.User{}).Where("issuer = ? AND subject = ? AND suspended = ?",
-		os.Getenv("OIDC_ISSUER_URL"), args[2], !suspend).Updates(updates)
-	if result.Error != nil {
-		return result.Error
+	store := access.New(db)
+	ctx := context.Background()
+	issuer, subject := os.Getenv("OIDC_ISSUER_URL"), args[2]
+	switch args[1] {
+	case "bootstrap-admin":
+		err = store.Bootstrap(ctx, operator.Username, issuer, subject)
+	case "suspend", "restore":
+		err = store.SetSuspended(ctx, operator.Username, issuer, subject, args[1] == "suspend")
+	default:
+		return errors.New("usage: server user {bootstrap-admin|suspend|restore} OIDC_SUBJECT")
 	}
-	if result.RowsAffected == 0 {
-		return errors.New("account was not found or is already in the requested state")
+	if err != nil {
+		return err
 	}
 	log.Print("Account updated")
 	return nil

@@ -9,11 +9,12 @@ import (
 
 // Config describes one trusted identity provider and the browser-facing origin.
 type Config struct {
-	Issuer       string
-	ClientID     string
-	ClientSecret string
-	Origin       string
-	AllowEmails  string
+	Issuer        string
+	ClientID      string
+	ClientSecret  string
+	Origin        string
+	AllowEmails   string
+	GroupMappings string
 }
 
 func (c Config) validate() (map[string]bool, error) {

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+	"github.com/nlstn/delegrove/backend/internal/access"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	"golang.org/x/oauth2"
 	"gorm.io/gorm"
@@ -39,6 +40,7 @@ type Service struct {
 	issuer   string
 	origin   string
 	allowed  map[string]bool
+	access   *access.Store
 }
 
 func New(ctx context.Context, db *gorm.DB, config Config) (*Service, error) {
@@ -73,6 +75,10 @@ func newService(ctx context.Context, db *gorm.DB, config Config, client *http.Cl
 		}
 	}
 	authDB := db.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)})
+	accessStore := access.New(db)
+	if err := accessStore.ConfigureGroups(ctx, config.GroupMappings); err != nil {
+		return nil, fmt.Errorf("configure OIDC team groups: %w", err)
+	}
 	return &Service{
 		db:     authDB,
 		client: client,
@@ -87,6 +93,7 @@ func newService(ctx context.Context, db *gorm.DB, config Config, client *http.Cl
 		issuer:   config.Issuer,
 		origin:   config.Origin,
 		allowed:  allowed,
+		access:   accessStore,
 	}, nil
 }
 
@@ -139,10 +146,11 @@ func (s *Service) login(w http.ResponseWriter, r *http.Request) {
 }
 
 type identityClaims struct {
-	Nonce           string `json:"nonce"`
-	AuthorizedParty string `json:"azp"`
-	Email           string `json:"email"`
-	EmailVerified   bool   `json:"email_verified"`
+	Nonce           string   `json:"nonce"`
+	AuthorizedParty string   `json:"azp"`
+	Email           string   `json:"email"`
+	EmailVerified   bool     `json:"email_verified"`
+	Groups          []string `json:"groups"`
 }
 
 func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
@@ -208,6 +216,18 @@ func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	case err != nil:
 		fail(w, r, "resolve account")
+		return
+	}
+	if user.AccessResetAt != nil && !attempt.CreatedAt.After(*user.AccessResetAt) {
+		redirectError(w, r, "expired")
+		return
+	}
+	if err := s.access.ReconcileGroups(r.Context(), user, claims.Groups, attempt.CreatedAt, token.Expiry); err != nil {
+		if errors.Is(err, access.ErrDenied) || errors.Is(err, access.ErrNotFound) {
+			redirectError(w, r, "denied")
+		} else {
+			fail(w, r, "reconcile access")
+		}
 		return
 	}
 	if err := db.Where("expires_at <= ?", time.Now()).Delete(&model.BrowserSession{}).Error; err != nil {
@@ -286,7 +306,15 @@ func (s *Service) status(w http.ResponseWriter, r *http.Request) {
 	user, err := s.currentUser(r)
 	switch {
 	case err == nil:
-		status.User = &sessionUser{ID: user.ID.String(), Email: user.Email}
+		grants, err := s.access.ForUser(r.Context(), user.ID)
+		if errors.Is(err, access.ErrNotFound) {
+			break
+		}
+		if err != nil {
+			http.Error(w, "Unable to check team access.", http.StatusServiceUnavailable)
+			return
+		}
+		status.User = &sessionUser{ID: user.ID.String(), Email: user.Email, Access: grants}
 	case !errors.Is(err, gorm.ErrRecordNotFound):
 		http.Error(w, "Unable to check sign-in status.", http.StatusServiceUnavailable)
 		return
@@ -331,8 +359,9 @@ type sessionStatus struct {
 }
 
 type sessionUser struct {
-	ID    string `json:"id"`
-	Email string `json:"email"`
+	ID     string               `json:"id"`
+	Email  string               `json:"email"`
+	Access access.AccountAccess `json:"access"`
 }
 
 func writeStatus(w http.ResponseWriter, status sessionStatus) {

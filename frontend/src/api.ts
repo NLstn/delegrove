@@ -1,7 +1,22 @@
 export type Profile={ID:string;Name:string;Model:string;Version:number};
 export type Session={ID:string;Title:string;Repository:string;Prompt:string;Model:string;Status:string;RunnerMode:string;CreatedAt:string;UpdatedAt:string;ProfileID:string;ProfileVersion:number};
 export type SessionEvent={ID:string;SessionID:string;Kind:string;Message:string;CreatedAt:string};
-export type BrowserSession = { mode: 'development' | 'oidc'; user: { id: string; email: string } | null };
+export type TeamRole = 'member' | 'team_admin';
+export type TeamAccess = {
+ id: string;
+ name: string;
+ role: TeamRole;
+ manualRole?: TeamRole;
+ managedRole?: TeamRole;
+};
+export type BrowserSession = {
+ mode: 'development' | 'oidc';
+ user: {
+  id: string;
+  email: string;
+  access: { platformAdmin: boolean; teams: TeamAccess[]; groupSync: boolean; refreshGroups: boolean };
+ } | null;
+};
 type Collection<T>={value:T[]};
 async function request<T>(path:string,init?:RequestInit):Promise<T>{
  const response=await fetch(path,{...init,headers:{Accept:'application/json',...(init?.body?{'Content-Type':'application/json'}:{}),...init?.headers}});
