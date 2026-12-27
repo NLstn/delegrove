@@ -7,8 +7,10 @@ repo="$(cd "$(dirname "$0")/.." && pwd)"
 tmp="$(mktemp -d)"
 export DG_FIXTURE_DIR="$tmp"
 umask 077
-provider="" gateway="" python=""
+provider="" gateway="" gateway_container="" python=""
+docker_fixture="${DELEGROVE_TEST_LITELLM_DOCKER:-0}"
 cleanup(){
+ if [[ -n "$gateway_container" ]]; then docker rm -f "$gateway_container" >/dev/null 2>&1 || true; fi
  if [[ -n "$gateway" ]]; then kill "$gateway" 2>/dev/null || true; wait "$gateway" 2>/dev/null || true; fi
  if [[ -n "$provider" ]]; then kill "$provider" 2>/dev/null || true; wait "$provider" 2>/dev/null || true; fi
  if [[ -n "$python" ]]; then "$python" "$repo/scripts/litellm-fixture.py" drop-db >/dev/null 2>&1 || true; fi
@@ -17,8 +19,15 @@ cleanup(){
 trap cleanup EXIT
 mkdir "$tmp/home"
 export HOME="$tmp/home" XDG_CACHE_HOME="$tmp/home/cache" PIP_CACHE_DIR="$tmp/pip-cache" npm_config_cache="$tmp/npm-cache"
-# Optional prebuilt disposable fixture toolchain for local development.
-if [[ -n "${DELEGROVE_TEST_LITELLM_PYTHON:-}" ]]; then
+# CI uses the exact official LiteLLM OCI artifact with its native Prisma
+# toolchain and a fresh database. Python is only the fixture controller.
+# Preserve a local package-mode fixture for development without Docker.
+if [[ "$docker_fixture" == 1 ]]; then
+ python3 -m venv "$tmp/venv"
+ python="$tmp/venv/bin/python"
+ "$python" -m pip install --quiet --disable-pip-version-check 'psycopg[binary]==3.2.6'
+ docker pull ghcr.io/berriai/litellm@sha256:be859705e1b49f799f86802aa8a0408cbe1c559b9d6c91dc2ddcf48a93ba0cc9 >/dev/null
+elif [[ -n "${DELEGROVE_TEST_LITELLM_PYTHON:-}" ]]; then
  python="$DELEGROVE_TEST_LITELLM_PYTHON"
 else
  python3 -m venv "$tmp/venv"
@@ -27,13 +36,15 @@ else
 fi
 bin="$(dirname "$python")"
 export PATH="$bin:$PATH"
-"$python" -c 'import importlib.metadata as m; assert m.version("litellm") == "1.115.1"'
-schema="$("$python" -c 'import pathlib,importlib.util; print(pathlib.Path(importlib.util.find_spec("litellm").origin).parent / "proxy/schema.prisma")')"
 # Isolated fixture schema; never mutate the supplied database itself.
 "$python" "$repo/scripts/litellm-fixture.py" create-db
 export DATABASE_URL="$(cat "$tmp/db.url")"
-prisma generate --schema "$schema" >"$tmp/prisma.log" 2>&1 || { echo "Disposable Prisma client generation failed." >&2; tail -30 "$tmp/prisma.log" | sed -E 's/sk-[A-Za-z0-9._-]+/[redacted]/g' >&2; exit 1; }
-prisma db push --schema "$schema" --skip-generate >"$tmp/db.log" 2>&1 || { echo "Disposable Prisma schema setup failed." >&2; tail -30 "$tmp/db.log" | sed -E 's/sk-[A-Za-z0-9._-]+/[redacted]/g' >&2; exit 1; }
+if [[ "$docker_fixture" != 1 ]]; then
+ "$python" -c 'import importlib.metadata as m; assert m.version("litellm") == "1.115.1"'
+ schema="$("$python" -c 'import pathlib,importlib.util; print(pathlib.Path(importlib.util.find_spec("litellm").origin).parent / "proxy/schema.prisma")')"
+ prisma generate --schema "$schema" >"$tmp/prisma.log" 2>&1 || { echo "Disposable Prisma client generation failed." >&2; tail -30 "$tmp/prisma.log" | sed -E 's/sk-[A-Za-z0-9._-]+/[redacted]/g' >&2; exit 1; }
+ prisma db push --schema "$schema" --skip-generate >"$tmp/db.log" 2>&1 || { echo "Disposable Prisma schema setup failed." >&2; tail -30 "$tmp/db.log" | sed -E 's/sk-[A-Za-z0-9._-]+/[redacted]/g' >&2; exit 1; }
+fi
 if [[ -n "${DELEGROVE_TEST_OPENCODE_BINARY:-}" ]]; then
  binary="$DELEGROVE_TEST_OPENCODE_BINARY"
 else
@@ -85,17 +96,41 @@ litellm_settings:
   num_retries: 0
 YAML
 "$python" "$repo/scripts/litellm-fixture.py" provider >"$tmp/provider.log" 2>&1 & provider=$!
-litellm --config "$tmp/config.yaml" --host 127.0.0.1 --port "$gateway_port" --ssl_certfile_path "$tmp/tls.crt" --ssl_keyfile_path "$tmp/tls.key" >"$tmp/gateway.log" 2>&1 & gateway=$!
+if [[ "$docker_fixture" == 1 ]]; then
+ # Published image is digest-pinned; explicit host-network loopback is
+ # only for this disposable fixture's local DB and deterministic model.
+ # No real model credentials, Docker socket, or workspace mount.
+ gateway_container="delegrove-litellm-fixture-$(openssl rand -hex 8)"
+ docker run -d --name "$gateway_container" --network host --user 0:0 \
+  --cap-drop=ALL --security-opt=no-new-privileges \
+  -e DATABASE_URL -e LITELLM_MASTER_KEY -e LITELLM_TELEMETRY -e LITELLM_LOCAL_MODEL_COST_MAP \
+  -e NO_PROXY=127.0.0.1,localhost \
+  --mount "type=bind,source=$tmp/config.yaml,target=/fixture/config.yaml,readonly" \
+  --mount "type=bind,source=$tmp/tls.crt,target=/fixture/tls.crt,readonly" \
+  --mount "type=bind,source=$tmp/tls.key,target=/fixture/tls.key,readonly" \
+  ghcr.io/berriai/litellm@sha256:be859705e1b49f799f86802aa8a0408cbe1c559b9d6c91dc2ddcf48a93ba0cc9 \
+  --config /fixture/config.yaml --host 127.0.0.1 --port "$gateway_port" --ssl_certfile_path /fixture/tls.crt --ssl_keyfile_path /fixture/tls.key >/dev/null
+else
+ litellm --config "$tmp/config.yaml" --host 127.0.0.1 --port "$gateway_port" --ssl_certfile_path "$tmp/tls.crt" --ssl_keyfile_path "$tmp/tls.key" >"$tmp/gateway.log" 2>&1 & gateway=$!
+fi
 ready=false
-# First startup includes the real Prisma toolchain and migration baseline.
-# A cold CI runner may take several minutes; still require the actual TLS
-# health endpoint, fail if the process exits, and retain a bounded deadline.
+# Actual TLS health endpoint is mandatory; fresh official migrations can
+# take time, but the readiness window is bounded and exit fails immediately.
 for _ in $(seq 1 420); do
  if curl --silent --fail --cacert "$tmp/tls.crt" "$DELEGROVE_TEST_LITELLM_ADDR/health/liveliness" >/dev/null; then ready=true; break; fi
- kill -0 "$gateway" || break
+ if [[ "$docker_fixture" == 1 ]]; then
+   [[ "$(docker inspect --format '{{.State.Running}}' "$gateway_container" 2>/dev/null || true)" == true ]] || break
+ else
+   kill -0 "$gateway" || break
+ fi
  sleep 1
 done
-if [[ "$ready" != true ]]; then echo "Disposable LiteLLM failed to start within the bounded readiness window." >&2; tail -30 "$tmp/gateway.log" | sed -E 's/sk-[A-Za-z0-9._-]+/[redacted]/g' >&2; exit 1; fi
+if [[ "$ready" != true ]]; then
+ echo "Disposable LiteLLM failed to start within the bounded readiness window." >&2
+ if [[ "$docker_fixture" == 1 ]]; then docker logs --tail 40 "$gateway_container" 2>&1 | sed -E 's/sk-[A-Za-z0-9._-]+/[redacted]/g' >&2 || true
+ else tail -40 "$tmp/gateway.log" | sed -E 's/sk-[A-Za-z0-9._-]+/[redacted]/g' >&2; fi
+ exit 1
+fi
 "$python" "$repo/scripts/litellm-fixture.py" provision
 # Only fixture administrator above receives a master key; Delegrove gets
 # the per-user test virtual keys, no master key or gateway database access.
