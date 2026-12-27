@@ -87,12 +87,15 @@ YAML
 "$python" "$repo/scripts/litellm-fixture.py" provider >"$tmp/provider.log" 2>&1 & provider=$!
 litellm --config "$tmp/config.yaml" --host 127.0.0.1 --port "$gateway_port" --ssl_certfile_path "$tmp/tls.crt" --ssl_keyfile_path "$tmp/tls.key" >"$tmp/gateway.log" 2>&1 & gateway=$!
 ready=false
-for _ in $(seq 1 180); do
+# First startup includes the real Prisma toolchain and migration baseline.
+# A cold CI runner may take several minutes; still require the actual TLS
+# health endpoint, fail if the process exits, and retain a bounded deadline.
+for _ in $(seq 1 420); do
  if curl --silent --fail --cacert "$tmp/tls.crt" "$DELEGROVE_TEST_LITELLM_ADDR/health/liveliness" >/dev/null; then ready=true; break; fi
  kill -0 "$gateway" || break
  sleep 1
 done
-if [[ "$ready" != true ]]; then echo "Disposable LiteLLM failed to start." >&2; tail -30 "$tmp/gateway.log" | sed -E 's/sk-[A-Za-z0-9._-]+/[redacted]/g' >&2; exit 1; fi
+if [[ "$ready" != true ]]; then echo "Disposable LiteLLM failed to start within the bounded readiness window." >&2; tail -30 "$tmp/gateway.log" | sed -E 's/sk-[A-Za-z0-9._-]+/[redacted]/g' >&2; exit 1; fi
 "$python" "$repo/scripts/litellm-fixture.py" provision
 # Only fixture administrator above receives a master key; Delegrove gets
 # the per-user test virtual keys, no master key or gateway database access.
