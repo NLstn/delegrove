@@ -232,17 +232,27 @@ func (v verifier) verify(ctx context.Context, baseline sb.Probe) error {
 	if err := reachable(ctx, baseline); err != nil {
 		return err
 	}
-	if err := v.runProbe(ctx, attempt(v.policy, 512, 90), sb.Probe{Mode: "processes"}, "success"); err != nil {
-		return err
+	// Continue the independent resource probes only after a failed fixture's
+	// positive termination and cleanup have both been confirmed. The overall
+	// verification still fails if any expectation fails.
+	var failures []error
+	for _, tc := range []struct {
+		mem, seconds int64
+		mode, expect string
+	}{
+		{512, 90, "processes", "success"}, {64, 90, "memory", "oom"}, {64, 10, "hold", "deadline"}, {64, 90, "hold", "cancel"},
+	} {
+		if err := v.runProbe(ctx, attempt(v.policy, tc.mem, tc.seconds), sb.Probe{Mode: tc.mode}, tc.expect); err != nil {
+			var cleaned *cleanedProbeFailure
+			if !errors.As(err, &cleaned) {
+				return errors.Join(append(failures, err)...)
+			}
+			fmt.Fprintln(v.out, err)
+			failures = append(failures, err)
+		}
 	}
-	if err := v.runProbe(ctx, attempt(v.policy, 64, 90), sb.Probe{Mode: "memory"}, "oom"); err != nil {
-		return err
-	}
-	if err := v.runProbe(ctx, attempt(v.policy, 64, 10), sb.Probe{Mode: "hold"}, "deadline"); err != nil {
-		return err
-	}
-	if err := v.runProbe(ctx, attempt(v.policy, 64, 90), sb.Probe{Mode: "hold"}, "cancel"); err != nil {
-		return err
+	if len(failures) > 0 {
+		return errors.Join(failures...)
 	}
 	fmt.Fprintln(v.out, "Synthetic verification passed for this installation and these canaries. Shared execution remains disabled.")
 	return nil
@@ -267,6 +277,15 @@ func poll(ctx context.Context, c *sb.Controller, h sb.Handle, check func(*core.P
 	}
 }
 
+// A failed expectation is distinguishable from uncertain cleanup. Never
+// continue after ambiguous provider state.
+type cleanedProbeFailure struct{ cause error }
+
+func (e *cleanedProbeFailure) Error() string {
+	return "synthetic fixture failed after confirmed cleanup: " + e.cause.Error()
+}
+func (e *cleanedProbeFailure) Unwrap() error { return e.cause }
+
 func (v verifier) runProbe(ctx context.Context, a sb.Attempt, probe sb.Probe, expect string) (resultErr error) {
 	c, err := v.controller(ctx)
 	if err != nil {
@@ -278,11 +297,13 @@ func (v verifier) runProbe(ctx context.Context, a sb.Attempt, probe sb.Probe, ex
 	if err != nil {
 		return fmt.Errorf("probe %s preparation not confirmed (inspect pod %s, do not force-delete): %w", probe.Mode, h.Name, err)
 	}
+	fmt.Fprintf(v.out, "synthetic %s (%s) pod %s UID %s\n", probe.Mode, expect, h.Name, h.UID)
+	cleaned := false
 	// Once a pod has been created, always try graceful termination. If
 	// positive kubelet evidence is absent, preserve its finalizer and report
 	// its identity. Never pretend that disappearance means confirmed cleanup.
 	defer func() {
-		if resultErr == nil {
+		if resultErr == nil || cleaned {
 			return
 		}
 		cleanup, cancel := context.WithTimeout(context.Background(), 40*time.Second)
@@ -318,29 +339,43 @@ func (v verifier) runProbe(ctx context.Context, a sb.Attempt, probe sb.Probe, ex
 		return err
 	}
 	t := p.Status.ContainerStatuses[0].State.Terminated
+	// Synthetic probe diagnostics only, bounded while the exact Pod still
+	// exists. A nonzero process fixture is never accepted just for failing.
+	if expect == "success" && (p.Status.Phase != core.PodSucceeded || t.ExitCode != 0) {
+		limit := int64(4096)
+		logs, e := v.core.Pods(v.policy.Namespace).GetLogs(h.Name, &core.PodLogOptions{Container: "probe", LimitBytes: &limit}).DoRaw(pctx)
+		if e == nil {
+			fmt.Fprintf(v.out, "synthetic %s exit %d: %s\n", probe.Mode, t.ExitCode, string(logs))
+		}
+	}
+	var expectationErr error
 	switch expect {
 	case "success":
 		if p.Status.Phase != core.PodSucceeded || t.ExitCode != 0 {
-			return fmt.Errorf("%s fixture did not succeed (%s/%s)", probe.Mode, p.Status.Phase, t.Reason)
+			expectationErr = fmt.Errorf("%s fixture did not succeed (%s/%s)", probe.Mode, p.Status.Phase, t.Reason)
 		}
 	case "oom":
 		if p.Status.Phase != core.PodFailed || t.Reason != "OOMKilled" {
-			return fmt.Errorf("memory limit did not report OOMKilled (%s/%s)", p.Status.Phase, t.Reason)
+			expectationErr = fmt.Errorf("memory limit did not report OOMKilled (%s/%s)", p.Status.Phase, t.Reason)
 		}
 	case "deadline":
 		if p.Status.Phase != core.PodFailed || p.Status.Reason != "DeadlineExceeded" {
-			return fmt.Errorf("deadline not enforced (%s/%s)", p.Status.Phase, p.Status.Reason)
+			expectationErr = fmt.Errorf("deadline not enforced (%s/%s)", p.Status.Phase, p.Status.Reason)
 		}
 	case "cancel":
 		if p.DeletionTimestamp == nil || p.Status.Phase != core.PodFailed {
-			return fmt.Errorf("cancelled fixture did not reach a failed terminal phase")
+			expectationErr = fmt.Errorf("cancelled fixture did not reach a failed terminal phase")
 		}
 	default:
-		return errors.New("unknown probe expectation")
+		expectationErr = errors.New("unknown probe expectation")
 	}
 	clean, err := c.ReleaseTerminated(pctx, h)
 	if err != nil || !clean {
 		return fmt.Errorf("probe termination observed but cleanup not confirmed: %w", err)
+	}
+	cleaned = true
+	if expectationErr != nil {
+		return &cleanedProbeFailure{cause: expectationErr}
 	}
 	fmt.Fprintf(v.out, "%s (%s): passed and cleaned up on node %s\n", probe.Mode, expect, p.Spec.NodeName)
 	return nil
