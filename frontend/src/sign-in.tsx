@@ -1,3 +1,4 @@
+import { Connections } from "./connections";
 import { UsageDashboard } from "./usage";
 import { ProfileEditor } from "./profile-editor";
 import { EffectiveQuotaView } from "./quotas";
@@ -32,9 +33,9 @@ export function SignInGate({
   const [session, setSession] = useState<BrowserSession>();
   const [loadFailed, setLoadFailed] = useState(false);
   const [pickedTeam, setPickedTeam] = useState("");
-  const [view, setView] = useState<"sessions" | "admin" | "profiles" | "usage">(
-    "sessions",
-  );
+  const [view, setView] = useState<
+    "sessions" | "admin" | "profiles" | "usage" | "connections"
+  >("sessions");
   const [refresh, setRefresh] = useState(0);
   const [submitting, setSubmitting] = useState<"login" | "logout">();
   const [message] = useState(() => {
@@ -151,6 +152,15 @@ export function SignInGate({
                 Usage
               </button>
             )}
+            {selected && (
+              <button
+                className="outline"
+                aria-pressed={view === "connections"}
+                onClick={() => setView("connections")}
+              >
+                Connections
+              </button>
+            )}
             {canAdmin && (
               <button
                 className="outline"
@@ -216,9 +226,19 @@ export function SignInGate({
             onChanged={() => setRefresh((n) => n + 1)}
           />
         ) : selected ? (
-          view === "usage" ? (
+          view === "connections" ? (
+            <Connections key={user.id + ":" + selected.id} team={selected.id} />
+          ) : view === "usage" ? (
             <UsageDashboard
-              key={user.id + ":" + selected.id + ":" + selected.role + ":" + user.access.platformAdmin}
+              key={
+                user.id +
+                ":" +
+                selected.id +
+                ":" +
+                selected.role +
+                ":" +
+                user.access.platformAdmin
+              }
               team={selected.id}
             />
           ) : view === "profiles" ? (

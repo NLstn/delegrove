@@ -391,3 +391,40 @@ export type UsageView = {
 };
 export const usage = (team: string) =>
   request<UsageView>("/access/usage?" + new URLSearchParams({ team }));
+
+export type PersonalConnection = {
+  name: string;
+  label: string;
+  audience?: string;
+  revision: number;
+  state: "disconnected" | "connected" | "reconnect_required";
+  verifiedAt?: string;
+  allowed: boolean;
+  cleanupPending: boolean;
+};
+export type ConnectionList = {
+  enabled: boolean;
+  connections: PersonalConnection[];
+};
+export const connections = {
+  list: (team: string) =>
+    request<ConnectionList>("/connections/", undefined, team),
+  put: (team: string, name: string, revision: number, credential: string) =>
+    request<PersonalConnection>(
+      `/connections/${encodeURIComponent(name)}`,
+      { method: "PUT", body: JSON.stringify({ revision, credential }) },
+      team,
+    ),
+  test: (team: string, name: string, revision: number) =>
+    request<PersonalConnection>(
+      `/connections/${encodeURIComponent(name)}/test`,
+      { method: "POST", body: JSON.stringify({ revision }) },
+      team,
+    ),
+  disconnect: (team: string, name: string, revision: number) =>
+    request<PersonalConnection>(
+      `/connections/${encodeURIComponent(name)}/disconnect`,
+      { method: "POST", body: JSON.stringify({ revision }) },
+      team,
+    ),
+};

@@ -30,6 +30,9 @@ func sharedAssignment(get func(string) string) (string, string, error) {
 }
 func validateMode(local bool, addr string) error {
 	if local {
+		if brokerConfigured(os.Getenv) {
+			return errors.New("connection broker requires OIDC mode")
+		}
 		if os.Getenv("SHARED_EXECUTION_ADAPTER") != "" || os.Getenv("SHARED_EXECUTION_BINDING") != "" {
 			return errors.New("shared adapter configuration cannot be combined with local development")
 		}
@@ -63,6 +66,10 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 	if err != nil {
 		return nil, nil, err
 	}
+	connections, err := configuredBroker(ctx, db, os.Getenv)
+	if err != nil {
+		return nil, nil, err
+	}
 	frontend, err := os.OpenRoot(env("FRONTEND_DIR", "../frontend/dist"))
 	if err != nil {
 		return nil, nil, err
@@ -76,6 +83,7 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 	mux.Handle("/auth/", service.Handler())
 	mux.Handle("/access/", service.AccessHandler())
 	mux.Handle("/environments/", service.EnvironmentHandler())
+	mux.Handle("/connections/", service.ConnectionHandler(connections))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})

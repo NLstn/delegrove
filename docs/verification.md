@@ -170,3 +170,19 @@ preserve missing metrics as unknown. The real hosted sandbox/worker fixture
 also reads allocation receipts and reports actual CPU/memory availability;
 a missing post-terminal host sample is intentionally not claimed as a
 measurement.
+
+### Vault-backed personal connections
+
+The broker tests native OData environment snapshots plus synthetic activated
+workload/worker fencing, exactly one concurrent grant use, cross-execution and
+cross-user denial, cancellation, suspension, worker loss, vault outage, rotation,
+abandoned generation cleanup and no credential/grant canaries in persisted
+session/environment/OData projections. The signed-in HTTP tests exercise
+team selection, owner isolation, Origin, write-only fields, revision conflicts
+and safe errors, including captured SQL logs and raw environment payloads. The isolated `scripts/test-vault-broker.sh` test starts real TLS
+OpenBao KV-v2 with restricted policy, verifies CAS, no system enumeration,
+exact-version reading and permanent deletion, and runs connection HTTP tests
+against the actual vault. No real provider credentials or untrusted task
+execution are involved.
+
+The broker does not create agent traces, artifacts or live workspaces; those later features must add their own canary-separation tests before a real provider is enabled. Worker-role tests deny reads and mutations of all private connection/grant tables.

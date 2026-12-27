@@ -11,7 +11,7 @@ An initial, deliberately small scaffold for a self-hostable OpenCode coding-agen
 - Default **demo runner**, which simulates work without cloning a repository, contacting a model, or creating PRs.
 - OIDC sign-in, team membership, account suspension, and owner-scoped task API. Real shared agent execution is not yet enabled.
 - Optional experimental Docker/OpenCode adapter for public GitHub repositories with a development-provider key. No GitHub writes or automated PRs.
-- Model for credential references (not a credential vault implementation), not exposed through OData.
+- Optional vault-backed personal connection management, write-only credentials and fenced one-use broker grants; separate from OData. See [connection broker](docs/connections.md).
 
 ## Local development
 
@@ -247,3 +247,7 @@ size snapshot update columns for legacy queued rows), update access to
 select on `execution_usage`. The external role additionally needs the
 restricted terminal measurement columns below. Do not grant UPDATE or DELETE
 on finalized usage receipts.
+
+### Personal connection broker
+
+In OIDC mode, **Connections** supports administrator-approved upstream identity mapping, write-only connect/test/rotate/disconnect and a private KV-v2 vault. See [operator setup and grant lifecycle](docs/connections.md). The broker has no sandbox-facing mint or arbitrary proxy endpoint; real OpenCode provider integration is not enabled yet.
