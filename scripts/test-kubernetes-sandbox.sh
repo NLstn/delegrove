@@ -8,6 +8,14 @@ if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]
   exit 1
 fi
 
+# Dedicated sandbox nodes use NoSwap. Otherwise a 128 MiB resident RAM
+# budget can be satisfied by paging a larger dirty guest working set to swap,
+# which does not demonstrate a hard allocation failure. This VM is disposable.
+echo "Fixture host swap before configuration:"
+cat /proc/swaps
+if [[ "$(wc -l < /proc/swaps)" -gt 1 ]]; then sudo swapoff -a; fi
+test "$(wc -l < /proc/swaps)" -eq 1
+
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp="$(mktemp -d)"
 cluster="delegrove-sandbox-ci-${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}"
@@ -127,6 +135,11 @@ docker exec "$worker" sh -ec '
   else
     printf "\npodPidsLimit: 128\n" >> "$file"
   fi
+  if grep -q "^failSwapOn:" "$file"; then
+    sed -i "s/^failSwapOn:.*/failSwapOn: true/" "$file"
+  else
+    printf "\nfailSwapOn: true\n" >> "$file"
+  fi
   systemctl restart kubelet
 '
 k apply --server-side -f "$tmp/calico.yaml"
@@ -134,6 +147,9 @@ k -n kube-system rollout status daemonset/calico-node --timeout=300s
 k -n kube-system rollout status deployment/calico-kube-controllers --timeout=300s
 k wait --for=condition=Ready node --all --timeout=180s
 test "$(k get --raw "/api/v1/nodes/$worker/proxy/configz" | jq -r '.kubeletconfig.podPidsLimit')" = 128
+test "$(k get --raw "/api/v1/nodes/$worker/proxy/configz" | jq -r '.kubeletconfig.failSwapOn')" = true
+docker exec "$worker" sh -ec 'test "$(wc -l < /proc/swaps)" -eq 1'
+
 k label node "$worker" delegrove.node-restriction.kubernetes.io/pool=sandbox-ci
 k apply -f - <<'YAML'
 apiVersion: node.k8s.io/v1

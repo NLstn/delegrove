@@ -73,7 +73,7 @@ func (p Probe) args(a Attempt, policy Policy) ([]string, error) {
 		if len(p.Allow)+len(p.Deny) != 0 || a.MemoryMiB < 32 || a.MemoryMiB > 128 {
 			return nil, fmt.Errorf("memory probe requires a small 32–128 MiB disposable allocation")
 		}
-		return []string{"memory", strconv.FormatInt(a.MemoryMiB+32, 10)}, nil
+		return []string{"memory", strconv.FormatInt(a.MemoryMiB*4, 10)}, nil
 	case "hold", "demo":
 		if len(p.Allow)+len(p.Deny) != 0 {
 			return nil, fmt.Errorf("unexpected canaries")
