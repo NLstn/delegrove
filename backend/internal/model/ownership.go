@@ -24,6 +24,8 @@ func RequestScope(ctx context.Context) (Scope, bool) {
 func (s Scope) Local() bool { return s.Owner == uuid.Nil && s.Team == uuid.Nil }
 func (s Scope) Valid() bool { return s.Local() || (s.Owner != uuid.Nil && s.Team != uuid.Nil) }
 
+var ErrTeamAccessDenied = errors.New("team access denied")
+
 // Membership is checked again inside each creation/cancellation transaction.
 // Serialize with access policy changes, including suspension and role removal.
 func (s Scope) CheckMembership(tx *gorm.DB, lock bool) error {
@@ -48,7 +50,7 @@ func (s Scope) CheckMembership(tx *gorm.DB, lock bool) error {
 		return err
 	}
 	if count != 1 {
-		return errors.New("team access denied")
+		return ErrTeamAccessDenied
 	}
 	return nil
 }

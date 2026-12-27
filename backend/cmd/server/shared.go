@@ -61,7 +61,7 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
-	// Execution remains disabled in shared mode until isolated runners are available.
+	// Shared execution is demo-only in a separate worker; no real runner starts here.
 	if err := model.SeedShared(db, "Shared default profile", env("AGENT_MODEL", "openai/gpt-4.1-mini")); err != nil {
 		_ = frontend.Close()
 		return nil, nil, err
@@ -78,7 +78,7 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 		w.Header().Set("Cache-Control", "no-cache")
 		http.ServeFileFS(w, r, frontend.FS(), "index.html")
 	})
-	log.Print("OIDC mode enabled. Shared sessions are queued but runners remain disabled.")
+	log.Print("OIDC mode enabled. Optional separate PostgreSQL worker runs only demo simulations.")
 	return mux, frontend.Close, nil
 }
 

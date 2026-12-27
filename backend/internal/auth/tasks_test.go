@@ -221,6 +221,7 @@ func TestSharedTaskOwnership(t *testing.T) {
 	}
 	request(alice, a.ID, "PATCH", path, `{"Title":"Renamed"}`, 204)
 	request(alice, a.ID, "POST", path+"/Delegrove.Cancel", `{}`, 204)
+	request(alice, a.ID, "POST", path+"/Delegrove.Cancel", `{}`, 204)
 	for _, p := range []string{"/odata/$all", "/odata/$crossjoin(Sessions,Executions)", "/odata/$entity?id=" + sa.ID.String(), path + "/Executions(" + execution.ID.String() + ")"} {
 		request(alice, a.ID, "GET", p, "", 405)
 	}

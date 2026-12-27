@@ -129,6 +129,20 @@ func cancelSession(w http.ResponseWriter, r *http.Request, binding any, _ map[st
 	if !verified || !scope.Owns(s) || scope.CheckMembership(tx.Session(&gorm.Session{NewDB: true}), true) != nil {
 		return &odata.ODataError{StatusCode: 403, Code: "Forbidden", Message: "Access denied"}
 	}
+	// A shared cancellation may race the separate worker's claim. Read the
+	// current row after taking the access-policy lock, then make repeated accepted
+	// cancellation requests idempotent without duplicating events.
+	if !scope.Local() {
+		var current model.Session
+		if err := scope.Rows(tx.Session(&gorm.Session{NewDB: true}).Model(&model.Session{})).Where("id = ?", s.ID).Take(&current).Error; err != nil {
+			return err
+		}
+		s = &current
+		if s.Status == model.CancelRequested || s.Status == model.Cancelled {
+			w.WriteHeader(http.StatusNoContent)
+			return nil
+		}
+	}
 	if s.Status != model.Running && s.Status != model.Queued {
 		return conflict()
 	}
