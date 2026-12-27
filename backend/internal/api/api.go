@@ -1,19 +1,20 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
-	"errors"
+	"io"
 	"net/http"
-	"reflect"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/nlstn/delegrove/backend/internal/model"
-	"github.com/nlstn/delegrove/backend/internal/runner"
-	"github.com/google/uuid"
 	odata "github.com/nlstn/go-odata"
 	"gorm.io/gorm"
 )
+
+var sessionPath = regexp.MustCompile(`^/odata/Sessions\([0-9a-fA-F-]{36}\)$`)
 
 func New(db *gorm.DB, mode string) (http.Handler, error) {
 	service, err := odata.NewServiceWithConfig(db, odata.ServiceConfig{MaxPageSize: 100, RequestTimeout: 15 * time.Second, MaxExpandDepth: 2})
@@ -31,123 +32,118 @@ func New(db *gorm.DB, mode string) (http.Handler, error) {
 			return nil, err
 		}
 	}
-	str := reflect.TypeOf("")
-	param := func(name string) odata.ParameterDefinition {
-		return odata.ParameterDefinition{Name: name, Type: str, Required: true}
-	}
-	start := odata.ActionDefinition{Name: "StartSession", Parameters: []odata.ParameterDefinition{param("Title"), param("Repository"), param("Prompt"), param("ProfileID")}, ReturnType: reflect.TypeOf(model.Session{}), Handler: func(w http.ResponseWriter, r *http.Request, _ any, p map[string]any) error {
-		title, _ := p["Title"].(string)
-		repo, _ := p["Repository"].(string)
-		prompt, _ := p["Prompt"].(string)
-		profileID, _ := p["ProfileID"].(string)
-		title = strings.TrimSpace(title)
-		prompt = strings.TrimSpace(prompt)
-		id, err := uuid.Parse(profileID)
-		if err != nil || title == "" || len(title) > 200 || prompt == "" || len(prompt) > 16000 || !runner.ValidateRepository(repo) {
-			problem(w, 400, "InvalidInput", "Provide title, prompt, profile ID and an HTTPS GitHub repository.")
-			return nil
-		}
-		var profile model.Profile
-		if err := db.WithContext(r.Context()).First(&profile, "id = ?", id).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				problem(w, 404, "NotFound", "Profile not found.")
-				return nil
-			}
-			return err
-		}
-		s := model.Session{ID: model.ID(), ProfileID: id, ProfileVersion: profile.Version, Title: title, Repository: repo, Prompt: prompt, Model: profile.Model, Status: model.Queued, RunnerMode: mode}
-		e := model.Execution{ID: model.ID(), SessionID: s.ID, Status: model.Queued}
-		if err := db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
-			if err := tx.Create(&s).Error; err != nil {
-				return err
-			}
-			if err := tx.Create(&e).Error; err != nil {
-				return err
-			}
-			return model.Event(tx, s.ID, e.ID, "status", "Session queued")
-		}); err != nil {
-			return err
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		return json.NewEncoder(w).Encode(s)
-	}}
-	cancel := odata.ActionDefinition{Name: "CancelSession", Parameters: []odata.ParameterDefinition{param("SessionID")}, Handler: func(w http.ResponseWriter, r *http.Request, _ any, p map[string]any) error {
-		raw, _ := p["SessionID"].(string)
-		id, err := uuid.Parse(raw)
-		if err != nil {
-			problem(w, 400, "InvalidInput", "Invalid session ID.")
-			return nil
-		}
-		err = db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
-			var s model.Session
-			if err := tx.First(&s, "id = ?", id).Error; err != nil {
-				return err
-			}
-			if s.Status != model.Running && s.Status != model.Queued {
-				return errConflict
-			}
-			next := model.CancelRequested
-			if s.Status == model.Queued {
-				next = model.Cancelled
-			}
-			result := tx.Model(&s).Where("status = ?", s.Status).Update("status", next)
-			if result.Error != nil {
-				return result.Error
-			}
-			if result.RowsAffected != 1 {
-				return errConflict
-			}
-			var e model.Execution
-			if err := tx.Where("session_id = ?", id).Order("created_at desc").First(&e).Error; err != nil {
-				return err
-			}
-			if next == model.Cancelled {
-				if err := tx.Model(&e).Updates(map[string]any{"status": next, "finished_at": time.Now()}).Error; err != nil {
-					return err
-				}
-			}
-			return model.Event(tx, id, e.ID, "status", "Cancellation requested")
-		})
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			problem(w, 404, "NotFound", "Session not found.")
-			return nil
-		}
-		if errors.Is(err, errConflict) {
-			problem(w, 409, "Conflict", "Session cannot be cancelled in its current state.")
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		w.WriteHeader(http.StatusNoContent)
-		return nil
-	}}
-	for _, action := range []odata.ActionDefinition{start, cancel} {
-		if err := service.RegisterAction(action); err != nil {
+	for _, set := range []string{"Profiles", "Executions", "SessionEvents"} {
+		if err := service.DisableHTTPMethods(set, "POST", "PATCH", "PUT", "DELETE"); err != nil {
 			return nil, err
 		}
 	}
+	if err := service.DisableHTTPMethods("Sessions", "PUT", "DELETE"); err != nil {
+		return nil, err
+	}
+	if err := service.RegisterAction(odata.ActionDefinition{
+		Name: "Cancel", IsBound: true, EntitySet: "Sessions",
+		TransactionalHandler: cancelSession,
+	}); err != nil {
+		return nil, err
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok", "runnerMode": mode})
 	})
 	mux.Handle("/odata/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Single-user local development only. No batch or general writes: mutations use actions.
-		if strings.Contains(r.URL.Path, "$batch") || (r.Method != http.MethodGet && r.Method != http.MethodHead && !(r.Method == http.MethodPost && (r.URL.Path == "/odata/StartSession" || r.URL.Path == "/odata/CancelSession"))) {
-			problem(w, 405, "MethodNotAllowed", "Use an explicit OData action.")
+		// Restrict mutations to the entity collection, single entity PATCH and the
+		// bound action. No batch, deep writes, reference writes or other mutations.
+		// This guard is not tenant authorization; the scaffold remains local-only.
+		path := r.URL.Path
+		create := r.Method == http.MethodPost && path == "/odata/Sessions"
+		patch := r.Method == http.MethodPatch && sessionPath.MatchString(path)
+		cancel := r.Method == http.MethodPost && (strings.HasSuffix(path, "/Cancel") && sessionPath.MatchString(strings.TrimSuffix(path, "/Cancel")) || strings.HasSuffix(path, "/Delegrove.Cancel") && sessionPath.MatchString(strings.TrimSuffix(path, "/Delegrove.Cancel")))
+		if strings.Contains(path, "$batch") || !(r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions || create || patch || cancel) {
+			problem(w, 405, "MethodNotAllowed", "This operation is not supported.")
 			return
 		}
-		if r.Method == http.MethodPost {
+		if create || patch {
+			// Limit allowed payload fields to prevent deep insert/update and
+			// @odata.bind from bypassing the entity's write invariants.
+			if !validateMutation(w, r, create) {
+				return
+			}
+		}
+		if cancel {
 			r.Body = http.MaxBytesReader(w, r.Body, 32*1024)
 		}
-		service.ServeHTTP(w, r)
+		service.ServeHTTP(w, r.WithContext(model.WithRunnerMode(r.Context(), mode)))
 	}))
 	return mux, nil
 }
 
-var errConflict = errors.New("state conflict")
+func cancelSession(w http.ResponseWriter, r *http.Request, binding any, _ map[string]any, tx *gorm.DB) error {
+	s, ok := binding.(*model.Session)
+	if !ok || s == nil {
+		return &odata.ODataError{StatusCode: 400, Code: odata.ErrorCodeBadRequest, Message: "A session entity is required."}
+	}
+	conflict := func() error {
+		return &odata.ODataError{StatusCode: 409, Code: odata.ErrorCodeConflict, Message: "Session cannot be cancelled in its current state."}
+	}
+	if s.Status != model.Running && s.Status != model.Queued {
+		return conflict()
+	}
+	next := model.CancelRequested
+	if s.Status == model.Queued {
+		next = model.Cancelled
+	}
+	result := tx.Model(&model.Session{}).Where("id = ? AND status = ?", s.ID, s.Status).Update("status", next)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return conflict()
+	}
+	var e model.Execution
+	if err := tx.Where("session_id = ?", s.ID).Order("created_at desc").First(&e).Error; err != nil {
+		return err
+	}
+	if next == model.Cancelled {
+		if err := tx.Model(&e).Updates(map[string]any{"status": next, "finished_at": time.Now()}).Error; err != nil {
+			return err
+		}
+	}
+	if err := model.Event(tx, s.ID, e.ID, "status", "Cancellation requested"); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func validateMutation(w http.ResponseWriter, r *http.Request, create bool) bool {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32*1024))
+	if err != nil {
+		problem(w, 413, "PayloadTooLarge", "Request body exceeds limit.")
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil || fields == nil {
+		problem(w, 400, "InvalidInput", "Expected a JSON object.")
+		return false
+	}
+	for k := range fields {
+		if k != "Title" && !(create && (k == "Repository" || k == "Prompt" || k == "ProfileID")) {
+			problem(w, 400, "ReadOnlyProperty", "Property "+k+" cannot be set by this operation.")
+			return false
+		}
+	}
+	if !create {
+		var title string
+		if len(fields) != 1 || json.Unmarshal(fields["Title"], &title) != nil || strings.TrimSpace(title) == "" || len(title) > 200 {
+			problem(w, 400, "InvalidInput", "Provide a non-empty title of at most 200 bytes.")
+			return false
+		}
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	return true
+}
 
 func problem(w http.ResponseWriter, status int, code, message string) {
 	w.Header().Set("Content-Type", "application/json")

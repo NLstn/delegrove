@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"regexp"
 	"strings"
 	"time"
 
@@ -18,12 +17,6 @@ import (
 type Runner interface {
 	Mode() string
 	Run(ctx context.Context, session model.Session, execution model.Execution, emit func(string)) error
-}
-
-var publicRepo = regexp.MustCompile(`^https://github\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]+(?:\.git)?$`)
-
-func ValidateRepository(url string) bool {
-	return len(url) <= 250 && publicRepo.MatchString(url) && !strings.HasSuffix(url, "/..") && !strings.HasSuffix(url, "/.")
 }
 
 type Demo struct{}
@@ -47,7 +40,7 @@ type Docker struct{ Image string }
 
 func (Docker) Mode() string { return "docker" }
 func (d Docker) Run(ctx context.Context, s model.Session, e model.Execution, emit func(string)) error {
-	if !ValidateRepository(s.Repository) {
+	if !model.ValidateRepository(s.Repository) {
 		return errors.New("unsupported repository")
 	}
 	name := "agent-exec-" + e.ID.String()

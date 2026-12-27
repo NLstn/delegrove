@@ -1,0 +1,71 @@
+package model
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	odata "github.com/nlstn/go-odata"
+	"gorm.io/gorm"
+)
+
+type runnerModeContextKey struct{}
+
+// WithRunnerMode attaches trusted server configuration, never a client claim.
+func WithRunnerMode(ctx context.Context, mode string) context.Context {
+	return context.WithValue(ctx, runnerModeContextKey{}, mode)
+}
+
+var publicRepo = regexp.MustCompile(`^https://github\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]+(?:\.git)?$`)
+
+func ValidateRepository(url string) bool {
+	return len(url) <= 250 && publicRepo.MatchString(url) && !strings.HasSuffix(url, "/..") && !strings.HasSuffix(url, "/.")
+}
+
+func (s *Session) ODataBeforeCreate(ctx context.Context, _ *http.Request) error {
+	s.Title = strings.TrimSpace(s.Title)
+	s.Prompt = strings.TrimSpace(s.Prompt)
+	if s.Title == "" || len(s.Title) > 200 || s.Prompt == "" || len(s.Prompt) > 16000 || s.ProfileID == uuid.Nil || !ValidateRepository(s.Repository) {
+		return &odata.HookError{StatusCode: http.StatusBadRequest, Code: "InvalidInput", Message: "Provide a title, prompt, profile ID and an HTTPS GitHub repository."}
+	}
+	mode, ok := ctx.Value(runnerModeContextKey{}).(string)
+	if !ok || (mode != "demo" && mode != "docker") {
+		return &odata.HookError{StatusCode: http.StatusInternalServerError, Code: "RunnerUnavailable", Message: "Runner mode is not configured."}
+	}
+	s.RunnerMode = mode
+	return nil
+}
+
+// BeforeCreate uses the transaction owned by go-odata. Snapshot the profile
+// and generate all server-owned state here, not from the transport payload.
+func (s *Session) BeforeCreate(tx *gorm.DB) error {
+	if s.RunnerMode != "demo" && s.RunnerMode != "docker" {
+		return errors.New("invalid runner mode")
+	}
+	var profile Profile
+	if err := tx.Session(&gorm.Session{NewDB: true}).First(&profile, "id = ?", s.ProfileID).Error; err != nil {
+		return err
+	}
+	s.ID = ID()
+	s.ProfileVersion = profile.Version
+	s.Model = profile.Model
+	s.Status = Queued
+	s.CreatedAt = time.Now()
+	s.UpdatedAt = s.CreatedAt
+	return nil
+}
+
+// AfterCreate is a GORM hook, not an OData after-hook: an error here rolls back
+// the session, execution and event together.
+func (s *Session) AfterCreate(tx *gorm.DB) error {
+	db := tx.Session(&gorm.Session{NewDB: true})
+	e := Execution{ID: ID(), SessionID: s.ID, Status: Queued}
+	if err := db.Create(&e).Error; err != nil {
+		return err
+	}
+	return Event(db, s.ID, e.ID, "status", "Session queued")
+}

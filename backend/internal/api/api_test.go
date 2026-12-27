@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -59,23 +61,79 @@ func TestSessionLifecycle(t *testing.T) {
 	}
 	request("GET", "/odata/$metadata", nil, 200)
 	request("GET", "/odata/Profiles", nil, 200)
-	request("POST", "/odata/Sessions", map[string]string{}, 405)
+	request("POST", "/odata/Sessions", map[string]string{}, 400)
 	request("POST", "/odata/$batch", map[string]string{}, 405)
-	request("POST", "/odata/StartSession", map[string]string{"Title": "test", "Repository": "file:///etc", "Prompt": "test", "ProfileID": p.ID.String()}, 400)
+	request("POST", "/odata/Sessions", map[string]string{"Title": "test", "Repository": "file:///etc", "Prompt": "test", "ProfileID": p.ID.String()}, 400)
 	payload := map[string]string{"Title": "test", "Repository": "https://github.com/NLstn/go-odata", "Prompt": "test", "ProfileID": p.ID.String()}
-	start := request("POST", "/odata/StartSession", payload, 200)
+	invalid := map[string]any{"Title": "test", "Repository": "https://github.com/NLstn/go-odata", "Prompt": "test", "ProfileID": p.ID.String(), "Status": "succeeded"}
+	request("POST", "/odata/Sessions", invalid, 400)
+	delete(invalid, "Status")
+	invalid["Events"] = []any{}
+	request("POST", "/odata/Sessions", invalid, 400)
+	delete(invalid, "Events")
+	invalid["ProfileID"] = model.ID().String()
+	request("POST", "/odata/Sessions", invalid, 400)
+	var count int64
+	db.Model(&model.Session{}).Count(&count)
+	if count != 0 {
+		t.Fatalf("invalid create persisted %d sessions", count)
+	}
+
+	// Inject a failed event write to verify the whole creation is atomic.
+	if err := db.Callback().Create().Before("gorm:create").Register("test:fail-event", func(tx *gorm.DB) {
+		if tx.Statement.Table == "session_events" {
+			tx.AddError(errors.New("test event failure"))
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	request("POST", "/odata/Sessions", payload, 500)
+	if err := db.Callback().Create().Remove("test:fail-event"); err != nil {
+		t.Fatal(err)
+	}
+	for _, entity := range []any{&model.Session{}, &model.Execution{}, &model.SessionEvent{}} {
+		if err := db.Model(entity).Count(&count).Error; err != nil || count != 0 {
+			t.Fatalf("rollback failed: %T count=%d err=%v", entity, count, err)
+		}
+	}
+	start := request("POST", "/odata/Sessions", payload, 201)
 	var session model.Session
 	if err := json.Unmarshal(start.Body.Bytes(), &session); err != nil {
 		t.Fatal(err)
 	}
-	if session.Status != model.Queued {
+	if session.Status != model.Queued || session.ID.Version() != 7 || session.Model != "test/model" || session.ProfileVersion != 1 || session.RunnerMode != "demo" {
 		t.Fatalf("expected queued, got %+v", session)
 	}
 	request("GET", "/odata/Sessions?$filter=Status%20eq%20%27queued%27", nil, 200)
 	request("GET", "/odata/SessionEvents?$filter=SessionID%20eq%20"+session.ID.String(), nil, 200)
-	request("POST", "/odata/CancelSession", map[string]string{"SessionID": session.ID.String()}, 204)
-	request("POST", "/odata/CancelSession", map[string]string{"SessionID": session.ID.String()}, 409)
-	start = request("POST", "/odata/StartSession", payload, 200)
+	path := "/odata/Sessions(" + session.ID.String() + ")"
+	request("GET", path+"/Profile", nil, 200)
+	request("GET", path+"/Executions", nil, 200)
+	request("GET", path+"/Events", nil, 200)
+	expanded := request("GET", path+"?$expand=Profile,Executions,Events", nil, 200)
+	var data struct {
+		Profile    model.Profile
+		Executions []model.Execution
+		Events     []model.SessionEvent
+	}
+	if err := json.Unmarshal(expanded.Body.Bytes(), &data); err != nil {
+		t.Fatal(err)
+	}
+	if data.Profile.ID != p.ID || len(data.Executions) != 1 || len(data.Events) != 1 || data.Events[0].ExecutionID != data.Executions[0].ID {
+		t.Fatalf("invalid expanded relations: %s", expanded.Body.String())
+	}
+	request("PATCH", path, map[string]string{"Title": "Renamed"}, 204)
+	current := request("GET", path, nil, 200)
+	if !strings.Contains(current.Body.String(), "Renamed") {
+		t.Fatalf("rename not persisted: %s", current.Body.String())
+	}
+	request("PATCH", path, map[string]string{"Status": "succeeded"}, 400)
+	request("PATCH", path, map[string]string{"Title": "  "}, 400)
+	request("PATCH", path, map[string]string{"ProfileID": p.ID.String()}, 400)
+	request("POST", path+"/Executions", map[string]string{}, 405)
+	request("POST", path+"/Delegrove.Cancel", map[string]string{}, 204)
+	request("POST", path+"/Delegrove.Cancel", map[string]string{}, 409)
+	start = request("POST", "/odata/Sessions", payload, 201)
 	if err := json.Unmarshal(start.Body.Bytes(), &session); err != nil {
 		t.Fatal(err)
 	}

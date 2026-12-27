@@ -5,7 +5,7 @@ An initial, deliberately small scaffold for a self-hostable OpenCode coding-agen
 ## What runs today
 
 - Go + GORM + go-odata v1.1.0; PostgreSQL or SQLite.
-- Read-only OData entity sets for profiles, sessions, executions, and session events; OData actions start/cancel tasks.
+- Native OData session creation and updates, a bound Cancel action, and navigation to profiles, executions, and events. Other entity sets are read-only.
 - A database-backed single-worker scheduler, explicit state transitions, UUIDv7 identities, and session event history.
 - React/TypeScript/Vite dashboard: submit a task, inspect logs, filter sessions, and cancel.
 - Default **demo runner**, which simulates work without cloning a repository, contacting a model, or creating PRs.
@@ -54,18 +54,32 @@ curl -fsS 'http://127.0.0.1:8080/odata/Sessions?$filter=Status%20eq%20%27running
 Take a profile ID from the Profiles collection and submit:
 
 ```sh
-curl -fsS -X POST http://127.0.0.1:8080/odata/StartSession \
+curl -fsS -X POST http://127.0.0.1:8080/odata/Sessions \
   -H 'Content-Type: application/json' \
   -d '{"Title":"Investigate test failure","Repository":"https://github.com/NLstn/go-odata","Prompt":"Investigate and propose a fix","ProfileID":"REPLACE_WITH_PROFILE_ID"}'
 ```
 
 ```sh
-curl -fsS -X POST http://127.0.0.1:8080/odata/CancelSession \
+# Rename a session (execution inputs are immutable).
+curl -fsS -X PATCH 'http://127.0.0.1:8080/odata/Sessions(REPLACE_WITH_SESSION_ID)' \
   -H 'Content-Type: application/json' \
-  -d '{"SessionID":"REPLACE_WITH_SESSION_ID"}'
+  -d '{"Title":"Updated title"}'
+
+# Cancel the session.
+curl -fsS -X POST 'http://127.0.0.1:8080/odata/Sessions(REPLACE_WITH_SESSION_ID)/Delegrove.Cancel' \
+  -H 'Content-Type: application/json' \
+  -d '{}'
 ```
 
-Event history: `GET /odata/SessionEvents?$filter=SessionID eq <uuid>&$orderby=CreatedAt desc` (URL-encode spaces). The UI polls collections and logs; SSE is a future improvement. Direct entity writes and batch requests are disabled, protecting state-machine invariants.
+Session creation returns HTTP 201 and a session entity. The initial execution and queued event are created within the same database transaction. ID, status, model, profile version, runner mode and timestamps are server-managed. PATCH supports the title only; repository, prompt and profile cannot change after creation.
+
+Navigation examples (replace the UUID):
+
+- `GET /odata/Sessions(<uuid>)/Events?$orderby=CreatedAt desc`
+- `GET /odata/Sessions(<uuid>)/Executions`
+- `GET /odata/Sessions(<uuid>)?$expand=Profile,Executions,Events`
+
+URL-encode spaces. The UI polls collections and logs; SSE is a future improvement. Direct writes to executions/events/profiles, session deletion, deep writes and batch requests are disabled. Resume and SendMessage are deferred until the persistent interactive runner is implemented.
 
 ### Experimental real runner
 

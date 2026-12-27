@@ -2,7 +2,7 @@
 
 ## Control plane
 
-The public management API is OData via go-odata. Entity sets are read-only; state changes use explicitly registered actions. The scaffold runs in single-user development mode and uses one worker process. There is deliberately no tenant header pretending to be authorization.
+The public management API is OData via go-odata. Session creation and title updates use native entity CRUD; cancellation uses a bound action. Profiles, executions and events are read-only to API clients. The scaffold runs in single-user development mode and uses one worker process. There is deliberately no tenant header pretending to be authorization.
 
 ```mermaid
 flowchart TD
@@ -15,7 +15,7 @@ flowchart TD
  Docker --> OC[OpenCode CLI]
 ```
 
-Session persists logical ownership and task metadata; Execution records a worker attempt; SessionEvent records output and state. Currently each session has one execution. The profile model snapshots the profile model name and version into the session. Profiles are seeded, not edited through the current UI.
+Session persists logical ownership and task metadata; Execution records a worker attempt; SessionEvent records output and state. Currently each session has one execution. The native POST to Sessions uses GORM callbacks within the go-odata transaction to snapshot the profile and enqueue the initial execution and event atomically. Navigation properties connect sessions to Profile, Executions and Events. The server owns all lifecycle fields. The profile model snapshots the profile model name and version into the session. Profiles are seeded, not edited through the current UI.
 
 ## State machine
 
@@ -23,7 +23,7 @@ queued -> running -> succeeded / failed
 queued -> cancelled
 running -> cancel_requested -> cancelled
 
-The worker claims by conditional status update; the action and finalization update state transactionally. No restart recovery, distributed leases, retries, or multi-worker support yet. On a crash a real container may survive; reconcile labeled containers and stale executions manually during development.
+The worker claims by conditional status update; the bound Cancel action and finalization update state transactionally. No restart recovery, distributed leases, retries, or multi-worker support yet. On a crash a real container may survive; reconcile labeled containers and stale executions manually during development.
 
 ## Target security design
 
@@ -40,7 +40,7 @@ The worker claims by conditional status update; the action and finalization upda
 
 1. **Identity & profiles**: OIDC, organization/user entities, policy scoping, immutable profile revisions, approved skill/plugin storage and config generation. No raw secrets in profile JSON.
 2. **Runner protocol**: separate host agent, lease/heartbeat and cancellation, cleanup/reconciliation, image pinning, resource quotas, workspace volume; replace one-shot CLI with versioned OpenCode server client.
-3. **Interactive sessions**: persist workspace and OpenCode state securely; resume with fresh grants, event replay with sequence numbers and authenticated SSE.
+3. **Interactive sessions**: persist workspace and OpenCode state securely; introduce bound Resume and SendMessage actions when supported by the runtime, resume with fresh grants, event replay with sequence numbers and authenticated SSE.
 4. **Credentials & MCP**: vault provider interface, TTL grants, LiteLLM integration, Jira OAuth/PAT proxy, service identity for automations.
 5. **GitHub App**: verified webhooks, idempotency, authorize actor and installation, fetch trusted issue context, branch & draft PR publishing outside workload; no auto-merge.
 6. **GitLab/Jira**: additional adapters, issue mappings, review comments and follow-up instructions.
@@ -50,6 +50,6 @@ The worker claims by conditional status update; the action and finalization upda
 
 - Pin go-odata v1.1.0 and toolchain Go 1.26.12, using the documented action registration and custom base path API.
 - Single tenant, local-only defaults, demo mode first. No fake production auth or claims of strong container isolation.
-- Start with OData queries and actions; internal worker protocol need not be OData.
+- Use OData CRUD, navigation and bound lifecycle actions; internal worker protocol need not be OData.
 - UI polls rather than implementing a misleading event-stream stub.
 - Project: Delegrove; Go module: `github.com/nlstn/delegrove/backend`.

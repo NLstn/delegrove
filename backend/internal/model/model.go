@@ -26,27 +26,32 @@ type Profile struct {
 }
 
 type Session struct {
-	ID             uuid.UUID `json:"ID" gorm:"type:uuid;primaryKey" odata:"key"`
-	ProfileID      uuid.UUID `json:"ProfileID" gorm:"type:uuid;index"`
-	ProfileVersion int       `json:"ProfileVersion"`
-	Title          string    `json:"Title"`
-	Repository     string    `json:"Repository"`
-	Prompt         string    `json:"Prompt"`
-	Model          string    `json:"Model"`
-	Status         string    `json:"Status" gorm:"index"`
-	RunnerMode     string    `json:"RunnerMode"`
-	CreatedAt      time.Time `json:"CreatedAt"`
-	UpdatedAt      time.Time `json:"UpdatedAt"`
+	ID             uuid.UUID `json:"ID" gorm:"type:uuid;primaryKey" odata:"key,auto"`
+	ProfileID      uuid.UUID `json:"ProfileID" gorm:"type:uuid;index" odata:"required,annotation:Core.Immutable"`
+	ProfileVersion int       `json:"ProfileVersion" odata:"auto"`
+	Title          string    `json:"Title" odata:"required,maxlength=200"`
+	Repository     string    `json:"Repository" odata:"required,maxlength=250,annotation:Core.Immutable"`
+	Prompt         string    `json:"Prompt" odata:"required,maxlength=16000,annotation:Core.Immutable"`
+	Model          string    `json:"Model" odata:"auto"`
+	Status         string    `json:"Status" gorm:"index" odata:"auto"`
+	RunnerMode     string    `json:"RunnerMode" odata:"auto"`
+	CreatedAt      time.Time `json:"CreatedAt" odata:"auto"`
+	UpdatedAt      time.Time `json:"UpdatedAt" odata:"auto"`
+
+	Profile    *Profile       `json:"Profile,omitempty" gorm:"foreignKey:ProfileID;references:ID"`
+	Executions []Execution    `json:"Executions,omitempty" gorm:"foreignKey:SessionID;references:ID"`
+	Events     []SessionEvent `json:"Events,omitempty" gorm:"foreignKey:SessionID;references:ID"`
 }
 
 type Execution struct {
-	ID         uuid.UUID  `json:"ID" gorm:"type:uuid;primaryKey" odata:"key"`
-	SessionID  uuid.UUID  `json:"SessionID" gorm:"type:uuid;index"`
-	Status     string     `json:"Status" gorm:"index"`
-	StartedAt  *time.Time `json:"StartedAt"`
-	FinishedAt *time.Time `json:"FinishedAt"`
-	CreatedAt  time.Time  `json:"CreatedAt"`
-	UpdatedAt  time.Time  `json:"UpdatedAt"`
+	ID         uuid.UUID      `json:"ID" gorm:"type:uuid;primaryKey" odata:"key"`
+	SessionID  uuid.UUID      `json:"SessionID" gorm:"type:uuid;index"`
+	Status     string         `json:"Status" gorm:"index"`
+	StartedAt  *time.Time     `json:"StartedAt"`
+	FinishedAt *time.Time     `json:"FinishedAt"`
+	CreatedAt  time.Time      `json:"CreatedAt"`
+	UpdatedAt  time.Time      `json:"UpdatedAt"`
+	Events     []SessionEvent `json:"Events,omitempty" gorm:"foreignKey:ExecutionID;references:ID"`
 }
 
 type SessionEvent struct {

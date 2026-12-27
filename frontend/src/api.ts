@@ -12,7 +12,8 @@ export const api={
  health:()=>request<{status:string;runnerMode:string}>('/healthz'),
  profiles:()=>request<Collection<Profile>>('/odata/Profiles?$orderby=Name'),
  sessions:()=>request<Collection<Session>>('/odata/Sessions?$orderby=CreatedAt%20desc&$top=100'),
- events:(id:string)=>request<Collection<SessionEvent>>('/odata/SessionEvents?'+new URLSearchParams({'$filter':`SessionID eq ${id}`,'$orderby':'CreatedAt desc','$top':'100'})),
- start:(data:{Title:string;Repository:string;Prompt:string;ProfileID:string})=>request<Session>('/odata/StartSession',{method:'POST',body:JSON.stringify(data)}),
- cancel:(id:string)=>request<void>('/odata/CancelSession',{method:'POST',body:JSON.stringify({SessionID:id})})
+ events:(id:string)=>request<Collection<SessionEvent>>(`/odata/Sessions(${id})/Events?`+new URLSearchParams({'$orderby':'CreatedAt desc','$top':'100'})),
+ createSession:(data:{Title:string;Repository:string;Prompt:string;ProfileID:string})=>request<Session>('/odata/Sessions',{method:'POST',body:JSON.stringify(data)}),
+ rename:(id:string,Title:string)=>request<void>(`/odata/Sessions(${id})`,{method:'PATCH',body:JSON.stringify({Title})}),
+ cancel:(id:string)=>request<void>(`/odata/Sessions(${id})/Delegrove.Cancel`,{method:'POST',body:'{}'})
 };
