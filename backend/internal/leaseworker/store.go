@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/access"
+	"github.com/nlstn/delegrove/backend/internal/capacity"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -35,8 +37,12 @@ type Claim struct {
 	Session   model.Session
 	Execution model.Execution
 	Lease     model.WorkerLease
+	RunBudget time.Duration
 }
-type candidate struct{ SessionID, ExecutionID uuid.UUID }
+type candidate struct {
+	SessionID, ExecutionID uuid.UUID
+	CreatedAt              time.Time
+}
 type Store struct {
 	db           *gorm.DB
 	holder       uuid.UUID
@@ -57,7 +63,7 @@ func dbNow(tx *gorm.DB) (time.Time, error) {
 
 // The shared simulation needs no prompt, repository URL, profile, or model.
 func sessionMetadata(tx *gorm.DB) *gorm.DB {
-	return tx.Select("id", "owner_id", "team_id", "status", "runner_mode")
+	return tx.Select("id", "owner_id", "team_id", "status", "runner_mode", "runner_size", "cpu_milli", "memory_mib", "scratch_mib", "processes", "queue_reason")
 }
 
 func scopeOf(s model.Session) (model.Scope, error) {
@@ -130,100 +136,221 @@ func (g *Guard) Close() {
 }
 func (g *Guard) alive(ctx context.Context) error { return g.conn.PingContext(ctx) }
 
-// ClaimNext returns a guarded claim with the first persisted fencing token.
-// Membership authorization is checked under the same access-policy lock used
-// by account suspension and cancellation before the session row is locked.
-func (s *Store) ClaimNext(ctx context.Context) (*Claim, *Guard, error) {
-	candidates, err := s.candidates(ctx, false)
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, c := range candidates {
-		guard, err := s.tryGuard(ctx, c.ExecutionID)
-		if errors.Is(err, ErrIdle) {
-			continue
-		}
-		if err != nil {
-			return nil, nil, err
-		}
-		claim, err := s.claim(ctx, c)
-		if errors.Is(err, ErrIdle) {
-			guard.Close()
-			continue
-		}
-		if err != nil {
-			guard.Close()
-			return nil, nil, err
-		}
-		return claim, guard, nil
-	}
-	return nil, nil, ErrIdle
+// ClaimNext serializes candidate ordering and allocations under AccessPolicy.
+// A guarded candidate is selected by least recently served team then member,
+// with oldest work first after the aging threshold. The guard remains held
+// until terminal cleanup. Skip quota-blocked candidates without head-of-line
+// blocking unrelated teams; an older feasible job reserves its conflicting
+// quota scopes from newer claims until capacity drains.
+const agingThreshold = 2 * time.Minute
+
+type agingHold struct {
+	kind  capacity.ScopeKind
+	scope model.Scope
 }
-func (s *Store) claim(ctx context.Context, c candidate) (*Claim, error) {
-	var out Claim
-	denied := false
+
+func conflicts(h agingHold, scope model.Scope) bool {
+	switch h.kind {
+	case capacity.User:
+		return h.scope.Owner == scope.Owner
+	case capacity.Team:
+		return h.scope.Team == scope.Team
+	case capacity.Member:
+		return h.scope == scope
+	default:
+		return true
+	}
+}
+func (s *Store) fairCandidates(tx *gorm.DB, now time.Time, offset int) ([]candidate, error) {
+	var rows []candidate
+	err := tx.Session(&gorm.Session{NewDB: true}).Table("sessions").Select("sessions.id AS session_id, executions.id AS execution_id, sessions.created_at AS created_at").Joins("JOIN executions ON executions.session_id = sessions.id").Joins("LEFT JOIN scheduling_cursors AS t ON t.team_id = sessions.team_id AND t.owner_id = ?", uuid.Nil).Joins("LEFT JOIN scheduling_cursors AS m ON m.team_id = sessions.team_id AND m.owner_id = sessions.owner_id").Where("sessions.runner_mode = ? AND sessions.status = ? AND executions.status = ? AND sessions.owner_id IS NOT NULL AND sessions.team_id IS NOT NULL", "shared", model.Queued, model.Queued).Order(clause.OrderBy{Expression: clause.Expr{SQL: "CASE WHEN sessions.created_at <= ? THEN sessions.created_at END ASC NULLS LAST, t.last_claimed_at ASC NULLS FIRST, m.last_claimed_at ASC NULLS FIRST, sessions.created_at ASC, sessions.id ASC", Vars: []any{now.Add(-agingThreshold)}, WithoutParentheses: true}}).Offset(offset).Limit(64).Scan(&rows).Error
+	return rows, err
+}
+func (s *Store) ClaimNext(ctx context.Context) (*Claim, *Guard, error) {
+	var claim *Claim
+	var guard *Guard
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var session model.Session
-		if err := sessionMetadata(tx).Take(&session, "id = ?", c.SessionID).Error; err != nil {
+		// Avoid taking the global lock on an idle installation with no submissions.
+		var n int64
+		if err := tx.Model(&model.Session{}).Where("runner_mode = ? AND status = ?", "shared", model.Queued).Count(&n).Error; err != nil {
 			return err
 		}
-		scope, err := scopeOf(session)
-		if err != nil {
+		if n == 0 {
+			return nil
+		}
+		if err := model.LockAccessPolicy(tx.Session(&gorm.Session{NewDB: true})); err != nil {
 			return err
-		}
-		accessErr := scope.CheckMembership(tx.Session(&gorm.Session{NewDB: true}), true)
-		if accessErr != nil && !errors.Is(accessErr, model.ErrTeamAccessDenied) {
-			return accessErr
-		}
-		if err = sessionMetadata(tx).Clauses(clause.Locking{Strength: "UPDATE"}).Take(&session, "id = ?", c.SessionID).Error; err != nil {
-			return err
-		}
-		if session.Status != model.Queued || session.RunnerMode != "shared" || !scope.Owns(&session) {
-			return ErrIdle
-		}
-		var execution model.Execution
-		if err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Take(&execution, "id = ? AND session_id = ?", c.ExecutionID, session.ID).Error; err != nil {
-			return err
-		}
-		if execution.Status != model.Queued || execution.OwnerID == nil || execution.TeamID == nil || *execution.OwnerID != scope.Owner || *execution.TeamID != scope.Team {
-			return ErrIdle
 		}
 		now, err := dbNow(tx)
 		if err != nil {
 			return err
 		}
-		if accessErr != nil {
-			denied = true
-			return finishRows(tx, session, execution.ID, model.Cancelled, "Team access removed before execution", now)
+		holds := []agingHold{}
+		offset := 0
+		for {
+			candidates, err := s.fairCandidates(tx, now, offset)
+			if err != nil {
+				return err
+			}
+			if len(candidates) == 0 {
+				return nil
+			}
+			removed := 0
+			for _, c := range candidates {
+				g, err := s.tryGuard(ctx, c.ExecutionID)
+				if errors.Is(err, ErrIdle) {
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				result, ended, blocked, scope, err := s.claimCandidate(tx, c, now, holds)
+				if err != nil {
+					g.Close()
+					return err
+				}
+				if result != nil {
+					claim = result
+					guard = g
+					return nil
+				}
+				g.Close()
+				if ended {
+					removed++
+					continue
+				}
+				if len(blocked) > 0 && !c.CreatedAt.After(now.Add(-agingThreshold)) {
+					temporary := true
+					for _, b := range blocked {
+						if !b.Transient {
+							temporary = false
+						}
+					}
+					if temporary {
+						for _, b := range blocked {
+							h := agingHold{kind: b.Kind, scope: scope}
+							known := false
+							for _, old := range holds {
+								if old == h {
+									known = true
+								}
+							}
+							if !known {
+								holds = append(holds, h)
+							}
+						}
+					}
+				}
+			}
+			if len(candidates) < 64 {
+				return nil
+			}
+			offset += len(candidates) - removed
 		}
-		var existing model.WorkerLease
-		err = tx.Take(&existing, "execution_id = ?", execution.ID).Error
-		if err == nil {
-			return ErrIdle
-		}
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
-		lease := model.WorkerLease{ExecutionID: execution.ID, SessionID: session.ID, HolderID: s.holder, Fence: 1, Adapter: "demo", Phase: Starting, ExpiresAt: now.Add(s.ttl), Deadline: now.Add(s.timeout)}
-		if err = tx.Create(&lease).Error; err != nil {
-			return err
-		}
-		if err = tx.Model(&session).Update("status", model.Running).Error; err != nil {
-			return err
-		}
-		if err = tx.Model(&execution).Updates(map[string]any{"status": model.Running, "started_at": now}).Error; err != nil {
-			return err
-		}
-		if err = model.Event(tx, session.ID, execution.ID, "status", "Demo worker claimed execution"); err != nil {
-			return err
-		}
-		out = Claim{Session: session, Execution: execution, Lease: lease}
-		return nil
 	})
-	if err == nil && denied {
-		return nil, ErrIdle
+	if err != nil {
+		if guard != nil {
+			guard.Close()
+		}
+		return nil, nil, err
 	}
-	return &out, err
+	if claim == nil {
+		return nil, nil, ErrIdle
+	}
+	return claim, guard, nil
+}
+func setReason(tx *gorm.DB, s model.Session, reason string) error {
+	if s.QueueReason == reason {
+		return nil
+	}
+	return tx.Model(&model.Session{}).Where("id = ? AND status = ?", s.ID, model.Queued).Update("queue_reason", reason).Error
+}
+func (s *Store) claimCandidate(tx *gorm.DB, c candidate, now time.Time, holds []agingHold) (*Claim, bool, []capacity.Block, model.Scope, error) {
+	var session model.Session
+	empty := model.Scope{}
+	if err := sessionMetadata(tx).Clauses(clause.Locking{Strength: "UPDATE"}).Take(&session, "id = ?", c.SessionID).Error; err != nil {
+		return nil, false, nil, empty, err
+	}
+	scope, err := scopeOf(session)
+	if err != nil {
+		return nil, false, nil, empty, err
+	}
+	if session.Status != model.Queued || session.RunnerMode != "shared" || !scope.Owns(&session) {
+		return nil, false, nil, scope, nil
+	}
+	var execution model.Execution
+	if err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Take(&execution, "id = ? AND session_id = ?", c.ExecutionID, session.ID).Error; err != nil {
+		return nil, false, nil, scope, err
+	}
+	if execution.Status != model.Queued || execution.OwnerID == nil || execution.TeamID == nil || *execution.OwnerID != scope.Owner || *execution.TeamID != scope.Team {
+		return nil, false, nil, scope, nil
+	}
+	q, err := access.ResolveQuota(tx.Session(&gorm.Session{NewDB: true}), scope, now)
+	if errors.Is(err, access.ErrDenied) {
+		return nil, true, nil, scope, finishRows(tx, session, execution.ID, model.Cancelled, "Team access removed before execution", now)
+	}
+	if err != nil {
+		return nil, false, nil, scope, err
+	}
+	var existing model.WorkerLease
+	err = tx.Take(&existing, "execution_id = ?", execution.ID).Error
+	if err == nil {
+		return nil, false, nil, scope, setReason(tx, session, "Waiting for existing execution lease to be reconciled")
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, false, nil, scope, err
+	}
+	size, err := capacity.SelectSize(q, session.RunnerSize)
+	if capacity.IsRejection(err) {
+		return nil, false, nil, scope, setReason(tx, session, capacity.PolicyBlocked)
+	}
+	if err != nil {
+		return nil, false, nil, scope, err
+	}
+	if session.RunnerSize == "" { // Legacy unallocated preview sessions get their first snapshot under the current policy.
+		capacity.Snapshot(&session, size)
+		if err = tx.Model(&model.Session{}).Where("id = ? AND status = ?", session.ID, model.Queued).Updates(map[string]any{"runner_size": size.Name, "cpu_milli": size.CPUMilli, "memory_mib": size.MemoryMiB, "scratch_mib": size.ScratchMiB, "processes": size.Processes}).Error; err != nil {
+			return nil, false, nil, scope, err
+		}
+	} else if !capacity.Matches(session, size) {
+		return nil, false, nil, scope, setReason(tx, session, capacity.SizeChanged)
+	}
+	for _, h := range holds {
+		if conflicts(h, scope) {
+			return nil, false, nil, scope, setReason(tx, session, "Waiting for capacity to drain for an older task")
+		}
+	}
+	blocked, err := capacity.Blockers(tx.Session(&gorm.Session{NewDB: true}), scope, q, size)
+	if err != nil {
+		return nil, false, nil, scope, err
+	}
+	if len(blocked) > 0 {
+		return nil, false, blocked, scope, setReason(tx, session, capacity.Reason(blocked))
+	}
+	deadline := now.Add(s.timeout)
+	runtime := q.Binding["runtimeSeconds"].Value
+	if budget := time.Duration(runtime) * time.Second; budget < s.timeout {
+		deadline = now.Add(budget)
+	}
+	lease := model.WorkerLease{ExecutionID: execution.ID, SessionID: session.ID, HolderID: s.holder, Fence: 1, Adapter: "demo", Phase: Starting, ExpiresAt: now.Add(s.ttl), Deadline: deadline, OwnerID: &scope.Owner, TeamID: &scope.Team, ReservedSize: size.Name, ReservedCPUMilli: size.CPUMilli, ReservedMemoryMiB: size.MemoryMiB}
+	if err = tx.Create(&lease).Error; err != nil {
+		return nil, false, nil, scope, err
+	}
+	if err = tx.Model(&session).Updates(map[string]any{"status": model.Running, "queue_reason": ""}).Error; err != nil {
+		return nil, false, nil, scope, err
+	}
+	if err = tx.Model(&execution).Updates(map[string]any{"status": model.Running, "started_at": now}).Error; err != nil {
+		return nil, false, nil, scope, err
+	}
+	for _, owner := range []uuid.UUID{uuid.Nil, scope.Owner} {
+		if err = tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&model.SchedulingCursor{TeamID: scope.Team, OwnerID: owner, LastClaimedAt: now}).Error; err != nil {
+			return nil, false, nil, scope, err
+		}
+	}
+	if err = model.Event(tx, session.ID, execution.ID, "status", "Demo worker claimed execution and reserved capacity"); err != nil {
+		return nil, false, nil, scope, err
+	}
+	return &Claim{Session: session, Execution: execution, Lease: lease, RunBudget: deadline.Sub(now)}, false, nil, scope, nil
 }
 
 // Lock in session -> lease order, as Cancel locks the session first. All writes
@@ -367,7 +494,7 @@ func (s *Store) Finish(ctx context.Context, c *Claim) error {
 	})
 }
 func finishRows(tx *gorm.DB, session model.Session, executionID uuid.UUID, status, message string, now time.Time) error {
-	result := tx.Model(&model.Session{}).Where("id = ? AND status = ?", session.ID, session.Status).Update("status", status)
+	result := tx.Model(&model.Session{}).Where("id = ? AND status = ?", session.ID, session.Status).Updates(map[string]any{"status": status, "queue_reason": ""})
 	if result.Error != nil {
 		return result.Error
 	}

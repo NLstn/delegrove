@@ -98,8 +98,8 @@ export function EffectiveQuotaView({ team }: { team: string }) {
     >
       <summary>Your effective compute policy</summary>
       <p>
-        Policy preview only. Capacity enforcement and real agent runners are not
-        enabled yet.
+        Limits are enforced on shared submissions and simulation workers. Real
+        agent execution is not enabled yet.
       </p>
       {error && <p role="alert">{error}</p>}
       {quota && (
@@ -342,9 +342,9 @@ export function QuotaAdmin({
     <section className="panel admin-panel">
       <h2>Compute quota policies</h2>
       <p>
-        Configuration preview. Empty numbers inherit, zero disables the
-        corresponding allowance. Actual scheduling enforcement follows in the
-        next implementation step.
+        Empty numbers inherit; zero disables the corresponding allowance. New
+        shared submissions and claims use current policy. Running reservations
+        are retained until cleanup.
       </p>
       <div className="admin-fields">
         <label>

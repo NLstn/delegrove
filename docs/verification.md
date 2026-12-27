@@ -24,6 +24,12 @@ The PostgreSQL worker tests use a disposable schema in `DELEGROVE_TEST_POSTGRES`
 
 ### Quota policy preview
 
-`go test ./internal/access -run '^TestQuotaResolution$'` table-tests resolution, expiry, independent cross-team and member scopes, zero/empty/invalid limits, platform tightening and disabled sizes. `go test ./internal/auth -run '^TestQuotaAdministration$'` exercises authenticated configuration, scoped administrators, persisted defaults and exceptions, cross-team effective resolution and audit in SQLite and PostgreSQL. Actual admission and capacity enforcement are not part of this policy-only step.
+`go test ./internal/access -run '^TestQuotaResolution$'` table-tests resolution, expiry, independent cross-team and member scopes, zero/empty/invalid limits, platform tightening and disabled sizes. `go test ./internal/auth -run '^TestQuotaAdministration$'` exercises authenticated configuration, scoped administrators, persisted defaults and exceptions, cross-team effective resolution and audit in SQLite and PostgreSQL. Admission and capacity enforcement are covered separately by the scheduling tests below.
 
 The quota editor and effective-policy view were also exercised in Chromium against the real HTTP handlers and three synthetic sign-ins. A team admin changed the default and an expiring exception; a platform administrator tightened the hard user ceiling. The ordinary member saw the changed binding source and value across both teams.
+
+### Atomic admission and fair scheduling
+
+The PostgreSQL worker suite additionally tests concurrent public OData submissions (queue/rate 429 and Retry-After), accepted cancellation accounting, cross-team user/member/team limits, named size snapshot and blocked changed size, competing workers for a last slot, CPU/RAM limits, runtime deadline, fair team/member rotation, aged larger work draining conflicting capacity while unrelated teams proceed, stale/expired guarded reservations, legacy unknown allocations and exactly-once terminal cleanup. The implementation uses one AccessPolicy row lock for demo admissions and fair claims; scalability under sustained load is a later milestone. Running reservations survive policy tightening until guarded cleanup; no silent capacity release or real external execution.
+
+Chromium was also exercised against the shared dashboard, real HTTP handlers and a disposable PostgreSQL database using synthetic OIDC sign-in: select a named size, claim one task, show a second waiting for capacity, reject a third with the queue limit and retry hint, cancel the waiting task, submit again, release the first reservation, and complete the remaining task with the demo worker.

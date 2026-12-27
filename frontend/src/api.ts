@@ -12,12 +12,26 @@ export type Session = {
   Model: string;
   Status: string;
   RunnerMode: string;
+  RunnerSize: string;
+  CPUMilli: number;
+  MemoryMiB: number;
+  QueueReason: string;
   CreatedAt: string;
   UpdatedAt: string;
   ProfileID: string;
   ProfileVersion: number;
   TeamID?: string;
   OwnerID?: string;
+};
+export type EligibleSize = {
+  name: string;
+  enabled: boolean;
+  cpuMilli: number;
+  memoryMiB: number;
+  scratchMiB: number;
+  processes: number;
+  allowed: boolean;
+  blockedBy: string[];
 };
 export type SessionEvent = {
   ID: string;
@@ -82,8 +96,10 @@ async function request<T>(
   });
   if (!response.ok) {
     const body = await response.json().catch(() => null);
+    const retry = response.headers.get("Retry-After");
     throw new Error(
-      body?.error?.message ?? `Request failed (${response.status})`,
+      (body?.error?.message ?? `Request failed (${response.status})`) +
+        (retry ? ` Retry in about ${retry} seconds.` : ""),
     );
   }
   if (response.status === 204) return undefined as T;
@@ -95,6 +111,10 @@ function directory(path: string, q: string, offset: number) {
 export const api = {
   browserSession: () => request<BrowserSession>("/auth/session"),
   health: () => request<{ status: string; runnerMode: string }>("/healthz"),
+  eligibleSizes: (team: string) =>
+    request<{ sizes: EligibleSize[] }>(
+      "/access/quotas/effective?" + new URLSearchParams({ team }),
+    ),
   profiles: (team?: string) =>
     request<Collection<Profile>>(
       "/odata/Profiles?$orderby=Name",
@@ -136,6 +156,7 @@ export const api = {
       Repository: string;
       Prompt: string;
       ProfileID: string;
+      RunnerSize?: string;
     },
     team?: string,
   ) =>

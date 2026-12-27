@@ -30,17 +30,23 @@ type Profile struct {
 
 type Session struct {
 	ID             uuid.UUID  `json:"ID" gorm:"type:uuid;primaryKey" odata:"key,auto"`
-	OwnerID        *uuid.UUID `json:"OwnerID" gorm:"type:uuid;index:idx_session_owner_team" odata:"auto"`
-	TeamID         *uuid.UUID `json:"TeamID" gorm:"type:uuid;index:idx_session_owner_team" odata:"annotation:Core.Immutable"`
+	OwnerID        *uuid.UUID `json:"OwnerID" gorm:"type:uuid;index:idx_session_owner_team;index:idx_session_owner_submit,priority:1" odata:"auto"`
+	TeamID         *uuid.UUID `json:"TeamID" gorm:"type:uuid;index:idx_session_owner_team;index:idx_session_team_submit,priority:1" odata:"annotation:Core.Immutable"`
 	ProfileID      uuid.UUID  `json:"ProfileID" gorm:"type:uuid;index" odata:"required,annotation:Core.Immutable"`
 	ProfileVersion int        `json:"ProfileVersion" odata:"auto"`
 	Title          string     `json:"Title" odata:"required,maxlength=200"`
 	Repository     string     `json:"Repository" odata:"required,maxlength=250,annotation:Core.Immutable"`
 	Prompt         string     `json:"Prompt" odata:"required,maxlength=16000,annotation:Core.Immutable"`
 	Model          string     `json:"Model" odata:"auto"`
-	Status         string     `json:"Status" gorm:"index" odata:"auto"`
-	RunnerMode     string     `json:"RunnerMode" odata:"auto"`
-	CreatedAt      time.Time  `json:"CreatedAt" odata:"auto"`
+	Status         string     `json:"Status" gorm:"index;index:idx_session_queue,priority:2" odata:"auto"`
+	RunnerMode     string     `json:"RunnerMode" gorm:"index:idx_session_queue,priority:1" odata:"auto"`
+	RunnerSize     string     `json:"RunnerSize" gorm:"not null;default:''" odata:"annotation:Core.Immutable"`
+	CPUMilli       int64      `json:"CPUMilli" gorm:"column:cpu_milli;not null;default:0" odata:"auto"`
+	MemoryMiB      int64      `json:"MemoryMiB" gorm:"column:memory_mib;not null;default:0" odata:"auto"`
+	ScratchMiB     int64      `json:"ScratchMiB" gorm:"column:scratch_mib;not null;default:0" odata:"auto"`
+	Processes      int64      `json:"Processes" gorm:"not null;default:0" odata:"auto"`
+	QueueReason    string     `json:"QueueReason" gorm:"not null;default:''" odata:"auto"`
+	CreatedAt      time.Time  `json:"CreatedAt" gorm:"index:idx_session_queue,priority:3;index:idx_session_owner_submit,priority:2;index:idx_session_team_submit,priority:2" odata:"auto"`
 	UpdatedAt      time.Time  `json:"UpdatedAt" odata:"auto"`
 
 	Profile    *Profile       `json:"Profile,omitempty" gorm:"foreignKey:ProfileID;references:ID"`
@@ -83,7 +89,7 @@ type Credential struct {
 
 func Migrate(db *gorm.DB) error {
 	return db.AutoMigrate(&Profile{}, &Session{}, &Execution{}, &SessionEvent{}, &Credential{}, &User{},
-		&BrowserSession{}, &LoginAttempt{}, &Team{}, &Membership{}, &AccessPolicy{}, &AccessEvent{}, &WorkerLease{}, &PlatformQuota{}, &TeamQuota{}, &UserQuota{}, &MemberQuota{})
+		&BrowserSession{}, &LoginAttempt{}, &Team{}, &Membership{}, &AccessPolicy{}, &AccessEvent{}, &WorkerLease{}, &PlatformQuota{}, &TeamQuota{}, &UserQuota{}, &MemberQuota{}, &SchedulingCursor{})
 }
 
 func Seed(db *gorm.DB, name, model string) error {

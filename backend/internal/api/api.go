@@ -3,13 +3,16 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/capacity"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	odata "github.com/nlstn/go-odata"
 	"gorm.io/gorm"
@@ -112,6 +115,32 @@ func newAPI(db *gorm.DB, mode string, shared bool) (http.Handler, error) {
 		if patch {
 			ctx = model.WithTitlePatch(ctx)
 		}
+		if create && shared {
+			var rejection *capacity.Rejection
+			ctx = model.WithAdmission(ctx, func(tx *gorm.DB, s *model.Session, scope model.Scope) error {
+				err := capacity.Admit(tx, s, scope)
+				if err != nil {
+					errors.As(err, &rejection)
+				}
+				return err
+			})
+			// go-odata v1.2 maps GORM create-hook failures to 500. Translate only
+			// the typed trusted rejection, after the native transaction rolls back.
+			response := newBufferedResponse()
+			service.ServeHTTP(response, r.WithContext(ctx))
+			if rejection != nil {
+				if rejection.RetryAfter > 0 {
+					w.Header().Set("Retry-After", strconv.Itoa(rejection.RetryAfter))
+				}
+				if v := response.header.Get("OData-Version"); v != "" {
+					w.Header().Set("OData-Version", v)
+				}
+				problem(w, rejection.Status, rejection.Code, rejection.Message)
+				return
+			}
+			response.flush(w)
+			return
+		}
 		service.ServeHTTP(w, r.WithContext(ctx))
 	}))
 	return mux, nil
@@ -150,7 +179,7 @@ func cancelSession(w http.ResponseWriter, r *http.Request, binding any, _ map[st
 	if s.Status == model.Queued {
 		next = model.Cancelled
 	}
-	result := tx.Model(&model.Session{}).Where("id = ? AND status = ?", s.ID, s.Status).Update("status", next)
+	result := tx.Model(&model.Session{}).Where("id = ? AND status = ?", s.ID, s.Status).Updates(map[string]any{"status": next, "queue_reason": ""})
 	if result.Error != nil {
 		return result.Error
 	}
@@ -185,12 +214,19 @@ func validateMutation(w http.ResponseWriter, r *http.Request, db *gorm.DB, scope
 		return false
 	}
 	for k := range fields {
-		if k != "Title" && !(create && (k == "Repository" || k == "Prompt" || k == "ProfileID" || (shared && k == "TeamID"))) {
+		if k != "Title" && !(create && (k == "Repository" || k == "Prompt" || k == "ProfileID" || (shared && (k == "TeamID" || k == "RunnerSize")))) {
 			problem(w, 400, "ReadOnlyProperty", "Property "+k+" cannot be set by this operation.")
 			return false
 		}
 	}
 	if create && shared {
+		if raw, ok := fields["RunnerSize"]; ok {
+			var name string
+			if string(raw) == "null" || json.Unmarshal(raw, &name) != nil || len(name) > 32 || name == "" {
+				problem(w, 400, "InvalidRunnerSize", "Provide a runner size name.")
+				return false
+			}
+		}
 		var id uuid.UUID
 		if json.Unmarshal(fields["TeamID"], &id) != nil || id != scope.Team {
 			problem(w, 400, "InvalidInput", "Select your current team.")
@@ -228,4 +264,36 @@ func problem(w http.ResponseWriter, status int, code, message string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": code, "message": message}})
+}
+
+// Buffer only the bounded single-session POST response, not GET/streaming or
+// unrelated actions. Native go-odata response headers/body stay intact on success.
+type bufferedResponse struct {
+	header http.Header
+	body   bytes.Buffer
+	status int
+}
+
+func newBufferedResponse() *bufferedResponse    { return &bufferedResponse{header: make(http.Header)} }
+func (b *bufferedResponse) Header() http.Header { return b.header }
+func (b *bufferedResponse) WriteHeader(status int) {
+	if b.status == 0 {
+		b.status = status
+	}
+}
+func (b *bufferedResponse) Write(p []byte) (int, error) {
+	if b.status == 0 {
+		b.status = 200
+	}
+	return b.body.Write(p)
+}
+func (b *bufferedResponse) flush(w http.ResponseWriter) {
+	for key, values := range b.header {
+		w.Header()[key] = append([]string(nil), values...)
+	}
+	if b.status == 0 {
+		b.status = 200
+	}
+	w.WriteHeader(b.status)
+	_, _ = w.Write(b.body.Bytes())
 }

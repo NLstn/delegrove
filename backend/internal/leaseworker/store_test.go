@@ -458,10 +458,11 @@ func TestWorkerRoleBoundary(t *testing.T) {
 	})
 	grants := []string{
 		"GRANT USAGE ON SCHEMA " + schema + " TO " + role,
-		"GRANT SELECT (id,owner_id,team_id,status,runner_mode,created_at), UPDATE (status,updated_at) ON sessions TO " + role,
+		"GRANT SELECT (id,owner_id,team_id,status,runner_mode,created_at,runner_size,cpu_milli,memory_mib,scratch_mib,processes,queue_reason), UPDATE (status,updated_at,runner_size,cpu_milli,memory_mib,scratch_mib,processes,queue_reason) ON sessions TO " + role,
 		"GRANT SELECT, UPDATE (status,started_at,finished_at,updated_at) ON executions TO " + role,
 		"GRANT INSERT, SELECT (id) ON session_events TO " + role,
-		"GRANT SELECT, INSERT, UPDATE ON worker_leases TO " + role,
+		"GRANT SELECT, INSERT, UPDATE ON worker_leases, scheduling_cursors TO " + role,
+		"GRANT SELECT ON platform_quota, team_quota, user_quota, member_quota TO " + role,
 		"GRANT SELECT (id,suspended) ON users TO " + role,
 		"GRANT SELECT ON memberships TO " + role,
 		"GRANT SELECT (id,revision), UPDATE (revision) ON access_policies TO " + role,

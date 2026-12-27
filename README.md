@@ -109,11 +109,11 @@ Create a session with `POST /odata/Sessions`, including `TeamID` matching the se
 
 `$batch`, `$all`, `$crossjoin`, arbitrary path aliases, asynchronous responses and unsupported navigation paths are disabled. Direct session navigation to `Profile`, `Executions`, and `Events`, supported filters, `$expand`, `$count`, and scoped aggregations are available. The dashboard scopes task lists and status filters to the selected team. Real shared task execution awaits isolated runners.
 
-#### Compute policy preview
+#### Compute quotas and admission
 
-Use **Administration → Compute quota policies** for named runner sizes (millicores, memory and scratch MiB, process limit), platform hard ceilings, team ceilings/member defaults, cross-team user ceilings and expiring member exceptions. The workspace's **Your effective compute policy** view shows the binding value and its source for every dimension and the eligibility reason for each size. This configures policy only; actual queue admission, rate limits and atomic resource reservation are implemented separately in #17.
+Use **Administration → Compute quota policies** for named runner sizes (millicores, memory and scratch MiB, process limit), platform hard ceilings, team ceilings/member defaults, cross-team user ceilings and expiring member exceptions. The workspace's **Your effective compute policy** view shows the binding value and its source for every dimension and the eligibility reason for each size. Shared submission and worker admission enforce these policies. Choose a permitted runner size when submitting; the API snapshots its resource values and returns a retryable `429` with `Retry-After` when the queue or submission rate is full. Older clients omitting the size receive the smallest eligible size. A valid task waits when active capacity is busy; the session displays a queue reason.
 
-Numeric `null` or absent values inherit; `0` is an explicit prohibition; negatives and out-of-range values are invalid. An absent/null size list inherits, `[]` allows no sizes. Disabled sizes cannot be selected. A member exception replaces only the specified member-default dimensions, expires at the provided timestamp and never widens the hard platform, shared team or cross-team user ceilings. Removing a membership clears its exception. Platform ceilings can be tightened without changing existing defaults; the smaller effective limit wins. The member, team and cross-team user limits remain separate scopes for scheduling. Runtime, submission rate and concurrent/queued jobs are separate dimensions.
+Numeric `null` or absent values inherit; `0` is an explicit prohibition; negatives and out-of-range values are invalid. An absent/null size list inherits, `[]` allows no sizes. Disabled sizes cannot be selected. A member exception replaces only the specified member-default dimensions, expires at the provided timestamp and never widens the hard platform, shared team or cross-team user ceilings. Removing a membership clears its exception. Platform ceilings can be tightened without changing existing defaults; the smaller effective limit wins. The member, team and cross-team user limits remain separate scopes for scheduling. Runtime, submission rate and concurrent/queued jobs are separate dimensions. Accepted submissions (even later cancelled ones) count against a sliding 60-second rate window. Queue depth counts only queued shared tasks. Active slots, CPU and RAM are reserved in one transaction at member, team and cross-team user scope; a reservation remains charged through confirmed cleanup even if its lease expires. Runtime is bounded by the policy at claim. A changed size definition or revoked size blocks the queued task until it is cancelled/resubmitted or becomes eligible with its original snapshot.
 
 Authenticated read-only effective view: `GET /access/quotas/effective?team=<team-id>`. Admin GET/PUT configuration endpoints are `/access/quotas/platform`, `/access/quotas/teams/<team-id>`, `/access/quotas/users/<user-id>`, and `/access/quotas/teams/<team-id>/members/<user-id>`. Every PUT replaces the corresponding configuration; use null/absent fields to inherit and a null expiration with empty limits to clear an exception. Only platform administrators edit global or cross-team user policy; team administrators edit only their own teams and member exceptions, within the platform ceiling. Policy changes are audited.
 
@@ -125,12 +125,14 @@ The API never launches the shared worker. Start the API first to migrate the dat
 CREATE ROLE delegrove_worker LOGIN;
 -- Set its password securely, e.g. with psql's \password delegrove_worker.
 GRANT USAGE ON SCHEMA public TO delegrove_worker;
-GRANT SELECT (id, owner_id, team_id, status, runner_mode, created_at),
-      UPDATE (status, updated_at) ON sessions TO delegrove_worker;
+GRANT SELECT (id, owner_id, team_id, status, runner_mode, created_at,
+              runner_size, cpu_milli, memory_mib, scratch_mib, processes, queue_reason),
+      UPDATE (status, updated_at, runner_size, cpu_milli, memory_mib, scratch_mib, processes, queue_reason) ON sessions TO delegrove_worker;
 GRANT SELECT, UPDATE (status, started_at, finished_at, updated_at)
       ON executions TO delegrove_worker;
 GRANT INSERT, SELECT (id) ON session_events TO delegrove_worker;
-GRANT SELECT, INSERT, UPDATE ON worker_leases TO delegrove_worker;
+GRANT SELECT, INSERT, UPDATE ON worker_leases, scheduling_cursors TO delegrove_worker;
+GRANT SELECT ON platform_quota, team_quota, user_quota, member_quota TO delegrove_worker;
 GRANT SELECT (id, suspended) ON users TO delegrove_worker;
 GRANT SELECT ON memberships TO delegrove_worker;
 GRANT SELECT (id, revision), UPDATE (revision) ON access_policies TO delegrove_worker;
@@ -142,7 +144,9 @@ Supply the dedicated role's authenticated PostgreSQL URL as `WORKER_DATABASE_URL
 go run ./cmd/worker
 ```
 
-The process runs only the resource-free demo simulation. It does not read task prompts, credentials or browser session tokens, clone code, start subprocesses, or contact a model. Multiple demo workers can claim separate attempts. A persisted fencing generation, database-clock expiry and held advisory lock prevent duplicate active attempts and reject stale writes. On expiry, a live advisory lock prevents recovery; after it is released, an abandoned demo attempt is finalized as failed (or cancelled) exactly once, never automatically retried. Cancellation and access removal stop a running demo; repeated accepted cancellations are idempotent. Shared real workloads remain disabled: container/VM cleanup confirmation and capacity reservations must land before running private code or exposing provider access. The old loopback-only Docker adapter is unchanged and does not receive these shared-worker guarantees.
+Stop previous shared workers before upgrading the API schema and worker together; an older active lease without a capacity snapshot blocks new claims until it reaches terminal state or reconciles.
+
+The process runs only the resource-free demo simulation. It does not read task prompts, credentials or browser session tokens, clone code, start subprocesses, or contact a model. Multiple demo workers can claim separate attempts. A persisted fencing generation, database-clock expiry and held advisory lock prevent duplicate active attempts and reject stale writes. On expiry, a live advisory lock prevents recovery; after it is released, an abandoned demo attempt is finalized as failed (or cancelled) exactly once, never automatically retried. Cancellation and access removal stop a running demo; repeated accepted cancellations are idempotent. The shared simulation scheduler rotates persisted turns across teams and then members. Jobs waiting at least two minutes get oldest-first preference; older feasible jobs awaiting busy capacity hold conflicting scopes from newer jobs until space drains. Shared real workloads remain disabled: external container/VM cleanup confirmation and stronger isolation must land before running private code or exposing provider access. The old loopback-only Docker adapter is unchanged and does not receive these shared-worker guarantees.
 
 ### API examples
 
