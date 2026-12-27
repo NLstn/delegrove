@@ -23,7 +23,7 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-const KubernetesProbeAdapter = "kubernetes-probe"
+const KubernetesProbeAdapter = model.KubernetesProbeAdapter
 
 var ErrExternalUncertain = errors.New("external workload creation or cleanup remains uncertain")
 var digestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -443,7 +443,7 @@ func (s *Store) recoverExternal(ctx context.Context) (*Claim, *Guard, error) {
 			if err != nil {
 				return err
 			}
-			if l.Adapter != KubernetesProbeAdapter || l.Phase == Terminal || now.Before(l.ExpiresAt) || session.RunnerMode != "shared" ||
+			if l.Adapter != KubernetesProbeAdapter || l.Phase == Terminal || now.Before(l.ExpiresAt) || session.RunnerMode != "shared" || session.ExecutionAdapter != KubernetesProbeAdapter ||
 				(session.Status != model.Running && session.Status != model.CancelRequested) {
 				return ErrIdle
 			}

@@ -129,7 +129,7 @@ func TestExternalCoordinatorLiveSandbox(t *testing.T) {
 	}
 
 	// Actual native OData submission and real gVisor workload success.
-	success, execSuccess := fixture.queue(t, "live synthetic success")
+	success, execSuccess := fixture.queueProbe(t, "live synthetic success")
 	if err = (probeCoordinator{a, provider}).runOne(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestExternalCoordinatorLiveSandbox(t *testing.T) {
 
 	// Actual terminal evidence gets persisted before a real finalizer removal
 	// and confirmed absence. Inject only a lost response, not a status.
-	lost, execLost := fixture.queue(t, "live lost cleanup acknowledgment")
+	lost, execLost := fixture.queueProbe(t, "live lost cleanup acknowledgment")
 	wrap := &liveLostCleanup{probeProvider: provider}
 	if err = (probeCoordinator{a, wrap}).runOne(ctx); !errors.Is(err, ErrExternalUncertain) || !wrap.lost {
 		t.Fatal("expected only lost cleanup response", err)
@@ -152,8 +152,14 @@ func TestExternalCoordinatorLiveSandbox(t *testing.T) {
 	if err != nil || len(pods.Items) != 0 {
 		t.Fatal("actual pod not removed before lost response", err)
 	}
-	session, execution := fixture.queue(t, "live cancellation")
-	assertExternalIdle(t, b) // actual absence alone must not release the reserved capacity
+	session, execution := fixture.queueProbe(t, "live cancellation")
+	c0, g0, e0 := b.claimKubernetesProbe(ctx)
+	if g0 != nil {
+		g0.Close()
+	}
+	if c0 != nil || !errors.Is(e0, ErrIdle) {
+		t.Fatal("actual absence alone released reserved capacity", e0)
+	}
 	expireExternal(t, db, &Claim{Execution: execLost})
 	if err = (probeCoordinator{b, provider}).recoverOne(ctx); err != nil {
 		t.Fatal(err)

@@ -106,6 +106,15 @@ func (f fixture) request(t *testing.T, method, path, body string, status int) *h
 	}
 	return w
 }
+func (f fixture) queueProbe(t *testing.T, title string) (model.Session, model.Execution) {
+	t.Helper()
+	h, err := api.NewSharedWithAdapter(f.db, model.KubernetesProbeAdapter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.handler = h
+	return f.queue(t, title)
+}
 func (f fixture) queue(t *testing.T, title string) (model.Session, model.Execution) {
 	t.Helper()
 	body, _ := json.Marshal(map[string]string{"Title": title, "Repository": "https://github.com/NLstn/delegrove", "Prompt": "Synthetic simulation only", "TeamID": f.scope.Team.String(), "ProfileID": f.profile.ID.String()})
@@ -458,7 +467,7 @@ func TestWorkerRoleBoundary(t *testing.T) {
 	})
 	grants := []string{
 		"GRANT USAGE ON SCHEMA " + schema + " TO " + role,
-		"GRANT SELECT (id,owner_id,team_id,status,runner_mode,created_at,runner_size,cpu_milli,memory_mib,scratch_mib,processes,queue_reason), UPDATE (status,updated_at,runner_size,cpu_milli,memory_mib,scratch_mib,processes,queue_reason) ON sessions TO " + role,
+		"GRANT SELECT (id,owner_id,team_id,status,runner_mode,execution_adapter,created_at,runner_size,cpu_milli,memory_mib,scratch_mib,processes,queue_reason), UPDATE (status,updated_at,runner_size,cpu_milli,memory_mib,scratch_mib,processes,queue_reason) ON sessions TO " + role,
 		"GRANT SELECT, UPDATE (status,started_at,finished_at,updated_at) ON executions TO " + role,
 		"GRANT INSERT, SELECT (id) ON session_events TO " + role,
 		"GRANT SELECT, INSERT, UPDATE ON worker_leases, scheduling_cursors TO " + role,

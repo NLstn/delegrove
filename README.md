@@ -125,7 +125,7 @@ The API never launches the shared worker. Start the API first to migrate the dat
 CREATE ROLE delegrove_worker LOGIN;
 -- Set its password securely, e.g. with psql's \password delegrove_worker.
 GRANT USAGE ON SCHEMA public TO delegrove_worker;
-GRANT SELECT (id, owner_id, team_id, status, runner_mode, created_at,
+GRANT SELECT (id, owner_id, team_id, status, runner_mode, execution_adapter, created_at,
               runner_size, cpu_milli, memory_mib, scratch_mib, processes, queue_reason),
       UPDATE (status, updated_at, runner_size, cpu_milli, memory_mib, scratch_mib, processes, queue_reason) ON sessions TO delegrove_worker;
 GRANT SELECT, UPDATE (status, started_at, finished_at, updated_at)

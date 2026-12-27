@@ -101,3 +101,12 @@ The coordinator is tested with a synthetic provider and the real node-free Kuber
 - The CLI and driver are for installation probes only; the worker is intentionally **not integrated** with external workloads.
 - The development workspace itself has no live runtime or CNI. The separate disposable GitHub-hosted gVisor/Calico smoke is used for real runtime checks; unit/API tests alone exercise the requested spec, admission and exact UID lifecycle, but cannot prove isolation, real memory/PID enforcement or network enforcement.
 - The durable lifecycle and fixed probe adapter exist internally; enabling the external worker, actual per-pool runtime/network/storage verification, execution-scoped broker grants and real OpenCode invocation remain prerequisites. Keep issue #18 open until the runner-specific prerequisites are met.
+
+Adapter partitioning is server-owned: a new shared session records its selected
+execution adapter, and leases, claims and reconciliation require the same
+partition. Demo remains the default; the shared server command does not yet
+enable external execution. Existing demo roles must receive
+`GRANT SELECT (execution_adapter) ON sessions TO delegrove_worker` when the
+schema gains this column. The separate external role and explicit cluster /
+installation verification are still required before enabling the external
+worker command. Existing shared demo tasks remain assigned to the demo adapter.

@@ -63,7 +63,7 @@ func dbNow(tx *gorm.DB) (time.Time, error) {
 
 // The shared simulation needs no prompt, repository URL, profile, or model.
 func sessionMetadata(tx *gorm.DB) *gorm.DB {
-	return tx.Select("id", "owner_id", "team_id", "status", "runner_mode", "runner_size", "cpu_milli", "memory_mib", "scratch_mib", "processes", "queue_reason")
+	return tx.Select("id", "owner_id", "team_id", "status", "runner_mode", "execution_adapter", "runner_size", "cpu_milli", "memory_mib", "scratch_mib", "processes", "queue_reason")
 }
 
 func scopeOf(s model.Session) (model.Scope, error) {
@@ -77,7 +77,7 @@ func scopeOf(s model.Session) (model.Scope, error) {
 	return scope, nil
 }
 func (s *Store) candidates(ctx context.Context, expired bool) ([]candidate, error) {
-	q := s.db.WithContext(ctx).Table("sessions").Select("sessions.id AS session_id, executions.id AS execution_id").Joins("JOIN executions ON executions.session_id = sessions.id").Where("sessions.runner_mode = ? AND sessions.owner_id IS NOT NULL AND sessions.team_id IS NOT NULL", "shared")
+	q := s.db.WithContext(ctx).Table("sessions").Select("sessions.id AS session_id, executions.id AS execution_id").Joins("JOIN executions ON executions.session_id = sessions.id").Where("sessions.runner_mode = ? AND sessions.execution_adapter = ? AND sessions.owner_id IS NOT NULL AND sessions.team_id IS NOT NULL", "shared", model.DemoAdapter)
 	if expired {
 		q = q.Joins("JOIN worker_leases ON worker_leases.execution_id = executions.id AND worker_leases.session_id=sessions.id").Where("worker_leases.adapter = ? AND worker_leases.phase <> ? AND worker_leases.expires_at <= clock_timestamp()", "demo", Terminal).Order("worker_leases.expires_at, executions.id")
 	} else {
@@ -161,9 +161,9 @@ func conflicts(h agingHold, scope model.Scope) bool {
 		return true
 	}
 }
-func (s *Store) fairCandidates(tx *gorm.DB, now time.Time, offset int) ([]candidate, error) {
+func (s *Store) fairCandidates(tx *gorm.DB, now time.Time, offset int, adapter string) ([]candidate, error) {
 	var rows []candidate
-	err := tx.Session(&gorm.Session{NewDB: true}).Table("sessions").Select("sessions.id AS session_id, executions.id AS execution_id, sessions.created_at AS created_at").Joins("JOIN executions ON executions.session_id = sessions.id").Joins("LEFT JOIN scheduling_cursors AS t ON t.team_id = sessions.team_id AND t.owner_id = ?", uuid.Nil).Joins("LEFT JOIN scheduling_cursors AS m ON m.team_id = sessions.team_id AND m.owner_id = sessions.owner_id").Where("sessions.runner_mode = ? AND sessions.status = ? AND executions.status = ? AND sessions.owner_id IS NOT NULL AND sessions.team_id IS NOT NULL", "shared", model.Queued, model.Queued).Order(clause.OrderBy{Expression: clause.Expr{SQL: "CASE WHEN sessions.created_at <= ? THEN sessions.created_at END ASC NULLS LAST, t.last_claimed_at ASC NULLS FIRST, m.last_claimed_at ASC NULLS FIRST, sessions.created_at ASC, sessions.id ASC", Vars: []any{now.Add(-agingThreshold)}, WithoutParentheses: true}}).Offset(offset).Limit(64).Scan(&rows).Error
+	err := tx.Session(&gorm.Session{NewDB: true}).Table("sessions").Select("sessions.id AS session_id, executions.id AS execution_id, sessions.created_at AS created_at").Joins("JOIN executions ON executions.session_id = sessions.id").Joins("LEFT JOIN scheduling_cursors AS t ON t.team_id = sessions.team_id AND t.owner_id = ?", uuid.Nil).Joins("LEFT JOIN scheduling_cursors AS m ON m.team_id = sessions.team_id AND m.owner_id = sessions.owner_id").Where("sessions.runner_mode = ? AND sessions.execution_adapter = ? AND sessions.status = ? AND executions.status = ? AND sessions.owner_id IS NOT NULL AND sessions.team_id IS NOT NULL", "shared", adapter, model.Queued, model.Queued).Order(clause.OrderBy{Expression: clause.Expr{SQL: "CASE WHEN sessions.created_at <= ? THEN sessions.created_at END ASC NULLS LAST, t.last_claimed_at ASC NULLS FIRST, m.last_claimed_at ASC NULLS FIRST, sessions.created_at ASC, sessions.id ASC", Vars: []any{now.Add(-agingThreshold)}, WithoutParentheses: true}}).Offset(offset).Limit(64).Scan(&rows).Error
 	return rows, err
 }
 func (s *Store) ClaimNext(ctx context.Context) (*Claim, *Guard, error) {
@@ -181,7 +181,7 @@ func (s *Store) claimNextForAdapter(ctx context.Context, adapter string) (*Claim
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// Avoid taking the global lock on an idle installation with no submissions.
 		var n int64
-		if err := tx.Model(&model.Session{}).Where("runner_mode = ? AND status = ?", "shared", model.Queued).Count(&n).Error; err != nil {
+		if err := tx.Model(&model.Session{}).Where("runner_mode = ? AND execution_adapter = ? AND status = ?", "shared", adapter, model.Queued).Count(&n).Error; err != nil {
 			return err
 		}
 		if n == 0 {
@@ -197,7 +197,7 @@ func (s *Store) claimNextForAdapter(ctx context.Context, adapter string) (*Claim
 		holds := []agingHold{}
 		offset := 0
 		for {
-			candidates, err := s.fairCandidates(tx, now, offset)
+			candidates, err := s.fairCandidates(tx, now, offset, adapter)
 			if err != nil {
 				return err
 			}
@@ -284,7 +284,7 @@ func (s *Store) claimCandidate(tx *gorm.DB, c candidate, now time.Time, holds []
 	if err != nil {
 		return nil, false, nil, empty, err
 	}
-	if session.Status != model.Queued || session.RunnerMode != "shared" || !scope.Owns(&session) {
+	if session.Status != model.Queued || session.RunnerMode != "shared" || session.ExecutionAdapter != adapter || !scope.Owns(&session) {
 		return nil, false, nil, scope, nil
 	}
 	var execution model.Execution
@@ -389,7 +389,7 @@ func (s *Store) withLeaseAdapter(ctx context.Context, c *Claim, adapter string, 
 		if err != nil {
 			return err
 		}
-		if lease.Adapter != adapter || lease.HolderID != s.holder || lease.Fence != c.Lease.Fence || lease.Phase == Terminal || !now.Before(lease.ExpiresAt) || session.RunnerMode != "shared" || (session.Status != model.Running && session.Status != model.CancelRequested) {
+		if lease.Adapter != adapter || lease.HolderID != s.holder || lease.Fence != c.Lease.Fence || lease.Phase == Terminal || !now.Before(lease.ExpiresAt) || session.RunnerMode != "shared" || session.ExecutionAdapter != adapter || (session.Status != model.Running && session.Status != model.CancelRequested) {
 			return ErrStale
 		}
 		return change(tx, session, &lease, now)
@@ -571,7 +571,7 @@ func (s *Store) reconcile(ctx context.Context, c candidate) error {
 		if err != nil {
 			return err
 		}
-		if lease.Adapter != "demo" || lease.Phase == Terminal || now.Before(lease.ExpiresAt) || session.RunnerMode != "shared" || (session.Status != model.Running && session.Status != model.CancelRequested) {
+		if lease.Adapter != "demo" || lease.Phase == Terminal || now.Before(lease.ExpiresAt) || session.RunnerMode != "shared" || session.ExecutionAdapter != model.DemoAdapter || (session.Status != model.Running && session.Status != model.CancelRequested) {
 			return ErrIdle
 		}
 		reason, err := stopReason(tx, session, &lease, now)

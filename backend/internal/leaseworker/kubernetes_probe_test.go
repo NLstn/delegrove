@@ -102,7 +102,7 @@ func (p *probeFixture) cleanup(_ context.Context, w *model.ExternalWorkload) (Cl
 func TestExternalCoordinatorSuccess(t *testing.T) {
 	db, _ := pgDB(t)
 	f := newFixture(t, db)
-	session, execution := f.queue(t, "synthetic success")
+	session, execution := f.queueProbe(t, "synthetic success")
 	store := externalStore(t, db)
 	provider := &probeFixture{completeOnActivate: true}
 	w := probeCoordinator{store: store, provider: provider}
@@ -130,7 +130,7 @@ func TestExternalCoordinatorLostReplies(t *testing.T) {
 	db, _ := pgDB(t)
 	f := newFixture(t, db)
 	setPlatform(t, db, func(p *model.PlatformQuotaConfig) { p.UserCeiling.Active = n(1) })
-	first, execution := f.queue(t, "lost create reply")
+	first, execution := f.queueProbe(t, "lost create reply")
 	second, _ := f.queue(t, "wait")
 	a, b, c := externalStore(t, db), externalStore(t, db), externalStore(t, db)
 	provider := &probeFixture{loseCreateReply: true, loseCleanupReply: true}
@@ -172,7 +172,7 @@ func TestExternalCoordinatorLostReplies(t *testing.T) {
 func TestExternalCoordinatorCancellation(t *testing.T) {
 	db, _ := pgDB(t)
 	f := newFixture(t, db)
-	session, _ := f.queue(t, "cancel at activation")
+	session, _ := f.queueProbe(t, "cancel at activation")
 	provider := &probeFixture{onActivate: func() {
 		f.request(t, "POST", "/odata/Sessions("+session.ID.String()+")/Delegrove.Cancel", `{}`, 204)
 	}}

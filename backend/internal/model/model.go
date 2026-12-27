@@ -42,6 +42,7 @@ type Session struct {
 	Prompt            string     `json:"Prompt" odata:"required,maxlength=16000,annotation:Core.Immutable"`
 	Model             string     `json:"Model" odata:"auto"`
 	Status            string     `json:"Status" gorm:"index;index:idx_session_queue,priority:2" odata:"auto"`
+	ExecutionAdapter  string     `json:"ExecutionAdapter" gorm:"not null;default:'demo';index" odata:"auto"`
 	RunnerMode        string     `json:"RunnerMode" gorm:"index:idx_session_queue,priority:1" odata:"auto"`
 	RunnerSize        string     `json:"RunnerSize" gorm:"not null;default:''" odata:"annotation:Core.Immutable"`
 	CPUMilli          int64      `json:"CPUMilli" gorm:"column:cpu_milli;not null;default:0" odata:"auto"`
