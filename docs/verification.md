@@ -85,3 +85,17 @@ and exact commit, submit, inspect the frozen environment digest, switch to a
 team whose current policy denies the profile, and verify another team admin
 cannot see the personal profile or session. The controlled browser contacted
 only the local test service.
+
+### Live durable coordinator fixture
+
+The disposable gVisor/Calico workflow also runs
+`TestExternalCoordinatorLiveSandbox` after the actual runtime verification
+passes. The test uses a newly created schema on the CI PostgreSQL service, the
+unique generated loopback TLS kubeconfig, native OData session submissions and
+the real Kubernetes provider. It checks success, a deliberately lost response
+after real Pod cleanup (capacity must remain reserved until fenced recovery),
+and cancellation of a fixed synthetic hold after actual Running status.
+It requires real container terminal status and exact UID/receipt/absence; no
+Kubernetes status is injected. Only GitHub-hosted CI with the matching
+disposable context and loopback fixture database is accepted. The command-line
+shared external worker and real OpenCode execution remain disabled.

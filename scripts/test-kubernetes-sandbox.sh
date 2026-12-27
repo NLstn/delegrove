@@ -275,4 +275,12 @@ kill "$observer" 2>/dev/null || true
 wait "$observer" 2>/dev/null || true
 test -f "$tmp/runsc-observed"
 test "$(k -n delegrove-sandbox-ci get pods -o json | jq '.items | length')" = 0
-echo "Actual gVisor + Calico synthetic fixture passed; no production installation was touched."
+# Only after real runtime verification, exercise the native session -> durable
+# receipt -> Kubernetes provider lifecycle using the CI PostgreSQL service.
+# The unique generated API kubeconfig is reachable from the hosted runner.
+test -n "${DELEGROVE_TEST_POSTGRES:-}"
+DELEGROVE_TEST_LIVE_SANDBOX_KUBECONFIG="$KUBECONFIG" \
+  DELEGROVE_TEST_LIVE_SANDBOX_POLICY="$tmp/policy.json" \
+  go test ./internal/leaseworker -run '^TestExternalCoordinatorLiveSandbox$' -count=1 -v -timeout=5m
+test "$(k -n delegrove-sandbox-ci get pods -o json | jq '.items | length')" = 0
+echo "Actual gVisor + Calico synthetic fixture and durable coordinator passed; no production installation was touched."
