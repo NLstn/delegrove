@@ -142,6 +142,6 @@ fi
 rm "$tmp/master.tmp"
 (
  cd "$repo/backend"
- env -u LITELLM_MASTER_KEY -u DATABASE_URL -u DELEGROVE_TEST_POSTGRES go test ./internal/broker -run '^TestLiteLLMLiveGateway$' -v -count=1
+ env -u LITELLM_MASTER_KEY -u DATABASE_URL -u DELEGROVE_TEST_POSTGRES go test -modcacherw ./internal/broker -run '^TestLiteLLMLiveGateway$' -v -count=1
 )
 "$python" "$repo/scripts/litellm-fixture.py" verify
