@@ -523,6 +523,9 @@ func TestWorkerRoleBoundary(t *testing.T) {
 	}
 
 	var value string
+	if err = workerDB.Raw("SELECT plan_digest FROM external_workloads LIMIT 1").Scan(&value).Error; err == nil {
+		t.Fatal("demo worker can read external workload receipts")
+	}
 	if err = workerDB.Raw("SELECT prompt FROM sessions LIMIT 1").Scan(&value).Error; err == nil {
 		t.Fatal("demo role can read prompts")
 	}

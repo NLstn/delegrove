@@ -167,6 +167,15 @@ func (s *Store) fairCandidates(tx *gorm.DB, now time.Time, offset int) ([]candid
 	return rows, err
 }
 func (s *Store) ClaimNext(ctx context.Context) (*Claim, *Guard, error) {
+	return s.claimNextForAdapter(ctx, "demo")
+}
+
+// claimNextForAdapter is deliberately internal; the ordinary worker always
+// claims only demo attempts. The external probe coordinator is not enabled.
+func (s *Store) claimNextForAdapter(ctx context.Context, adapter string) (*Claim, *Guard, error) {
+	if adapter != "demo" && adapter != KubernetesProbeAdapter {
+		return nil, nil, ErrStale
+	}
 	var claim *Claim
 	var guard *Guard
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -204,7 +213,7 @@ func (s *Store) ClaimNext(ctx context.Context) (*Claim, *Guard, error) {
 				if err != nil {
 					return err
 				}
-				result, ended, blocked, scope, err := s.claimCandidate(tx, c, now, holds)
+				result, ended, blocked, scope, err := s.claimCandidate(tx, c, now, holds, adapter)
 				if err != nil {
 					g.Close()
 					return err
@@ -265,7 +274,7 @@ func setReason(tx *gorm.DB, s model.Session, reason string) error {
 	}
 	return tx.Model(&model.Session{}).Where("id = ? AND status = ?", s.ID, model.Queued).Update("queue_reason", reason).Error
 }
-func (s *Store) claimCandidate(tx *gorm.DB, c candidate, now time.Time, holds []agingHold) (*Claim, bool, []capacity.Block, model.Scope, error) {
+func (s *Store) claimCandidate(tx *gorm.DB, c candidate, now time.Time, holds []agingHold, adapter string) (*Claim, bool, []capacity.Block, model.Scope, error) {
 	var session model.Session
 	empty := model.Scope{}
 	if err := sessionMetadata(tx).Clauses(clause.Locking{Strength: "UPDATE"}).Take(&session, "id = ?", c.SessionID).Error; err != nil {
@@ -332,7 +341,7 @@ func (s *Store) claimCandidate(tx *gorm.DB, c candidate, now time.Time, holds []
 	if budget := time.Duration(runtime) * time.Second; budget < s.timeout {
 		deadline = now.Add(budget)
 	}
-	lease := model.WorkerLease{ExecutionID: execution.ID, SessionID: session.ID, HolderID: s.holder, Fence: 1, Adapter: "demo", Phase: Starting, ExpiresAt: now.Add(s.ttl), Deadline: deadline, OwnerID: &scope.Owner, TeamID: &scope.Team, ReservedSize: size.Name, ReservedCPUMilli: size.CPUMilli, ReservedMemoryMiB: size.MemoryMiB}
+	lease := model.WorkerLease{ExecutionID: execution.ID, SessionID: session.ID, HolderID: s.holder, Fence: 1, Adapter: adapter, Phase: Starting, ExpiresAt: now.Add(s.ttl), Deadline: deadline, OwnerID: &scope.Owner, TeamID: &scope.Team, ReservedSize: size.Name, ReservedCPUMilli: size.CPUMilli, ReservedMemoryMiB: size.MemoryMiB}
 	if err = tx.Create(&lease).Error; err != nil {
 		return nil, false, nil, scope, err
 	}
@@ -347,7 +356,11 @@ func (s *Store) claimCandidate(tx *gorm.DB, c candidate, now time.Time, holds []
 			return nil, false, nil, scope, err
 		}
 	}
-	if err = model.Event(tx, session.ID, execution.ID, "status", "Demo worker claimed execution and reserved capacity"); err != nil {
+	message := "Demo worker claimed execution and reserved capacity"
+	if adapter == KubernetesProbeAdapter {
+		message = "External probe attempt claimed; capacity reserved"
+	}
+	if err = model.Event(tx, session.ID, execution.ID, "status", message); err != nil {
 		return nil, false, nil, scope, err
 	}
 	return &Claim{Session: session, Execution: execution, Lease: lease, RunBudget: deadline.Sub(now)}, false, nil, scope, nil
@@ -356,6 +369,13 @@ func (s *Store) claimCandidate(tx *gorm.DB, c candidate, now time.Time, holds []
 // Lock in session -> lease order, as Cancel locks the session first. All writes
 // verify the execution, worker identity, fencing generation and DB-clock expiry.
 func (s *Store) withLease(ctx context.Context, c *Claim, change func(*gorm.DB, model.Session, *model.WorkerLease, time.Time) error) error {
+	return s.withLeaseAdapter(ctx, c, "demo", change)
+}
+
+func (s *Store) withLeaseAdapter(ctx context.Context, c *Claim, adapter string, change func(*gorm.DB, model.Session, *model.WorkerLease, time.Time) error) error {
+	if c == nil || c.Lease.Adapter != adapter || c.Lease.ExecutionID != c.Execution.ID || c.Lease.SessionID != c.Session.ID || c.Lease.HolderID != s.holder {
+		return ErrStale
+	}
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var session model.Session
 		if err := sessionMetadata(tx).Clauses(clause.Locking{Strength: "UPDATE"}).Take(&session, "id = ?", c.Session.ID).Error; err != nil {
@@ -369,7 +389,7 @@ func (s *Store) withLease(ctx context.Context, c *Claim, change func(*gorm.DB, m
 		if err != nil {
 			return err
 		}
-		if lease.Adapter != "demo" || lease.HolderID != s.holder || lease.Fence != c.Lease.Fence || lease.Phase == Terminal || !now.Before(lease.ExpiresAt) || session.RunnerMode != "shared" || (session.Status != model.Running && session.Status != model.CancelRequested) {
+		if lease.Adapter != adapter || lease.HolderID != s.holder || lease.Fence != c.Lease.Fence || lease.Phase == Terminal || !now.Before(lease.ExpiresAt) || session.RunnerMode != "shared" || (session.Status != model.Running && session.Status != model.CancelRequested) {
 			return ErrStale
 		}
 		return change(tx, session, &lease, now)

@@ -150,7 +150,7 @@ The process runs only the resource-free demo simulation. It does not read task p
 
 ### Kubernetes isolation preview
 
-The [Kubernetes sandbox contract and verifier](docs/kubernetes-sandbox.md) render restricted, digest-pinned ephemeral Pods and test synthetic installation fixtures. Real shared execution is still disabled until actual isolation and durable cleanup/recovery are verified. No Kubernetes cluster is required for the local demo.
+The [Kubernetes sandbox contract and verifier](docs/kubernetes-sandbox.md) render restricted, digest-pinned ephemeral Pods and test synthetic installation fixtures. An internal synthetic coordinator persists one-shot launch intent, exact namespace/Pod identity and terminal/cleanup receipts, but no external worker mode is enabled. Real shared execution remains disabled until actual isolation and worker provisioning are verified. No Kubernetes cluster is required for the local demo.
 
 ### API examples
 

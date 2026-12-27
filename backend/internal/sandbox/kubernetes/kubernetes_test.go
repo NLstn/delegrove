@@ -331,6 +331,14 @@ func TestLifecycleRequiresExactTermination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	name, digest, err := c.PlanIdentity(a, holdProbe())
+	if err != nil || name != h.Name || len(digest) != 64 {
+		t.Fatal("invalid plan identity", err)
+	}
+	adopted, err := c.AdoptPrepared(ctx, a, holdProbe())
+	if err != nil || adopted != h || f.creates != 2 {
+		t.Fatal("read-only recovery performed a create", err)
+	}
 	again, err := c.Prepare(ctx, a, holdProbe())
 	if err != nil || again != h {
 		t.Fatal("idempotent gated adoption failed")

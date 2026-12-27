@@ -33,3 +33,32 @@ type SchedulingCursor struct {
 	OwnerID       uuid.UUID `gorm:"type:uuid;primaryKey"`
 	LastClaimedAt time.Time `gorm:"not null"`
 }
+
+// ExternalWorkload is private durable evidence for a single Kubernetes probe
+// attempt. The original launch fence and identity survive worker takeover.
+// It deliberately contains no task prompt, provider credential or output.
+type ExternalWorkload struct {
+	ExecutionID           uuid.UUID `gorm:"type:uuid;primaryKey"`
+	SessionID             uuid.UUID `gorm:"type:uuid;not null;index"`
+	LaunchFence           int64     `gorm:"not null"`
+	Namespace             string    `gorm:"not null"`
+	NamespaceUID          string    `gorm:"not null;uniqueIndex:idx_external_name,priority:1;uniqueIndex:idx_external_uid,priority:1,where:pod_uid <> ''"`
+	Name                  string    `gorm:"not null;uniqueIndex:idx_external_name,priority:2"`
+	PlanDigest            string    `gorm:"not null"`
+	RunSeconds            int64     `gorm:"not null"`
+	PodUID                string    `gorm:"not null;default:'';uniqueIndex:idx_external_uid,priority:2,where:pod_uid <> ''"`
+	PlannedAt             time.Time `gorm:"not null"`
+	CreateRequestedAt     *time.Time
+	BoundAt               *time.Time
+	ActivationRequestedAt *time.Time
+	ActivatedAt           *time.Time
+	TerminalObservedAt    *time.Time
+	TerminalDigest        string `gorm:"not null;default:''"`
+	ContainerID           string `gorm:"not null;default:''"`
+	ContainerStartedAt    *time.Time
+	ContainerFinishedAt   *time.Time
+	ContainerPhase        string `gorm:"not null;default:''"`
+	ContainerReason       string `gorm:"not null;default:''"`
+	ContainerExitCode     int32  `gorm:"not null;default:0"`
+	CleanupConfirmedAt    *time.Time
+}
