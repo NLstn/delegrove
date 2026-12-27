@@ -11,20 +11,25 @@ import (
 	"gorm.io/gorm"
 )
 
+var fixtureBinding = "sha256:" + strings.Repeat("a", 64)
+
 func externalStore(t *testing.T, db *gorm.DB) *Store {
+	return externalStoreBound(t, db, fixtureBinding)
+}
+func externalStoreBound(t *testing.T, db *gorm.DB, binding string) *Store {
 	t.Helper()
-	s, err := NewStore(db, uuid.New(), 15*time.Second, 30*time.Minute)
+	s, err := NewProbeStore(db, uuid.New(), 15*time.Second, 30*time.Minute, binding)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return s
 }
 func externalPlan(c *Claim) ExternalPlan {
-	return ExternalPlan{Namespace: "delegrove-sandbox-fixture", NamespaceUID: uuid.NewString(),
+	return ExternalPlan{Binding: c.Lease.Binding, Namespace: "delegrove-sandbox-fixture", NamespaceUID: uuid.NewString(),
 		Name: expectedPodName(c.Execution.ID, c.Lease.Fence), Digest: strings.Repeat("a", 64), RunSeconds: 60}
 }
 func externalID(c *Claim, p ExternalPlan) ExternalIdentity {
-	return ExternalIdentity{ExecutionID: c.Execution.ID, LaunchFence: c.Lease.Fence, Namespace: p.Namespace, NamespaceUID: p.NamespaceUID,
+	return ExternalIdentity{Binding: p.Binding, ExecutionID: c.Execution.ID, LaunchFence: c.Lease.Fence, Namespace: p.Namespace, NamespaceUID: p.NamespaceUID,
 		Name: p.Name, PlanDigest: p.Digest, PodUID: uuid.NewString()}
 }
 func syntheticTerminal(id ExternalIdentity, phase string, exit int32) TerminalEvidence {
