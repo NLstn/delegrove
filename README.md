@@ -6,10 +6,10 @@ An initial, deliberately small scaffold for a self-hostable OpenCode coding-agen
 
 - Go + GORM + go-odata v1.2.0; PostgreSQL or SQLite.
 - Native OData session creation and updates, a bound Cancel action, and navigation to profiles, executions, and events. Other entity sets are read-only.
-- A database-backed single-worker scheduler, explicit state transitions, UUIDv7 identities, and session event history.
+- Database-backed state transitions, UUIDv7 identities and session event history; a separately provisioned PostgreSQL demo worker with fenced leases for shared sessions.
 - React/TypeScript/Vite dashboard: submit a task, inspect logs, filter sessions, and cancel.
 - Default **demo runner**, which simulates work without cloning a repository, contacting a model, or creating PRs.
-- OIDC sign-in, team membership, account suspension, and owner-scoped task API. Shared execution is not yet enabled.
+- OIDC sign-in, team membership, account suspension, and owner-scoped task API. Real shared agent execution is not yet enabled.
 - Optional experimental Docker/OpenCode adapter for public GitHub repositories with a development-provider key. No GitHub writes or automated PRs.
 - Model for credential references (not a credential vault implementation), not exposed through OData.
 
@@ -46,7 +46,7 @@ The example credentials are for local development only.
 
 ### OIDC identity preview
 
-The identity preview supports sign-in, sign-out, team access and owner-scoped task API requests. The shared dashboard offers team selection, private sessions and administrator tools. Shared sessions can be queued and cancelled, but no worker executes them yet.
+The identity preview supports sign-in, sign-out, team access and owner-scoped task API requests. The shared dashboard offers team selection, private sessions and administrator tools. Shared sessions can be queued and cancelled. An optional separately started PostgreSQL worker runs only deterministic simulations.
 
 1. Register a confidential web client with your OIDC provider. Enable authorization code flow with S256 PKCE and the `openid` and `email` scopes. Register the exact redirect URI `https://delegrove.example.com/auth/callback`. For new users the provider must include a verified email in the ID token.
 2. Run `npm ci` and `npm run build` in `frontend`. Keep the built files in `frontend/dist` or set `FRONTEND_DIR` to their location.
@@ -107,7 +107,34 @@ Every shared OData request must carry the authenticated browser session cookie a
 
 Create a session with `POST /odata/Sessions`, including `TeamID` matching the selected team, `Title`, `Repository`, `Prompt`, and an available `ProfileID` from `GET /odata/Profiles`. The authenticated owner is assigned by the server, not the payload. Ownership and team cannot be changed through PATCH. Profiles are currently limited to the server's non-secret shared default and profiles explicitly assigned to that team. Local profiles and old sessions without ownership are never adopted or exposed to OIDC users. The loopback development mode only sees its own unowned records; its workers do not process shared sessions. Keep preview and development databases separate.
 
-`$batch`, `$all`, `$crossjoin`, arbitrary path aliases, asynchronous responses and unsupported navigation paths are disabled. Direct session navigation to `Profile`, `Executions`, and `Events`, supported filters, `$expand`, `$count`, and scoped aggregations are available. The dashboard scopes task lists and status filters to the selected team. Shared task execution awaits isolated runners.
+`$batch`, `$all`, `$crossjoin`, arbitrary path aliases, asynchronous responses and unsupported navigation paths are disabled. Direct session navigation to `Profile`, `Executions`, and `Events`, supported filters, `$expand`, `$count`, and scoped aggregations are available. The dashboard scopes task lists and status filters to the selected team. Real shared task execution awaits isolated runners.
+
+#### Shared simulation worker (PostgreSQL only)
+
+The API never launches the shared worker. Start the API first to migrate the database, and provision a separate PostgreSQL login for the trusted worker process. Use a direct PostgreSQL connection or session pooling (transaction pooling cannot preserve advisory locks). For a preview database using the `public` schema, an administrator can adapt the following grants for the dedicated login. Set a password with your normal secret provisioning process; do not reuse the API's migration credentials.
+
+```sql
+CREATE ROLE delegrove_worker LOGIN;
+-- Set its password securely, e.g. with psql's \password delegrove_worker.
+GRANT USAGE ON SCHEMA public TO delegrove_worker;
+GRANT SELECT (id, owner_id, team_id, status, runner_mode, created_at),
+      UPDATE (status, updated_at) ON sessions TO delegrove_worker;
+GRANT SELECT, UPDATE (status, started_at, finished_at, updated_at)
+      ON executions TO delegrove_worker;
+GRANT INSERT, SELECT (id) ON session_events TO delegrove_worker;
+GRANT SELECT, INSERT, UPDATE ON worker_leases TO delegrove_worker;
+GRANT SELECT (id, suspended) ON users TO delegrove_worker;
+GRANT SELECT ON memberships TO delegrove_worker;
+GRANT SELECT (id, revision), UPDATE (revision) ON access_policies TO delegrove_worker;
+```
+
+Supply the dedicated role's authenticated PostgreSQL URL as `WORKER_DATABASE_URL` through secret configuration, then run from `backend`:
+
+```sh
+go run ./cmd/worker
+```
+
+The process runs only the resource-free demo simulation. It does not read task prompts, credentials or browser session tokens, clone code, start subprocesses, or contact a model. Multiple demo workers can claim separate attempts. A persisted fencing generation, database-clock expiry and held advisory lock prevent duplicate active attempts and reject stale writes. On expiry, a live advisory lock prevents recovery; after it is released, an abandoned demo attempt is finalized as failed (or cancelled) exactly once, never automatically retried. Cancellation and access removal stop a running demo; repeated accepted cancellations are idempotent. Shared real workloads remain disabled: container/VM cleanup confirmation and capacity reservations must land before running private code or exposing provider access. The old loopback-only Docker adapter is unchanged and does not receive these shared-worker guarantees.
 
 ### API examples
 

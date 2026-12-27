@@ -2,16 +2,16 @@
 
 ## Control plane
 
-The public management API is OData via go-odata. Session creation and title updates use native entity CRUD; cancellation uses a bound action. Profiles, executions and events are read-only to API clients. The scaffold runs in single-user development mode and uses one worker process. There is deliberately no tenant header pretending to be authorization.
+The public management API is OData via go-odata. Session creation and title updates use native entity CRUD; cancellation uses a bound action. Profiles, executions and events are read-only to API clients. The loopback demo remains local-only. Shared users authenticate via OIDC and select a verified team membership; immutable owner/team scoping applies to all task access. The shared API and optional PostgreSQL simulation worker are separate processes. The experimental Docker adapter is still local development only.
 
 ```mermaid
 flowchart TD
  UI[React dashboard] --> OData[go-odata management API]
  OData --> DB[(PostgreSQL / SQLite)]
- Worker[Single worker] --> DB
- Worker --> Runner[Runner interface]
- Runner --> Demo[Simulated runner]
- Runner --> Docker[Experimental Docker runner]
+ Worker[Separate shared demo worker] --> DB
+ Worker --> Demo[Resource-free simulated runner]
+ Local[Loopback-only local worker] --> DB
+ Local --> Docker[Experimental Docker runner]
  Docker --> OC[OpenCode CLI]
 ```
 
@@ -23,7 +23,7 @@ queued -> running -> succeeded / failed
 queued -> cancelled
 running -> cancel_requested -> cancelled
 
-The worker claims by conditional status update; the bound Cancel action and finalization update state transactionally. No restart recovery, distributed leases, retries, or multi-worker support yet. On a crash a real container may survive; reconcile labeled containers and stale executions manually during development.
+The shared demo worker claims by conditional state transition inside a PostgreSQL transaction, with an internal `WorkerLease` row per execution (startup, executing, cleaning, terminal). Mutations require the matching worker identity, fencing generation and unexpired database-clock lease. A dedicated PostgreSQL session advisory lock blocks reconciliation while the claim is still guarded. Cancellation and membership removal stop the simulation. An expired abandoned simulation with a released guard is finalized once, never retried. The simulation owns no external workload or workspace; these guarantees are not sufficient for real containers or VMs. Future sandbox drivers must prove execution-ID-specific cleanup before capacity release or retry. The old loopback-only Docker adapter is unchanged and may need manual cleanup on host crashes.
 
 ## Target security design
 

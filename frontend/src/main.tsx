@@ -191,8 +191,8 @@ function App({ team }: { team?: string }) {
         </header>
         {mode === "shared" && (
           <div className="notice">
-            Shared preview: queue and cancel tasks. Isolated execution is not
-            enabled yet.
+            Shared preview: an optional worker runs simulations only. Real agent
+            execution is not enabled yet.
           </div>
         )}
         {mode === "demo" && (
