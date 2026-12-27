@@ -84,8 +84,12 @@ jobs:
         with:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
       - name: Test real disposable LiteLLM and pinned OpenCode inference
         env:
+          DELEGROVE_TEST_LITELLM_DOCKER: '1'
           DELEGROVE_TEST_POSTGRES: postgres://delegrove_test:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/delegrove_test?sslmode=disable
         run: bash scripts/test-litellm-broker.sh
   frontend:
