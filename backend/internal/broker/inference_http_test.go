@@ -1,0 +1,404 @@
+package broker
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/model"
+)
+
+type workloadCA struct {
+	cert *x509.Certificate
+	key  *ecdsa.PrivateKey
+	pool *x509.CertPool
+}
+
+func makeWorkloadCA(t *testing.T) workloadCA {
+	t.Helper()
+	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if e != nil {
+		t.Fatal(e)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Disposable workload CA"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature}
+	der, e := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if e != nil {
+		t.Fatal(e)
+	}
+	ca, e := x509.ParseCertificate(der)
+	if e != nil {
+		t.Fatal(e)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(ca)
+	return workloadCA{cert: ca, key: key, pool: pool}
+}
+func (ca workloadCA) credential(t *testing.T, ref ExecutionRef) tls.Certificate {
+	t.Helper()
+	uri, e := url.Parse("spiffe://delegrove/installation/" + strings.TrimPrefix(ref.Binding, "sha256:") + "/pod/" + ref.PodUID + "/execution/" + ref.ExecutionID.String())
+	if e != nil {
+		t.Fatal(e)
+	}
+	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if e != nil {
+		t.Fatal(e)
+	}
+	serial, e := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
+	if e != nil {
+		t.Fatal(e)
+	}
+	tmpl := &x509.Certificate{SerialNumber: serial, NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), URIs: []*url.URL{uri}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+	der, e := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &key.PublicKey, ca.key)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return tls.Certificate{Certificate: [][]byte{der, ca.cert.Raw}, PrivateKey: key}
+}
+func inferenceServer(t *testing.T, b *Broker, ca workloadCA) *httptest.Server {
+	t.Helper()
+	server := httptest.NewUnstartedServer(b.InferenceHandler())
+	server.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: ca.pool}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	return server
+}
+func inferenceClient(t *testing.T, server *httptest.Server, cert tls.Certificate) *http.Client {
+	t.Helper()
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, Certificates: []tls.Certificate{cert}}}
+	t.Cleanup(transport.CloseIdleConnections)
+	return &http.Client{Transport: transport, Timeout: 15 * time.Second}
+}
+
+type inferenceFixture struct {
+	f              *brokerFixture
+	broker         *Broker
+	gateway        *httptest.Server
+	mode           atomic.Int64
+	chatCalls      atomic.Int64
+	lastUser       atomic.Value
+	callID         uuid.UUID
+	cancelObserved chan struct{}
+}
+
+func makeInferenceFixture(t *testing.T) *inferenceFixture {
+	t.Helper()
+	f := makeBrokerFixture(t)
+	x := &inferenceFixture{f: f, callID: uuid.New(), cancelObserved: make(chan struct{}, 1)}
+	x.gateway = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		user, team := "", ""
+		switch key {
+		case aliceKey, rotatedKey:
+			user, team = "alice-upstream", "alpha"
+		case bobKey:
+			user, team = "bob-upstream", "beta"
+		default:
+			w.WriteHeader(401)
+			return
+		}
+		switch r.URL.Path {
+		case "/key/info":
+			sum := sha256.Sum256([]byte(key))
+			_ = json.NewEncoder(w).Encode(map[string]any{"key": hex.EncodeToString(sum[:]), "info": map[string]any{"user_id": user, "team_id": team, "status": "active", "blocked": false}})
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": "gateway-small"}, {"id": "forbidden"}}})
+		case "/v1/chat/completions":
+			x.chatCalls.Add(1)
+			x.lastUser.Store(user)
+			var doc map[string]json.RawMessage
+			if json.NewDecoder(r.Body).Decode(&doc) != nil || string(doc["model"]) != `"gateway-small"` || string(doc["user"]) != fmt.Sprintf("%q", user) || r.Header.Get("X-LiteLLM-Team-ID") != "" || r.Header.Get("X-Untrusted") != "" {
+				w.WriteHeader(400)
+				return
+			}
+			var meta map[string]string
+			if json.Unmarshal([]byte(r.Header.Get("x-litellm-spend-logs-metadata")), &meta) != nil || meta["delegrove_execution"] == "" || meta["delegrove_team"] == "" || meta["delegrove_session"] == "" || meta["forged"] != "" {
+				w.WriteHeader(400)
+				return
+			}
+			w.Header().Set("x-litellm-call-id", x.callID.String())
+			switch x.mode.Load() {
+			case 1:
+				w.Header().Set("Retry-After", "3")
+				w.WriteHeader(429)
+				_, _ = w.Write([]byte(key))
+				return
+			case 2:
+				w.WriteHeader(422)
+				_, _ = w.Write([]byte(`{"error":{"type":"budget_exceeded","message":"` + key + `"}}`))
+				return
+			}
+			w.Header().Set("X-Unsafe-Upstream", key)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, `data: {"id":"upstream","object":"chat.completion.chunk","created":1,"model":"gateway-small","choices":[{"index":0,"delta":{"role":"assistant","content":"Synthetic "},"finish_reason":null}]}`+"\n\n")
+			w.(http.Flusher).Flush()
+			if x.mode.Load() == 3 {
+				<-r.Context().Done()
+				select {
+				case x.cancelObserved <- struct{}{}:
+				default:
+				}
+				return
+			}
+			if x.mode.Load() == 4 {
+				for _, part := range []string{key[:len(key)/2], key[len(key)/2:]} {
+					obj, _ := json.Marshal(chatChunk{Object: "chat.completion.chunk", Choices: []chunkChoice{{Delta: chunkDelta{Content: &part}}}})
+					fmt.Fprintf(w, "data: %s\n\n", obj)
+					w.(http.Flusher).Flush()
+				}
+				return
+			}
+			fmt.Fprint(w, `data: {"id":"upstream","object":"chat.completion.chunk","created":1,"model":"gateway-small","choices":[{"index":0,"delta":{"content":"response"},"finish_reason":"stop"}]}`+"\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			w.(http.Flusher).Flush()
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	t.Cleanup(x.gateway.Close)
+	roots := x509.NewCertPool()
+	roots.AddCert(x.gateway.Certificate())
+	p := Policy{Bindings: []Binding{{Provider: "litellm", Name: "litellm-personal", Label: "LiteLLM", Audience: x.gateway.URL, ModelAliases: map[string]string{"small": "gateway-small", "large": "gateway-large"}, Mappings: []Mapping{{OwnerID: f.alice.Owner, TeamID: f.alice.Team, Subject: "alice-upstream", Team: "alpha"}, {OwnerID: f.bob.Owner, TeamID: f.bob.Team, Subject: "bob-upstream", Team: "beta"}}}}}
+	var e error
+	x.broker, e = NewWithRoots(f.db, f.v, p, roots)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, item := range []struct {
+		scope model.Scope
+		key   string
+	}{{f.alice, aliceKey}, {f.bob, bobKey}} {
+		if v, e := x.broker.Put(t.Context(), item.scope, "litellm-personal", 0, item.key); e != nil || v.State != "connected" {
+			t.Fatal("actual connection verification failed", e)
+		}
+	}
+	return x
+}
+
+const chatBody = `{"model":"small","messages":[{"role":"user","content":"Synthetic test"}],"stream":true}`
+
+func proxyRequest(t *testing.T, c *http.Client, server, token, method, path, body string) (*http.Response, error) {
+	t.Helper()
+	req, e := http.NewRequestWithContext(t.Context(), method, server+path, strings.NewReader(body))
+	if e != nil {
+		t.Fatal(e)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-LiteLLM-Team-ID", "FORGED")
+	req.Header.Set("X-Untrusted", "FORGED")
+	req.Header.Set("x-litellm-spend-logs-metadata", `{"forged":"yes"}`)
+	return c.Do(req)
+}
+func readProxy(t *testing.T, r *http.Response, e error, want int) string {
+	t.Helper()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer r.Body.Close()
+	data, e := io.ReadAll(r.Body)
+	if e != nil {
+		t.Fatal("proxy read failed", e)
+	}
+	if r.StatusCode != want {
+		t.Fatalf("status %d expected %d; body %s", r.StatusCode, want, data)
+	}
+	for _, key := range []string{aliceKey, bobKey, rotatedKey} {
+		if strings.Contains(string(data), key) || strings.Contains(fmt.Sprint(r.Header), key) {
+			t.Fatal("credential canary leaked")
+		}
+	}
+	return string(data)
+}
+func TestInferenceMTLSBoundStreaming(t *testing.T) {
+	x := makeInferenceFixture(t)
+	b := x.broker
+	f := x.f
+	aRef := f.execution(t, f.alice)
+	bRef := f.execution(t, f.bob)
+	ca := makeWorkloadCA(t)
+	server := inferenceServer(t, b, ca)
+	aliceClient := inferenceClient(t, server, ca.credential(t, aRef))
+	bobClient := inferenceClient(t, server, ca.credential(t, bRef))
+	aToken, e := b.IssueInferenceTicket(t.Context(), aRef, "litellm-personal")
+	if e != nil {
+		t.Fatal(e)
+	}
+	bToken, e := b.IssueInferenceTicket(t.Context(), bRef, "litellm-personal")
+	if e != nil {
+		t.Fatal(e)
+	}
+	before := f.v.readCount()
+	r, e := proxyRequest(t, bobClient, server.URL, aToken, "GET", "/v1/models", "")
+	readProxy(t, r, e, 403)
+	r, e = proxyRequest(t, aliceClient, server.URL, aToken, "POST", "/v1/chat/completions", strings.Replace(chatBody, `"small"`, `"forbidden"`, 1))
+	readProxy(t, r, e, 403)
+	r, e = proxyRequest(t, aliceClient, server.URL, aToken, "GET", "/key/info", "")
+	readProxy(t, r, e, 404)
+	if f.v.readCount() != before || x.chatCalls.Load() != 0 {
+		t.Fatal("denied proxy accessed vault or provider")
+	}
+	r, e = proxyRequest(t, aliceClient, server.URL, aToken, "GET", "/v1/models", "")
+	models := readProxy(t, r, e, 200)
+	if !strings.Contains(models, `"id":"small"`) || strings.Contains(models, "gateway-small") || strings.Contains(models, "forbidden") {
+		t.Fatal("wrong model inventory", models)
+	}
+	for _, v := range []struct {
+		client      *http.Client
+		token, user string
+	}{{aliceClient, aToken, "alice-upstream"}, {bobClient, bToken, "bob-upstream"}} {
+		r, e = proxyRequest(t, v.client, server.URL, v.token, "POST", "/v1/chat/completions", chatBody)
+		got := readProxy(t, r, e, 200)
+		if !strings.Contains(got, "Synthetic ") || !strings.Contains(got, "response") || !strings.Contains(got, "[DONE]") || strings.Contains(got, "gateway-small") || x.lastUser.Load() != v.user {
+			t.Fatal("stream or attribution incorrect")
+		}
+	}
+	x.mode.Store(1)
+	r, e = proxyRequest(t, aliceClient, server.URL, aToken, "POST", "/v1/chat/completions", chatBody)
+	if r == nil || r.Header.Get("Retry-After") != "3" {
+		t.Fatal("retry guidance lost", e)
+	}
+	readProxy(t, r, e, 429)
+	x.mode.Store(2)
+	r, e = proxyRequest(t, bobClient, server.URL, bToken, "POST", "/v1/chat/completions", chatBody)
+	if got := readProxy(t, r, e, 402); !strings.Contains(got, "budget_exceeded") {
+		t.Fatal("budget not distinguished")
+	}
+	x.mode.Store(4)
+	r, e = proxyRequest(t, aliceClient, server.URL, aToken, "POST", "/v1/chat/completions", chatBody)
+	got := readProxy(t, r, e, 200)
+	if strings.Contains(got, "[DONE]") || strings.Contains(got, aliceKey[:len(aliceKey)/2]) || strings.Contains(got, aliceKey[len(aliceKey)/2:]) {
+		t.Fatal("split credential escaped or invalid stream completed")
+	}
+	x.mode.Store(3)
+	r, e = proxyRequest(t, aliceClient, server.URL, aToken, "POST", "/v1/chat/completions", chatBody)
+	if e != nil || r.StatusCode != 200 {
+		t.Fatal("could not start cancellation stream", e)
+	}
+	f.request(t, f.alice, "POST", "/odata/Sessions("+aRef.SessionID.String()+")/Delegrove.Cancel", `{}`, 204)
+	cancelData, _ := io.ReadAll(r.Body)
+	r.Body.Close()
+	if strings.Contains(string(cancelData), "[DONE]") {
+		t.Fatal("cancelled stream completed")
+	}
+	select {
+	case <-x.cancelObserved:
+	case <-time.After(4 * time.Second):
+		t.Fatal("upstream request not cancelled")
+	}
+	r, e = proxyRequest(t, aliceClient, server.URL, aToken, "GET", "/v1/models", "")
+	readProxy(t, r, e, 403)
+	var receipts []model.InferenceAttempt
+	if e = f.db.Order("started_at").Find(&receipts).Error; e != nil || len(receipts) != 6 {
+		t.Fatalf("unexpected receipt count %d %v", len(receipts), e)
+	}
+	states := []string{"completed", "completed", "throttled", "budget_exceeded", "invalid_response", "cancelled"}
+	for i, a := range receipts {
+		if a.State != states[i] || a.GatewayCallID == nil || *a.GatewayCallID != x.callID || a.FinishedAt == nil {
+			t.Fatalf("incorrect receipt at %d: %+v", i, a)
+		}
+	}
+	raw, _ := json.Marshal(receipts)
+	for _, secret := range []string{aliceKey, bobKey, aToken, bToken, "Synthetic test", "Synthetic response"} {
+		if bytes.Contains(raw, []byte(secret)) {
+			t.Fatal("receipt persisted private material")
+		}
+	}
+}
+func TestInferenceProofRequired(t *testing.T) {
+	x := makeInferenceFixture(t)
+	ref := x.f.execution(t, x.f.alice)
+	token, e := x.broker.IssueInferenceTicket(t.Context(), ref, "litellm-personal")
+	if e != nil {
+		t.Fatal(e)
+	}
+	req := httptest.NewRequest("GET", "/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Delegrove-Pod-UID", ref.PodUID)
+	w := httptest.NewRecorder()
+	x.broker.InferenceHandler().ServeHTTP(w, req)
+	if w.Code != 401 {
+		t.Fatal("bearer and forged workload header accepted")
+	}
+	ca := makeWorkloadCA(t)
+	server := inferenceServer(t, x.broker, ca)
+	forged := ref
+	forged.PodUID = uuid.NewString()
+	c := inferenceClient(t, server, ca.credential(t, forged))
+	r, e := proxyRequest(t, c, server.URL, token, "GET", "/v1/models", "")
+	readProxy(t, r, e, 403)
+}
+
+func TestInferenceTicketRevoked(t *testing.T) {
+	x := makeInferenceFixture(t)
+	b := x.broker
+	f := x.f
+	ref := f.execution(t, f.alice)
+	ca := makeWorkloadCA(t)
+	server := inferenceServer(t, b, ca)
+	client := inferenceClient(t, server, ca.credential(t, ref))
+	issue := func() string {
+		t.Helper()
+		token, e := b.IssueInferenceTicket(t.Context(), ref, "litellm-personal")
+		if e != nil {
+			t.Fatal(e)
+		}
+		return token
+	}
+	expectDenied := func(token string) {
+		t.Helper()
+		before := f.v.readCount()
+		r, e := proxyRequest(t, client, server.URL, token, "GET", "/v1/models", "")
+		readProxy(t, r, e, 403)
+		if before != f.v.readCount() {
+			t.Fatal("revoked ticket reached vault")
+		}
+	}
+	expired := issue()
+	digest, _ := grantDigest(expired)
+	if e := f.db.Model(&model.InferenceTicket{}).Where("digest = ?", digest).Update("expires_at", time.Now().UTC().Add(-time.Second)).Error; e != nil {
+		t.Fatal(e)
+	}
+	expectDenied(expired)
+	rotated := issue()
+	if _, e := b.Put(t.Context(), f.alice, "litellm-personal", 1, rotatedKey); e != nil {
+		t.Fatal(e)
+	}
+	expectDenied(rotated)
+	stale := issue()
+	if e := f.db.Model(&model.WorkerLease{}).Where("execution_id = ?", ref.ExecutionID).Update("fence", 2).Error; e != nil {
+		t.Fatal(e)
+	}
+	expectDenied(stale)
+	if _, e := b.IssueInferenceTicket(t.Context(), ref, "litellm-personal"); e == nil {
+		t.Fatal("stale worker could issue new ticket")
+	}
+	// A new execution with a valid lease still must lose the ticket on
+	// suspension and access-policy changes.
+	ref = f.execution(t, f.alice)
+	client = inferenceClient(t, server, ca.credential(t, ref))
+	suspended := issue()
+	if e := f.db.Model(&model.User{}).Where("id = ?", f.alice.Owner).Update("suspended", true).Error; e != nil {
+		t.Fatal(e)
+	}
+	expectDenied(suspended)
+}

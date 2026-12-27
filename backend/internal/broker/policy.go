@@ -46,13 +46,15 @@ type Mapping struct {
 	Team    string    `json:"upstreamTeam"`
 }
 type Binding struct {
-	MCPBinding string `json:"mcpBinding"`
-	Name       string `json:"name"`
-	Label      string `json:"label"`
+	Provider     string            `json:"provider,omitempty"`
+	ModelAliases map[string]string `json:"modelAliases,omitempty"`
+	MCPBinding   string            `json:"mcpBinding,omitempty"`
+	Name         string            `json:"name"`
+	Label        string            `json:"label"`
 	// Audience is the exact origin to which this bearer may be sent.
 	Audience     string            `json:"audience"`
-	IdentityPath string            `json:"identityPath"`
-	Operations   map[string]string `json:"operations"`
+	IdentityPath string            `json:"identityPath,omitempty"`
+	Operations   map[string]string `json:"operations,omitempty"`
 	Mappings     []Mapping         `json:"mappings"`
 }
 type Policy struct {
@@ -101,14 +103,33 @@ func (p Policy) validate() error {
 	}
 	seen := map[string]bool{}
 	for _, b := range p.Bindings {
-		if !namePattern.MatchString(b.Name) || !namePattern.MatchString(b.MCPBinding) || seen[b.Name] || !validText(b.Label, 100) || !origin(b.Audience) || !pathPattern.MatchString(b.IdentityPath) || len(b.Operations) == 0 || len(b.Operations) > 32 || len(b.Mappings) > 500 {
+		if !namePattern.MatchString(b.Name) || seen[b.Name] || !validText(b.Label, 100) || !origin(b.Audience) || len(b.Mappings) > 500 {
 			return ErrInvalid
 		}
 		seen[b.Name] = true
-		for op, path := range b.Operations {
-			if !namePattern.MatchString(op) || !pathPattern.MatchString(path) || path == b.IdentityPath {
+		switch b.Provider {
+		case "":
+			if !namePattern.MatchString(b.MCPBinding) || !pathPattern.MatchString(b.IdentityPath) || len(b.Operations) == 0 || len(b.Operations) > 32 || len(b.ModelAliases) != 0 {
 				return ErrInvalid
 			}
+			for op, path := range b.Operations {
+				if !namePattern.MatchString(op) || !pathPattern.MatchString(path) || path == b.IdentityPath {
+					return ErrInvalid
+				}
+			}
+		case "litellm":
+			// Fixed adapter routes, not operator- or user-supplied arbitrary
+			// operation paths. Each local alias is mapped to an exact model ID.
+			if b.MCPBinding != "" || b.IdentityPath != "" || len(b.Operations) != 0 || len(b.ModelAliases) == 0 || len(b.ModelAliases) > 128 {
+				return ErrInvalid
+			}
+			for alias, target := range b.ModelAliases {
+				if !namePattern.MatchString(alias) || !validText(target, 200) {
+					return ErrInvalid
+				}
+			}
+		default:
+			return ErrInvalid
 		}
 		scopes := map[model.Scope]bool{}
 		for _, m := range b.Mappings {
@@ -182,6 +203,9 @@ func upstream(ctx context.Context, h *http.Client, a approved, path, secret stri
 	return res, nil
 }
 func verifyIdentity(ctx context.Context, h *http.Client, a approved, secret string) error {
+	if a.binding.Provider == "litellm" {
+		return verifyLiteLLMConnection(ctx, h, a, secret)
+	}
 	res, e := upstream(ctx, h, a, a.binding.IdentityPath, secret)
 	if e != nil {
 		return e

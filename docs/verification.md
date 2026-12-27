@@ -186,3 +186,21 @@ against the actual vault. No real provider credentials or untrusted task
 execution are involved.
 
 The broker does not create agent traces, artifacts or live workspaces; those later features must add their own canary-separation tests before a real provider is enabled. Worker-role tests deny reads and mutations of all private connection/grant tables.
+
+### LiteLLM and pinned CLI
+
+The synthetic model proxy tests use a real workload client CA and mTLS
+certificates bound to exact active Pod/execution identities. They check
+cross-workload ticket replay, expiry/rotation/suspension/fencing, typed
+model restrictions, header stripping, split-secret stream rejection,
+gateway throttling/budget errors and cancellation. The isolated
+`scripts/test-litellm-broker.sh` starts actual LiteLLM 1.115.1 with separate
+throwaway PostgreSQL and a local deterministic provider; the broker receives
+only owner/team virtual keys, never the gateway master key. It checks the
+actual OpenCode 2.2.0 CLI with generated configuration and runner bridge,
+streamed read-tool execution of a disposable marker, no raw gateway key in
+output/config or isolated CLI files, and exact call IDs joined against
+gateway spend rows via metadata.litellm_call_id. Actual owner/team and
+execution attribution are asserted, not inferred from HTTP success. The
+mock provider does not charge or contact any live model. Worker-role tests
+deny reads and mutations of the private inference ticket/attempt tables.

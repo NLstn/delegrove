@@ -250,4 +250,4 @@ on finalized usage receipts.
 
 ### Personal connection broker
 
-In OIDC mode, **Connections** supports administrator-approved upstream identity mapping, write-only connect/test/rotate/disconnect and a private KV-v2 vault. See [operator setup and grant lifecycle](docs/connections.md). The broker has no sandbox-facing mint or arbitrary proxy endpoint; real OpenCode provider integration is not enabled yet.
+In OIDC mode, **Connections** supports administrator-approved upstream identity mapping, write-only connect/test/rotate/disconnect and a private KV-v2 vault. See [operator setup and grant lifecycle](docs/connections.md). The broker has no sandbox-facing mint or arbitrary proxy endpoint. The optional [LiteLLM inference listener and pinned OpenCode bridge](docs/inference.md) are tested with a real isolated gateway; real shared runner provisioning remains disabled until its identity, workspace and egress boundary are validated.
