@@ -120,3 +120,33 @@ Changed defaults do not rewrite accepted sessions; revoking or replacing an
 approval blocks the affected snapshot. This is a prerequisite, not a fully
 enabled execution path. The profile editor, credential broker, pinned source
 checkout and asset materialization still need separate implementation.
+
+## Personal profile editor
+
+In shared OIDC mode, **Profiles** allows a member to create, clone, validate,
+publish and roll back their own preferences. Team defaults are the starting
+template; "inherit" preserves the current team's policy while an explicit
+empty asset list clears inherited assets. Publishing or restoring creates a
+new immutable revision and rechecks the selected team's live policy; stale
+expected versions are rejected. Historical revisions stay private to their
+owner, including from team administrators. Existing sessions retain their
+frozen receipt. The selected profile can be previewed for a repository and
+exact commit in the new-session form before submission.
+
+Selective import takes place in the browser: only eligible model aliases,
+supported agent/snapshot/output settings and explicit approved asset references
+are selected. Raw JSON, authentication/credential files, URLs, local executable
+configuration, provider settings, remote instructions and secret values are
+never uploaded. A local Markdown skill can match an already approved exact
+file digest; unapproved material is not uploaded or installed. The user can
+select a remote approved plugin/MCP/skill in the editor instead. This feature
+does not transfer a home directory or materialize executable assets.
+
+The protected `/environments/` endpoints use the same verified browser session,
+active team and exact mutation Origin as native OData session submission.
+`GET catalog`, `POST preview`, `POST profiles`, `GET/POST profiles/{id}/revisions`
+and `POST profiles/{id}/rollback` expose only approved model/asset metadata and
+owner-scoped typed preferences, never raw credential values. Catalogs are
+bounded to 100 personal profiles; revision history is paged. Both publish and
+rollback resolve and validate policy in the same access-policy-locked
+transaction; rollback appends a new version rather than rewriting history.

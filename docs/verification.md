@@ -131,3 +131,24 @@ for a native OData probe submission. The worker re-runs actual network and
 resource verification using its own process and the protected host observation
 channel before claiming anything. No real OpenCode execution, private code,
 provider credentials or production cluster is involved.
+
+### Personal profile editor
+
+`TestProfileEditor` exercises two synthetic OIDC users and two team policies:
+eligible catalog and source-labelled preview, personal-profile publication
+and clone, rejected unknown/duplicate/credential fields, owner isolation
+including team administrators, CSRF/Origin rejection, stale-version conflict,
+rollback as a new immutable revision, rejected rollback after revocation and
+native OData session snapshot after publication. The PostgreSQL variant races
+two publication requests at the same expected version. Chromium also
+exercises selective local import of synthetic settings containing a pretend
+credential, verifies the credential/provider/command fields never appear in
+preview/publication requests, publishes/clones, previews and submits through
+native OData, and verifies the other account cannot see the editor profile.
+No actual credential or agent is used.
+
+The browser fixture also verified refusal to import an authentication-named
+file, exact local Markdown skill digest matching without transmitting its
+contents, rollback as a new revision, and a repo/commit-specific preview
+followed by native OData submission. Team switches correctly show policy
+conflict for an owned profile whose assets are not permitted in that team.

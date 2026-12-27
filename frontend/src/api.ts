@@ -215,3 +215,132 @@ export const api = {
       body: JSON.stringify({ suspended }),
     }),
 };
+
+export type EnvironmentAssetKind = "instruction" | "skill" | "plugin" | "mcp";
+export type EnvironmentAsset = {
+  kind: EnvironmentAssetKind;
+  name: string;
+  digest: string;
+};
+export type EnvironmentApproval = {
+  ref: EnvironmentAsset;
+  package?: string;
+  integrity?: string;
+  binding?: string;
+  credentialName?: string;
+};
+export type EnvironmentPreferences = {
+  model?: string | null;
+  defaultAgent?: "build" | "plan" | null;
+  snapshots?: boolean | null;
+  maxOutputLines?: number | null;
+  maxOutputBytes?: number | null;
+  instructions?: EnvironmentAsset[] | null;
+  skills?: EnvironmentAsset[] | null;
+  plugins?: EnvironmentAsset[] | null;
+  mcp?: EnvironmentAsset[] | null;
+};
+export type PersonalProfile = {
+  id: string;
+  name: string;
+  version: number;
+  preferences: EnvironmentPreferences;
+};
+export type EnvironmentResolution = {
+  manifest: {
+    modelAlias: string;
+    settings: {
+      defaultAgent: string;
+      snapshots: boolean;
+      maxOutputLines: number;
+      maxOutputBytes: number;
+    };
+    instructions: EnvironmentApproval[];
+    skills: EnvironmentApproval[];
+    plugins: EnvironmentApproval[];
+    mcp: EnvironmentApproval[];
+  };
+  manifestDigest: string;
+  sources: {
+    scope: string;
+    id: string;
+    version: number;
+    commit?: string;
+    digest: string;
+  }[];
+  resolutionDigest: string;
+};
+export type EnvironmentPreview = {
+  resolution?: EnvironmentResolution;
+  conflict?: string;
+  fieldSources?: Record<string, string>;
+};
+export type EnvironmentCatalog = {
+  models: string[];
+  assets: EnvironmentApproval[];
+  profiles: PersonalProfile[];
+  template?: EnvironmentResolution;
+  templateConflict?: string;
+};
+export type EnvironmentHistory = {
+  revisions: { version: number; preferences: EnvironmentPreferences }[];
+  nextBefore?: number;
+};
+export const environments = {
+  catalog: (team: string) =>
+    request<EnvironmentCatalog>("/environments/catalog", undefined, team),
+  preview: (
+    team: string,
+    preferences: EnvironmentPreferences,
+    repository?: string,
+    commit?: string,
+  ) =>
+    request<EnvironmentPreview>(
+      "/environments/preview",
+      {
+        method: "POST",
+        body: JSON.stringify({ preferences, repository, commit }),
+      },
+      team,
+    ),
+  publish: (
+    team: string,
+    id: string,
+    name: string,
+    preferences: EnvironmentPreferences,
+    expectedVersion: number,
+  ) =>
+    request<PersonalProfile>(
+      id
+        ? "/environments/profiles/" + id + "/revisions"
+        : "/environments/profiles",
+      {
+        method: "POST",
+        body: JSON.stringify({ name, preferences, expectedVersion }),
+      },
+      team,
+    ),
+  history: (team: string, id: string, before?: number) =>
+    request<EnvironmentHistory>(
+      "/environments/profiles/" +
+        id +
+        "/revisions" +
+        (before ? "?before=" + before : ""),
+      undefined,
+      team,
+    ),
+  rollback: (
+    team: string,
+    id: string,
+    expectedVersion: number,
+    targetVersion: number,
+  ) =>
+    request<PersonalProfile>(
+      "/environments/profiles/" + id + "/rollback",
+      {
+        method: "POST",
+        body: JSON.stringify({ expectedVersion, targetVersion }),
+      },
+      team,
+    ),
+};

@@ -1,3 +1,4 @@
+import { ProfileEditor } from "./profile-editor";
 import { EffectiveQuotaView } from "./quotas";
 import { useEffect, useState, type ReactNode } from "react";
 import { api, type BrowserSession, type TeamRole } from "./api";
@@ -30,7 +31,9 @@ export function SignInGate({
   const [session, setSession] = useState<BrowserSession>();
   const [loadFailed, setLoadFailed] = useState(false);
   const [pickedTeam, setPickedTeam] = useState("");
-  const [view, setView] = useState<"sessions" | "admin">("sessions");
+  const [view, setView] = useState<"sessions" | "admin" | "profiles">(
+    "sessions",
+  );
   const [refresh, setRefresh] = useState(0);
   const [submitting, setSubmitting] = useState<"login" | "logout">();
   const [message] = useState(() => {
@@ -123,10 +126,19 @@ export function SignInGate({
             {selected && (
               <button
                 className="outline"
-                aria-pressed={!adminView}
+                aria-pressed={!adminView && view === "sessions"}
                 onClick={() => setView("sessions")}
               >
                 Sessions
+              </button>
+            )}
+            {selected && (
+              <button
+                className="outline"
+                aria-pressed={view === "profiles"}
+                onClick={() => setView("profiles")}
+              >
+                Profiles
               </button>
             )}
             {canAdmin && (
@@ -194,7 +206,14 @@ export function SignInGate({
             onChanged={() => setRefresh((n) => n + 1)}
           />
         ) : selected ? (
-          children(selected.id, user.id)
+          view === "profiles" ? (
+            <ProfileEditor
+              key={user.id + ":" + selected.id}
+              team={selected.id}
+            />
+          ) : (
+            children(selected.id, user.id)
+          )
         ) : (
           <main>
             <section className="panel">

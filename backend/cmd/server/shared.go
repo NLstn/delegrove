@@ -75,6 +75,7 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 	mux := http.NewServeMux()
 	mux.Handle("/auth/", service.Handler())
 	mux.Handle("/access/", service.AccessHandler())
+	mux.Handle("/environments/", service.EnvironmentHandler())
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})

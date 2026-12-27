@@ -1,6 +1,15 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { api, Profile, Session, SessionEvent, EligibleSize } from "./api";
+import {
+  api,
+  environments,
+  type EnvironmentPreview,
+  Profile,
+  Session,
+  SessionEvent,
+  EligibleSize,
+} from "./api";
+import { PreviewDetails } from "./profile-editor";
 import { SignInGate } from "./sign-in";
 import "./style.css";
 
@@ -31,6 +40,39 @@ function App({ team }: { team?: string }) {
   const [sizes, setSizes] = useState<EligibleSize[]>([]),
     [runnerSize, setRunnerSize] = useState(""),
     [sizeError, setSizeError] = useState("");
+  const [environmentPreview, setEnvironmentPreview] =
+    useState<EnvironmentPreview>();
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const previewSequence = useRef(0);
+  const selectedProfileVersion = profiles.find(
+    (p) => p.ID === profile,
+  )?.Version;
+  useEffect(() => {
+    previewSequence.current++;
+    setEnvironmentPreview(undefined);
+  }, [team, profile, selectedProfileVersion, repo, repoCommit]);
+  async function previewEnvironment() {
+    if (!team || !profile) return;
+    const seq = ++previewSequence.current;
+    setPreviewBusy(true);
+    try {
+      const c = await environments.catalog(team);
+      const preferences =
+        c.profiles.find((p) => p.id === profile)?.preferences ?? {};
+      const v = await environments.preview(
+        team,
+        preferences,
+        repo,
+        repoCommit || undefined,
+      );
+      if (seq === previewSequence.current) setEnvironmentPreview(v);
+    } catch (e) {
+      if (seq === previewSequence.current)
+        setEnvironmentPreview({ conflict: (e as Error).message });
+    } finally {
+      setPreviewBusy(false);
+    }
+  }
   useEffect(() => {
     if (!team) return;
     let alive = true;
@@ -146,7 +188,12 @@ function App({ team }: { team?: string }) {
           Repository: repo,
           Prompt: prompt,
           ProfileID: profile,
-          ...(team ? { RunnerSize: runnerSize, ...(repoCommit ? { RepositoryCommit: repoCommit } : {}) } : {}),
+          ...(team
+            ? {
+                RunnerSize: runnerSize,
+                ...(repoCommit ? { RepositoryCommit: repoCommit } : {}),
+              }
+            : {}),
         },
         team,
       );
@@ -428,18 +475,28 @@ function App({ team }: { team?: string }) {
                   </strong>
                   <span>Profile version</span>
                   <strong>{current.ProfileVersion}</strong>
-                  {current.EnvironmentDigest && (<>
-                    <span>Environment</span>
-                    <strong title={current.EnvironmentDigest}>{current.EnvironmentDigest.slice(0, 19)}…</strong>
-                  </>)}
-                  {current.RepositoryCommit && (<>
-                    <span>Repository commit</span>
-                    <strong title={current.RepositoryCommit}>{current.RepositoryCommit.slice(0, 12)}</strong>
-                  </>)}
+                  {current.EnvironmentDigest && (
+                    <>
+                      <span>Environment</span>
+                      <strong title={current.EnvironmentDigest}>
+                        {current.EnvironmentDigest.slice(0, 19)}…
+                      </strong>
+                    </>
+                  )}
+                  {current.RepositoryCommit && (
+                    <>
+                      <span>Repository commit</span>
+                      <strong title={current.RepositoryCommit}>
+                        {current.RepositoryCommit.slice(0, 12)}
+                      </strong>
+                    </>
+                  )}
                   <span>Runner</span>
                   <strong>
                     {current.RunnerMode}
-                    {current.ExecutionAdapter === "kubernetes-probe" ? " / Kubernetes synthetic probe" : ""}
+                    {current.ExecutionAdapter === "kubernetes-probe"
+                      ? " / Kubernetes synthetic probe"
+                      : ""}
                     {current.RunnerSize ? ` / ${current.RunnerSize}` : ""}
                   </strong>
                   {current.Status === "queued" && current.QueueReason && (
@@ -490,7 +547,10 @@ function App({ team }: { team?: string }) {
                   required
                   type="url"
                   value={repo}
-                  onChange={(e) => { setRepo(e.target.value); setRepoCommit(""); }}
+                  onChange={(e) => {
+                    setRepo(e.target.value);
+                    setRepoCommit("");
+                  }}
                 />
               </label>
               <label>
@@ -503,7 +563,11 @@ function App({ team }: { team?: string }) {
                   <option value="">Select profile</option>
                   {profiles.map((p) => (
                     <option key={p.ID} value={p.ID}>
-                      {p.Name}{p.OwnerID ? " (personal)" : ""} · {team && (!p.OwnerID || p.Model === "policy-default") ? "team policy default" : p.Model}
+                      {p.Name}
+                      {p.OwnerID ? " (personal)" : ""} ·{" "}
+                      {team && (!p.OwnerID || p.Model === "policy-default")
+                        ? "team policy default"
+                        : p.Model}
                     </option>
                   ))}
                 </select>
@@ -512,10 +576,19 @@ function App({ team }: { team?: string }) {
             {team && (
               <label>
                 Repository commit (optional)
-                <input value={repoCommit} onChange={(e) => setRepoCommit(e.target.value.trim().toLowerCase())}
-                  pattern="[0-9a-f]{40}|[0-9a-f]{64}" maxLength={64}
-                  placeholder="Full Git commit ID" />
-                <small>Use an exact commit to select approved repository preferences. A demo can omit it.</small>
+                <input
+                  value={repoCommit}
+                  onChange={(e) =>
+                    setRepoCommit(e.target.value.trim().toLowerCase())
+                  }
+                  pattern="[0-9a-f]{40}|[0-9a-f]{64}"
+                  maxLength={64}
+                  placeholder="Full Git commit ID"
+                />
+                <small>
+                  Use an exact commit to select approved repository preferences.
+                  A demo can omit it.
+                </small>
               </label>
             )}
             {team && (
@@ -558,6 +631,18 @@ function App({ team }: { team?: string }) {
                 placeholder="Investigate the issue, implement a fix, and run tests…"
               />
             </label>
+            {team && (
+              <>
+                <button
+                  type="button"
+                  className="outline"
+                  disabled={previewBusy || busy || !profile}
+                  onClick={previewEnvironment}
+                >
+                  {previewBusy ? "Resolving…" : "Preview environment"}
+                </button>{" "}
+              </>
+            )}
             <button
               className="primary"
               disabled={busy || !profile || !mode || (!!team && !runnerSize)}
@@ -569,6 +654,9 @@ function App({ team }: { team?: string }) {
                   : "Start session →"}
             </button>
           </form>
+          {environmentPreview && (
+            <PreviewDetails preview={environmentPreview} />
+          )}
         </section>
       </main>
     </div>
