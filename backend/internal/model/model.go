@@ -1,9 +1,10 @@
 package model
 
 import (
+	"time"
+
 	"github.com/google/uuid"
 	"gorm.io/gorm"
-	"time"
 )
 
 const (
@@ -18,25 +19,29 @@ const (
 func ID() uuid.UUID { return uuid.Must(uuid.NewV7()) }
 
 type Profile struct {
-	ID        uuid.UUID `json:"ID" gorm:"type:uuid;primaryKey" odata:"key"`
-	Name      string    `json:"Name"`
-	Model     string    `json:"Model"`
-	Version   int       `json:"Version"`
-	CreatedAt time.Time `json:"CreatedAt"`
+	ID            uuid.UUID  `json:"ID" gorm:"type:uuid;primaryKey" odata:"key"`
+	Name          string     `json:"Name"`
+	Model         string     `json:"Model"`
+	Version       int        `json:"Version"`
+	CreatedAt     time.Time  `json:"CreatedAt"`
+	TeamID        *uuid.UUID `json:"TeamID" gorm:"type:uuid;index" odata:"auto"`
+	SharedDefault bool       `json:"SharedDefault" gorm:"not null;default:false" odata:"auto"`
 }
 
 type Session struct {
-	ID             uuid.UUID `json:"ID" gorm:"type:uuid;primaryKey" odata:"key,auto"`
-	ProfileID      uuid.UUID `json:"ProfileID" gorm:"type:uuid;index" odata:"required,annotation:Core.Immutable"`
-	ProfileVersion int       `json:"ProfileVersion" odata:"auto"`
-	Title          string    `json:"Title" odata:"required,maxlength=200"`
-	Repository     string    `json:"Repository" odata:"required,maxlength=250,annotation:Core.Immutable"`
-	Prompt         string    `json:"Prompt" odata:"required,maxlength=16000,annotation:Core.Immutable"`
-	Model          string    `json:"Model" odata:"auto"`
-	Status         string    `json:"Status" gorm:"index" odata:"auto"`
-	RunnerMode     string    `json:"RunnerMode" odata:"auto"`
-	CreatedAt      time.Time `json:"CreatedAt" odata:"auto"`
-	UpdatedAt      time.Time `json:"UpdatedAt" odata:"auto"`
+	ID             uuid.UUID  `json:"ID" gorm:"type:uuid;primaryKey" odata:"key,auto"`
+	OwnerID        *uuid.UUID `json:"OwnerID" gorm:"type:uuid;index:idx_session_owner_team" odata:"auto"`
+	TeamID         *uuid.UUID `json:"TeamID" gorm:"type:uuid;index:idx_session_owner_team" odata:"annotation:Core.Immutable"`
+	ProfileID      uuid.UUID  `json:"ProfileID" gorm:"type:uuid;index" odata:"required,annotation:Core.Immutable"`
+	ProfileVersion int        `json:"ProfileVersion" odata:"auto"`
+	Title          string     `json:"Title" odata:"required,maxlength=200"`
+	Repository     string     `json:"Repository" odata:"required,maxlength=250,annotation:Core.Immutable"`
+	Prompt         string     `json:"Prompt" odata:"required,maxlength=16000,annotation:Core.Immutable"`
+	Model          string     `json:"Model" odata:"auto"`
+	Status         string     `json:"Status" gorm:"index" odata:"auto"`
+	RunnerMode     string     `json:"RunnerMode" odata:"auto"`
+	CreatedAt      time.Time  `json:"CreatedAt" odata:"auto"`
+	UpdatedAt      time.Time  `json:"UpdatedAt" odata:"auto"`
 
 	Profile    *Profile       `json:"Profile,omitempty" gorm:"foreignKey:ProfileID;references:ID"`
 	Executions []Execution    `json:"Executions,omitempty" gorm:"foreignKey:SessionID;references:ID"`
@@ -45,6 +50,8 @@ type Session struct {
 
 type Execution struct {
 	ID         uuid.UUID      `json:"ID" gorm:"type:uuid;primaryKey" odata:"key"`
+	OwnerID    *uuid.UUID     `json:"OwnerID" gorm:"type:uuid;index:idx_execution_owner_team" odata:"auto"`
+	TeamID     *uuid.UUID     `json:"TeamID" gorm:"type:uuid;index:idx_execution_owner_team" odata:"auto"`
 	SessionID  uuid.UUID      `json:"SessionID" gorm:"type:uuid;index"`
 	Status     string         `json:"Status" gorm:"index"`
 	StartedAt  *time.Time     `json:"StartedAt"`
@@ -55,12 +62,14 @@ type Execution struct {
 }
 
 type SessionEvent struct {
-	ID          uuid.UUID `json:"ID" gorm:"type:uuid;primaryKey" odata:"key"`
-	SessionID   uuid.UUID `json:"SessionID" gorm:"type:uuid;index"`
-	ExecutionID uuid.UUID `json:"ExecutionID" gorm:"type:uuid;index"`
-	Kind        string    `json:"Kind"`
-	Message     string    `json:"Message"`
-	CreatedAt   time.Time `json:"CreatedAt"`
+	ID          uuid.UUID  `json:"ID" gorm:"type:uuid;primaryKey" odata:"key"`
+	OwnerID     *uuid.UUID `json:"OwnerID" gorm:"type:uuid;index:idx_event_owner_team" odata:"auto"`
+	TeamID      *uuid.UUID `json:"TeamID" gorm:"type:uuid;index:idx_event_owner_team" odata:"auto"`
+	SessionID   uuid.UUID  `json:"SessionID" gorm:"type:uuid;index"`
+	ExecutionID uuid.UUID  `json:"ExecutionID" gorm:"type:uuid;index"`
+	Kind        string     `json:"Kind"`
+	Message     string     `json:"Message"`
+	CreatedAt   time.Time  `json:"CreatedAt"`
 }
 
 // Credential is deliberately not registered with OData. No raw secrets in the DB.
@@ -79,7 +88,7 @@ func Migrate(db *gorm.DB) error {
 
 func Seed(db *gorm.DB, name, model string) error {
 	var count int64
-	if err := db.Model(&Profile{}).Count(&count).Error; err != nil {
+	if err := db.Model(&Profile{}).Where("team_id IS NULL AND shared_default = ?", false).Count(&count).Error; err != nil {
 		return err
 	}
 	if count > 0 {
@@ -89,5 +98,9 @@ func Seed(db *gorm.DB, name, model string) error {
 }
 
 func Event(db *gorm.DB, s, e uuid.UUID, kind, message string) error {
-	return db.Create(&SessionEvent{ID: ID(), SessionID: s, ExecutionID: e, Kind: kind, Message: message}).Error
+	var execution Execution
+	if err := db.Take(&execution, "id = ? AND session_id = ?", e, s).Error; err != nil {
+		return err
+	}
+	return db.Create(&SessionEvent{ID: ID(), SessionID: s, ExecutionID: e, OwnerID: execution.OwnerID, TeamID: execution.TeamID, Kind: kind, Message: message}).Error
 }

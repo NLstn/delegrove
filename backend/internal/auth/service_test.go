@@ -99,6 +99,8 @@ func newFixture(t *testing.T) *oidcFixture {
 				claims["email"] = "unknown@example.test"
 			case "same-email":
 				claims["sub"] = "other-alice"
+			case "outsider":
+				claims["sub"] = "third-account"
 			}
 			body, _ := json.Marshal(claims)
 			signed, err := signer.Sign(body)

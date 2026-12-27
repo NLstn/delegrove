@@ -33,8 +33,22 @@ func (s *Session) ODataBeforeCreate(ctx context.Context, _ *http.Request) error 
 		return &odata.HookError{StatusCode: http.StatusBadRequest, Code: "InvalidInput", Message: "Provide a title, prompt, profile ID and an HTTPS GitHub repository."}
 	}
 	mode, ok := ctx.Value(runnerModeContextKey{}).(string)
-	if !ok || (mode != "demo" && mode != "docker") {
+	if !ok || (mode != "demo" && mode != "docker" && mode != "shared") {
 		return &odata.HookError{StatusCode: http.StatusInternalServerError, Code: "RunnerUnavailable", Message: "Runner mode is not configured."}
+	}
+	scope, ok := RequestScope(ctx)
+	if !ok || !scope.Valid() || (mode == "shared") == scope.Local() {
+		return &odata.HookError{StatusCode: 403, Code: "Forbidden", Message: "Team access required."}
+	}
+	if scope.Local() {
+		s.OwnerID = nil
+		s.TeamID = nil
+	} else {
+		if s.TeamID == nil || *s.TeamID != scope.Team {
+			return &odata.HookError{StatusCode: 400, Code: "InvalidInput", Message: "Select your current team."}
+		}
+		s.OwnerID = &scope.Owner
+		s.TeamID = &scope.Team
 	}
 	s.RunnerMode = mode
 	return nil
@@ -43,11 +57,22 @@ func (s *Session) ODataBeforeCreate(ctx context.Context, _ *http.Request) error 
 // BeforeCreate uses the transaction owned by go-odata. Snapshot the profile
 // and generate all server-owned state here, not from the transport payload.
 func (s *Session) BeforeCreate(tx *gorm.DB) error {
-	if s.RunnerMode != "demo" && s.RunnerMode != "docker" {
+	if s.RunnerMode != "demo" && s.RunnerMode != "docker" && s.RunnerMode != "shared" {
 		return errors.New("invalid runner mode")
 	}
+	db := tx.Session(&gorm.Session{NewDB: true})
+	scope := Scope{}
+	if s.RunnerMode == "shared" {
+		if s.OwnerID == nil || s.TeamID == nil {
+			return errors.New("shared session requires owner and team")
+		}
+		scope = Scope{Owner: *s.OwnerID, Team: *s.TeamID}
+		if err := scope.CheckMembership(db, true); err != nil {
+			return err
+		}
+	}
 	var profile Profile
-	if err := tx.Session(&gorm.Session{NewDB: true}).First(&profile, "id = ?", s.ProfileID).Error; err != nil {
+	if err := scope.Profiles(db).First(&profile, "id = ?", s.ProfileID).Error; err != nil {
 		return err
 	}
 	s.ID = ID()
@@ -63,7 +88,7 @@ func (s *Session) BeforeCreate(tx *gorm.DB) error {
 // the session, execution and event together.
 func (s *Session) AfterCreate(tx *gorm.DB) error {
 	db := tx.Session(&gorm.Session{NewDB: true})
-	e := Execution{ID: ID(), SessionID: s.ID, Status: Queued}
+	e := Execution{ID: ID(), SessionID: s.ID, OwnerID: s.OwnerID, TeamID: s.TeamID, Status: Queued}
 	if err := db.Create(&e).Error; err != nil {
 		return err
 	}

@@ -15,6 +15,20 @@ jobs:
   backend:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: delegrove_test
+          POSTGRES_PASSWORD: ephemeral-ci-only
+          POSTGRES_DB: delegrove_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U delegrove_test -d delegrove_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     defaults:
       run:
         working-directory: backend
@@ -35,6 +49,10 @@ jobs:
           fi
       - run: go test ./...
       - run: go vet ./...
+      - name: Test owner isolation on PostgreSQL
+        env:
+          DELEGROVE_TEST_POSTGRES: postgres://delegrove_test:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/delegrove_test?sslmode=disable
+        run: go test ./internal/auth -run '^TestSharedTaskOwnership$' -count=1
   frontend:
     runs-on: ubuntu-latest
     timeout-minutes: 15

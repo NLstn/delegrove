@@ -9,7 +9,9 @@ import (
 	"os/user"
 
 	"github.com/nlstn/delegrove/backend/internal/access"
+	"github.com/nlstn/delegrove/backend/internal/api"
 	"github.com/nlstn/delegrove/backend/internal/auth"
+	"github.com/nlstn/delegrove/backend/internal/model"
 	"gorm.io/gorm"
 )
 
@@ -59,19 +61,24 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
-	// Shared task access is gated until ownership is enforced by the OData API.
-	// No worker is started in this mode, including for previously queued jobs.
-	unavailable := func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "Task access requires session ownership support.", http.StatusServiceUnavailable)
+	// Execution remains disabled in shared mode until isolated runners are available.
+	if err := model.SeedShared(db, "Shared default profile", env("AGENT_MODEL", "openai/gpt-4.1-mini")); err != nil {
+		_ = frontend.Close()
+		return nil, nil, err
 	}
-	mux.HandleFunc("/odata", unavailable)
-	mux.HandleFunc("/odata/", unavailable)
+	tasks, err := api.NewShared(db)
+	if err != nil {
+		_ = frontend.Close()
+		return nil, nil, err
+	}
+	mux.Handle("/odata/", service.Tasks(tasks))
+	mux.Handle("/odata", service.Tasks(tasks))
 	mux.Handle("GET /assets/", http.FileServerFS(frontend.FS()))
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache")
 		http.ServeFileFS(w, r, frontend.FS(), "index.html")
 	})
-	log.Print("OIDC mode enabled. Task execution is available in local development.")
+	log.Print("OIDC mode enabled. Shared sessions are queued but runners remain disabled.")
 	return mux, frontend.Close, nil
 }
 

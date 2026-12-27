@@ -9,3 +9,7 @@ Executed successfully in the scaffold workspace:
 - PostgreSQL runtime and browser end-to-end testing were not performed. The integration test uses SQLite in memory.
 
 These checks validate the starter's local simulated workflow, not production isolation, authentication, real agent execution, or third-party integrations.
+
+### Shared session ownership
+
+`go test ./internal/auth -run '^TestSharedTaskOwnership$'` exercises the native OData handlers through synthetic TLS OIDC sign-in and team grants on SQLite. It verifies private root collections and direct navigations, counts, filters, expansions and aggregation, profile selection, owner and team spoofing, title updates and cancellation, atomic creation, account membership removal, and unsupported paths. It also checks that local development cannot access a shared session. For PostgreSQL, supply `DELEGROVE_TEST_POSTGRES` as a URL for a **disposable test database** whose test account can create and drop a uniquely named schema. CI runs both database variants. Shared execution and the shared dashboard are not yet enabled.
