@@ -30,7 +30,7 @@ func sharedAssignment(get func(string) string) (string, string, error) {
 }
 func validateMode(local bool, addr string) error {
 	if local {
-		if brokerConfigured(os.Getenv) {
+		if brokerConfigured(os.Getenv) || inferenceConfigured(os.Getenv) {
 			return errors.New("connection broker requires OIDC mode")
 		}
 		if os.Getenv("SHARED_EXECUTION_ADAPTER") != "" || os.Getenv("SHARED_EXECUTION_BINDING") != "" {
@@ -70,6 +70,7 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 	if err != nil {
 		return nil, nil, err
 	}
+
 	frontend, err := os.OpenRoot(env("FRONTEND_DIR", "../frontend/dist"))
 	if err != nil {
 		return nil, nil, err
@@ -109,6 +110,10 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 		w.Header().Set("Cache-Control", "no-cache")
 		http.ServeFileFS(w, r, frontend.FS(), "index.html")
 	})
+	if err = startInference(ctx, connections, os.Getenv); err != nil {
+		_ = frontend.Close()
+		return nil, nil, err
+	}
 	log.Printf("OIDC mode enabled. Shared execution adapter: %s (synthetic only).", adapter)
 	return mux, frontend.Close, nil
 }

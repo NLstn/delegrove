@@ -429,7 +429,10 @@ func (b *Broker) Sweep(ctx context.Context) error {
 		}
 		// Only expunged after expiry; used grants are otherwise retained to
 		// disallow replay throughout their lifetime.
-		return tx.Where("expires_at < ?", now.Add(-time.Hour)).Delete(&model.ConnectionGrant{}).Error
+		if e = tx.Where("expires_at < ?", now.Add(-time.Hour)).Delete(&model.ConnectionGrant{}).Error; e != nil {
+			return e
+		}
+		return tx.Where("expires_at < ?", now.Add(-time.Hour)).Delete(&model.InferenceTicket{}).Error
 	})
 	if e != nil {
 		return ErrUnavailable
