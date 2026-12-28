@@ -1,0 +1,107 @@
+{
+  "ExpectedBinding": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "Sandbox": {
+    "namespace": "delegrove-sandbox-preview",
+    "runtimeClass": "delegrove-gvisor",
+    "handler": "runsc",
+    "pool": "preview-runner",
+    "probeImage": "registry.example.test/probe@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "pidLimit": 64,
+    "routes": [
+      {
+        "name": "artifact",
+        "namespace": "delegrove-gateways",
+        "port": 9443
+      },
+      {
+        "name": "broker",
+        "namespace": "delegrove-gateways",
+        "port": 8443
+      }
+    ]
+  },
+  "StorageTemplate": {
+    "Namespace": "delegrove-sandbox-preview",
+    "NamespaceUID": "11111111-1111-4111-8111-111111111111",
+    "ExecutionID": "00000000-0000-0000-0000-000000000000",
+    "LaunchFence": 0,
+    "SizeMiB": 0,
+    "Storage": {
+      "ClassName": "preview-workspace",
+      "ClassUID": "22222222-2222-4222-8222-222222222222",
+      "ClassDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "DriverName": "fixture.csi.example",
+      "DriverUID": "33333333-3333-4333-8333-333333333333",
+      "DriverDigest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "Filesystem": "ext4",
+      "MaxMiB": 1024
+    }
+  },
+  "ControlNamespace": "delegrove-workspace-control-preview",
+  "ControlNamespaceUID": "44444444-4444-4444-8444-444444444444",
+  "ManagementAccount": {
+    "Namespace": "delegrove-trusted-preview",
+    "Name": "workspace-manager"
+  },
+  "InspectionAccount": {
+    "Namespace": "delegrove-trusted-preview",
+    "Name": "workspace-inspector"
+  },
+  "ProbeAccount": {
+    "Namespace": "delegrove-trusted-preview",
+    "Name": "workspace-probe"
+  },
+  "RunnerAPIOrigin": "https://10.0.0.5:6443",
+  "RunnerAPICAFile": "/etc/delegrove/workspace-control/runner-api-ca.pem",
+  "ManagementTokenFile": "/etc/delegrove/workspace-control/management.token",
+  "InspectionTokenFile": "/etc/delegrove/workspace-control/inspection.token",
+  "ProbeKubeconfig": "/etc/delegrove/workspace-control/probe.kubeconfig",
+  "ProbeContext": "preview",
+  "HostObservations": "/etc/delegrove/workspace-control/host-observations.json",
+  "AllowCanaries": [
+    "10.0.0.2:9443",
+    "10.0.0.3:8443"
+  ],
+  "DenyCanaries": [
+    "10.0.0.4:8443"
+  ],
+  "APIAudience": "https://kubernetes.default.svc.cluster.local",
+  "APIQPS": 20,
+  "APIBurst": 40,
+  "ManagementConcurrency": 4,
+  "DatabaseRole": "delegrove_workspace_control",
+  "ControllerCAFile": "/etc/delegrove/workspace-control/controller-client-ca.pem",
+  "WorkloadCAFile": "/etc/delegrove/workspace-control/workload-client-ca.pem",
+  "WorkloadKeyFile": "/etc/delegrove/workspace-control/workload-client-ca.key",
+  "PhaseCAFile": "/etc/delegrove/workspace-control/phase-client-ca.pem",
+  "PhaseKeyFile": "/etc/delegrove/workspace-control/phase-client-ca.key",
+  "Controller": {
+    "Address": "10.0.0.6:9444",
+    "Origin": "https://10.0.0.6:9444",
+    "CertificateFile": "/etc/delegrove/workspace-control/control-tls.crt",
+    "KeyFile": "/etc/delegrove/workspace-control/control-tls.key",
+    "CAFile": "/etc/delegrove/workspace-control/control-server-ca.pem"
+  },
+  "Transfer": {
+    "Address": "10.0.0.2:9443",
+    "Origin": "https://10.0.0.2:9443",
+    "CertificateFile": "/etc/delegrove/workspace-control/transfer-tls.crt",
+    "KeyFile": "/etc/delegrove/workspace-control/transfer-tls.key",
+    "CAFile": "/etc/delegrove/workspace-control/transfer-server-ca.pem"
+  },
+  "Inference": {
+    "Address": "10.0.0.3:8443",
+    "Origin": "https://10.0.0.3:8443",
+    "CertificateFile": "/etc/delegrove/workspace-control/inference-tls.crt",
+    "KeyFile": "/etc/delegrove/workspace-control/inference-tls.key",
+    "CAFile": "/etc/delegrove/workspace-control/inference-server-ca.pem"
+  },
+  "BrokerPolicyFile": "/etc/delegrove/workspace-control/policy.json",
+  "VaultOrigin": "https://vault.preview.example.test",
+  "VaultMount": "secret",
+  "VaultTokenFile": "/etc/delegrove/workspace-control/vault.token",
+  "TrustedCAFile": "/etc/delegrove/workspace-control/upstream-ca.pem",
+  "InferenceConnection": "litellm-personal",
+  "ResultKeyringFile": "/etc/delegrove/workspace-control/result-keyring.json",
+  "TransferParent": "/var/lib/delegrove/private-transfer"
+}
