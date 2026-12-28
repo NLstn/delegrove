@@ -73,6 +73,9 @@ database, or storage-controller credentials.
 cluster on a GitHub-hosted CI VM. It uses a pinned version of the upstream
 [CSI hostpath demo driver](https://github.com/kubernetes-csi/csi-driver-host-path)
 **only in that fixture** (privileged local storage, not a production driver).
+The fixture uses the pinned gVisor runtime for the workload Pods (CSI
+infrastructure itself uses its standard runtime) and verifies actual runsc
+through trusted node containerd observations.
 The live test provisions through the restricted service account, checks
 access denial, attempts a second mount on the same node while the first
 writer lives, then exercises separate staging, agent and read-only collection
@@ -80,4 +83,4 @@ Pods and a fresh independent claim. It observes positive termination before
 deletion and checks PV reclamation. It never uses an actual repository or
 user credential. This is complementary to the separate gVisor/Calico
 sandbox test; it does not demonstrate production CSI/encryption/physical
-quota enforcement or gVisor compatibility with the chosen storage provider.
+quota enforcement or compatibility with a specific enterprise storage driver.
