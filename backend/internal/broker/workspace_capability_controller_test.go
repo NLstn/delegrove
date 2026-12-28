@@ -28,7 +28,7 @@ type capabilityAuthorityFixture struct {
 	calls atomic.Int32
 }
 
-func (a *capabilityAuthorityFixture) AcquireStep(_ context.Context, r workspace.Ref, actor, mode string) (workspace.CapabilityControllerResult, error) {
+func (a *capabilityAuthorityFixture) AcquireStep(ctx context.Context, r workspace.Ref, actor, mode string) (workspace.CapabilityControllerResult, error) {
 	if r != a.ref || actor != a.plan.Actor || mode != a.plan.Mode {
 		return workspace.CapabilityControllerResult{}, workspace.ErrStale
 	}
@@ -41,6 +41,19 @@ func (a *capabilityAuthorityFixture) AcquireStep(_ context.Context, r workspace.
 	case 1:
 		return workspace.CapabilityControllerResult{Plan: a.plan}, nil
 	case 2:
+		// Regression: a guarded provider step can exceed the old
+		// generic 10-second budget, without requiring a second token.
+		deadline, ok := ctx.Deadline()
+		if !ok || time.Until(deadline) <= 11*time.Second || time.Until(deadline) > workspaceCapabilityStepTimeout {
+			return workspace.CapabilityControllerResult{}, workspace.ErrUncertain
+		}
+		timer := time.NewTimer(11 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return workspace.CapabilityControllerResult{}, ctx.Err()
+		case <-timer.C:
+		}
 		t, e := kube.AcceptWorkspaceCapabilityHandoff(a.plan, d, "synthetic-capability", time.Now().Add(time.Minute))
 		return workspace.CapabilityControllerResult{Plan: a.plan, Ready: true, Token: t}, e
 	default:
@@ -93,6 +106,10 @@ func TestWorkspaceCapabilityPrivateControllerTLS(t *testing.T) {
 		t.Cleanup(cc.Close)
 		out, e := NewWorkspaceCapabilityControllerClient(cc, api.URL, apiCA, plan.ControlNamespace, plan.ControlNamespaceUID)
 		combinedMust(t, e)
+		t.Cleanup(out.Close)
+		if out.http == cc.http || out.http.Timeout != workspaceCapabilityHTTPTimeout || cc.http.Timeout >= out.http.Timeout || out.http.Transport.(*http.Transport).ResponseHeaderTimeout != workspaceCapabilityHTTPTimeout {
+			t.Fatal("capability-specific deadline not isolated from generic controller")
+		}
 		return out
 	}
 	good := client(issuer, ref.HolderID)
