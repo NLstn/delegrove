@@ -1,0 +1,40 @@
+name: Workspace CSI smoke
+on:
+  pull_request:
+    paths:
+      - 'backend/internal/sandbox/kubernetes/workspace*.go'
+      - 'backend/go.mod'
+      - 'backend/go.sum'
+      - 'scripts/test-kubernetes-workspace.sh'
+      - '.github/workflows/workspace-smoke.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'backend/internal/sandbox/kubernetes/workspace*.go'
+      - 'backend/go.mod'
+      - 'backend/go.sum'
+      - 'scripts/test-kubernetes-workspace.sh'
+      - '.github/workflows/workspace-smoke.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workspace-csi-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rwop-csi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - name: Verify sequential workspace mounts and reclaim on disposable CSI
+        run: bash scripts/test-kubernetes-workspace.sh
