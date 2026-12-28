@@ -1,6 +1,12 @@
 package leaseworker
 
 import (
+	"context"
+	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
+	node "k8s.io/api/node/v1"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"strings"
 	"testing"
 	"time"
 
@@ -159,4 +165,83 @@ func TestWorkspaceDriverCancelBeforeAllocation(t *testing.T) {
 		t.Fatal("cancel before allocation", e)
 	}
 	assertStatus(t, db, session.ID, exec.ID, model.Cancelled)
+}
+
+type driftAfterIssue struct {
+	testPhaseIssuer
+	drift *bool
+}
+
+func (d driftAfterIssue) IssueWorkspacePhase(ctx context.Context, r workspace.Ref, id workspace.PhaseIdentity, csr []byte, expiry time.Time) (workspace.PhaseCertificate, error) {
+	cert, e := d.testPhaseIssuer.IssueWorkspacePhase(ctx, r, id, csr, expiry)
+	if e == nil {
+		*d.drift = true
+	}
+	return cert, e
+}
+
+func TestWorkspaceDriverInstallationDriftBeforeActivation(t *testing.T) {
+	db, _ := pgDB(t)
+	f, template := workspaceFixture(t, db)
+	s := wsStore(t, db, "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", template)
+	session, exec := queueWorkspace(t, f, s.workspaceBinding)
+	ctx := t.Context()
+	c, g, e := s.claimWorkspace(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer g.Close()
+	_, _, plan, e := s.workspaceRecord(ctx, c, g)
+	if e != nil {
+		t.Fatal(e)
+	}
+	api, reclaimer, claims, pv := workspaceProviderFixture(t, plan)
+	claims.loseCreate = false
+	j := workspace.New(db)
+	policy := kube.Policy{Namespace: plan.Namespace, RuntimeClass: "delegrove-gvisor", Handler: "runsc", Pool: "fixture-pool", ProbeImage: "registry.example.test/delegrove/probe@sha256:" + strings.Repeat("a", 64), PIDLimit: 64, Routes: []kube.Route{{Name: "artifact", Namespace: "delegrove-fixture", Port: 9443}}}
+	rc := &node.RuntimeClass{ObjectMeta: meta.ObjectMeta{Name: policy.RuntimeClass, UID: types.UID(uuid.NewString())}, Handler: policy.Handler, Scheduling: &node.Scheduling{NodeSelector: map[string]string{kube.PoolLabel: policy.Pool}}}
+	pods, secrets := &transferFixturePods{}, &transferFixtureSecrets{}
+	drift := false
+	guard := func(context.Context) error {
+		if drift {
+			return workspace.ErrUncertain
+		}
+		return nil
+	}
+	stage := phaseProviderConfig{Pods: pods, Secrets: secrets, Storage: api, Policy: kube.WorkspaceTransferPolicy{Sandbox: policy, HelperImage: "registry.example.test/delegrove/helper@sha256:" + strings.Repeat("b", 64), BrokerOrigin: "https://10.42.0.4:9443"}, Runtime: rc, LaunchGuard: guard}
+	authority, _, ca := workspacePhaseCA(t)
+	result := &resultControllerFixture{journal: j}
+	d := workspaceDriver{store: s, storage: api, stage: stage, issuer: driftAfterIssue{testPhaseIssuer{authority, j}, &drift}, transferCA: ca, reclaimer: reclaimer, result: result}
+	if done, e := d.step(ctx, c, g); done || e != nil {
+		t.Fatal("provision", e)
+	}
+	// Simulate actual installation drift occurring after the one-shot
+	// certificate receipt but before the scheduler gate is opened.
+	if done, e := d.step(ctx, c, g); done || e == nil || !drift || pods.creates != 1 || pods.patches != 0 || secrets.creates != 0 {
+		t.Fatal("installation drift allowed activation", e)
+	}
+	w, rows, _, e := s.workspaceRecord(ctx, c, g)
+	if e != nil || w.AbortedAt != nil || len(rows) != 1 || rows[0].CredentialIssuedAt == nil || rows[0].ActivationRequestedAt != nil || len(pods.pod.Spec.SchedulingGates) != 1 {
+		t.Fatal("wrong durable intent", e)
+	}
+	if done, e := d.step(ctx, c, g); done || e != nil {
+		t.Fatal("abort", e)
+	}
+	// Cleanup does not require the now-drifted policy to return to its
+	// previous configuration. Positive exact gate evidence is mandatory.
+	if done, e := d.step(ctx, c, g); done || e != nil || pods.pod != nil || secrets.creates != 0 {
+		t.Fatal("gated cleanup", e)
+	}
+	if done, e := d.step(ctx, c, g); done || e == nil || claims.deletes != 1 || result.finishes != 0 {
+		t.Fatal("lost reclaim", e)
+	}
+	if done, e := d.step(ctx, c, g); done || e != nil || claims.patches != 1 {
+		t.Fatal("reclaim", e)
+	}
+	claims.obj = nil
+	*pv = nil
+	if done, e := d.step(ctx, c, g); !done || e != nil || result.finishes != 1 || result.observes != 0 {
+		t.Fatal("finalize", e)
+	}
+	assertStatus(t, db, session.ID, exec.ID, model.Failed)
 }

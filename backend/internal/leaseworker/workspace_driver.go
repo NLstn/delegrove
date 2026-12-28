@@ -135,6 +135,26 @@ func (d workspaceDriver) step(ctx context.Context, c *Claim, g *Guard) (bool, er
 	if e != nil {
 		return false, e
 	}
+	// A drifted installation during an active phase must be transitioned
+	// to aborted cleanup, not treated as a successful ongoing session.
+	// Cleanup is still permitted by the positive-stop journal guards.
+	if w.AbortedAt == nil && (next.action == workspaceStart || next.action == workspaceStop) {
+		var guard kube.PhaseGuard
+		switch next.phase {
+		case workspace.Stage:
+			guard = d.stage.LaunchGuard
+		case workspace.Agent:
+			guard = d.agent.LaunchGuard
+		case workspace.Collector:
+			guard = d.collector.LaunchGuard
+		}
+		if e = s.checkWorkspaceLaunch(ctx, c, g, guard); e != nil {
+			if stale := s.workspaceGuard(ctx, c, g); stale != nil {
+				return false, stale
+			}
+			return false, workspace.New(s.db).Abort(ctx, ref, model.Failed)
+		}
+	}
 	switch next.action {
 	case workspaceProvision:
 		_, e = s.provisionWorkspace(ctx, c, g, d.storage)

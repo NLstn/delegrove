@@ -32,6 +32,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
+func syntheticLaunchGuard(context.Context) error { return nil }
+
 type transferFixturePods struct {
 	pod                       *core.Pod
 	creates, patches, deletes int
@@ -209,7 +211,7 @@ func TestWorkspaceSchedulerTransferController(t *testing.T) {
 		}
 		return nil
 	}
-	cfg := phaseProviderConfig{Pods: pods, Secrets: secrets, Storage: api, Policy: kube.WorkspaceTransferPolicy{Sandbox: policy, HelperImage: "registry.example.test/delegrove/helper@sha256:" + strings.Repeat("b", 64), BrokerOrigin: "https://10.42.0.4:9443"}, Runtime: rc}
+	cfg := phaseProviderConfig{Pods: pods, Secrets: secrets, Storage: api, Policy: kube.WorkspaceTransferPolicy{Sandbox: policy, HelperImage: "registry.example.test/delegrove/helper@sha256:" + strings.Repeat("b", 64), BrokerOrigin: "https://10.42.0.4:9443"}, Runtime: rc, LaunchGuard: syntheticLaunchGuard}
 	authority, ca, brokerCA := workspacePhaseCA(t)
 	id, e := a.startWorkspaceTransfer(ctx, c, g, workspace.Stage, cfg, testPhaseIssuer{authority, j}, brokerCA)
 	if e == nil || pods.creates != 1 || pods.patches != 1 || secrets.creates != 1 {

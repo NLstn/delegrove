@@ -29,6 +29,7 @@ type agentProviderConfig struct {
 	BrokerCA                  []byte
 	Provisioner               agentCredentialProvisioner
 	InputSource               agentInputSource
+	LaunchGuard               kube.PhaseGuard
 }
 
 // Only the trusted input listener reads raw prompt/frozen environment. The
@@ -134,13 +135,16 @@ func (s *Store) startWorkspaceAgent(ctx context.Context, c *Claim, g *Guard, cfg
 	j := workspace.New(s.db)
 	r := workspaceRef(c)
 	read := s.phaseGuard(c, g, func(ctx context.Context) error { return j.CheckPhaseRead(ctx, r, st.plan) })
-	create := s.phaseGuard(c, g, func(ctx context.Context) error { return j.CheckPhaseCreate(ctx, r, st.plan) })
+	create := s.phaseLaunchGuard(c, g, cfg.LaunchGuard, func(ctx context.Context) error { return j.CheckPhaseCreate(ctx, r, st.plan) })
 	if st.row == nil {
 		if e = j.PlanPhase(ctx, r, st.plan); e != nil {
 			return st.id, e
 		}
 	}
 	if st.row == nil || st.row.CreateRequestedAt == nil {
+		if e = s.checkWorkspaceLaunch(ctx, c, g, cfg.LaunchGuard); e != nil {
+			return st.id, e
+		}
 		if e = j.RequestPhaseCreate(ctx, r, st.plan); e != nil {
 			return st.id, e
 		}
@@ -187,10 +191,13 @@ func (s *Store) startWorkspaceAgent(ctx context.Context, c *Claim, g *Guard, cfg
 	if e != nil || recovered != h {
 		return st.id, workspace.ErrUncertain
 	}
+	if e = s.checkWorkspaceLaunch(ctx, c, g, cfg.LaunchGuard); e != nil {
+		return st.id, e
+	}
 	if e = j.RequestActivate(ctx, r, st.id); e != nil {
 		return st.id, e
 	}
-	activation := s.phaseGuard(c, g, func(ctx context.Context) error { return j.CheckPhaseActivation(ctx, r, st.id) })
+	activation := s.phaseLaunchGuard(c, g, cfg.LaunchGuard, func(ctx context.Context) error { return j.CheckPhaseActivation(ctx, r, st.id) })
 	if e = st.provider.Activate(ctx, h, activation); e != nil {
 		return st.id, e
 	}
@@ -200,10 +207,13 @@ func (s *Store) startWorkspaceAgent(ctx context.Context, c *Claim, g *Guard, cfg
 	if e = j.ConfirmActivation(ctx, r, st.id); e != nil {
 		return st.id, e
 	}
+	if e = s.checkWorkspaceLaunch(ctx, c, g, cfg.LaunchGuard); e != nil {
+		return st.id, e
+	}
 	if e = j.RequestAgentCredential(ctx, r, st.id.PodUID); e != nil {
 		return st.id, e
 	}
-	if e = s.workspaceGuard(ctx, c, g); e != nil {
+	if e = s.checkWorkspaceLaunch(ctx, c, g, cfg.LaunchGuard); e != nil {
 		return st.id, e
 	}
 	creds, e := cfg.Provisioner.Provision(ctx, broker.ExecutionRef{ExecutionID: r.ExecutionID, SessionID: r.SessionID, HolderID: r.HolderID, Fence: r.Fence, PodUID: st.id.PodUID, Binding: r.Binding})
@@ -220,10 +230,13 @@ func (s *Store) startWorkspaceAgent(ctx context.Context, c *Claim, g *Guard, cfg
 		return st.id, e
 	}
 	defer clear(local[:])
+	if e = s.checkWorkspaceLaunch(ctx, c, g, cfg.LaunchGuard); e != nil {
+		return st.id, e
+	}
 	if e = j.RequestPhaseSecret(ctx, r, st.id); e != nil {
 		return st.id, e
 	}
-	secretGuard := s.phaseGuard(c, g, func(ctx context.Context) error { return j.CheckPhaseSecretCreate(ctx, r, st.id) })
+	secretGuard := s.phaseLaunchGuard(c, g, cfg.LaunchGuard, func(ctx context.Context) error { return j.CheckPhaseSecretCreate(ctx, r, st.id) })
 	receipt, e := st.provider.InstallAgentCredential(ctx, h, kube.WorkspaceAgentCredentials{BrokerCA: cfg.BrokerCA, Certificate: creds.CertificatePEM, PrivateKey: creds.PrivateKeyPEM, Ticket: creds.Ticket, LocalCapability: base64.RawURLEncoding.EncodeToString(local[:]), Input: input}, row.CredentialDigest, secretGuard)
 	if e != nil {
 		return st.id, e

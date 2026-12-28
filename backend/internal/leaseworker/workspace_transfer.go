@@ -25,11 +25,12 @@ type phaseCredentialIssuer interface {
 // The caller has independently attested this exclusive installation and
 // runtime. WorkspaceAdapter remains unavailable to public assignment.
 type phaseProviderConfig struct {
-	Pods    kube.PodAPI
-	Secrets kube.PhaseSecretAPI
-	Storage kube.WorkspaceAPI
-	Policy  kube.WorkspaceTransferPolicy
-	Runtime *node.RuntimeClass
+	Pods        kube.PodAPI
+	Secrets     kube.PhaseSecretAPI
+	Storage     kube.WorkspaceAPI
+	Policy      kube.WorkspaceTransferPolicy
+	Runtime     *node.RuntimeClass
+	LaunchGuard kube.PhaseGuard
 }
 type phaseState struct {
 	provider *kube.WorkspacePhaseProvider
@@ -91,6 +92,28 @@ func (s *Store) phaseGuard(c *Claim, g *Guard, check func(context.Context) error
 		return check(ctx)
 	}
 }
+
+// phaseLaunchGuard combines the current installation attestation with
+// the advisory guard and current journal authorization. Recovery/cleanup
+// deliberately uses phaseGuard alone; network drift must not strand an
+// already-bound Pod. The installation check is mandatory for a launch.
+func (s *Store) phaseLaunchGuard(c *Claim, g *Guard, installation kube.PhaseGuard, check func(context.Context) error) kube.PhaseGuard {
+	return s.phaseGuard(c, g, func(ctx context.Context) error {
+		if installation == nil {
+			return workspace.ErrUncertain
+		}
+		if e := installation(ctx); e != nil {
+			return e
+		}
+		if e := s.workspaceGuard(ctx, c, g); e != nil {
+			return e
+		}
+		return check(ctx)
+	})
+}
+func (s *Store) checkWorkspaceLaunch(ctx context.Context, c *Claim, g *Guard, installation kube.PhaseGuard) error {
+	return s.phaseLaunchGuard(c, g, installation, func(context.Context) error { return nil })(ctx)
+}
 func phaseHandle(id workspace.PhaseIdentity) kube.Handle {
 	return kube.Handle{Name: id.Name, UID: types.UID(id.PodUID)}
 }
@@ -126,13 +149,16 @@ func (s *Store) startWorkspaceTransfer(ctx context.Context, c *Claim, g *Guard, 
 	j := workspace.New(s.db)
 	r := workspaceRef(c)
 	read := s.phaseGuard(c, g, func(ctx context.Context) error { return j.CheckPhaseRead(ctx, r, st.plan) })
-	create := s.phaseGuard(c, g, func(ctx context.Context) error { return j.CheckPhaseCreate(ctx, r, st.plan) })
+	create := s.phaseLaunchGuard(c, g, config.LaunchGuard, func(ctx context.Context) error { return j.CheckPhaseCreate(ctx, r, st.plan) })
 	if st.row == nil {
 		if e = j.PlanPhase(ctx, r, st.plan); e != nil {
 			return st.id, e
 		}
 	}
 	if st.row == nil || st.row.CreateRequestedAt == nil {
+		if e = s.checkWorkspaceLaunch(ctx, c, g, config.LaunchGuard); e != nil {
+			return st.id, e
+		}
 		if e = j.RequestPhaseCreate(ctx, r, st.plan); e != nil {
 			return st.id, e
 		}
@@ -194,7 +220,7 @@ func (s *Store) startWorkspaceTransfer(ctx context.Context, c *Claim, g *Guard, 
 		return st.id, e
 	}
 	defer clear(keyDER)
-	if e = s.workspaceGuard(ctx, c, g); e != nil {
+	if e = s.checkWorkspaceLaunch(ctx, c, g, config.LaunchGuard); e != nil {
 		return st.id, e
 	}
 	certificate, e := issuer.IssueWorkspacePhase(ctx, r, st.id, csr, c.Lease.Deadline)
@@ -205,10 +231,13 @@ func (s *Store) startWorkspaceTransfer(ctx context.Context, c *Claim, g *Guard, 
 	if e != nil {
 		return st.id, e
 	}
+	if e = s.checkWorkspaceLaunch(ctx, c, g, config.LaunchGuard); e != nil {
+		return st.id, e
+	}
 	if e = j.RequestActivate(ctx, r, st.id); e != nil {
 		return st.id, e
 	}
-	activation := s.phaseGuard(c, g, func(ctx context.Context) error { return j.CheckPhaseActivation(ctx, r, st.id) })
+	activation := s.phaseLaunchGuard(c, g, config.LaunchGuard, func(ctx context.Context) error { return j.CheckPhaseActivation(ctx, r, st.id) })
 	if e = st.provider.Activate(ctx, h, activation); e != nil {
 		return st.id, e
 	}
@@ -218,10 +247,13 @@ func (s *Store) startWorkspaceTransfer(ctx context.Context, c *Claim, g *Guard, 
 	if e = j.ConfirmActivation(ctx, r, st.id); e != nil {
 		return st.id, e
 	}
+	if e = s.checkWorkspaceLaunch(ctx, c, g, config.LaunchGuard); e != nil {
+		return st.id, e
+	}
 	if e = j.RequestPhaseSecret(ctx, r, st.id); e != nil {
 		return st.id, e
 	}
-	secretGuard := s.phaseGuard(c, g, func(ctx context.Context) error { return j.CheckPhaseSecretCreate(ctx, r, st.id) })
+	secretGuard := s.phaseLaunchGuard(c, g, config.LaunchGuard, func(ctx context.Context) error { return j.CheckPhaseSecretCreate(ctx, r, st.id) })
 	creds := kube.WorkspacePhaseCredentials{BrokerCA: brokerCA, Certificate: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate.DER}), PrivateKey: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})}
 	defer clear(creds.PrivateKey)
 	receipt, e := st.provider.InstallCredential(ctx, h, creds, p.CredentialDigest, secretGuard)

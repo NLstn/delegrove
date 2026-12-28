@@ -109,7 +109,7 @@ func TestWorkspaceSchedulerAgentController(t *testing.T) {
 	rc := &node.RuntimeClass{ObjectMeta: meta.ObjectMeta{Name: policy.RuntimeClass, UID: types.UID(uuid.NewString())}, Handler: policy.Handler, Scheduling: &node.Scheduling{NodeSelector: map[string]string{kube.PoolLabel: policy.Pool}}}
 	pods := &transferFixturePods{}
 	secrets := &transferFixtureSecrets{}
-	stageCfg := phaseProviderConfig{Pods: pods, Secrets: secrets, Storage: api, Policy: kube.WorkspaceTransferPolicy{Sandbox: policy, HelperImage: "registry.example.test/delegrove/helper@sha256:" + strings.Repeat("b", 64), BrokerOrigin: "https://10.42.0.4:9443"}, Runtime: rc}
+	stageCfg := phaseProviderConfig{Pods: pods, Secrets: secrets, Storage: api, Policy: kube.WorkspaceTransferPolicy{Sandbox: policy, HelperImage: "registry.example.test/delegrove/helper@sha256:" + strings.Repeat("b", 64), BrokerOrigin: "https://10.42.0.4:9443"}, Runtime: rc, LaunchGuard: syntheticLaunchGuard}
 	authority, ca, brokerCA := workspacePhaseCA(t)
 	result := &resultControllerFixture{journal: j}
 	driver := workspaceDriver{store: a, storage: api, stage: stageCfg, collector: stageCfg, issuer: testPhaseIssuer{authority, j}, transferCA: brokerCA, reclaimer: reclaimer, result: result}
@@ -147,7 +147,7 @@ func TestWorkspaceSchedulerAgentController(t *testing.T) {
 	}
 	provisioner := &syntheticAgentProvisioner{j: j}
 	inputSource := &syntheticAgentInput{journal: j}
-	cfg := agentProviderConfig{Pods: pods, Secrets: secrets, Storage: api, Sandbox: policy, Runtime: rc, BridgeImage: "registry.example.test/delegrove/bridge@sha256:" + strings.Repeat("d", 64), BrokerOrigin: "https://10.42.0.4:8443", BrokerCA: brokerCA, Provisioner: provisioner, InputSource: inputSource}
+	cfg := agentProviderConfig{Pods: pods, Secrets: secrets, Storage: api, Sandbox: policy, Runtime: rc, LaunchGuard: syntheticLaunchGuard, BridgeImage: "registry.example.test/delegrove/bridge@sha256:" + strings.Repeat("d", 64), BrokerOrigin: "https://10.42.0.4:8443", BrokerCA: brokerCA, Provisioner: provisioner, InputSource: inputSource}
 	driver.agent = cfg
 	secrets.loseCreate = true
 	if done, e = driver.step(ctx, c, g); done || e == nil || provisioner.calls != 1 || pods.creates != 2 || secrets.creates != 2 {

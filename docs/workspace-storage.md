@@ -120,9 +120,12 @@ sequence, then verify the result and reclaim before terminal commit.
 A cancelled or recovered attempt performs cleanup only; an allocation with
 a prior lost create response may be observed but never recreated. A lost
 credential/activation boundary before Secret intent aborts instead of
-issuing another credential. The deployed capability factory and worker
-loop are still required; no production coordinator or publicly assignable
-shared execution is enabled. The private stage, agent and collector phase
+issuing another credential. Each new Pod, gate activation and credential/Secret requires a current
+installation check, derived from the exact policy and namespace/runtime
+incarnations that passed real verification. A drifted installation aborts
+the active attempt without preventing independently guarded cleanup.
+The deployed capability factory and worker loop are still required; no
+production coordinator or publicly assignable shared execution is enabled. The private stage, agent and collector phase
 provider now records
 positive admission, immutable Secret and Pod identities, positive terminal
 status and absence. The agent's external workload receipt consumed by
