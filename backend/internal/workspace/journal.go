@@ -164,6 +164,9 @@ func (j *Journal) transaction(ctx context.Context, r Ref, requireRow bool, fn fu
 				return e
 			}
 			lk.row = &w
+			if !validAgentInputPin(w) {
+				return ErrUncertain
+			}
 			if w.FinalizedAt != nil || (w.ClaimUID == "") != (w.ClaimObservedAt == nil) ||
 				(w.ClaimObservedAt != nil && w.ClaimCreateRequestedAt == nil) ||
 				(w.ClaimUID != "" && !exactID(w.ClaimUID)) ||

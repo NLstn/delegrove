@@ -221,8 +221,6 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 	combinedMust(t, f.f.db.Model(&model.WorkerLease{}).Where("execution_id = ?", r.ExecutionID).Updates(map[string]any{"adapter": model.WorkspaceAdapter, "reserved_size": session.RunnerSize, "reserved_cpu_milli": session.CPUMilli, "reserved_memory_mib": session.MemoryMiB, "expires_at": deadline, "deadline": deadline}).Error)
 	frozen, e := model.CheckSessionEnvironment(f.f.db, r.SessionID, f.f.alice)
 	combinedMust(t, e)
-	input, inputDigest, e := runner.EncodeWorkspaceAgentInput(runner.WorkspaceAgentInput{Resolution: frozen, Prompt: session.Prompt})
-	combinedMust(t, e)
 	x.mode.Store(7)
 	x.fixturePath.Store("/workspace/source/nested/source.txt")
 	j := workspace.New(f.f.db)
@@ -300,7 +298,10 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 	combinedMust(t, e)
 	resultController, e := WorkspaceResultControllerHandler(controllerCA.cert, resultStore)
 	combinedMust(t, e)
+	inputController, e := b.WorkspaceAgentInputControllerHandler(controllerCA.cert)
+	combinedMust(t, e)
 	controlMux := http.NewServeMux()
+	controlMux.Handle(workspaceAgentInputPath, inputController)
 	controlMux.Handle("/internal/workloads/", provisioner.Handler())
 	controlMux.Handle("/internal/workspaces/", resultController)
 	cs := httptest.NewUnstartedServer(controlMux)
@@ -335,8 +336,6 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 	}
 	agentAttempt := attempt
 	agentAttempt.Seconds = 240
-	agentProvider, e := kube.NewWorkspaceAgentProvider(agentActor.CoreV1().Pods(ns.Name), agentActor.CoreV1().Secrets(ns.Name), storeAPI, kube.WorkspaceAgentPolicy{Sandbox: policy, AgentImage: agentImage, BridgeImage: bridgeImage, BrokerOrigin: "https://" + net.JoinHostPort(inferenceIP.String(), "8443"), ModelAlias: frozen.Manifest.ModelAlias, ManifestDigest: frozen.ManifestDigest, InputDigest: inputDigest}, agentAttempt, allocation, bound, rc)
-	combinedMust(t, e)
 	start := func(p *kube.WorkspacePhaseProvider, phase string, seconds int64) (workspace.PhaseIdentity, kube.Handle) {
 		t.Helper()
 		name, digest := p.PlanIdentity()
@@ -450,9 +449,25 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 		combinedMust(t, j.ObservePhaseSecret(ctx, r, id, secret))
 		finish(p, id, h, secret)
 	}
+	if _, e = controller.WorkspaceAgentInput(ctx, r); e == nil {
+		t.Fatal("input available before positive stage stop")
+	}
 	transfer(workspace.Stage)
+	input, e := controller.WorkspaceAgentInput(ctx, r)
+	combinedMust(t, e)
+	defer clear(input)
+	w, _, e := j.Inspect(ctx, r)
+	combinedMust(t, e)
+	inputPin, e := workspace.PinnedAgentInput(w)
+	combinedMust(t, e)
+	inputDigest := inputPin.Digest
+	agentProvider, e := kube.NewWorkspaceAgentProvider(agentActor.CoreV1().Pods(ns.Name), agentActor.CoreV1().Secrets(ns.Name), storeAPI, kube.WorkspaceAgentPolicy{Sandbox: policy, AgentImage: agentImage, BridgeImage: bridgeImage, BrokerOrigin: "https://" + net.JoinHostPort(inferenceIP.String(), "8443"), ModelAlias: frozen.Manifest.ModelAlias, ManifestDigest: frozen.ManifestDigest, InputDigest: inputDigest}, agentAttempt, allocation, bound, rc)
+	combinedMust(t, e)
 	agentID, agentHandle := start(agentProvider, workspace.Agent, agentAttempt.Seconds)
 	activate(agentProvider, agentID, agentHandle)
+	if _, e = controller.WorkspaceAgentInput(ctx, r); e == nil {
+		t.Fatal("input available after activation")
+	}
 	combinedMust(t, j.RequestAgentCredential(ctx, r, agentID.PodUID))
 	creds, e := controller.Provision(ctx, ExecutionRef{ExecutionID: r.ExecutionID, SessionID: r.SessionID, HolderID: r.HolderID, Fence: r.Fence, PodUID: agentID.PodUID, Binding: r.Binding})
 	combinedMust(t, e)

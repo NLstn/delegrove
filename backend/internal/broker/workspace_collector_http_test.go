@@ -23,7 +23,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/artifact"
+	env "github.com/nlstn/delegrove/backend/internal/environment"
 	"github.com/nlstn/delegrove/backend/internal/model"
+	"github.com/nlstn/delegrove/backend/internal/runner"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
 	"gorm.io/gorm"
@@ -46,7 +48,10 @@ func TestWorkspaceCollectorEncryptedCommitAndFinalization(t *testing.T) {
 				}
 			}
 			must(e)
-			ref := f.claim(t, f.f.alice, f.a, f.a.commit)
+			small := "small"
+			platform := env.PlatformPolicy{ID: "platform", Version: 2, Image: "registry.example.test/runner@sha256:" + strings.Repeat("c", 64), CLI: env.OpenCodeVersion, AllowedModels: []string{small}, Defaults: env.Preferences{Model: &small}}
+			must(model.InstallEnvironmentBundle(f.f.db, model.EnvironmentBundle{Platform: &platform, Teams: []model.TeamEnvironment{{TeamID: f.f.alice.Team, Version: 2, AllowedModels: []string{small}}, {TeamID: f.f.bob.Team, Version: 2, AllowedModels: []string{small}}}}))
+			ref := f.claimPrompt(t, f.f.alice, f.a, f.a.commit, "synthetic input boundary")
 			j, r, stage, stageTLS := prepareWorkspaceStage(t, f, ref, a)
 			ctx := t.Context()
 			parent := t.TempDir()
@@ -74,7 +79,12 @@ func TestWorkspaceCollectorEncryptedCommitAndFinalization(t *testing.T) {
 			controllerCA := makeWorkloadCA(t)
 			resultHandler, e := WorkspaceResultControllerHandler(controllerCA.cert, store)
 			must(e)
-			rs := httptest.NewUnstartedServer(resultHandler)
+			inputHandler, e := b.WorkspaceAgentInputControllerHandler(controllerCA.cert)
+			must(e)
+			controllerMux := http.NewServeMux()
+			controllerMux.Handle(workspaceAgentInputPath, inputHandler)
+			controllerMux.Handle("/internal/workspaces/", resultHandler)
+			rs := httptest.NewUnstartedServer(controllerMux)
 			combined := controllerCA.pool.Clone()
 			combined.AddCert(ca.cert)
 			rs.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: combined}
@@ -191,8 +201,60 @@ func TestWorkspaceCollectorEncryptedCommitAndFinalization(t *testing.T) {
 			dest, e := artifact.MaterializeSnapshotTransfer(ctx, mount, bytes.NewReader(data), stageProof, artifact.DefaultLimits(), nil)
 			must(e)
 			must(os.Rename(dest, filepath.Join(mount, "source")))
+			if _, e = trusted.WorkspaceAgentInput(ctx, r); e == nil {
+				t.Fatal("input before stage stop")
+			}
 			stop(stage, stageSecret)
+			stale := r
+			stale.Fence++
+			for _, denied := range []struct {
+				c   *ControllerClient
+				ref workspace.Ref
+			}{{wrongHolder, r}, {wrongIssuer, r}, {trusted, stale}} {
+				if _, e = denied.c.WorkspaceAgentInput(ctx, denied.ref); e == nil {
+					t.Fatal("input authorized for invalid controller")
+				}
+			}
+			rawInput, e := trusted.WorkspaceAgentInput(ctx, r)
+			must(e)
+			defer clear(rawInput)
+			w, _, e := j.Inspect(ctx, r)
+			must(e)
+			pin, e := workspace.PinnedAgentInput(w)
+			must(e)
+			decoded, e := runner.DecodeWorkspaceAgentInput(rawInput, pin.Digest)
+			must(e)
+			if decoded.Prompt != "synthetic input boundary" || pin.Image != platform.Image || pin.ModelAlias != small {
+				t.Fatal("incorrect pinned input")
+			}
+			replay, e := trusted.WorkspaceAgentInput(ctx, r)
+			must(e)
+			if !bytes.Equal(rawInput, replay) {
+				t.Fatal("changed replay")
+			}
+			clear(replay)
+			f.mutate(t, func(tx *gorm.DB) error {
+				return tx.Model(&model.User{}).Where("id = ?", f.f.alice.Owner).Update("suspended", true).Error
+			})
+			if _, e = trusted.WorkspaceAgentInput(ctx, r); e == nil {
+				t.Fatal("suspended owner still authorized to read input")
+			}
+			f.mutate(t, func(tx *gorm.DB) error {
+				return tx.Model(&model.User{}).Where("id = ?", f.f.alice.Owner).Update("suspended", false).Error
+			})
+			f.mutate(t, func(tx *gorm.DB) error {
+				return tx.Model(&model.Session{}).Where("id = ?", r.SessionID).Update("prompt", "changed synthetic input").Error
+			})
+			if _, e = trusted.WorkspaceAgentInput(ctx, r); e == nil {
+				t.Fatal("mutated prompt accepted")
+			}
+			f.mutate(t, func(tx *gorm.DB) error {
+				return tx.Model(&model.Session{}).Where("id = ?", r.SessionID).Update("prompt", "synthetic input boundary").Error
+			})
 			agent, _, agentSecret := start(workspace.Agent)
+			if _, e = trusted.WorkspaceAgentInput(ctx, r); e == nil {
+				t.Fatal("input available after activation")
+			}
 			must(os.WriteFile(filepath.Join(mount, "source", "nested", "source.txt"), []byte("synthetic reviewed edit\n"), 0600))
 			stop(agent, agentSecret)
 			collector, collectorTLS, collectorSecret := start(workspace.Collector)
@@ -259,7 +321,7 @@ func TestWorkspaceCollectorEncryptedCommitAndFinalization(t *testing.T) {
 			if e = wrongIssuer.ObserveWorkspaceResult(ctx, r); e == nil {
 				t.Fatal("other issuer attached result")
 			}
-			stale := r
+			stale = r
 			stale.Fence++
 			if e = trusted.ObserveWorkspaceResult(ctx, stale); e == nil {
 				t.Fatal("stale fence attached result")
@@ -270,7 +332,7 @@ func TestWorkspaceCollectorEncryptedCommitAndFinalization(t *testing.T) {
 			if _, e = store.Get(ctx, f.f.alice, r.ExecutionID); e == nil {
 				t.Fatal("unreclaimed candidate readable")
 			}
-			w, _, e := j.Inspect(ctx, r)
+			w, _, e = j.Inspect(ctx, r)
 			must(e)
 			var plan kube.WorkspacePlan
 			must(json.Unmarshal([]byte(w.PlanJSON), &plan))

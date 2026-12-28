@@ -141,6 +141,17 @@ final successful journal commit, which rechecks the exact artifact.
 Cancellation removes the candidate; current repository authorization is
 required for retrieval. The trusted result service owns this private
 database access; a restricted worker must not be granted direct access.
+A private controller-mTLS input endpoint prepares the canonical agent
+input only after verified stage completion and absence, while the
+original holder and frozen authorization are current and no activation
+or Secret intent exists. It persists only the exact input digest, model
+alias and pinned image metadata. The coordinator gets the bounded input
+through this endpoint instead of selecting the prompt or raw frozen
+environment directly. Identical authorized preactivation retries are
+permitted; changed bytes, a stale holder, revocation or activation deny
+access. Cleanup reconstructs the exact Pod plan using the non-secret
+pin, without requesting the input again. This is a private integration
+boundary; it does not yet provision the production coordinator role.
 The separate controller-mTLS result endpoint pins its dedicated issuer,
 derives the holder and installation from the certificate, and receives only
 the execution/session/fence. The worker's completion path checks stopped
