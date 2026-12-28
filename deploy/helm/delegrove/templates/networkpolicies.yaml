@@ -1,0 +1,46 @@
+{{- range $component := list "api" "migration" "worker" }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "delegrove.name" $ }}-{{ $component }}
+  labels:
+    {{- include "delegrove.labels" $ | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "delegrove.labels" $ | nindent 6 }}
+      app.kubernetes.io/component: {{ $component }}
+  policyTypes: [Ingress, Egress]
+  {{- if and (eq $component "api") $.Values.ingress.controllerNamespace }}
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $.Values.ingress.controllerNamespace | quote }}
+      ports:
+        - {protocol: TCP, port: 8080}
+  {{- else }}
+  ingress: []
+  {{- end }}
+  egress:
+    # Cluster DNS is the only implicit destination. Validate enforcement
+    # with the target CNI and exact DNS labels before any real pilot.
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    {{- $destinations := $.Values.database.egress }}
+    {{- if eq $component "api" }}{{ $destinations = concat $destinations $.Values.apiEgress }}{{ end }}
+    {{- range $destinations }}
+    - to:
+        - ipBlock:
+            cidr: {{ .cidr | quote }}
+      ports:
+        - {protocol: TCP, port: {{ .port }}}
+    {{- end }}
+{{- end }}
