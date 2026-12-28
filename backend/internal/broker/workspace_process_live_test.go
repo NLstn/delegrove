@@ -431,6 +431,12 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 	if mcp.Calls != 1 || mcp.ActiveID != nil {
 		t.Fatal("expected one completed scoped Jira operation")
 	}
+	var invocation model.MCPInvocation
+	combinedMust(t, f.f.db.Take(&invocation, "execution_id = ?", ref.ExecutionID).Error)
+	if invocation.OwnerID != f.f.alice.Owner || invocation.TeamID != f.f.alice.Team || invocation.SessionID != ref.SessionID || invocation.Fence != ref.Fence || invocation.Tool != JiraGetIssueTool || invocation.Outcome != "succeeded" || invocation.FinishedAt == nil {
+		t.Fatal("missing scoped sanitized Jira audit receipt")
+	}
+
 	var count int64
 	combinedMust(t, f.f.db.Model(&model.ExecutionUsage{}).Where("execution_id = ?", ref.ExecutionID).Count(&count).Error)
 	if count != 1 {
