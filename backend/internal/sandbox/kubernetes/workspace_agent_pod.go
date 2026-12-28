@@ -26,16 +26,17 @@ type WorkspaceAgentPolicy struct {
 	InputDigest    string
 }
 
-func (p WorkspaceAgentPolicy) Validate() error {
-	if e := p.Sandbox.Validate(); e != nil {
+// ValidateWorkspaceAgentInstallation checks the static native bridge
+// configuration without accepting an agent image or model from an
+// operator-supplied task. Those remain independently frozen per session.
+func ValidateWorkspaceAgentInstallation(sandbox Policy, bridgeImage, origin string) error {
+	if e := sandbox.Validate(); e != nil {
 		return e
 	}
-	if !validFixtureImage(p.AgentImage) || !validFixtureImage(p.BridgeImage) || p.AgentImage == p.BridgeImage ||
-		p.AgentImage == p.Sandbox.ProbeImage || p.BridgeImage == p.Sandbox.ProbeImage || !fixtureAlias.MatchString(p.ModelAlias) ||
-		!strings.HasPrefix(p.ManifestDigest, "sha256:") || !exactSHA256(strings.TrimPrefix(p.ManifestDigest, "sha256:")) || !exactSHA256(p.InputDigest) {
-		return fmt.Errorf("exact approved workspace agent images, model and input required")
+	if !validFixtureImage(bridgeImage) || bridgeImage == sandbox.ProbeImage {
+		return ErrUncertain
 	}
-	u, e := url.Parse(p.BrokerOrigin)
+	u, e := url.Parse(origin)
 	if e != nil || u.Scheme != "https" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return ErrUncertain
 	}
@@ -43,12 +44,23 @@ func (p WorkspaceAgentPolicy) Validate() error {
 	if ip == nil || !ip.IsPrivate() {
 		return ErrUncertain
 	}
-	for _, r := range p.Sandbox.Routes {
+	for _, r := range sandbox.Routes {
 		if r.Name == "broker" && u.Port() == strconv.Itoa(int(r.Port)) {
 			return nil
 		}
 	}
 	return ErrUncertain
+}
+
+func (p WorkspaceAgentPolicy) Validate() error {
+	if e := ValidateWorkspaceAgentInstallation(p.Sandbox, p.BridgeImage, p.BrokerOrigin); e != nil {
+		return e
+	}
+	if !validFixtureImage(p.AgentImage) || p.AgentImage == p.BridgeImage || p.AgentImage == p.Sandbox.ProbeImage || !fixtureAlias.MatchString(p.ModelAlias) ||
+		!strings.HasPrefix(p.ManifestDigest, "sha256:") || !exactSHA256(strings.TrimPrefix(p.ManifestDigest, "sha256:")) || !exactSHA256(p.InputDigest) {
+		return fmt.Errorf("exact approved workspace agent images, model and input required")
+	}
+	return nil
 }
 
 func workspaceAgentSecretName(name string) string { return name + "-agent" }
