@@ -353,10 +353,10 @@ func TestScopedWorkspaceDriverLostTokenAndSuccessorCleanup(t *testing.T) {
 }
 
 func TestScopedWorkspaceDriverNormalPhaseRotationAndCancel(t *testing.T) {
-	db, _ := pgDB(t)
+	db, dsn := pgDB(t)
 	f, template := workspaceFixture(t, db)
 	binding := "sha256:" + strings.Repeat("a", 64)
-	store := wsStore(t, db, binding, template)
+	store := wsStore(t, restrictedWorkspaceDB(t, db, dsn), binding, template)
 	session, execution := queueWorkspace(t, f, binding)
 	ctx := t.Context()
 	c, g, e := store.claimWorkspace(ctx)
