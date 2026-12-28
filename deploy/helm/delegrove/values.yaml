@@ -1,0 +1,57 @@
+# Supply an immutable digest built from deploy/Dockerfile. Never a mutable tag.
+image: ""
+# This chart is not a production runner installer. The only supported mode
+# is the deterministic synthetic shared preview. No real session assignment.
+mode: synthetic-preview
+# Disable the API for the initial migration-only role provisioning step.
+api:
+  enabled: true
+publicOrigin: ""
+oidc:
+  issuer: ""
+  clientID: ""
+  clientSecretRef: ""
+  allowedEmails: ""
+  teamGroupMappings: ""
+database:
+  migrationSecretRef: ""
+  apiSecretRef: ""
+  workerSecretRef: ""
+  # Explicit external PostgreSQL endpoint(s), no catch-all CIDR.
+  egress: []
+# Complete PEM trust bundle ConfigMap (optional, e.g. company private CA).
+# Key must be ca-bundle.pem. Include public roots if needed.
+trustBundleConfigMap: ""
+# More external endpoints required by the API (OIDC, optional Vault/provider).
+apiEgress: []
+# Broker is optional for preview. It never enables real task dispatch.
+broker:
+  enabled: false
+  policyConfigMap: ""
+  vaultOrigin: ""
+  vaultMount: secret
+  vaultTokenSecretRef: ""
+  reconcileUsage: false
+# First run with worker disabled, then grant the dedicated restricted role.
+worker:
+  enabled: false
+  replicas: 1
+# Only allow the designated ingress namespace into the API pods. Use a
+# private gateway/ingress in this namespace (or kubectl port-forward).
+ingress:
+  enabled: false
+  controllerNamespace: ""
+  className: ""
+  tlsSecretRef: ""
+# Place control-plane pods on trusted nodes; no runner pool or host access.
+nodeSelector: {}
+resources:
+  api:
+    requests: {cpu: "100m", memory: "256Mi"}
+    limits: {cpu: "1", memory: "512Mi"}
+  migration:
+    requests: {cpu: "100m", memory: "256Mi"}
+    limits: {cpu: "1", memory: "512Mi"}
+  worker:
+    requests: {cpu: "100m", memory: "128Mi"}
+    limits: {cpu: "1", memory: "256Mi"}
