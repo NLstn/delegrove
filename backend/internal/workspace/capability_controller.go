@@ -319,3 +319,13 @@ func (c *CapabilityController) Active(ctx context.Context, r Ref) (out []ActiveC
 	}
 	return out, nil
 }
+
+// Binding is the fixed, non-secret installation identity of this trusted
+// capability authority. Private listener assembly checks it against its
+// own installation pin before accepting any controller connection.
+func (c *CapabilityController) Binding() string {
+	if c == nil {
+		return ""
+	}
+	return c.binding
+}
