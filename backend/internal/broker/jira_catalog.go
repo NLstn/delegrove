@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	env "github.com/nlstn/delegrove/backend/internal/environment"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	"gorm.io/gorm"
 )
@@ -38,6 +39,13 @@ func (b *Broker) jiraSelectionLocked(tx *gorm.DB, ref ExecutionRef, live liveExe
 	if e != nil {
 		return nil, ErrDenied
 	}
+	return b.jiraSelectionForSnapshotLocked(tx, live.scope, snapshot)
+}
+
+// The workspace preactivation journal already holds the exact scope and
+// approved frozen manifest. Resolve selected native Jira without requiring
+// a yet-to-be-activated Pod, or exposing upstream routing or credentials.
+func (b *Broker) jiraSelectionForSnapshotLocked(tx *gorm.DB, scope model.Scope, snapshot env.Resolution) (*jiraSelection, error) {
 	var selection *jiraSelection
 	seen := map[string]bool{}
 	for _, binding := range snapshot.Manifest.MCP {
@@ -45,18 +53,15 @@ func (b *Broker) jiraSelectionLocked(tx *gorm.DB, ref ExecutionRef, live liveExe
 		if seen[name] {
 			continue
 		}
-		c, g, a, e := b.loadActive(tx, live.scope, name)
+		c, g, a, e := b.loadActive(tx, scope, name)
 		if errors.Is(e, ErrDenied) {
 			continue
 		}
 		if e != nil {
 			return nil, e
 		}
-		if a.binding.Provider != "jira-dc" || a.binding.MCPBinding != binding.Binding {
+		if a.binding.Provider != "jira-dc" || a.binding.Name != name || a.binding.MCPBinding != binding.Binding {
 			continue
-		}
-		if e = approvedForExecution(tx, ref, live, a); e != nil {
-			return nil, e
 		}
 		if selection != nil {
 			return nil, ErrDenied
