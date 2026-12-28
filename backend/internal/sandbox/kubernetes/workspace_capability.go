@@ -97,6 +97,7 @@ func (p WorkspaceCapabilityPlan) Objects() ([]runtime.Object, error) {
 	metadata := func(n, ns string) meta.ObjectMeta {
 		return meta.ObjectMeta{Name: n, Namespace: ns, Labels: map[string]string{
 			ExecutionLabel: p.Workspace.ExecutionID.String(), FenceLabel: strconv.FormatInt(p.Fence, 10),
+			capabilityControlUIDLabel: string(p.ControlNamespaceUID), capabilitySandboxUIDLabel: string(p.Workspace.NamespaceUID),
 			"delegrove.io/capability-actor": p.Actor, "delegrove.io/capability-mode": p.Mode, "delegrove.io/capability-holder": p.HolderID.String(), "delegrove.io/capability-generation": strconv.FormatInt(p.Generation, 10),
 		}, Annotations: map[string]string{workspaceCapabilityDigest: d}}
 	}
