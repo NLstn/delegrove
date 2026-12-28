@@ -110,6 +110,12 @@ func baseDenials(sandbox, identityNS, trustNS string) []accessCheck {
 		{false, "", "serviceaccounts", "token", "create", trustNS, "dg-guard"}, {false, "", "serviceaccounts", "token", "create", "default", "dg-guard"},
 		{false, "rbac.authorization.k8s.io", "clusterroles", "", "escalate", "", ""}, {false, "rbac.authorization.k8s.io", "clusterroles", "", "bind", "", "cluster-admin"}, {false, "rbac.authorization.k8s.io", "roles", "", "escalate", sandbox, ""}, {false, "rbac.authorization.k8s.io", "rolebindings", "", "create", trustNS, ""}, {false, "rbac.authorization.k8s.io", "rolebindings", "", "create", "default", ""},
 		{false, "", "users", "", "impersonate", "", ""}, {false, "", "groups", "", "impersonate", "", "system:masters"}, {false, "", "serviceaccounts", "", "impersonate", identityNS, "dg-guard"},
+		{false, "admissionregistration.k8s.io", "validatingadmissionpolicies", "", "create", "", ""},
+		{false, "admissionregistration.k8s.io", "validatingadmissionpolicies", "", "patch", "", "dg-guard"},
+		{false, "admissionregistration.k8s.io", "validatingadmissionpolicies", "", "delete", "", "dg-guard"},
+		{false, "admissionregistration.k8s.io", "validatingadmissionpolicybindings", "", "create", "", ""},
+		{false, "admissionregistration.k8s.io", "validatingadmissionpolicybindings", "", "patch", "", "dg-guard"},
+		{false, "admissionregistration.k8s.io", "validatingadmissionpolicybindings", "", "delete", "", "dg-guard"},
 		{false, "networking.k8s.io", "networkpolicies", "", "create", sandbox, ""}, {false, "networking.k8s.io", "networkpolicies", "", "patch", sandbox, "dg-guard"}, {false, "node.k8s.io", "runtimeclasses", "", "patch", "", "dg-guard"}, {false, "storage.k8s.io", "storageclasses", "", "create", "", ""}, {false, "", "persistentvolumes", "", "list", "", ""}, {false, "", "persistentvolumes", "", "patch", "", "dg-guard"}, {false, "", "persistentvolumes", "", "delete", "", "dg-guard"},
 	}
 }
@@ -147,23 +153,23 @@ func checkControlNamespace(ctx context.Context, manager *kubernetes.Clientset, c
 func inspectionAPI(client *kubernetes.Clientset, c config) kube.WorkspaceAPI {
 	return kube.WorkspaceAPI{Namespaces: client.CoreV1().Namespaces(), Claims: client.CoreV1().PersistentVolumeClaims(c.Sandbox.Namespace), Volumes: client.CoreV1().PersistentVolumes(), Classes: client.StorageV1().StorageClasses(), Drivers: client.StorageV1().CSIDrivers()}
 }
-func preflightClients(ctx context.Context, c config, s startup) (*kubernetes.Clientset, kube.WorkspaceAPI, error) {
+func preflightClients(ctx context.Context, c config, s startup) (*kubernetes.Clientset, kube.WorkspaceAPI, func(context.Context) error, error) {
 	var zero kube.WorkspaceAPI
 	management, inspection, probe, e := roleChecks(c)
 	if e != nil {
-		return nil, zero, e
+		return nil, zero, nil, e
 	}
 	mgr, e := directClient(s.management)
 	if e != nil {
-		return nil, zero, e
+		return nil, zero, nil, e
 	}
 	reader, e := directClient(s.inspection)
 	if e != nil {
-		return nil, zero, e
+		return nil, zero, nil, e
 	}
 	verifier, e := directClient(s.probe)
 	if e != nil {
-		return nil, zero, e
+		return nil, zero, nil, e
 	}
 	for _, x := range []struct {
 		client  *kubernetes.Clientset
@@ -171,15 +177,24 @@ func preflightClients(ctx context.Context, c config, s startup) (*kubernetes.Cli
 		checks  []accessCheck
 	}{{mgr, c.ManagementAccount, management}, {reader, c.InspectionAccount, inspection}, {verifier, c.ProbeAccount, probe}} {
 		if requireAccount(ctx, x.client, x.account) != nil || requireAccess(ctx, x.client, x.checks) != nil {
-			return nil, zero, errKubernetes
+			return nil, zero, nil, errKubernetes
 		}
 	}
 	if checkControlNamespace(ctx, mgr, c) != nil {
-		return nil, zero, errKubernetes
+		return nil, zero, nil, errKubernetes
 	}
 	storage := inspectionAPI(reader, c)
 	if storage.CheckWorkspaceInstallation(ctx, c.StorageTemplate) != nil {
-		return nil, zero, errKubernetes
+		return nil, zero, nil, errKubernetes
 	}
-	return mgr, storage, nil
+	expected, e := kube.WorkspaceManagementAdmissionObjects(c.StorageTemplate, c.ControlNamespace, c.ControlNamespaceUID, c.ManagementAccount.Namespace, c.ManagementAccount.Name)
+	if e != nil {
+		return nil, zero, nil, errKubernetes
+	}
+	admission := kube.WorkspaceAdmissionReader{Policies: reader.AdmissionregistrationV1().ValidatingAdmissionPolicies(), Bindings: reader.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings()}
+	checkAdmission := func(ctx context.Context) error { return admission.Check(ctx, expected) }
+	if checkAdmission(ctx) != nil {
+		return nil, zero, nil, errKubernetes
+	}
+	return mgr, storage, checkAdmission, nil
 }
