@@ -286,3 +286,13 @@ and terminal workspaces are disposable synthetic fixtures; the real
 GitHub OAuth exchange, authenticated cross-cluster transfer/receiver
 acknowledgment, stopped-workspace/PVC lifecycle and production workload
 dispatch are not yet wired.
+
+For the future PVC collector, open the trusted mounted volume root, not an
+agent-supplied path, and pass that descriptor to `CaptureWorkspace`. It
+confines reads to the fixed, non-symlink `source` child and checks the
+directory identity before and after capture. A stopped agent may replace
+its workspace directory with a symlink; opening that path as a fresh root
+would defeat confinement. The lower-level `Capture` also rejects a final
+root symlink but is for control-plane-owned paths. Neither helper establishes
+that a mount is correct, read-only or that the previous writer has stopped;
+the durable coordinator must prove those conditions independently.

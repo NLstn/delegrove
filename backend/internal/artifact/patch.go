@@ -96,11 +96,79 @@ func Capture(ctx context.Context, dir string, limits Limits, canaries [][]byte) 
 	if !limits.valid() || !canariesValid(canaries) {
 		return Snapshot{}, ErrLimit
 	}
+	// dir is a control-plane-owned path. OpenRoot confines later file
+	// operations, but opening the initial path would otherwise follow a
+	// symlink out of the expected workspace.
+	if dir == "" {
+		return Snapshot{}, ErrUnsafe
+	}
+	dir = filepath.Clean(dir)
+	before, e := os.Lstat(dir)
+	if e != nil || !before.IsDir() {
+		return Snapshot{}, ErrUnsafe
+	}
 	root, e := os.OpenRoot(dir)
 	if e != nil {
 		return Snapshot{}, ErrUnsafe
 	}
 	defer root.Close()
+	actual, e := root.Stat(".")
+	if e != nil || !os.SameFile(before, actual) {
+		return Snapshot{}, ErrUnsafe
+	}
+	snap, e := captureRoot(ctx, root, limits, canaries)
+	if e != nil {
+		return Snapshot{}, e
+	}
+	after, e := os.Lstat(dir)
+	if e != nil || !after.IsDir() || !os.SameFile(before, after) {
+		return Snapshot{}, ErrUnsafe
+	}
+	return snap, nil
+}
+
+// CaptureWorkspace is the stopped-workspace collector entry point. The
+// trusted caller must open the explicitly mounted PVC root (not an agent
+// path), prove all writers stopped and mount read-only. The fixed source
+// directory is potentially controlled by the stopped agent. Never open it
+// as an unconfined absolute path: a replaced root symlink could otherwise
+// refer to another mount or a collector's private credential files.
+// Root.OpenRoot anchors all child operations to the mounted descriptor.
+// No symlink, including one to a sibling inside the PVC, is accepted.
+// This is path confinement, not writer/volume/authorization attestation.
+func CaptureWorkspace(ctx context.Context, mount *os.Root, limits Limits, canaries [][]byte) (Snapshot, error) {
+	if !limits.valid() || !canariesValid(canaries) {
+		return Snapshot{}, ErrLimit
+	}
+	if mount == nil {
+		return Snapshot{}, ErrUnsafe
+	}
+	const source = "source"
+	before, e := mount.Lstat(source)
+	if e != nil || !before.IsDir() {
+		return Snapshot{}, ErrUnsafe
+	}
+	root, e := mount.OpenRoot(source)
+	if e != nil {
+		return Snapshot{}, ErrUnsafe
+	}
+	defer root.Close()
+	actual, e := root.Stat(".")
+	if e != nil || !os.SameFile(before, actual) {
+		return Snapshot{}, ErrUnsafe
+	}
+	snap, e := captureRoot(ctx, root, limits, canaries)
+	if e != nil {
+		return Snapshot{}, e
+	}
+	after, e := mount.Lstat(source)
+	if e != nil || !after.IsDir() || !os.SameFile(before, after) {
+		return Snapshot{}, ErrUnsafe
+	}
+	return snap, nil
+}
+
+func captureRoot(ctx context.Context, root *os.Root, limits Limits, canaries [][]byte) (Snapshot, error) {
 	snap := Snapshot{files: map[string]file{}}
 	var total int64
 	entries := 0
@@ -210,9 +278,6 @@ func Capture(ctx context.Context, dir string, limits Limits, canaries [][]byte) 
 		}
 	}
 
-	if e != nil {
-		return Snapshot{}, e
-	}
 	return snap, nil
 }
 
