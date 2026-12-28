@@ -1,0 +1,86 @@
+package model
+
+import (
+	"errors"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+// ManagedSchemaRevision is the deployment schema contract. Bump it with every
+// incompatible or additive PostgreSQL model change after the pilot baseline.
+// A migration job owns DDL; the API only reads the committed revision.
+const ManagedSchemaRevision = 1
+
+type schemaRevision struct {
+	ID       int `gorm:"primaryKey;autoIncrement:false"`
+	Revision int `gorm:"not null"`
+}
+
+var ErrManagedSchema = errors.New("managed PostgreSQL schema missing, incompatible, or unavailable; run the matching migration job")
+
+// MigrateManaged is explicit and PostgreSQL-only. DDL and revision update
+// share one transaction and a database/schema-scoped advisory lock. Never
+// downgrade a database whose committed schema is newer than this binary.
+func MigrateManaged(db *gorm.DB) error {
+	if db == nil || db.Dialector.Name() != "postgres" {
+		return ErrManagedSchema
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext('delegrove-managed-schema'), hashtext(current_schema()))").Error; err != nil {
+			return ErrManagedSchema
+		}
+		if tx.Migrator().HasTable(&schemaRevision{}) {
+			var current schemaRevision
+			err := tx.Take(&current, 1).Error
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrManagedSchema
+			}
+			if err == nil && (current.Revision < 1 || current.Revision > ManagedSchemaRevision) {
+				return ErrManagedSchema
+			}
+		}
+		if err := Migrate(tx); err != nil {
+			return ErrManagedSchema
+		}
+		if err := tx.AutoMigrate(&schemaRevision{}); err != nil {
+			return ErrManagedSchema
+		}
+		if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "id"}}, DoUpdates: clause.AssignmentColumns([]string{"revision"})}).Create(&schemaRevision{ID: 1, Revision: ManagedSchemaRevision}).Error; err != nil {
+			return ErrManagedSchema
+		}
+		return nil
+	})
+}
+
+func RequireManagedSchema(db *gorm.DB) error {
+	if db == nil || db.Dialector.Name() != "postgres" {
+		return ErrManagedSchema
+	}
+	var current schemaRevision
+	if err := db.Take(&current, 1).Error; err != nil || current.Revision != ManagedSchemaRevision {
+		return ErrManagedSchema
+	}
+	return nil
+}
+
+// CheckManagedRuntimeRole catches accidental reuse of migration/admin logins.
+// This is an effective-privilege guard, not a substitute for provisioning a
+// dedicated database/schema and separate direct grants as an operator.
+func CheckManagedRuntimeRole(db *gorm.DB) error {
+	if err := RequireManagedSchema(db); err != nil {
+		return err
+	}
+	var acceptable bool
+	err := db.Raw(`SELECT current_user = session_user AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
+   AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member=pg_roles.oid)
+   AND NOT has_database_privilege(current_user,current_database(),'CREATE')
+   AND NOT has_schema_privilege(current_user,current_schema(),'CREATE')
+   AND NOT has_any_column_privilege(current_user,'schema_revisions','INSERT,UPDATE,REFERENCES')
+   AND NOT has_table_privilege(current_user,'schema_revisions','DELETE,TRUNCATE,TRIGGER')
+   FROM pg_roles WHERE rolname=current_user`).Scan(&acceptable).Error
+	if err != nil || !acceptable {
+		return errors.New("managed runtime requires a dedicated non-DDL PostgreSQL role")
+	}
+	return nil
+}
