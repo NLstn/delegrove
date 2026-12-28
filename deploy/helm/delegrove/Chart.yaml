@@ -1,0 +1,7 @@
+apiVersion: v2
+name: delegrove
+description: Explicitly synthetic-only Delegrove control-plane preview. No shared agent execution.
+type: application
+version: 0.1.0
+appVersion: "0.1.0-preview"
+kubeVersion: ">=1.30.0-0"
