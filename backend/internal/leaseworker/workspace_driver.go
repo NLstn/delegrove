@@ -135,6 +135,16 @@ func (d workspaceDriver) step(ctx context.Context, c *Claim, g *Guard) (bool, er
 	if e != nil {
 		return false, e
 	}
+	if aborted, e := d.checkLaunchStep(ctx, c, g, w, next); aborted || e != nil {
+		return false, e
+	}
+	return d.perform(ctx, c, g, next)
+}
+
+func (d workspaceDriver) checkLaunchStep(ctx context.Context, c *Claim, g *Guard, w model.ExecutionWorkspace, next workspaceStep) (bool, error) {
+	s := d.store
+	ref := workspaceRef(c)
+	var e error
 	// A drifted installation during an active phase must be transitioned
 	// to aborted cleanup, not treated as a successful ongoing session.
 	// Cleanup is still permitted by the positive-stop journal guards.
@@ -150,11 +160,21 @@ func (d workspaceDriver) step(ctx context.Context, c *Claim, g *Guard) (bool, er
 		}
 		if e = s.checkWorkspaceLaunch(ctx, c, g, guard); e != nil {
 			if stale := s.workspaceGuard(ctx, c, g); stale != nil {
-				return false, stale
+				return true, stale
 			}
-			return false, workspace.New(s.db).Abort(ctx, ref, model.Failed)
+			return true, workspace.New(s.db).Abort(ctx, ref, model.Failed)
 		}
 	}
+	return false, nil
+}
+
+// perform is called only after the current guarded lifecycle step has been
+// selected and checked. The scoped coordinator supplies exact transient
+// phase clients; the older private fixture supplies its attested clients.
+func (d workspaceDriver) perform(ctx context.Context, c *Claim, g *Guard, next workspaceStep) (bool, error) {
+	s := d.store
+	ref := workspaceRef(c)
+	var e error
 	switch next.action {
 	case workspaceProvision:
 		_, e = s.provisionWorkspace(ctx, c, g, d.storage)
