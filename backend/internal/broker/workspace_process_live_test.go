@@ -304,7 +304,14 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 		e = f.f.db.Take(&lease, "execution_id = ?", ref.ExecutionID).Error
 		if e == nil {
 			if lease.HolderID != ref.HolderID || lease.Fence != ref.Fence || lease.Binding != ref.Binding {
-				t.Fatal("worker claim identity was not exact")
+				// Inspect only non-secret phase progress flags and the worker's fixed
+				// operational categories; never print credentials, input or raw DB rows.
+				var phases []model.WorkspacePhase
+				combinedMust(t, f.f.db.Where("execution_id = ?", ref.ExecutionID).Find(&phases).Error)
+				for _, p := range phases {
+					t.Logf("phase %s: planned=%ds bound=%t activateRequested=%t activated=%t credentialRequested=%t secretRequested=%t absent=%t", p.Phase, p.RunSeconds, p.BoundAt != nil, p.ActivationRequestedAt != nil, p.ActivatedAt != nil, p.AgentCredentialRequestedAt != nil, p.SecretCreateRequestedAt != nil, p.AbsentAt != nil)
+				}
+				t.Fatalf("worker claim identity was not exact: holderMatch=%t fence=%d bindingMatch=%t\n%s", lease.HolderID == ref.HolderID, lease.Fence, lease.Binding == ref.Binding, logText())
 			}
 			if lease.Phase != lastPhase {
 				t.Logf("Actual worker lease phase %s", lease.Phase)
