@@ -19,7 +19,8 @@ import (
 // checks the actual CLI's MCP connection status before sending the synthetic
 // task. Do not start a new --standalone process afterward: its MCP catalog
 // could still be loading when the first model request is assembled.
-// This is a fixed fixture helper, not a production runner or public service.
+// Used only for the fixed fixture and explicitly broker-approved disposable
+// workspace Jira tool, never a public service or arbitrary integration.
 func StartReadyJiraFixture(ctx context.Context, binary, work string, environment []string) (string, []string, func(), error) {
 	var raw [32]byte
 	if _, e := rand.Read(raw[:]); e != nil {
