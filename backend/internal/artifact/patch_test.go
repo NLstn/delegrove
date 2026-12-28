@@ -157,3 +157,56 @@ func TestCaptureRefusesUnsafeFilesAndKnownCredentials(t *testing.T) {
 		t.Fatal("context ignored", e)
 	}
 }
+
+func TestCaptureRejectsReplacedWorkspaceRoot(t *testing.T) {
+	mount, other := t.TempDir(), t.TempDir()
+	write(t, other, "outside.txt", []byte("synthetic outside workspace"), 0600)
+	if err := os.Symlink(other, filepath.Join(mount, "source")); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"", "/", "/."} {
+		snap, err := Capture(t.Context(), filepath.Join(mount, "source")+suffix, DefaultLimits(), nil)
+		if !errors.Is(err, ErrUnsafe) || len(snap.files) != 0 {
+			t.Fatal("collector accepted symlink as initial workspace root", suffix, err)
+		}
+	}
+}
+
+func TestCaptureWorkspaceConfinesFixedSourceToMountedDescriptor(t *testing.T) {
+	mount, foreign := t.TempDir(), t.TempDir()
+	write(t, foreign, "foreign.txt", []byte("synthetic outside content"), 0600)
+	write(t, mount, "unrelated.txt", []byte("synthetic sibling content"), 0600)
+	root, err := os.OpenRoot(mount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	source := filepath.Join(mount, "source")
+	for _, target := range []string{foreign, "."} {
+		if err = os.Symlink(target, source); err != nil {
+			t.Fatal(err)
+		}
+		s, err := CaptureWorkspace(t.Context(), root, DefaultLimits(), nil)
+		if !errors.Is(err, ErrUnsafe) || len(s.files) != 0 {
+			t.Fatal("collector accepted replaced source symlink", err)
+		}
+		if err = os.Remove(source); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, source, "file.txt", []byte("verified source"), 0600)
+	write(t, source, ".git/config", []byte("synthetic credential should not be read"), 0600)
+	snap, err := CaptureWorkspace(t.Context(), root, DefaultLimits(), [][]byte{[]byte("synthetic credential")})
+	if err != nil || len(snap.files) != 1 || string(snap.files["file.txt"].data) != "verified source" {
+		t.Fatal("collector did not capture only fixed source", err)
+	}
+	if err = os.Symlink(foreign, filepath.Join(source, "bad")); err != nil {
+		t.Fatal(err)
+	}
+	if snap, err = CaptureWorkspace(t.Context(), root, DefaultLimits(), nil); !errors.Is(err, ErrUnsafe) || len(snap.files) != 0 {
+		t.Fatal("collector accepted nested symlink", err)
+	}
+	if _, err = CaptureWorkspace(t.Context(), nil, DefaultLimits(), nil); !errors.Is(err, ErrUnsafe) {
+		t.Fatal("nil mount accepted", err)
+	}
+}
