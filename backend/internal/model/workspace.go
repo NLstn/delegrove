@@ -88,3 +88,25 @@ type WorkspacePhase struct {
 	CreatedAt                  time.Time
 	UpdatedAt                  time.Time
 }
+
+// WorkspaceCapabilityGrant is private durable authorization-object intent.
+// No Kubernetes bearer token, signing key or raw user data is persisted.
+type WorkspaceCapabilityGrant struct {
+	Digest            string    `gorm:"primaryKey;size:64"`
+	ExecutionID       uuid.UUID `gorm:"type:uuid;not null;index"`
+	HolderID          uuid.UUID `gorm:"type:uuid;not null"`
+	Fence             int64     `gorm:"not null"`
+	Generation        int64     `gorm:"not null"`
+	Actor             string    `gorm:"not null;size:16"`
+	Mode              string    `gorm:"not null;size:16"`
+	PlanJSON          string    `gorm:"not null;size:8192"`
+	ProgressJSON      string    `gorm:"not null;size:8192"`
+	TokenRequestedAt  *time.Time
+	TokenIssuedAt     *time.Time
+	TokenExpiresAt    *time.Time
+	RevokeRequestedAt *time.Time
+	RevokedAt         *time.Time
+	RevocationDigest  string `gorm:"not null;default:'';size:64"`
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+}
