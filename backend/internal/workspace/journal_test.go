@@ -206,6 +206,14 @@ func denied(t *testing.T, e error) {
 		t.Fatalf("expected fenced denial, got %v", e)
 	}
 }
+func (f *fixture) reclaimProof(b kube.BoundWorkspace) kube.ReclaimProof {
+	f.t.Helper()
+	d, e := kube.ReclaimDigest(f.plan, b)
+	if e != nil {
+		f.t.Fatal(e)
+	}
+	return kube.ReclaimProof{Bound: b, Digest: d}
+}
 func (f *fixture) allocate() {
 	t := f.t
 	ok(t, f.j.PlanAllocation(f.ctx, f.ref, f.plan))
@@ -411,7 +419,7 @@ func TestWorkspaceJournalSuccessfulSequence(t *testing.T) {
 		verify := f.artifact(result)
 		denied(t, j.ObserveResult(ctx, r, result, verify))
 		f.stop(collector, true)
-		denied(t, j.RequestReclaim(ctx, r, f.bound))
+		denied(t, j.RequestReclaim(ctx, r, f.reclaimProof(f.bound)))
 		denied(t, j.ObserveResult(ctx, r, result, nil))
 		wrongResult := result
 		wrongResult.ArtifactID = uuid.New()
@@ -421,12 +429,22 @@ func TestWorkspaceJournalSuccessfulSequence(t *testing.T) {
 		denied(t, j.ObserveResult(ctx, r, wrongResult, verify))
 		denied(t, j.FinalizationReady(ctx, r))
 		denied(t, j.Finish(ctx, r))
-		ok(t, j.RequestReclaim(ctx, r, f.bound))
-		denied(t, j.RequestReclaim(ctx, r, f.bound))
+		proof := f.reclaimProof(f.bound)
+		wrongProof := proof
+		wrongProof.Digest = strings.Repeat("0", 64)
+		denied(t, j.CheckReclaim(ctx, r, proof))
+		denied(t, j.RequestReclaim(ctx, r, wrongProof))
+		ok(t, j.CanReclaim(ctx, r, f.bound))
+		ok(t, j.RequestReclaim(ctx, r, proof))
+		denied(t, j.CanReclaim(ctx, r, f.bound))
+		ok(t, j.CheckReclaim(ctx, r, proof))
+		denied(t, j.CheckReclaim(ctx, r, wrongProof))
+		denied(t, j.ObserveReclaimed(ctx, r, wrongProof))
+		denied(t, j.RequestReclaim(ctx, r, proof))
 		denied(t, j.FinalizationReady(ctx, r))
-		denied(t, j.ObserveReclaimed(ctx, r, b))
-		ok(t, j.ObserveReclaimed(ctx, r, f.bound))
-		ok(t, j.ObserveReclaimed(ctx, r, f.bound))
+		denied(t, j.ObserveReclaimed(ctx, r, f.reclaimProof(b)))
+		ok(t, j.ObserveReclaimed(ctx, r, f.reclaimProof(f.bound)))
+		ok(t, j.ObserveReclaimed(ctx, r, f.reclaimProof(f.bound)))
 		ok(t, j.FinalizationReady(ctx, r))
 		w, phases, e := j.Inspect(ctx, r)
 		ok(t, e)
@@ -492,15 +510,15 @@ func TestWorkspaceJournalNoCreateAndLostCreate(t *testing.T) {
 		ok(t, j.RequestClaimCreate(ctx, r))
 		ok(t, j.Abort(ctx, r, model.Failed))
 		denied(t, j.FinalizationReady(ctx, r))
-		denied(t, j.RequestReclaim(ctx, r, f.bound))
+		denied(t, j.RequestReclaim(ctx, r, f.reclaimProof(f.bound)))
 		// Even after abort, recovery can bind the original provider object
 		// and reclaim it; it cannot start a second volume or Pod.
 		ok(t, j.ObserveClaim(ctx, r, f.bound.Claim))
 		ok(t, j.ObserveBound(ctx, r, f.bound))
 		p, _ := f.phase(Stage)
 		denied(t, j.PlanPhase(ctx, r, p))
-		ok(t, j.RequestReclaim(ctx, r, f.bound))
-		ok(t, j.ObserveReclaimed(ctx, r, f.bound))
+		ok(t, j.RequestReclaim(ctx, r, f.reclaimProof(f.bound)))
+		ok(t, j.ObserveReclaimed(ctx, r, f.reclaimProof(f.bound)))
 		ok(t, j.FinalizationReady(ctx, r))
 		ok(t, j.Finish(ctx, r))
 		f.assertFinished(model.Failed, model.UsageInfrastructureFailure)
@@ -522,7 +540,7 @@ func TestWorkspaceJournalTakeoverAndRevocation(t *testing.T) {
 		denied(t, j.RecordTransfer(ctx, r, SenderProof, proof(stage), f.verifyTransfer))
 		denied(t, j.RecordTransfer(ctx, newRef, ReceiverProof, proof(stage), f.verifyTransfer))
 		denied(t, j.ConfirmActivation(ctx, newRef, stage))
-		denied(t, j.RequestReclaim(ctx, newRef, f.bound))
+		denied(t, j.RequestReclaim(ctx, newRef, f.reclaimProof(f.bound)))
 		denied(t, j.FinalizationReady(ctx, newRef))
 		bad := stage
 		bad.LaunchFence = newRef.Fence
@@ -530,12 +548,12 @@ func TestWorkspaceJournalTakeoverAndRevocation(t *testing.T) {
 		denied(t, e)
 		d, e := j.ObserveTerminal(ctx, newRef, terminalEvidence(stage, true))
 		ok(t, e)
-		denied(t, j.RequestReclaim(ctx, newRef, f.bound))
+		denied(t, j.RequestReclaim(ctx, newRef, f.reclaimProof(f.bound)))
 		ok(t, j.ObserveAbsent(ctx, newRef, stage, d))
 		p, _ := f.phase(Agent)
 		denied(t, j.PlanPhase(ctx, newRef, p))
-		ok(t, j.RequestReclaim(ctx, newRef, f.bound))
-		ok(t, j.ObserveReclaimed(ctx, newRef, f.bound))
+		ok(t, j.RequestReclaim(ctx, newRef, f.reclaimProof(f.bound)))
+		ok(t, j.ObserveReclaimed(ctx, newRef, f.reclaimProof(f.bound)))
 		ok(t, j.FinalizationReady(ctx, newRef))
 		if f.leaseNow().Result != model.Failed {
 			t.Fatal("abandoned stage reported success")
@@ -556,8 +574,8 @@ func TestWorkspaceJournalTakeoverAndRevocation(t *testing.T) {
 		f.stop(stage, true)
 		pAgent, _ := f.phase(Agent)
 		denied(t, j.PlanPhase(ctx, r, pAgent))
-		ok(t, j.RequestReclaim(ctx, r, f.bound))
-		ok(t, j.ObserveReclaimed(ctx, r, f.bound))
+		ok(t, j.RequestReclaim(ctx, r, f.reclaimProof(f.bound)))
+		ok(t, j.ObserveReclaimed(ctx, r, f.reclaimProof(f.bound)))
 		ok(t, j.FinalizationReady(ctx, r))
 		if l := f.leaseNow(); l.Result != model.Cancelled || l.EndReason != model.UsageAccessRevoked {
 			t.Fatal("revocation not reflected", l.Result, l.EndReason)
@@ -598,7 +616,7 @@ func TestWorkspaceJournalUnknownWriterAndConcurrentIntent(t *testing.T) {
 		ok(t, j.RequestPhaseCreate(ctx, r, p))
 		ok(t, j.Abort(ctx, r, model.Failed))
 		// A missing Pod after ambiguous create doesn't prove no writer.
-		denied(t, j.RequestReclaim(ctx, r, f.bound))
+		denied(t, j.RequestReclaim(ctx, r, f.reclaimProof(f.bound)))
 		denied(t, j.FinalizationReady(ctx, r))
 		denied(t, j.ObserveAbsent(ctx, r, id, strings.Repeat("a", 64)))
 		ok(t, j.ObservePod(ctx, r, id))
@@ -607,7 +625,7 @@ func TestWorkspaceJournalUnknownWriterAndConcurrentIntent(t *testing.T) {
 		// reclaim without positive, exact-UID gated-never-scheduled evidence.
 		_, e := j.ObserveTerminal(ctx, r, terminalEvidence(id, true))
 		denied(t, e)
-		denied(t, j.RequestReclaim(ctx, r, f.bound))
+		denied(t, j.RequestReclaim(ctx, r, f.reclaimProof(f.bound)))
 		denied(t, j.Finish(ctx, r))
 		if f.leaseNow().Phase != Cleaning {
 			t.Fatal("uncertain writer released")
@@ -625,11 +643,11 @@ func TestWorkspaceJournalUnknownWriterAndConcurrentIntent(t *testing.T) {
 		}
 		_, e = j.ObserveNeverActivated(ctx, r, id, strings.Repeat("0", 64))
 		denied(t, e)
-		denied(t, j.RequestReclaim(ctx, r, f.bound))
+		denied(t, j.RequestReclaim(ctx, r, f.reclaimProof(f.bound)))
 		denied(t, j.ObserveAbsent(ctx, r, id, strings.Repeat("0", 64)))
 		ok(t, j.ObserveAbsent(ctx, r, id, d))
-		ok(t, j.RequestReclaim(ctx, r, f.bound))
-		ok(t, j.ObserveReclaimed(ctx, r, f.bound))
+		ok(t, j.RequestReclaim(ctx, r, f.reclaimProof(f.bound)))
+		ok(t, j.ObserveReclaimed(ctx, r, f.reclaimProof(f.bound)))
 		ok(t, j.Finish(ctx, r))
 		f.assertFinished(model.Failed, model.UsageInfrastructureFailure)
 	})
@@ -677,12 +695,12 @@ func TestWorkspaceJournalRevokedDuringReclaim(t *testing.T) {
 		f.stop(collector, true)
 		result := ResultEvidence{Collector: collector, CollectorDigest: d, ArtifactID: uuid.New(), ArtifactDigest: strings.Repeat("3", 64)}
 		ok(t, j.ObserveResult(ctx, r, result, f.artifact(result)))
-		ok(t, j.RequestReclaim(ctx, r, f.bound))
+		ok(t, j.RequestReclaim(ctx, r, f.reclaimProof(f.bound)))
 		ok(t, db.Model(&model.User{}).Where("id = ?", f.scope.Owner).Update("suspended", true).Error)
 		ok(t, db.Model(&model.AccessPolicy{}).Where("id = 1").UpdateColumn("revision", gorm.Expr("revision+1")).Error)
 		// Revocation doesn't strand the storage allocation; it overrides
 		// the successful outcome and cannot authorize new source access.
-		ok(t, j.ObserveReclaimed(ctx, r, f.bound))
+		ok(t, j.ObserveReclaimed(ctx, r, f.reclaimProof(f.bound)))
 		ok(t, j.Finish(ctx, r))
 		f.assertFinished(model.Cancelled, model.UsageAccessRevoked)
 	})
@@ -704,15 +722,15 @@ func TestWorkspaceJournalLostActivationDoesNotProveNoLaunch(t *testing.T) {
 		_, e := j.ObserveNeverActivated(ctx, r, id, strings.Repeat("a", 64))
 		denied(t, e)
 		denied(t, j.ObserveAbsent(ctx, r, id, strings.Repeat("a", 64)))
-		denied(t, j.RequestReclaim(ctx, r, f.bound))
+		denied(t, j.RequestReclaim(ctx, r, f.reclaimProof(f.bound)))
 		denied(t, j.Finish(ctx, r))
 		// Later positive provider termination is useful to reclaim, never
 		// to treat an indeterminate launch as a successful stage/export.
 		d, e := j.ObserveTerminal(ctx, r, terminalEvidence(id, true))
 		ok(t, e)
 		ok(t, j.ObserveAbsent(ctx, r, id, d))
-		ok(t, j.RequestReclaim(ctx, r, f.bound))
-		ok(t, j.ObserveReclaimed(ctx, r, f.bound))
+		ok(t, j.RequestReclaim(ctx, r, f.reclaimProof(f.bound)))
+		ok(t, j.ObserveReclaimed(ctx, r, f.reclaimProof(f.bound)))
 		ok(t, j.Finish(ctx, r))
 		f.assertFinished(model.Failed, model.UsageInfrastructureFailure)
 	})

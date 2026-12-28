@@ -446,48 +446,71 @@ func TestWorkspaceLiveCSI(t *testing.T) {
 	terminal(start(plan, bound, "agent", "agent", "test \"$(cat /workspace/staged)\" = fixture-base; printf '%s' fixture-result > /workspace/result", false))
 	terminal(start(plan, bound, "collector", "collector", "test \"$(cat /workspace/result)\" = fixture-result; if printf x > /workspace/unwanted; then exit 90; fi; if printf x > /workspace/result; then exit 91; fi; test \"$(cat /workspace/result)\" = fixture-result", false))
 	terminal(start(second, fresh, "collector", "fresh", "test ! -e /workspace/staged; test ! -e /workspace/result", false))
-	// Fixture administrator only: all exact Pods except the never-scheduled
-	// contender provided positive terminal evidence and are absent. No
-	// production deletion API exists yet; reclaim is checked here.
-	for _, v := range []BoundWorkspace{bound, fresh} {
-		l, e := pods.List(ctx, meta.ListOptions{})
-		if e != nil || len(l.Items) != 0 {
-			t.Fatal("fixture still has Pods", e)
-		}
-		current, e := admin.PersistentVolumeClaims(ns.Name).Get(ctx, v.Claim.Name, meta.GetOptions{})
-		if e != nil || current.UID != v.Claim.UID {
-			t.Fatal("claim changed", e)
-		}
-		index := -1
-		for i, f := range current.Finalizers {
-			if f == WorkspaceFinalizer {
-				index = i
-				break
-			}
-		}
-		if index < 0 {
-			t.Fatal("missing custom finalizer")
-		}
-		raw := fmt.Sprintf(`[{"op":"test","path":"/metadata/uid","value":%q},{"op":"test","path":"/metadata/resourceVersion","value":%q},{"op":"test","path":"/metadata/finalizers/%d","value":%q},{"op":"remove","path":"/metadata/finalizers/%d"}]`, current.UID, current.ResourceVersion, index, WorkspaceFinalizer, index)
-		if _, e = admin.PersistentVolumeClaims(ns.Name).Patch(ctx, current.Name, types.JSONPatchType, []byte(raw), meta.PatchOptions{}); e != nil {
+	// Actual scoped reclaimer, not the fixture administrator. The fixture
+	// has already observed all scheduled Pods terminal and all Pods absent;
+	// a production caller additionally checks the durable journal/guard.
+	for i, allocation := range []struct {
+		p WorkspacePlan
+		b BoundWorkspace
+	}{{plan, bound}, {second, fresh}} {
+		p, v := allocation.p, allocation.b
+		account := fmt.Sprintf("reclaimer-%d", i)
+		if _, e = admin.ServiceAccounts(controllerNS).Create(ctx, &core.ServiceAccount{ObjectMeta: meta.ObjectMeta{Name: account}}, meta.CreateOptions{}); e != nil {
 			t.Fatal(e)
 		}
-		if e = admin.PersistentVolumeClaims(ns.Name).Delete(ctx, current.Name, meta.DeleteOptions{Preconditions: &meta.Preconditions{UID: &current.UID}}); e != nil {
+		objects, e := WorkspaceReclaimAccessObjects(p, v, controllerNS, account)
+		if e != nil {
 			t.Fatal(e)
 		}
-		waitFor(90*time.Second, func() (bool, error) {
-			p, e := admin.PersistentVolumes().Get(ctx, v.PVName, meta.GetOptions{})
-			if apierrors.IsNotFound(e) {
-				return true, nil
+		for _, o := range objects {
+			switch x := o.(type) {
+			case *rbac.Role:
+				_, e = rb.Roles(ns.Name).Create(ctx, x, meta.CreateOptions{})
+			case *rbac.RoleBinding:
+				_, e = rb.RoleBindings(ns.Name).Create(ctx, x, meta.CreateOptions{})
+			case *rbac.ClusterRole:
+				_, e = rb.ClusterRoles().Create(ctx, x, meta.CreateOptions{})
+			case *rbac.ClusterRoleBinding:
+				_, e = rb.ClusterRoleBindings().Create(ctx, x, meta.CreateOptions{})
+			default:
+				t.Fatal("unexpected reclaim role")
 			}
 			if e != nil {
-				return false, e
+				t.Fatal(e)
 			}
-			if p.UID != v.PVUID {
-				return false, ErrUncertain
+		}
+		cfg := as(controllerNS, account)
+		checkAuth(cfg, "delete", "", "persistentvolumeclaims", ns.Name, v.Claim.Name, true)
+		checkAuth(cfg, "patch", "", "persistentvolumeclaims", ns.Name, v.Claim.Name, true)
+		checkAuth(cfg, "create", "", "persistentvolumeclaims", ns.Name, "", false)
+		checkAuth(cfg, "delete", "", "persistentvolumeclaims", ns.Name, "unrelated", false)
+		checkAuth(cfg, "patch", "", "persistentvolumes", "", v.PVName, false)
+		checkAuth(cfg, "get", "", "persistentvolumes", "", "unrelated", false)
+		checkAuth(cfg, "get", "", "secrets", ns.Name, "", false)
+		checkAuth(cfg, "delete", "", "pods", ns.Name, "", false)
+		cc, e := coreclient.NewForConfig(cfg)
+		if e != nil {
+			t.Fatal(e)
+		}
+		cs, e := storageclient.NewForConfig(cfg)
+		if e != nil {
+			t.Fatal(e)
+		}
+		rec := WorkspaceReclaimAPI{Reader: WorkspaceAPI{Namespaces: cc.Namespaces(), Claims: cc.PersistentVolumeClaims(ns.Name), Volumes: cc.PersistentVolumes(), Classes: cs.StorageClasses(), Drivers: cs.CSIDrivers()}, Claims: cc.PersistentVolumeClaims(ns.Name), Pods: cc.Pods(ns.Name)}
+		stopped := func(ctx context.Context) error {
+			l, e := pods.List(ctx, meta.ListOptions{})
+			if e != nil || len(l.Items) != 0 {
+				return ErrUncertain
 			}
-			return false, nil
-		})
+			return nil
+		}
+		proof, e := rec.Prepare(ctx, p, v, stopped)
+		if e != nil {
+			t.Fatal("provider finalizer witness", e)
+		}
+		waitFor(90*time.Second, func() (bool, error) { return rec.Reconcile(ctx, p, proof, stopped) })
+		t.Log("Scoped reclaimer confirmed exact PVC and CSI PV absence")
 	}
+
 	t.Log("Actual CSI RWOP rejection of simultaneous mount, sequential writer/reader, read-only collection, separate fresh volume and PV reclamation verified in disposable single-node gVisor fixture")
 }

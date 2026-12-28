@@ -40,3 +40,29 @@ func WorkspaceAccessObjects(p WorkspacePlan, controllerNamespace, controllerAcco
 		RoleRef:    rbac.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: readerName}, Subjects: subjects}
 	return []runtime.Object{role, binding, reader, readerBinding}, nil
 }
+
+// WorkspaceReclaimAccessObjects gives a distinct trusted identity only the
+// exact claim mutation and volume observation needed after durable stop proof.
+// Pod listing is namespace-scoped, supplementary to the journal. Provisioning,
+// Pod exec/mutation, secret access and cluster mutation remain denied.
+func WorkspaceReclaimAccessObjects(p WorkspacePlan, b BoundWorkspace, controllerNamespace, controllerAccount string) ([]runtime.Object, error) {
+	if !p.matchesBound(b) || !nameOK(controllerNamespace) || !nameOK(controllerAccount) || controllerNamespace == p.Namespace {
+		return nil, fmt.Errorf("valid exact workspace and separate reclaim identity required")
+	}
+	name := "delegrove-reclaim-" + p.ClaimName()
+	subjects := []rbac.Subject{{Kind: "ServiceAccount", Namespace: controllerNamespace, Name: controllerAccount}}
+	role := &rbac.Role{ObjectMeta: meta.ObjectMeta{Name: name, Namespace: p.Namespace}, Rules: []rbac.PolicyRule{
+		{APIGroups: []string{""}, Resources: []string{"persistentvolumeclaims"}, ResourceNames: []string{b.Claim.Name}, Verbs: []string{"get", "delete", "patch"}},
+		{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"list"}},
+	}}
+	binding := &rbac.RoleBinding{ObjectMeta: meta.ObjectMeta{Name: name, Namespace: p.Namespace}, RoleRef: rbac.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: name}, Subjects: subjects}
+	readerName := p.Namespace + "-" + name
+	reader := &rbac.ClusterRole{ObjectMeta: meta.ObjectMeta{Name: readerName}, Rules: []rbac.PolicyRule{
+		{APIGroups: []string{""}, Resources: []string{"namespaces"}, ResourceNames: []string{p.Namespace}, Verbs: []string{"get"}},
+		{APIGroups: []string{""}, Resources: []string{"persistentvolumes"}, ResourceNames: []string{b.PVName}, Verbs: []string{"get"}},
+		{APIGroups: []string{"storage.k8s.io"}, Resources: []string{"storageclasses"}, ResourceNames: []string{p.Storage.ClassName}, Verbs: []string{"get"}},
+		{APIGroups: []string{"storage.k8s.io"}, Resources: []string{"csidrivers"}, ResourceNames: []string{p.Storage.DriverName}, Verbs: []string{"get"}},
+	}}
+	readerBinding := &rbac.ClusterRoleBinding{ObjectMeta: meta.ObjectMeta{Name: readerName}, RoleRef: rbac.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: readerName}, Subjects: subjects}
+	return []runtime.Object{role, binding, reader, readerBinding}, nil
+}
