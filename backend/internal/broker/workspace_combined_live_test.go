@@ -241,8 +241,15 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 	pin, e := kube.InspectWorkspaceStorage(sc, driver, "ext4", 1024)
 	combinedMust(t, e)
 
-	// Same database, scope and vault for the two synthetic provider adapters.
-	x := makeInferenceFixture(t)
+	// Same database, scope and vault for the synthetic provider adapters.
+	var x *inferenceFixture
+	var m *mcpFixture
+	if process {
+		m = makeMCPFixture(t)
+		x = m.inferenceFixture
+	} else {
+		x = makeInferenceFixture(t)
+	}
 	x.f.b = x.broker
 	f := makeGitHubBrokerFixtureOn(t, x.f)
 	b := f.f.b
@@ -250,7 +257,13 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 	f.put(t, f.f.bob, 0, githubBobToken)
 	small := "small"
 	platform := env.PlatformPolicy{ID: "platform", Version: 2, Image: agentImage, CLI: env.OpenCodeVersion, AllowedModels: []string{small}, Defaults: env.Preferences{Model: &small}}
-	combinedMust(t, model.InstallEnvironmentBundle(f.f.db, model.EnvironmentBundle{Platform: &platform, Teams: []model.TeamEnvironment{{TeamID: f.f.alice.Team, Version: 2, AllowedModels: []string{small}}, {TeamID: f.f.bob.Team, Version: 2, AllowedModels: []string{small}}}}))
+	teams := []model.TeamEnvironment{{TeamID: f.f.alice.Team, Version: 2, AllowedModels: []string{small}}, {TeamID: f.f.bob.Team, Version: 2, AllowedModels: []string{small}}}
+	if process {
+		asset := env.AssetRef{Kind: env.MCP, Name: "test-jira", Digest: "sha256:" + strings.Repeat("b", 64)}
+		platform.Assets = []env.Approval{{Ref: asset, Binding: "jira-broker", CredentialName: "jira-personal"}}
+		platform.Defaults.MCP = []env.AssetRef{asset}
+	}
+	combinedMust(t, model.InstallEnvironmentBundle(f.f.db, model.EnvironmentBundle{Platform: &platform, Teams: teams}))
 	var r workspace.Ref
 	var session model.Session
 	deadline := time.Now().UTC().Add(7 * time.Minute).Truncate(time.Second)
@@ -259,7 +272,7 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 		combinedMust(t, e)
 		// The API still refuses workspace assignment. The trusted disposable
 		// fixture marks only this synthetic queued session for the private worker.
-		body, _ := json.Marshal(map[string]string{"Title": "Synthetic source", "Prompt": "Read nested/source.txt, replace its contents with DELEGROVE_WORKSPACE_UPDATED followed by a newline, then report the edit.", "Repository": "https://github.com/" + f.a.binding.Owner + "/" + f.a.binding.Repository, "RepositoryCommit": f.a.commit, "TeamID": f.f.alice.Team.String(), "ProfileID": f.f.profile.ID.String()})
+		body, _ := json.Marshal(map[string]string{"Title": "Synthetic source", "Prompt": "Read synthetic Jira issue ALPHA-42 using the approved tool, then read nested/source.txt, replace its contents with DELEGROVE_WORKSPACE_UPDATED followed by a newline, and report both results.", "Repository": "https://github.com/" + f.a.binding.Owner + "/" + f.a.binding.Repository, "RepositoryCommit": f.a.commit, "TeamID": f.f.alice.Team.String(), "ProfileID": f.f.profile.ID.String()})
 		combinedMust(t, json.Unmarshal(f.f.request(t, f.f.alice, "POST", "/odata/Sessions", string(body), 201), &session))
 		if session.Status != model.Queued || session.EnvironmentDigest == "" {
 			t.Fatal("fixture session not queued")
@@ -286,6 +299,9 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 	frozen, e := model.CheckSessionEnvironment(f.f.db, r.SessionID, f.f.alice)
 	combinedMust(t, e)
 	x.mode.Store(7)
+	if process {
+		x.mode.Store(8)
+	}
 	x.fixturePath.Store("/workspace/source/nested/source.txt")
 	j := workspace.New(f.f.db)
 	allocation := kube.WorkspacePlan{Namespace: ns.Name, NamespaceUID: ns.UID, ExecutionID: r.ExecutionID, LaunchFence: r.Fence, SizeMiB: 64, Storage: pin}
@@ -432,6 +448,9 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 	}()
 	if process {
 		runLiveWorkspaceProcess(t, ctx, admin, policy, allocation, controllerNS, controlNS.UID, apiAudience, r, controllerCredential(t, controllerCA, r.Binding, r.HolderID), controlIdentity.Certificate[1], controllerCA.cert.Raw, workloadCA.cert.Raw, phaseCA.cert.Raw, phaseServerCA, inferenceServerCA, "https://"+listener.Addr().String(), transferImage, bridgeImage, phaseIP, inferenceIP, f, x, resultStore, receiptsPath)
+		if m.calls.Load() != 1 || m.unexpected.Load() != 0 {
+			t.Fatal("expected exactly one authorized Jira read and no unexpected traffic")
+		}
 		return
 	}
 	controller, e := NewControllerClient("https://"+listener.Addr().String(), roots, workloadCA.pool, controllerCredential(t, controllerCA, r.Binding, r.HolderID))
