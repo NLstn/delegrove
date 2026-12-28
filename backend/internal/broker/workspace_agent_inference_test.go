@@ -1,22 +1,30 @@
 package broker
 
 import (
+	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"net"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/artifact"
+	env "github.com/nlstn/delegrove/backend/internal/environment"
 	"github.com/nlstn/delegrove/backend/internal/model"
+	"github.com/nlstn/delegrove/backend/internal/runner"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
 	"gorm.io/gorm"
@@ -28,9 +36,40 @@ import (
 // handler tests. This exercises the real controller and agent TLS inference
 // boundary over the exact durable workspace agent receipt.
 func TestBrokerWorkspaceInferenceAgentBoundary(t *testing.T) {
-	x := makeInferenceFixture(t)
+	for _, mode := range []string{"plain", "jira-alice", "jira-bob", "disconnected"} {
+		t.Run(mode, func(t *testing.T) { testBrokerWorkspaceAgentBoundary(t, mode) })
+	}
+}
+func testBrokerWorkspaceAgentBoundary(t *testing.T, mode string) {
+	var x *inferenceFixture
+	var m *mcpFixture
+	jira := mode != "plain"
+	if jira {
+		m = makeMCPFixture(t)
+		x = m.inferenceFixture
+	} else {
+		x = makeInferenceFixture(t)
+		small := "small"
+		platform := env.PlatformPolicy{ID: "platform", Version: 2, Image: "registry.example.test/runner@sha256:" + strings.Repeat("c", 64), CLI: env.OpenCodeVersion, AllowedModels: []string{small}, Defaults: env.Preferences{Model: &small}}
+		if e := model.InstallEnvironmentBundle(x.f.db, model.EnvironmentBundle{Platform: &platform, Teams: []model.TeamEnvironment{{TeamID: x.f.alice.Team, Version: 2, AllowedModels: []string{small}}, {TeamID: x.f.bob.Team, Version: 2, AllowedModels: []string{small}}}}); e != nil {
+			t.Fatal(e)
+		}
+	}
+	scope, project, otherProject, credential := x.f.alice, "ALPHA", "BETA", jiraAliceFixturePAT
+	if mode == "jira-bob" {
+		scope, project, otherProject, credential = x.f.bob, "BETA", "ALPHA", jiraBobFixturePAT
+	}
+	if mode == "disconnected" {
+		if _, e := x.broker.Disconnect(t.Context(), scope, "jira-personal", 1); e != nil {
+			t.Fatal(e)
+		}
+	}
 	f := &githubBrokerFixture{f: x.f, a: makeSourceRepo(t, artifact.GitHubBinding{UserID: 1, AppID: 9, InstallationID: 101, OwnerID: 10, RepositoryID: 1001, Owner: "alice", Repository: "project", Branch: "main"})}
-	ref := f.claim(t, x.f.alice, f.a, f.a.commit)
+	prompt := "Fixed disposable source task"
+	if mode == "jira-alice" {
+		prompt = "Read synthetic Jira issue ALPHA-42 using the approved tool, then report it."
+	}
+	ref := f.claimPrompt(t, scope, f.a, f.a.commit, prompt)
 	phaseCA := makeWorkloadCA(t)
 	authority, e := workspace.NewPhaseAuthority(phaseCA.cert, phaseCA.key)
 	if e != nil {
@@ -57,8 +96,9 @@ func TestBrokerWorkspaceInferenceAgentBoundary(t *testing.T) {
 	cred, e := authority.Verifier().Authenticate(authReq)
 	must(e)
 	ev := workspace.TransferEvidence{Identity: stage, TransferID: uuid.New(), GitTree: f.a.tree, WireSHA256: strings.Repeat("f", 64), Files: 1, ContentBytes: 10}
+	selectedScope := scope
 	verify := func(_ *gorm.DB, scope model.Scope, session uuid.UUID, _ string, _ workspace.TransferEvidence) error {
-		if scope != x.f.alice || session != r.SessionID {
+		if scope != selectedScope || session != r.SessionID {
 			return workspace.ErrUncertain
 		}
 		return nil
@@ -75,6 +115,42 @@ func TestBrokerWorkspaceInferenceAgentBoundary(t *testing.T) {
 	must(j.RequestPhaseSecretRemoval(ctx, r, stage, stop, secret))
 	must(j.ObservePhaseSecretRemoved(ctx, r, stage, stop, secret))
 	must(j.ObserveAbsent(ctx, r, stage, journalDigest))
+	workloadCA, controllerCA := makeWorkloadCA(t), makeWorkloadCA(t)
+	inputHandler, e := x.broker.WorkspaceAgentInputControllerHandler(controllerCA.cert)
+	must(e)
+	inputServer := httptest.NewUnstartedServer(inputHandler)
+	inputServer.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: controllerCA.pool}
+	inputServer.StartTLS()
+	defer inputServer.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(inputServer.Certificate())
+	inputClient, e := NewControllerClient(inputServer.URL, roots, workloadCA.pool, controllerCredential(t, controllerCA, r.Binding, r.HolderID))
+	must(e)
+	defer inputClient.Close()
+	input, e := inputClient.WorkspaceAgentInput(ctx, r)
+	if mode == "disconnected" {
+		if e == nil || len(input) != 0 {
+			t.Fatal("disconnected selected MCP returned agent input")
+		}
+		var row model.ExecutionWorkspace
+		must(x.f.db.Take(&row, "execution_id = ?", r.ExecutionID).Error)
+		if row.AgentInputDigest != "" || row.AgentJiraEnabled {
+			t.Fatal("failed preflight pinned input")
+		}
+		return
+	}
+	must(e)
+	defer clear(input)
+	row, _, e := j.Inspect(ctx, r)
+	must(e)
+	pin, e := workspace.PinnedAgentInput(row)
+	must(e)
+	parsed, e := runner.DecodeWorkspaceAgentInput(input, pin.Digest)
+	must(e)
+	if pin.JiraEnabled != jira || parsed.JiraEnabled != jira {
+		t.Fatal("wrong durable Jira selection")
+	}
+
 	plan := workspace.PhasePlan{Phase: workspace.Agent, Name: workspace.ExpectedPhaseName(r.ExecutionID, r.Fence, workspace.Agent), Digest: strings.Repeat("b", 64), RunSeconds: 60}
 	agent := stage
 	agent.Phase = workspace.Agent
@@ -102,10 +178,9 @@ func TestBrokerWorkspaceInferenceAgentBoundary(t *testing.T) {
 	if _, e = x.broker.IssueJiraFixtureTicket(ctx, agentRef, "litellm-personal"); e == nil {
 		t.Fatal("fixture Jira enabled for workspace")
 	}
-	workloadCA, controllerCA := makeWorkloadCA(t), makeWorkloadCA(t)
 	provisioner, e := NewProvisioner(x.broker, workloadCA.cert, workloadCA.key, "litellm-personal")
 	must(e)
-	controller := httptest.NewUnstartedServer(provisioner.Handler())
+	controller := httptest.NewUnstartedServer(provisioner.workspaceHandler())
 	controller.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: controllerCA.pool}
 	controller.StartTLS()
 	defer controller.Close()
@@ -132,6 +207,81 @@ func TestBrokerWorkspaceInferenceAgentBoundary(t *testing.T) {
 	}
 	response, e = proxyRequest(t, agentClient, server.URL, res.Ticket, "POST", "/v1/chat/completions", chatBody)
 	readProxy(t, response, e, 200)
+	if _, e = x.broker.MintJiraIssue(ctx, agentRef, "jira-personal", JiraIssueArgs{Key: project + "-42"}); e == nil {
+		t.Fatal("generic workspace Jira grant enabled")
+	}
+	if !jira {
+		mcpRPC(t, agentClient, server.URL, res.Ticket, rpcBody(1, "tools/list", "{}"), 403)
+	} else {
+		reads := x.f.v.readCount()
+		mcpRPC(t, replacement, server.URL, res.Ticket, rpcBody(1, "tools/list", "{}"), 403)
+		list := mcpRPC(t, agentClient, server.URL, res.Ticket, rpcBody(1, "tools/list", "{}"), 200)
+		if !strings.Contains(list, project) || strings.Contains(list, otherProject) {
+			t.Fatal("wrong workspace project catalog")
+		}
+		for _, body := range []string{issueBody(otherProject + "-1"), rpcBody(4, "tools/call", `{"name":"jira.write_issue","arguments":{"key":"ALPHA-1"}}`)} {
+			out := mcpRPC(t, agentClient, server.URL, res.Ticket, body, 200)
+			if !strings.Contains(out, `"error"`) && !strings.Contains(out, `"isError":true`) {
+				t.Fatal("workspace unauthorized operation accepted")
+			}
+		}
+		if m.calls.Load() != 0 || x.f.v.readCount() != reads {
+			t.Fatal("workspace denied tool touched credential/provider")
+		}
+		out := mcpRPC(t, agentClient, server.URL, res.Ticket, issueBody(project+"-42"), 200)
+		if !strings.Contains(out, "DELEGROVE_JIRA_SYNTHETIC") || !strings.Contains(out, `"isError":false`) || m.calls.Load() != 1 || m.unexpected.Load() != 0 {
+			t.Fatal("workspace MCP did not read own issue")
+		}
+		expectedCalls := int64(1)
+		if binary := os.Getenv("DELEGROVE_TEST_OPENCODE"); mode == "jira-alice" && binary != "" {
+			// Actual pinned CLI against the same workspace-only mTLS
+			// capability, not a separately issued fixture ticket.
+			root, scratch := t.TempDir(), t.TempDir()
+			must(os.MkdirAll(filepath.Join(root, "source", "nested"), 0700))
+			file := filepath.Join(root, "source", "nested", "source.txt")
+			must(os.WriteFile(file, []byte("private synthetic source alice\n"), 0600))
+			x.fixturePath.Store(file)
+			var local [32]byte
+			_, e = rand.Read(local[:])
+			must(e)
+			capability := base64.RawURLEncoding.EncodeToString(local[:])
+			h, e := runner.InferenceBridge(server.URL, agentClient.Transport, runner.BridgeCredentials{LocalCapability: capability, JiraFixture: true, Ticket: func(context.Context) (string, error) { return res.Ticket, nil }})
+			must(e)
+			bridge := httptest.NewUnstartedServer(h)
+			bridge.Listener.Close()
+			bridge.Listener, e = net.Listen("tcp", "127.0.0.1:8081")
+			must(e)
+			bridge.Start()
+			defer bridge.Close()
+			x.mode.Store(8)
+			runCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+			var out bytes.Buffer
+			e = runner.RunWorkspaceAgent(runCtx, parsed, root, scratch, binary, capability, &out)
+			cancel()
+			x.mode.Store(0)
+			if e != nil || !strings.Contains(out.String(), "Synthetic Jira tool result verified") || !strings.Contains(out.String(), "DELEGROVE_JIRA_SYNTHETIC") || strings.Contains(out.String(), capability) || strings.Contains(out.String(), jiraAliceFixturePAT) || strings.Contains(out.String(), res.Ticket) {
+				t.Fatalf("actual workspace CLI Jira round-trip failed: %v; verified=%t, calls=%d", e, strings.Contains(out.String(), "Synthetic Jira tool result verified"), m.calls.Load())
+			}
+			edited, e := os.ReadFile(file)
+			must(e)
+			if string(edited) != "DELEGROVE_WORKSPACE_UPDATED\n" || !x.workspaceWrite.Load() || !x.workspaceEdited.Load() || x.chatCalls.Load() < 4 {
+				t.Fatal("actual workspace Jira and source tool sequence incomplete")
+			}
+			expectedCalls++
+		}
+		var budget model.MCPBudget
+		must(x.f.db.Take(&budget, "execution_id = ?", r.ExecutionID).Error)
+		if budget.Calls != expectedCalls || budget.ActiveID != nil {
+			t.Fatal("workspace MCP call budget mismatch")
+		}
+		_, e = x.broker.Put(ctx, scope, "jira-personal", 1, credential)
+		must(e)
+		reads = x.f.v.readCount()
+		mcpRPC(t, agentClient, server.URL, res.Ticket, rpcBody(2, "tools/list", "{}"), 403)
+		if x.f.v.readCount() != reads || m.calls.Load() != expectedCalls {
+			t.Fatal("rotated Jira access used credential")
+		}
+	}
 	// Mismatched durable receipt immediately denies even a correct token.
 	must(x.f.db.Model(&model.ExternalWorkload{}).Where("execution_id = ?", r.ExecutionID).Update("plan_digest", strings.Repeat("0", 64)).Error)
 	response, e = proxyRequest(t, agentClient, server.URL, res.Ticket, "GET", "/v1/models", "")
