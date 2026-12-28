@@ -21,6 +21,14 @@ import (
 const workspaceAcquireCapabilityPath = "/internal/workspaces/acquire-capability"
 const workspaceRetireCapabilityPath = "/internal/workspaces/retire-capability"
 
+// A single guarded management step may verify many exact API objects
+// and authorization rules against the Kubernetes API's rate limiter.
+// Keep a bounded capability-specific request budget; shorter generic
+// controller deadlines are unsuitable for these positive witnesses.
+// Every journal and installation check still verifies its live fence.
+const workspaceCapabilityStepTimeout = 45 * time.Second
+const workspaceCapabilityHTTPTimeout = workspaceCapabilityStepTimeout + 5*time.Second
+
 type workspaceCapabilityRequest struct {
 	ExecutionID  uuid.UUID `json:"execution_id"`
 	SessionID    uuid.UUID `json:"session_id"`
@@ -106,7 +114,7 @@ func workspaceCapabilityHandler(issuer *x509.Certificate, authority workspaceCap
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		ctx, cancel := context.WithDeadline(r.Context(), minTime(time.Now().Add(10*time.Second), proof.expiresAt))
+		ctx, cancel := context.WithDeadline(r.Context(), minTime(time.Now().Add(workspaceCapabilityStepTimeout), proof.expiresAt))
 		defer cancel()
 		ref := workspace.Ref{ExecutionID: request.ExecutionID, SessionID: request.SessionID, HolderID: proof.holder, Fence: request.Fence, Binding: proof.binding}
 		reject := func(e error) {
@@ -124,6 +132,10 @@ func workspaceCapabilityHandler(issuer *x509.Certificate, authority workspaceCap
 			done, e := authority.RetireStep(ctx, ref, request.Actor, request.RetireDigest)
 			if e != nil {
 				reject(e)
+				return
+			}
+			if ctx.Err() != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
 			if done {
@@ -178,6 +190,7 @@ func workspaceCapabilityHandler(issuer *x509.Certificate, authority workspaceCap
 
 type WorkspaceCapabilityControllerClient struct {
 	controller   *ControllerClient
+	http         *http.Client
 	origin       string
 	ca           []byte
 	namespace    string
@@ -185,10 +198,27 @@ type WorkspaceCapabilityControllerClient struct {
 }
 
 func NewWorkspaceCapabilityControllerClient(controller *ControllerClient, origin string, ca []byte, namespace string, uid types.UID) (*WorkspaceCapabilityControllerClient, error) {
-	if controller == nil || origin == "" || len(ca) == 0 || len(ca) > 64<<10 || namespace == "" || uid == "" {
+	if controller == nil || controller.http == nil || origin == "" || len(ca) == 0 || len(ca) > 64<<10 || namespace == "" || uid == "" {
 		return nil, ErrInvalid
 	}
-	return &WorkspaceCapabilityControllerClient{controller: controller, origin: origin, ca: bytes.Clone(ca), namespace: namespace, namespaceUID: uid}, nil
+	transport, ok := controller.http.Transport.(*http.Transport)
+	if !ok || transport.TLSClientConfig == nil || transport.TLSClientConfig.InsecureSkipVerify || transport.TLSClientConfig.RootCAs == nil || len(transport.TLSClientConfig.Certificates) == 0 || transport.Proxy != nil {
+		return nil, ErrInvalid
+	}
+	// Clone only the already pinned controller mTLS transport. Keep
+	// redirects disabled and do not change unrelated controller requests.
+	operationTransport := transport.Clone()
+	operationTransport.ResponseHeaderTimeout = workspaceCapabilityHTTPTimeout
+	client := &http.Client{Transport: operationTransport, Timeout: workspaceCapabilityHTTPTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return &WorkspaceCapabilityControllerClient{controller: controller, http: client, origin: origin, ca: bytes.Clone(ca), namespace: namespace, namespaceUID: uid}, nil
+}
+
+// Close closes only the dedicated capability transport; the independently
+// owned controller client remains available for other private endpoints.
+func (c *WorkspaceCapabilityControllerClient) Close() {
+	if c != nil && c.http != nil {
+		c.http.CloseIdleConnections()
+	}
 }
 
 type WorkspaceCapabilityAcquisition struct {
@@ -198,7 +228,7 @@ type WorkspaceCapabilityAcquisition struct {
 }
 
 func (c *WorkspaceCapabilityControllerClient) request(ctx context.Context, path string, ref workspace.Ref, actor, mode, retireDigest string) (*http.Response, error) {
-	if c == nil || c.controller == nil || ref.ExecutionID == uuid.Nil || ref.SessionID == uuid.Nil || ref.HolderID == uuid.Nil || ref.Fence < 1 {
+	if c == nil || c.controller == nil || c.http == nil || ref.ExecutionID == uuid.Nil || ref.SessionID == uuid.Nil || ref.HolderID == uuid.Nil || ref.Fence < 1 {
 		return nil, ErrInvalid
 	}
 	body, e := json.Marshal(workspaceCapabilityRequest{ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, Fence: ref.Fence, Actor: actor, Mode: mode, RetireDigest: retireDigest})
@@ -210,7 +240,7 @@ func (c *WorkspaceCapabilityControllerClient) request(ctx context.Context, path 
 		return nil, ErrInvalid
 	}
 	req.Header.Set("Content-Type", "application/json")
-	res, e := c.controller.http.Do(req)
+	res, e := c.http.Do(req)
 	if e != nil {
 		return nil, ErrUnavailable
 	}
