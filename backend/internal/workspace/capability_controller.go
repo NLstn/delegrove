@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	"k8s.io/apimachinery/pkg/types"
@@ -247,4 +248,41 @@ func (c *CapabilityController) RetireStep(ctx context.Context, r Ref, actor, dig
 		return false, err
 	}
 	return done, nil
+}
+
+// ActiveCapability is a non-secret cleanup pointer. No plan, role, token,
+// provider credential or other execution details are returned. The current
+// authenticated holder may discover abandoned grants for its own execution
+// after losing an in-memory client or recovering a prior fence.
+type ActiveCapability struct {
+	Actor      string    `json:"actor"`
+	Digest     string    `json:"digest"`
+	Mode       string    `json:"mode"`
+	HolderID   uuid.UUID `json:"holder_id"`
+	Fence      int64     `json:"fence"`
+	Generation int64     `json:"generation"`
+}
+
+func (c *CapabilityController) Active(ctx context.Context, r Ref) (out []ActiveCapability, err error) {
+	err = c.withOperation(ctx, r, func(guard kube.PhaseGuard) error {
+		all, e := c.manager.Journal.InspectControllerCapabilities(ctx, r)
+		if e != nil {
+			return e
+		}
+		out = make([]ActiveCapability, 0, 3)
+		for _, s := range all {
+			if s.Grant.RevokedAt != nil {
+				continue
+			}
+			if s.Plan.ControlNamespace != c.namespace || s.Plan.ControlNamespaceUID != c.namespaceUID || len(out) >= 3 {
+				return ErrUncertain
+			}
+			out = append(out, ActiveCapability{Actor: s.Plan.Actor, Digest: s.Grant.Digest, Mode: s.Plan.Mode, HolderID: s.Plan.HolderID, Fence: s.Plan.Fence, Generation: s.Plan.Generation})
+		}
+		return guard(ctx)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
