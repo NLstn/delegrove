@@ -419,6 +419,57 @@ func TestWorkspaceLiveCSI(t *testing.T) {
 		t.Fatal("actual Secret absence not confirmed", e)
 	}
 	t.Log("Actual gated unassigned Pod verified, Secret creation denied before activation, released by restricted controller")
+	// Verify actual admission of the agent's native restartable bridge,
+	// split PVC/scratch and per-container Secret key projections. This
+	// fixture never activates the nonexistent agent/bridge image.
+	if _, e = admin.ServiceAccounts(controllerNS).Create(ctx, &core.ServiceAccount{ObjectMeta: meta.ObjectMeta{Name: "agent-controller"}}, meta.CreateOptions{}); e != nil {
+		t.Fatal(e)
+	}
+	aroles, e := WorkspaceAgentAccessObjects(plan, controllerNS, "agent-controller")
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, obj := range aroles {
+		switch v := obj.(type) {
+		case *rbac.Role:
+			_, e = rb.Roles(ns.Name).Create(ctx, v, meta.CreateOptions{})
+		case *rbac.RoleBinding:
+			_, e = rb.RoleBindings(ns.Name).Create(ctx, v, meta.CreateOptions{})
+		default:
+			t.Fatal("unexpected agent role")
+		}
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	agentControl := as(controllerNS, "agent-controller")
+	agentClient, e := coreclient.NewForConfig(agentControl)
+	if e != nil {
+		t.Fatal(e)
+	}
+	agentPolicy := gatedPolicy
+	agentPolicy.Routes = append(append([]Route(nil), gatedPolicy.Routes...), Route{Name: "broker", Namespace: controllerNS, Port: 8443})
+	agentProvider, e := NewWorkspaceAgentProvider(agentClient.Pods(ns.Name), agentClient.Secrets(ns.Name), api, WorkspaceAgentPolicy{Sandbox: agentPolicy, AgentImage: "registry.example.invalid/workspace-agent@sha256:" + strings.Repeat("c", 64), BridgeImage: "registry.example.invalid/workspace-bridge@sha256:" + strings.Repeat("d", 64), BrokerOrigin: "https://10.42.0.4:8443", ModelAlias: "fixture", ManifestDigest: "sha256:" + strings.Repeat("e", 64), InputDigest: strings.Repeat("f", 64)}, Attempt{ExecutionID: plan.ExecutionID, Fence: plan.LaunchFence, CPUMilli: 250, MemoryMiB: 256, ScratchMiB: 128, Processes: 64, Seconds: 60}, plan, bound, rc)
+	if e != nil {
+		t.Fatal(e)
+	}
+	agentName, _ := agentProvider.PlanIdentity()
+	checkAuth(agentControl, "patch", "", "pods", ns.Name, agentName, true)
+	checkAuth(agentControl, "patch", "", "pods", ns.Name, phaseName, false)
+	checkAuth(agentControl, "get", "", "secrets", ns.Name, agentName+"-agent", true)
+	checkAuth(agentControl, "get", "", "secrets", ns.Name, phaseName+"-transfer", false)
+	checkAuth(agentControl, "update", "", "secrets", ns.Name, agentName+"-agent", false)
+	checkAuth(agentControl, "create", "", "pods/exec", ns.Name, agentName, false)
+	agentGated, e := agentProvider.Prepare(ctx, guard)
+	if e != nil {
+		t.Fatal("actual gated agent admission", e)
+	}
+	agentStop, e := agentProvider.ObserveStop(ctx, agentGated, WorkspacePhaseNeverActivated, guard)
+	if e != nil {
+		t.Fatal(e)
+	}
+	waitFor(30*time.Second, func() (bool, error) { return agentProvider.ReleasePod(ctx, agentStop, guard) })
+	t.Log("Actual gated agent Pod and native sidecar admitted and released by exact restricted actor")
 	stage := start(plan, bound, "stage", "stage", "printf '%s' fixture-base > /workspace/staged; sleep 40", true)
 	waitFor(90*time.Second, func() (bool, error) {
 		o, e := observe(stage)

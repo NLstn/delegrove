@@ -91,7 +91,11 @@ func phaseHandle(id workspace.PhaseIdentity) kube.Handle {
 	return kube.Handle{Name: id.Name, UID: types.UID(id.PodUID)}
 }
 func phaseSecret(p model.WorkspacePhase) kube.WorkspacePhaseSecretReceipt {
-	return kube.WorkspacePhaseSecretReceipt{Name: p.PodName + "-transfer", UID: types.UID(p.SecretUID), CertificateDigest: p.CredentialDigest, DataDigest: p.SecretDataDigest}
+	name := p.PodName + "-transfer"
+	if p.Phase == workspace.Agent {
+		name = p.PodName + "-agent"
+	}
+	return kube.WorkspacePhaseSecretReceipt{Name: name, UID: types.UID(p.SecretUID), CertificateDigest: p.CredentialDigest, DataDigest: p.SecretDataDigest}
 }
 func (s *Store) phaseRow(ctx context.Context, c *Claim, g *Guard, id workspace.PhaseIdentity) (model.WorkspacePhase, error) {
 	_, rows, _, e := s.workspaceRecord(ctx, c, g)
@@ -236,6 +240,9 @@ func (s *Store) finishWorkspaceTransfer(ctx context.Context, c *Claim, g *Guard,
 	if e != nil {
 		return false, e
 	}
+	return s.finishWorkspacePhase(ctx, c, g, st)
+}
+func (s *Store) finishWorkspacePhase(ctx context.Context, c *Claim, g *Guard, st phaseState) (bool, error) {
 	if st.row == nil || st.row.CreateRequestedAt == nil {
 		return false, workspace.ErrUncertain
 	}

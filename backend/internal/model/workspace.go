@@ -52,35 +52,36 @@ type ExecutionWorkspace struct {
 }
 
 type WorkspacePhase struct {
-	ExecutionID             uuid.UUID `gorm:"type:uuid;primaryKey"`
-	Phase                   string    `gorm:"primaryKey;size:16"`
-	LaunchFence             int64     `gorm:"not null"`
-	NamespaceUID            string    `gorm:"not null;uniqueIndex:idx_workspace_pod_name,priority:1;uniqueIndex:idx_workspace_pod_uid,priority:1,where:pod_uid <> ''"`
-	PodName                 string    `gorm:"not null;uniqueIndex:idx_workspace_pod_name,priority:2"`
-	PlanDigest              string    `gorm:"not null;size:64"`
-	RunSeconds              int64     `gorm:"not null"`
-	PodUID                  string    `gorm:"not null;default:'';uniqueIndex:idx_workspace_pod_uid,priority:2,where:pod_uid <> ''"`
-	CreateRequestedAt       *time.Time
-	BoundAt                 *time.Time
-	CredentialIssuedAt      *time.Time
-	CredentialExpiresAt     *time.Time
-	CredentialDigest        string `gorm:"not null;default:'';size:64"`
-	ActivationRequestedAt   *time.Time
-	ActivatedAt             *time.Time
-	SecretCreateRequestedAt *time.Time
-	SecretObservedAt        *time.Time
-	SecretUID               string `gorm:"not null;default:''"`
-	SecretDataDigest        string `gorm:"not null;default:'';size:64"`
-	SecretDeleteRequestedAt *time.Time
-	SecretRemovedAt         *time.Time
-	ProviderStopJSON        string `gorm:"not null;default:'';size:4096"`
-	NeverActivatedAt        *time.Time
-	NeverActivatedDigest    string `gorm:"not null;default:'';size:64"`
-	TerminalObservedAt      *time.Time
-	TerminalDigest          string `gorm:"not null;default:'';size:64"`
-	TerminalSuccess         bool   `gorm:"not null;default:false"`
-	TerminalFinishedAt      *time.Time
-	AbsentAt                *time.Time
-	CreatedAt               time.Time
-	UpdatedAt               time.Time
+	ExecutionID                uuid.UUID `gorm:"type:uuid;primaryKey"`
+	Phase                      string    `gorm:"primaryKey;size:16"`
+	LaunchFence                int64     `gorm:"not null"`
+	NamespaceUID               string    `gorm:"not null;uniqueIndex:idx_workspace_pod_name,priority:1;uniqueIndex:idx_workspace_pod_uid,priority:1,where:pod_uid <> ''"`
+	PodName                    string    `gorm:"not null;uniqueIndex:idx_workspace_pod_name,priority:2"`
+	PlanDigest                 string    `gorm:"not null;size:64"`
+	RunSeconds                 int64     `gorm:"not null"`
+	PodUID                     string    `gorm:"not null;default:'';uniqueIndex:idx_workspace_pod_uid,priority:2,where:pod_uid <> ''"`
+	CreateRequestedAt          *time.Time
+	BoundAt                    *time.Time
+	AgentCredentialRequestedAt *time.Time
+	CredentialIssuedAt         *time.Time
+	CredentialExpiresAt        *time.Time
+	CredentialDigest           string `gorm:"not null;default:'';size:64"`
+	ActivationRequestedAt      *time.Time
+	ActivatedAt                *time.Time
+	SecretCreateRequestedAt    *time.Time
+	SecretObservedAt           *time.Time
+	SecretUID                  string `gorm:"not null;default:''"`
+	SecretDataDigest           string `gorm:"not null;default:'';size:64"`
+	SecretDeleteRequestedAt    *time.Time
+	SecretRemovedAt            *time.Time
+	ProviderStopJSON           string `gorm:"not null;default:'';size:4096"`
+	NeverActivatedAt           *time.Time
+	NeverActivatedDigest       string `gorm:"not null;default:'';size:64"`
+	TerminalObservedAt         *time.Time
+	TerminalDigest             string `gorm:"not null;default:'';size:64"`
+	TerminalSuccess            bool   `gorm:"not null;default:false"`
+	TerminalFinishedAt         *time.Time
+	AbsentAt                   *time.Time
+	CreatedAt                  time.Time
+	UpdatedAt                  time.Time
 }
