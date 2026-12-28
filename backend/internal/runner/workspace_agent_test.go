@@ -189,3 +189,44 @@ func TestWorkspaceAgentPinnedCLI(t *testing.T) {
 		t.Fatal("private runtime HOME placed in source")
 	}
 }
+
+func TestWorkspaceAgentApprovedJiraConfig(t *testing.T) {
+	alias := "small"
+	mcp := environment.AssetRef{Kind: environment.MCP, Name: "test-jira", Digest: "sha256:" + strings.Repeat("b", 64)}
+	p := environment.PlatformPolicy{ID: "platform", Version: 1, Image: "registry.example.test/runner@sha256:" + strings.Repeat("a", 64), CLI: environment.OpenCodeVersion, AllowedModels: []string{alias}, Assets: []environment.Approval{{Ref: mcp, Binding: "jira-broker", CredentialName: "jira-personal"}}, Defaults: environment.Preferences{Model: &alias, MCP: []environment.AssetRef{mcp}}}
+	team := environment.TeamPolicy{ID: "team", Version: 1, AllowedModels: []string{alias}, AllowedAssets: []environment.AssetRef{mcp}}
+	r, e := environment.Resolve(p, team, nil, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	in := WorkspaceAgentInput{Resolution: r, Prompt: "Read synthetic Jira issue.", JiraEnabled: true}
+	raw, d, e := EncodeWorkspaceAgentInput(in)
+	if e != nil {
+		t.Fatal(e)
+	}
+	parsed, e := DecodeWorkspaceAgentInput(raw, d)
+	if e != nil || !parsed.JiraEnabled {
+		t.Fatal("Jira input not pinned", e)
+	}
+	cfg, e := RenderWorkspaceAgentConfig(parsed, "http://127.0.0.1:8081")
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, expected := range []string{"http://127.0.0.1:8081/mcp", "delegrove_jira", "delegrove_jira_jira_get_issue", "mcp:delegrove_jira", "DELEGROVE_INFERENCE_TOKEN"} {
+		if !bytes.Contains(cfg, []byte(expected)) {
+			t.Fatal("missing fixed Jira config", expected)
+		}
+	}
+	if bytes.Contains(cfg, []byte("jira-personal")) || bytes.Contains(cfg, []byte("jira-broker")) {
+		t.Fatal("upstream routing leaked into CLI config")
+	}
+	in.JiraEnabled = false
+	if _, _, e = EncodeWorkspaceAgentInput(in); e == nil {
+		t.Fatal("selected MCP silently omitted")
+	}
+	in = agentInputFixture(t)
+	in.JiraEnabled = true
+	if _, _, e = EncodeWorkspaceAgentInput(in); e == nil {
+		t.Fatal("unselected MCP enabled")
+	}
+}
