@@ -385,7 +385,12 @@ func (l *locked) phases() (map[string]*model.WorkspacePhase, error) {
 		}
 		if (p.PodUID == "") != (p.BoundAt == nil) ||
 			(p.BoundAt != nil && p.CreateRequestedAt == nil) ||
-			(p.ActivationRequestedAt != nil && p.BoundAt == nil) ||
+			(p.ActivationRequestedAt != nil && (p.BoundAt == nil || (transferPhase(p.Phase) && p.CredentialIssuedAt == nil))) ||
+			(p.CredentialIssuedAt == nil) != (p.CredentialExpiresAt == nil) ||
+			(p.CredentialIssuedAt == nil) != (p.CredentialDigest == "") ||
+			(p.CredentialIssuedAt != nil && (p.BoundAt == nil || !hashValid(p.CredentialDigest, 32) ||
+				(p.Phase != Stage && p.Phase != Collector) || !p.CredentialExpiresAt.After(*p.CredentialIssuedAt) ||
+				p.CredentialIssuedAt.Before(*p.BoundAt) || (p.ActivationRequestedAt != nil && p.CredentialIssuedAt.After(*p.ActivationRequestedAt)))) ||
 			(p.ActivatedAt != nil && p.ActivationRequestedAt == nil) ||
 			(p.TerminalObservedAt != nil && (p.ActivationRequestedAt == nil || p.TerminalFinishedAt == nil || !hashValid(p.TerminalDigest, 32))) ||
 			(p.TerminalObservedAt == nil && (p.TerminalFinishedAt != nil || p.TerminalDigest != "" || p.TerminalSuccess)) ||
@@ -553,6 +558,8 @@ func (j *Journal) RequestActivate(ctx context.Context, r Ref, id PhaseIdentity) 
 			return e
 		}
 		if p.BoundAt == nil || p.ActivationRequestedAt != nil || p.TerminalObservedAt != nil ||
+			(transferPhase(p.Phase) && p.CredentialIssuedAt == nil) ||
+			(p.CredentialExpiresAt != nil && !l.now.Before(*p.CredentialExpiresAt)) ||
 			time.Duration(p.RunSeconds)*time.Second > l.lease.Deadline.Sub(l.now)+time.Second {
 			return ErrUncertain
 		}
@@ -568,7 +575,7 @@ func (j *Journal) ConfirmActivation(ctx context.Context, r Ref, id PhaseIdentity
 		if e = l.authorize(); e != nil {
 			return e
 		}
-		if p.BoundAt == nil || p.ActivationRequestedAt == nil || p.TerminalObservedAt != nil {
+		if p.BoundAt == nil || p.ActivationRequestedAt == nil || p.TerminalObservedAt != nil || (transferPhase(p.Phase) && p.CredentialIssuedAt == nil) || (p.CredentialExpiresAt != nil && !l.now.Before(*p.CredentialExpiresAt)) {
 			return ErrUncertain
 		}
 		if p.ActivatedAt != nil {
@@ -630,48 +637,60 @@ func (j *Journal) RecordTransfer(ctx context.Context, r Ref, kind string, eviden
 		if e != nil {
 			return e
 		}
-		if e = l.authorize(); e != nil {
-			return e
+		// Sender proof is produced by the trusted control plane. Receiver
+		// and collector evidence can ONLY enter with the authenticated,
+		// committed per-phase certificate and independently validated receipt.
+		if p.CredentialIssuedAt == nil || kind != SenderProof {
+			return ErrStale
 		}
-		if p.ActivatedAt == nil || p.TerminalObservedAt != nil || p.AbsentAt != nil {
-			return ErrUncertain
-		}
-		d, e := evidence.digest(l.plan.SizeMiB)
-		if e != nil {
-			return e
-		}
-		w := l.row
-		var field, prior, other string
-		switch kind {
-		case SenderProof:
-			if p.Phase != Stage || l.lease.Phase != Starting {
-				return ErrUncertain
-			}
-			field, prior, other = "stage_sender_digest", w.StageSenderDigest, w.StageReceiverDigest
-		case ReceiverProof:
-			if p.Phase != Stage || l.lease.Phase != Starting {
-				return ErrUncertain
-			}
-			field, prior, other = "stage_receiver_digest", w.StageReceiverDigest, w.StageSenderDigest
-		case CollectorProof:
-			if p.Phase != Collector || l.lease.Phase != Cleaning || l.lease.Result != model.Succeeded {
-				return ErrUncertain
-			}
-			field, prior = "collector_digest", w.CollectorDigest
-		default:
-			return ErrUncertain
-		}
-		if (prior != "" && prior != d) || (other != "" && other != d) {
-			return ErrUncertain
-		}
-		if e = verify(l.tx, l.scope, w.SessionID, kind, evidence); e != nil {
-			return ErrUncertain
-		}
-		if prior == d {
-			return nil
-		}
-		return l.update(map[string]any{field: d})
+		return l.recordTransfer(p, kind, evidence, verify)
 	})
+}
+func (l *locked) recordTransfer(p *model.WorkspacePhase, kind string, evidence TransferEvidence, verify TransferVerifier) error {
+	if verify == nil {
+		return ErrUncertain
+	}
+	if e := l.authorize(); e != nil {
+		return e
+	}
+	if p.ActivatedAt == nil || p.TerminalObservedAt != nil || p.AbsentAt != nil {
+		return ErrUncertain
+	}
+	d, e := evidence.digest(l.plan.SizeMiB)
+	if e != nil {
+		return e
+	}
+	w := l.row
+	var field, prior, other string
+	switch kind {
+	case SenderProof:
+		if p.Phase != Stage || l.lease.Phase != Starting {
+			return ErrUncertain
+		}
+		field, prior, other = "stage_sender_digest", w.StageSenderDigest, w.StageReceiverDigest
+	case ReceiverProof:
+		if p.Phase != Stage || l.lease.Phase != Starting {
+			return ErrUncertain
+		}
+		field, prior, other = "stage_receiver_digest", w.StageReceiverDigest, w.StageSenderDigest
+	case CollectorProof:
+		if p.Phase != Collector || l.lease.Phase != Cleaning || l.lease.Result != model.Succeeded {
+			return ErrUncertain
+		}
+		field, prior = "collector_digest", w.CollectorDigest
+	default:
+		return ErrUncertain
+	}
+	if (prior != "" && prior != d) || (other != "" && other != d) {
+		return ErrUncertain
+	}
+	if e = verify(l.tx, l.scope, w.SessionID, kind, evidence); e != nil {
+		return ErrUncertain
+	}
+	if prior == d {
+		return nil
+	}
+	return l.update(map[string]any{field: d})
 }
 
 // TerminalEvidence follows positive provider status for ALL expected
