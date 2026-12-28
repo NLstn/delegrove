@@ -113,8 +113,17 @@ guard and increments the fence atomically with the journal transition;
 missing or ambiguous evidence holds the allocation. It cannot start a
 second attempt or create a new provider resource.
 
-No production coordinator or publicly assignable shared execution is
-enabled. The private stage, agent and collector phase provider now records
+The internal coordinator can advance one guarded step at a time: renew the
+lease, inspect the durable allocation/phase records, provision or recover
+the exact storage intent, start/observe the stage, agent and collector in
+sequence, then verify the result and reclaim before terminal commit.
+A cancelled or recovered attempt performs cleanup only; an allocation with
+a prior lost create response may be observed but never recreated. A lost
+credential/activation boundary before Secret intent aborts instead of
+issuing another credential. The deployed capability factory and worker
+loop are still required; no production coordinator or publicly assignable
+shared execution is enabled. The private stage, agent and collector phase
+provider now records
 positive admission, immutable Secret and Pod identities, positive terminal
 status and absence. The agent's external workload receipt consumed by
 the inference broker is atomically mirrored with its phase journal, and
