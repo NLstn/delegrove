@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Render the synthetic-only chart and check its actual security boundaries."""
+import os
+import pathlib
+import subprocess
+import yaml
+
+root = pathlib.Path(__file__).resolve().parents[1]
+chart = root / 'deploy/helm/delegrove'
+values = root / 'deploy/helm/preview-test-values.yaml'
+helm = os.environ.get('HELM', 'helm')
+subprocess.run([helm, 'lint', str(chart), '-f', str(values)], check=True)
+
+
+def render(*overrides, success=True):
+    p = subprocess.run([helm, 'template', 'preview', str(chart), '-f', str(values), *overrides], text=True, capture_output=True)
+    if not success:
+        assert p.returncode != 0, f'unsafe config accepted: {overrides}'
+        return []
+    assert p.returncode == 0, p.stderr
+    return [doc for doc in yaml.safe_load_all(p.stdout) if doc]
+
+
+def template(docs, component):
+    return next(d['spec']['template']['spec'] for d in docs
+                if d['kind'] in ('Deployment', 'Job') and d['spec']['template']['metadata']['labels']['app.kubernetes.io/component'] == component)
+
+
+def refs(container):
+    return {e['valueFrom']['secretKeyRef']['name'] for e in container.get('env', []) if 'secretKeyRef' in e.get('valueFrom', {})}
+
+
+docs = render()
+assert {d['kind'] for d in docs} == {'ServiceAccount', 'Deployment', 'Job', 'Service', 'Ingress', 'NetworkPolicy'}
+assert all(d['automountServiceAccountToken'] is False for d in docs if d['kind'] == 'ServiceAccount')
+api, worker, migration = [template(docs, c) for c in ('api', 'worker', 'migration')]
+assert len({p['serviceAccountName'] for p in (api, worker, migration)}) == 3
+for pod in (api, worker, migration):
+    assert pod['automountServiceAccountToken'] is False
+    assert pod['securityContext']['runAsUser'] == 65532 and pod['securityContext']['runAsNonRoot'] is True
+    assert pod['securityContext']['seccompProfile']['type'] == 'RuntimeDefault'
+    assert not any(v.get('hostPath') for v in pod['volumes'])
+    for c in pod['containers'] + pod.get('initContainers', []):
+        assert '@sha256:' in c['image']
+        assert c['securityContext']['allowPrivilegeEscalation'] is False
+        assert c['securityContext']['readOnlyRootFilesystem'] is True
+        assert c['securityContext']['capabilities']['drop'] == ['ALL']
+        assert c['resources']['requests'] and c['resources']['limits']
+assert refs(api['containers'][0]) == {'test-api', 'test-oidc'}
+assert refs(worker['containers'][0]) == {'test-worker'}
+assert refs(migration['containers'][0]) == {'test-migrate'}
+assert migration['containers'][0]['args'] == ['migrate']
+assert 'vault-bootstrap' not in {v['name'] for v in api['containers'][0]['volumeMounts']}
+assert 'vault-runtime' in {v['name'] for v in api['containers'][0]['volumeMounts']}
+assert not any('secret' in v for p in [worker, migration] for v in p['volumes'])
+assert api['containers'][0]['readinessProbe']['httpGet']['path'] == '/readyz'
+assert api['containers'][0]['livenessProbe']['httpGet']['path'] == '/healthz'
+assert next(d for d in docs if d['kind'] == 'Service')['spec']['type'] == 'ClusterIP'
+assert next(d for d in docs if d['kind'] == 'Ingress')['spec']['tls'][0]['secretName'] == 'test-tls'
+for p in (api, worker):
+    env = {e['name']: e.get('value') for e in p['containers'][0]['env']}
+    assert env['RUNNER_MODE'] == 'demo' and 'OPENAI_API_KEY' not in env
+    if p is api:
+        assert env['ALLOW_LOCAL_DEV'] == '0' and env['SCHEMA_MANAGED_EXTERNALLY'] == '1'
+        assert 'SHARED_EXECUTION_ADAPTER' not in env
+    else:
+        assert env['WORKER_MANAGED_DEPLOYMENT'] == '1'
+for d in docs:
+    if d['kind'] != 'NetworkPolicy':
+        continue
+    spec = d['spec']
+    assert set(spec['policyTypes']) == {'Ingress', 'Egress'}
+    component = spec['podSelector']['matchLabels']['app.kubernetes.io/component']
+    cidrs = {peer['ipBlock']['cidr'] for rule in spec['egress'] for peer in rule['to'] if 'ipBlock' in peer}
+    assert cidrs == ({'192.0.2.10/32', '192.0.2.20/32', '192.0.2.30/32'} if component == 'api' else {'192.0.2.10/32'})
+    if component != 'api': assert spec['ingress'] == []
+
+minimal = render('--set', 'broker.enabled=false,broker.reconcileUsage=false,worker.enabled=false,ingress.enabled=false,ingress.controllerNamespace=')
+assert not any(d['kind']=='Ingress' for d in minimal)
+assert not any(d['kind']=='Deployment' and d['spec']['template']['metadata']['labels']['app.kubernetes.io/component']=='worker' for d in minimal)
+minimal_api = template(minimal, 'api')
+assert 'initContainers' not in minimal_api
+assert not any('secret' in v for v in minimal_api['volumes'])
+migration_only = render('--set', 'api.enabled=false,worker.enabled=false,ingress.enabled=false')
+assert not any(d['kind'] in ('Deployment', 'Service', 'Ingress') for d in migration_only)
+assert len([d for d in migration_only if d['kind']=='Job'])==1
+for invalid in (
+        'api.enabled=false',
+        'mode=production', 'image=example.test/delegrove:latest',
+        'database.workerSecretRef=test-api', 'database.migrationSecretRef=test-api',
+        'database.egress[0].cidr=0.0.0.0/0', 'ingress.tlsSecretRef=',
+        'broker.vaultTokenSecretRef=test-api', 'broker.vaultOrigin=http://vault.example.test',
+        'worker.replicas=0', 'extraEnv.ALLOW_LOCAL_DEV=1'):
+    render('--set', invalid, success=False)
+print('Helm preview admission, secret isolation, restricted pods and exact egress checks passed')
