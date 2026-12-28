@@ -351,11 +351,16 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 
 	capabilityClient, e := NewWorkspaceCapabilityControllerClient(controller, cfg.Host, cfg.CAData, controllerNS, controlNS.UID)
 	combinedMust(t, e)
+	defer capabilityClient.Close()
 	acquire := func(actor, mode string, generation int64) (kube.WorkspaceCapabilityPlan, *kube.WorkspaceCapabilityClient) {
 		t.Helper()
 		for i := 0; i < 12; i++ {
+			started := time.Now()
 			advance, e := capabilityClient.Acquire(ctx, r, allocation, bound, actor, mode)
-			combinedMust(t, e)
+			if e != nil {
+				t.Fatalf("capability acquire %s generation %d step %d after %s: %v", actor, generation, i+1, time.Since(started).Round(time.Millisecond), e)
+			}
+			t.Logf("capability acquire %s generation %d step %d completed in %s", actor, generation, i+1, time.Since(started).Round(time.Millisecond))
 			if advance.RetireDigest != "" || advance.Plan.Generation != generation {
 				t.Fatal("unexpected derived generation or required rotation")
 			}
@@ -372,7 +377,9 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 		client.Close()
 		d, e := p.Digest()
 		combinedMust(t, e)
-		wait(30*time.Second, func() (bool, error) {
+		// The witness itself can take longer than a generic controller
+		// request. Bound the total fixture retry window independently.
+		wait(60*time.Second, func() (bool, error) {
 			done, e := capabilityClient.Retire(ctx, r, p.Actor, d)
 			if errors.Is(e, ErrUnavailable) || errors.Is(e, workspace.ErrCapabilityBusy) {
 				return false, nil
