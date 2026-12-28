@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"fmt"
 	"reflect"
 	"time"
 
@@ -550,13 +551,32 @@ func (p *WorkspacePhaseProvider) ReleaseCredential(ctx context.Context, r Worksp
 	return false, nil
 }
 
+// A scheduler/status controller can advance resourceVersion between a
+// positive stop read and an exact preconditioned cleanup operation. Only
+// a rejected concurrency precondition is safely retryable, and only after
+// independent revalidation of the original stopped Pod and Secret absence.
+// Ambiguous transport errors and replacements remain uncertain.
+func (p *WorkspacePhaseProvider) retryCleanupConflict(ctx context.Context, r WorkspacePhaseStopReceipt, before *core.Pod, g PhaseGuard) (bool, error) {
+	current, e := p.confirmStop(ctx, r, g)
+	if e != nil {
+		return false, e
+	}
+	if e = p.assertSecretAbsent(ctx, g); e != nil {
+		return false, e
+	}
+	if current == nil || current.ResourceVersion != before.ResourceVersion {
+		return false, nil
+	}
+	return false, ErrUncertain
+}
+
 // ReleasePod is only called after durable positive stop and credential
 // cleanup/no-create evidence. Removes only our finalizer, after a normal
 // exact-UID/RV delete, and observes API absence. No force deletion.
 func (p *WorkspacePhaseProvider) ReleasePod(ctx context.Context, r WorkspacePhaseStopReceipt, g PhaseGuard) (bool, error) {
 	o, e := p.confirmStop(ctx, r, g)
 	if e != nil {
-		return false, e
+		return false, fmt.Errorf("confirm stopped Pod before release: %w", e)
 	}
 	if e = p.assertSecretAbsent(ctx, g); e != nil {
 		return false, e
@@ -570,7 +590,10 @@ func (p *WorkspacePhaseProvider) ReleasePod(ctx context.Context, r WorkspacePhas
 		}
 		uid, rv := o.UID, o.ResourceVersion
 		if e = p.pods.Delete(ctx, o.Name, meta.DeleteOptions{Preconditions: &meta.Preconditions{UID: &uid, ResourceVersion: &rv}, GracePeriodSeconds: ptr(int64(10))}); e != nil {
-			return false, ErrUncertain
+			if apierrors.IsConflict(e) {
+				return p.retryCleanupConflict(ctx, r, o, g)
+			}
+			return false, fmt.Errorf("%w: preconditioned Pod deletion", ErrUncertain)
 		}
 		o, e = p.confirmStop(ctx, r, g)
 		if e != nil {
@@ -593,7 +616,13 @@ func (p *WorkspacePhaseProvider) ReleasePod(ctx context.Context, r WorkspacePhas
 		raw := guardedPatch(o, patchOperation{Op: "test", Path: "/metadata/finalizers/0", Value: Finalizer}, patchOperation{Op: "remove", Path: "/metadata/finalizers/0"})
 		_, e = p.pods.Patch(ctx, o.Name, types.JSONPatchType, raw, meta.PatchOptions{})
 		if e != nil && !apierrors.IsNotFound(e) {
-			return false, ErrUncertain
+			// Kubernetes may encode a failed JSON Patch test as Invalid
+			// rather than Conflict. A changed RV on the revalidated exact
+			// object is the only permitted retry signal.
+			if apierrors.IsConflict(e) || apierrors.IsInvalid(e) {
+				return p.retryCleanupConflict(ctx, r, o, g)
+			}
+			return false, fmt.Errorf("%w: exact Pod finalizer patch", ErrUncertain)
 		}
 	} else if len(o.Finalizers) != 0 {
 		return false, ErrUncertain
