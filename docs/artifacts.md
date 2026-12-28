@@ -333,5 +333,7 @@ The existing legacy result path is unchanged.
 
 This is exercised with synthetic repository bytes, actual loopback
 mutual TLS, deterministic Git patch construction and durable journal
-transitions. The combined live Kubernetes/CSI/OpenCode run is not yet
-verified.
+transitions. The disposable hosted combined Kubernetes/CSI/OpenCode run and actual
+private worker process are verified: the pinned CLI edits synthetic source,
+returns an owner-only exact patch, revokes scoped grants and reclaims the
+volume. See #93. Production public dispatch and artifact UI remain gated.
