@@ -1,15 +1,12 @@
 package leaseworker
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"time"
 
 	"github.com/nlstn/delegrove/backend/internal/broker"
-	env "github.com/nlstn/delegrove/backend/internal/environment"
-	"github.com/nlstn/delegrove/backend/internal/model"
 	"github.com/nlstn/delegrove/backend/internal/runner"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
@@ -18,6 +15,9 @@ import (
 
 type agentCredentialProvisioner interface {
 	Provision(context.Context, broker.ExecutionRef) (broker.WorkloadCredentials, error)
+}
+type agentInputSource interface {
+	WorkspaceAgentInput(context.Context, workspace.Ref) ([]byte, error)
 }
 type agentProviderConfig struct {
 	Pods                      kube.PodAPI
@@ -28,42 +28,66 @@ type agentProviderConfig struct {
 	BridgeImage, BrokerOrigin string
 	BrokerCA                  []byte
 	Provisioner               agentCredentialProvisioner
+	InputSource               agentInputSource
 }
 
-// The immutable submitted environment and prompt reproduce the exact Pod
-// plan, including on cleanup after revocation. Current policy authorization
-// is independently required by Plan/Activate/Credential journal transitions.
-func (s *Store) agentPhaseState(ctx context.Context, c *Claim, g *Guard, cfg agentProviderConfig) (phaseState, []byte, error) {
+// Only the trusted input listener reads raw prompt/frozen environment. The
+// non-secret durable pin reproduces the exact agent plan during stopped
+// cleanup and recovery, including after user revocation.
+func (s *Store) agentPhaseState(ctx context.Context, c *Claim, g *Guard, cfg agentProviderConfig, start bool) (phaseState, []byte, error) {
 	var out phaseState
+	var input []byte
+	success := false
+	defer func() {
+		if !success {
+			clear(input)
+		}
+	}()
 	w, rows, p, e := s.workspaceRecord(ctx, c, g)
 	if e != nil {
 		return out, nil, e
 	}
+	findRow := func() {
+		out.row = nil
+		for i := range rows {
+			if rows[i].Phase == workspace.Agent {
+				out.row = &rows[i]
+			}
+		}
+	}
+	findRow()
+	if !start && out.row == nil {
+		return out, nil, workspace.ErrUncertain
+	}
+	needInput := start && (out.row == nil || out.row.ActivationRequestedAt == nil && out.row.SecretCreateRequestedAt == nil)
+	if needInput {
+		if cfg.InputSource == nil {
+			return out, nil, workspace.ErrUncertain
+		}
+		input, e = cfg.InputSource.WorkspaceAgentInput(ctx, workspaceRef(c))
+		if e != nil {
+			return out, nil, e
+		}
+		w, rows, p, e = s.workspaceRecord(ctx, c, g)
+		if e != nil {
+			return out, nil, e
+		}
+		findRow()
+	}
+	pin, e := workspace.PinnedAgentInput(w)
+	if e != nil {
+		return out, nil, e
+	}
+	if needInput {
+		parsed, e := runner.DecodeWorkspaceAgentInput(input, pin.Digest)
+		if e != nil || parsed.Resolution.ManifestDigest != w.EnvironmentDigest || parsed.Resolution.ResolutionDigest != w.ResolutionDigest ||
+			parsed.Resolution.Manifest.Image != pin.Image || parsed.Resolution.Manifest.ModelAlias != pin.ModelAlias {
+			return out, nil, workspace.ErrUncertain
+		}
+	}
 	b, e := boundRecord(w, p)
 	if e != nil {
 		return out, nil, e
-	}
-	scope := model.Scope{Owner: w.OwnerID, Team: w.TeamID}
-	var session model.Session
-	if e = scope.Rows(s.db.WithContext(ctx)).Select("id", "owner_id", "team_id", "prompt", "environment_digest", "model").Take(&session, "id = ?", w.SessionID).Error; e != nil || session.EnvironmentDigest != w.EnvironmentDigest {
-		return out, nil, workspace.ErrUncertain
-	}
-	var frozen model.SessionEnvironment
-	if e = s.db.WithContext(ctx).Take(&frozen, "session_id = ? AND owner_id = ? AND team_id = ?", w.SessionID, w.OwnerID, w.TeamID).Error; e != nil || frozen.ManifestDigest != w.EnvironmentDigest || frozen.ResolutionDigest != w.ResolutionDigest {
-		return out, nil, workspace.ErrUncertain
-	}
-	resolution, e := env.DecodeStrict[env.Resolution](bytes.NewReader(frozen.Payload))
-	if e != nil || resolution.ManifestDigest != w.EnvironmentDigest || resolution.ResolutionDigest != w.ResolutionDigest || resolution.Manifest.ModelAlias != session.Model {
-		return out, nil, workspace.ErrUncertain
-	}
-	input, digest, e := runner.EncodeWorkspaceAgentInput(runner.WorkspaceAgentInput{Resolution: resolution, Prompt: session.Prompt})
-	if e != nil {
-		return out, nil, e
-	}
-	for i := range rows {
-		if rows[i].Phase == workspace.Agent {
-			out.row = &rows[i]
-		}
 	}
 	seconds := int64(0)
 	if out.row != nil {
@@ -76,7 +100,7 @@ func (s *Store) agentPhaseState(ctx context.Context, c *Claim, g *Guard, cfg age
 		seconds = min(int64(600), int64(c.Lease.Deadline.Sub(now)/time.Second))
 	}
 	a := kube.Attempt{ExecutionID: c.Execution.ID, Fence: w.LaunchFence, CPUMilli: c.Session.CPUMilli, MemoryMiB: c.Session.MemoryMiB, ScratchMiB: c.Session.ScratchMiB, Processes: c.Session.Processes, Seconds: seconds}
-	policy := kube.WorkspaceAgentPolicy{Sandbox: cfg.Sandbox, AgentImage: resolution.Manifest.Image, BridgeImage: cfg.BridgeImage, BrokerOrigin: cfg.BrokerOrigin, ModelAlias: resolution.Manifest.ModelAlias, ManifestDigest: resolution.ManifestDigest, InputDigest: digest}
+	policy := kube.WorkspaceAgentPolicy{Sandbox: cfg.Sandbox, AgentImage: pin.Image, BridgeImage: cfg.BridgeImage, BrokerOrigin: cfg.BrokerOrigin, ModelAlias: pin.ModelAlias, ManifestDigest: w.EnvironmentDigest, InputDigest: pin.Digest}
 	provider, e := kube.NewWorkspaceAgentProvider(cfg.Pods, cfg.Secrets, cfg.Storage, policy, a, p, b, cfg.Runtime)
 	if e != nil {
 		return out, nil, e
@@ -91,6 +115,7 @@ func (s *Store) agentPhaseState(ctx context.Context, c *Claim, g *Guard, cfg age
 		}
 		out.id.PodUID = out.row.PodUID
 	}
+	success = true
 	return out, input, nil
 }
 
@@ -101,7 +126,7 @@ func (s *Store) agentPhaseState(ctx context.Context, c *Claim, g *Guard, cfg age
 // the controller installs the immutable projected Secret. No public
 // assignment, real deployment or user credential use is enabled here.
 func (s *Store) startWorkspaceAgent(ctx context.Context, c *Claim, g *Guard, cfg agentProviderConfig) (workspace.PhaseIdentity, error) {
-	st, input, e := s.agentPhaseState(ctx, c, g, cfg)
+	st, input, e := s.agentPhaseState(ctx, c, g, cfg, true)
 	if e != nil {
 		return workspace.PhaseIdentity{}, e
 	}
@@ -155,7 +180,7 @@ func (s *Store) startWorkspaceAgent(ctx context.Context, c *Claim, g *Guard, cfg
 		}
 		return st.id, j.CheckPhaseRunning(ctx, r, st.id)
 	}
-	if cfg.Provisioner == nil || row.AgentCredentialRequestedAt != nil || row.CredentialIssuedAt != nil || row.ActivationRequestedAt != nil {
+	if cfg.Provisioner == nil || len(input) == 0 || row.AgentCredentialRequestedAt != nil || row.CredentialIssuedAt != nil || row.ActivationRequestedAt != nil {
 		return st.id, workspace.ErrUncertain
 	}
 	recovered, e := st.provider.RecoverPrepared(ctx, read)
@@ -209,7 +234,7 @@ func (s *Store) startWorkspaceAgent(ctx context.Context, c *Claim, g *Guard, cfg
 	return st.id, nil
 }
 func (s *Store) finishWorkspaceAgent(ctx context.Context, c *Claim, g *Guard, cfg agentProviderConfig) (bool, error) {
-	st, input, e := s.agentPhaseState(ctx, c, g, cfg)
+	st, input, e := s.agentPhaseState(ctx, c, g, cfg, false)
 	if e != nil {
 		return false, e
 	}

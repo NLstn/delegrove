@@ -3,11 +3,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log"
 	"os"
 
+	"github.com/nlstn/delegrove/backend/internal/artifact"
 	"github.com/nlstn/delegrove/backend/internal/runner"
 )
 
@@ -30,5 +32,36 @@ func run() error {
 	if e != nil {
 		return e
 	}
-	return runner.RunWorkspaceAgent(context.Background(), in, "/workspace", "/scratch", "/usr/local/bin/opencode", os.Getenv("DELEGROVE_INFERENCE_TOKEN"), os.Stdout)
+	root, e := os.OpenRoot("/workspace")
+	if e != nil {
+		return e
+	}
+	defer root.Close()
+	output, e := artifact.CreateWorkspaceOutput(root)
+	if e != nil {
+		return e
+	}
+	defer output.Close()
+	capability := os.Getenv("DELEGROVE_INFERENCE_TOKEN")
+	var rawLog bytes.Buffer
+	defer func() { clear(rawLog.Bytes()) }()
+	runErr := runner.RunWorkspaceAgent(context.Background(), in, "/workspace", "/scratch", "/usr/local/bin/opencode", capability, &rawLog)
+	sanitized, _, e := artifact.SanitizeWorkspaceOutput(rawLog.Bytes(), [][]byte{[]byte(capability)})
+	if e != nil {
+		return e
+	}
+	n, e := io.WriteString(output, sanitized)
+	if e != nil {
+		return e
+	}
+	if n != len(sanitized) {
+		return io.ErrShortWrite
+	}
+	if e = output.Sync(); e != nil {
+		return e
+	}
+	if e = output.Close(); e != nil {
+		return e
+	}
+	return runErr
 }

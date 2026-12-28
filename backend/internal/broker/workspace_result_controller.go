@@ -35,19 +35,8 @@ func WorkspaceResultControllerHandler(issuer *x509.Certificate, store *artifact.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		proof, e := verifiedController(r)
-		if e != nil || time.Now().After(proof.expiresAt) {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		leaf := r.TLS.PeerCertificates[0]
-		trusted := false
-		for _, chain := range r.TLS.VerifiedChains {
-			if len(chain) >= 2 && bytes.Equal(leaf.Raw, chain[0].Raw) && bytes.Equal(chain[1].Raw, issuer.Raw) {
-				trusted = true
-			}
-		}
-		if !trusted || leaf.IsCA || leaf.CheckSignatureFrom(issuer) != nil {
+		proof, e := verifiedPinnedWorkspaceController(r, issuer)
+		if e != nil {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -86,6 +75,23 @@ func WorkspaceResultControllerHandler(issuer *x509.Certificate, store *artifact.
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}), nil
+}
+
+func verifiedPinnedWorkspaceController(r *http.Request, issuer *x509.Certificate) (controllerProof, error) {
+	proof, e := verifiedController(r)
+	if e != nil || issuer == nil || !time.Now().Before(proof.expiresAt) {
+		return controllerProof{}, ErrDenied
+	}
+	leaf := r.TLS.PeerCertificates[0]
+	if leaf.IsCA || leaf.CheckSignatureFrom(issuer) != nil {
+		return controllerProof{}, ErrDenied
+	}
+	for _, chain := range r.TLS.VerifiedChains {
+		if len(chain) >= 2 && bytes.Equal(leaf.Raw, chain[0].Raw) && bytes.Equal(chain[1].Raw, issuer.Raw) {
+			return proof, nil
+		}
+	}
+	return controllerProof{}, ErrDenied
 }
 
 func minTime(a, b time.Time) time.Time {
