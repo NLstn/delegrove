@@ -1,0 +1,56 @@
+{
+  "ExpectedBinding": "sha256:<verified-installation-binding>",
+  "Sandbox": {
+    "namespace": "delegrove-sandbox-disposable",
+    "runtimeClass": "delegrove-gvisor",
+    "handler": "runsc",
+    "pool": "disposable-pool",
+    "probeImage": "registry.example.test/probe@sha256:<digest>",
+    "pidLimit": 64,
+    "routes": [
+      {"name": "artifact", "namespace": "delegrove-gateways", "port": 9443},
+      {"name": "broker", "namespace": "delegrove-gateways", "port": 8443}
+    ]
+  },
+  "ProbeKubeconfig": "/etc/delegrove/disposable/probe.kubeconfig",
+  "ProbeContext": "disposable",
+  "HostObservations": "/etc/delegrove/disposable/host-observations.jsonl",
+  "AllowCanaries": ["10.0.0.2:9443", "10.0.0.3:8443"],
+  "DenyCanaries": ["10.0.0.4:8443"],
+  "StorageTemplate": {
+    "Namespace": "delegrove-sandbox-disposable",
+    "NamespaceUID": "<reviewed-namespace-uid>",
+    "Storage": {
+      "ClassName": "<reviewed-storage-class>",
+      "ClassUID": "<reviewed-storage-class-uid>",
+      "ClassDigest": "<reviewed-storage-class-digest>",
+      "DriverName": "<reviewed-csi-driver>",
+      "DriverUID": "<reviewed-csi-driver-uid>",
+      "DriverDigest": "<reviewed-csi-driver-digest>",
+      "Filesystem": "ext4",
+      "MaxMiB": 1024
+    }
+  },
+  "RunnerAPIOrigin": "https://127.0.0.1:6443",
+  "RunnerAPICAPath": "/etc/delegrove/disposable/runner-api-ca.pem",
+  "StorageTokenPath": "/etc/delegrove/disposable/storage-token",
+  "TransferImage": "registry.example.test/transfer@sha256:<digest>",
+  "TransferOrigin": "https://10.0.0.2:9443",
+  "TransferCAPath": "/etc/delegrove/disposable/transfer-ca.pem",
+  "BridgeImage": "registry.example.test/bridge@sha256:<digest>",
+  "InferenceOrigin": "https://10.0.0.3:8443",
+  "InferenceCAPath": "/etc/delegrove/disposable/inference-ca.pem",
+  "ControllerOrigin": "https://127.0.0.1:9444",
+  "ControllerServerCAPath": "/etc/delegrove/disposable/controller-server-ca.pem",
+  "ControllerCertPath": "/etc/delegrove/disposable/controller-client.pem",
+  "ControllerKeyPath": "/etc/delegrove/disposable/controller-key.pem",
+  "ControllerIssuerPath": "/etc/delegrove/disposable/controller-issuer.pem",
+  "WorkloadIssuerPath": "/etc/delegrove/disposable/workload-issuer.pem",
+  "PhaseIssuerPath": "/etc/delegrove/disposable/phase-issuer.pem",
+  "ControlNamespace": "delegrove-workspace-control-disposable",
+  "ControlNamespaceUID": "<reviewed-control-namespace-uid>",
+  "LeaseSeconds": 60,
+  "RuntimeSeconds": 300,
+  "APIQPS": 20,
+  "APIBurst": 40
+}
