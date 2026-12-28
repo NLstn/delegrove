@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -356,6 +358,29 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 		combinedMust(t, p.ObserveActivated(ctx, h, guard))
 		combinedMust(t, j.ConfirmActivation(ctx, r, id))
 	}
+	diagnose := func(id workspace.PhaseIdentity, h kube.Handle) {
+		p, err := admin.CoreV1().Pods(ns.Name).Get(ctx, h.Name, meta.GetOptions{})
+		if err != nil {
+			return
+		}
+		keys := make([]string, 0, len(p.Annotations))
+		for k := range p.Annotations {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		t.Logf("fixture phase=%s status=%s reason=%s annotation keys=%v", id.Phase, p.Status.Phase, p.Status.Reason, keys)
+		if id.Phase != workspace.Agent {
+			stream, err := admin.CoreV1().Pods(ns.Name).GetLogs(h.Name, &core.PodLogOptions{Container: "workspace-" + id.Phase, LimitBytes: combinedPtr(int64(4096))}).Stream(ctx)
+			if err == nil {
+				raw, _ := io.ReadAll(io.LimitReader(stream, 4096))
+				stream.Close()
+				line := string(raw)
+				if strings.Contains(line, "workspace phase not confirmed:") && !strings.Contains(line, githubAliceToken) && !strings.Contains(line, aliceKey) && !strings.Contains(line, bobKey) {
+					t.Logf("fixed helper diagnostic: %s", line)
+				}
+			}
+		}
+	}
 	var containerIDs []string
 	finish := func(p *kube.WorkspacePhaseProvider, id workspace.PhaseIdentity, h kube.Handle, secret kube.WorkspacePhaseSecretReceipt) {
 		t.Helper()
@@ -366,9 +391,13 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 			if errors.Is(err, kube.ErrNotTerminated) {
 				return false, nil
 			}
+			if err != nil {
+				diagnose(id, h)
+			}
 			return err == nil, err
 		})
 		if stopped.Phase != "Succeeded" || stopped.ExitCode != 0 {
+			diagnose(id, h)
 			pod, _ := admin.CoreV1().Pods(ns.Name).Get(ctx, h.Name, meta.GetOptions{})
 			if pod != nil {
 				t.Logf("fixture phase failed: %s (%s)", id.Phase, pod.Status.Reason)
