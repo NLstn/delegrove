@@ -1,8 +1,8 @@
 // Package artifact contains bounded repository staging and reviewable patch
 // construction. Patch construction never trusts the agent's Git repository,
 // config or index and never communicates with a remote. The GitHub staging
-// primitive is separate and read-only; production vault/dispatch/storage and
-// API integration remain separate.
+// primitive is separate and read-only; the encrypted result service is also
+// separate. Production vault/dispatch and public API wiring remain deferred.
 package artifact
 
 import (
