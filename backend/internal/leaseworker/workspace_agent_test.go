@@ -112,7 +112,7 @@ func TestWorkspaceSchedulerAgentController(t *testing.T) {
 	stageCfg := phaseProviderConfig{Pods: pods, Secrets: secrets, Storage: api, Policy: kube.WorkspaceTransferPolicy{Sandbox: policy, HelperImage: "registry.example.test/delegrove/helper@sha256:" + strings.Repeat("b", 64), BrokerOrigin: "https://10.42.0.4:9443"}, Runtime: rc}
 	authority, ca, brokerCA := workspacePhaseCA(t)
 	result := &resultControllerFixture{journal: j}
-	driver := workspaceDriver{store: a, storage: api, stage: stageCfg, collector: stageCfg, authority: authority, transferCA: brokerCA, reclaimer: reclaimer, result: result}
+	driver := workspaceDriver{store: a, storage: api, stage: stageCfg, collector: stageCfg, issuer: testPhaseIssuer{authority, j}, transferCA: brokerCA, reclaimer: reclaimer, result: result}
 	if done, e := driver.step(ctx, c, g); done || e != nil {
 		t.Fatal("stage launch", e)
 	}

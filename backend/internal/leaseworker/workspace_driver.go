@@ -19,7 +19,7 @@ type workspaceDriver struct {
 	stage      phaseProviderConfig
 	agent      agentProviderConfig
 	collector  phaseProviderConfig
-	authority  *workspace.PhaseAuthority
+	issuer     phaseCredentialIssuer
 	transferCA []byte
 	reclaimer  kube.WorkspaceReclaimAPI
 	result     workspaceResultController
@@ -148,11 +148,11 @@ func (d workspaceDriver) step(ctx context.Context, c *Claim, g *Guard) (bool, er
 	case workspaceStart:
 		switch next.phase {
 		case workspace.Stage:
-			_, e = s.startWorkspaceTransfer(ctx, c, g, next.phase, d.stage, d.authority, d.transferCA)
+			_, e = s.startWorkspaceTransfer(ctx, c, g, next.phase, d.stage, d.issuer, d.transferCA)
 		case workspace.Agent:
 			_, e = s.startWorkspaceAgent(ctx, c, g, d.agent)
 		case workspace.Collector:
-			_, e = s.startWorkspaceTransfer(ctx, c, g, next.phase, d.collector, d.authority, d.transferCA)
+			_, e = s.startWorkspaceTransfer(ctx, c, g, next.phase, d.collector, d.issuer, d.transferCA)
 		default:
 			e = workspace.ErrUncertain
 		}

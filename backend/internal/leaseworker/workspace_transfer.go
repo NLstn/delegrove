@@ -18,6 +18,10 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
+type phaseCredentialIssuer interface {
+	IssueWorkspacePhase(context.Context, workspace.Ref, workspace.PhaseIdentity, []byte, time.Time) (workspace.PhaseCertificate, error)
+}
+
 // The caller has independently attested this exclusive installation and
 // runtime. WorkspaceAdapter remains unavailable to public assignment.
 type phaseProviderConfig struct {
@@ -114,7 +118,7 @@ func (s *Store) phaseRow(ctx context.Context, c *Claim, g *Guard, id workspace.P
 // does NOT install the Secret until the actual scheduling-gate removal is
 // durably confirmed. A lost certificate/key or ambiguous create holds the
 // phase for cleanup; never mint a second credential, Pod or activation.
-func (s *Store) startWorkspaceTransfer(ctx context.Context, c *Claim, g *Guard, phase string, config phaseProviderConfig, authority *workspace.PhaseAuthority, brokerCA []byte) (workspace.PhaseIdentity, error) {
+func (s *Store) startWorkspaceTransfer(ctx context.Context, c *Claim, g *Guard, phase string, config phaseProviderConfig, issuer phaseCredentialIssuer, brokerCA []byte) (workspace.PhaseIdentity, error) {
 	st, e := s.transferPhaseState(ctx, c, g, phase, config)
 	if e != nil {
 		return workspace.PhaseIdentity{}, e
@@ -170,7 +174,7 @@ func (s *Store) startWorkspaceTransfer(ctx context.Context, c *Claim, g *Guard, 
 		}
 		return st.id, j.CheckPhaseRunning(ctx, r, st.id)
 	}
-	if authority == nil || p.CredentialIssuedAt != nil || p.ActivationRequestedAt != nil {
+	if issuer == nil || p.CredentialIssuedAt != nil || p.ActivationRequestedAt != nil {
 		return st.id, workspace.ErrUncertain
 	}
 	recovered, e := st.provider.RecoverPrepared(ctx, read)
@@ -193,7 +197,7 @@ func (s *Store) startWorkspaceTransfer(ctx context.Context, c *Claim, g *Guard, 
 	if e = s.workspaceGuard(ctx, c, g); e != nil {
 		return st.id, e
 	}
-	certificate, e := authority.Issue(ctx, j, r, st.id, csr, c.Lease.Deadline)
+	certificate, e := issuer.IssueWorkspacePhase(ctx, r, st.id, csr, c.Lease.Deadline)
 	if e != nil {
 		return st.id, e
 	}

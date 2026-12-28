@@ -130,7 +130,12 @@ the inference broker is atomically mirrored with its phase journal, and
 its pinned OpenCode process runs without reusable provider credentials.
 Stage and collector use separate authenticated phase-mTLS routes, fixed
 helper images and short-lived certificates scoped to the exact original
-lease and Pod. The stage sender and receiver commit matching source proof. The helper
+lease and Pod. A private pinned-controller mTLS endpoint derives the
+exact admitted phase identity from the journal, signs the coordinator's
+locally generated CSR once and returns only the leaf certificate. The
+coordinator independently checks the direct public phase CA, key,
+identity and expiry before activation; it never receives the CA signing
+key. Lost issuance is held for cleanup rather than reissued. The stage sender and receiver commit matching source proof. The helper
 decodes the complete bounded snapshot, exclusively reserves the fixed
 source directory, creates all files with no replacement, syncs and
 recaptures the exact final bytes. An interrupted reservation remains

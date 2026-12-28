@@ -135,6 +135,15 @@ func (s *transferFixtureSecrets) Delete(_ context.Context, n string, o meta.Dele
 	}
 	return nil
 }
+
+type testPhaseIssuer struct {
+	authority *workspace.PhaseAuthority
+	journal   *workspace.Journal
+}
+
+func (i testPhaseIssuer) IssueWorkspacePhase(ctx context.Context, r workspace.Ref, id workspace.PhaseIdentity, csr []byte, deadline time.Time) (workspace.PhaseCertificate, error) {
+	return i.authority.Issue(ctx, i.journal, r, id, csr, deadline)
+}
 func workspacePhaseCA(t *testing.T) (*workspace.PhaseAuthority, *x509.Certificate, []byte) {
 	t.Helper()
 	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -202,11 +211,11 @@ func TestWorkspaceSchedulerTransferController(t *testing.T) {
 	}
 	cfg := phaseProviderConfig{Pods: pods, Secrets: secrets, Storage: api, Policy: kube.WorkspaceTransferPolicy{Sandbox: policy, HelperImage: "registry.example.test/delegrove/helper@sha256:" + strings.Repeat("b", 64), BrokerOrigin: "https://10.42.0.4:9443"}, Runtime: rc}
 	authority, ca, brokerCA := workspacePhaseCA(t)
-	id, e := a.startWorkspaceTransfer(ctx, c, g, workspace.Stage, cfg, authority, brokerCA)
+	id, e := a.startWorkspaceTransfer(ctx, c, g, workspace.Stage, cfg, testPhaseIssuer{authority, j}, brokerCA)
 	if e == nil || pods.creates != 1 || pods.patches != 1 || secrets.creates != 1 {
 		t.Fatal("lost Secret reply not held", e)
 	}
-	again, e := a.startWorkspaceTransfer(ctx, c, g, workspace.Stage, cfg, authority, brokerCA)
+	again, e := a.startWorkspaceTransfer(ctx, c, g, workspace.Stage, cfg, testPhaseIssuer{authority, j}, brokerCA)
 	if e != nil || again != id || pods.creates != 1 || pods.patches != 1 || secrets.creates != 1 {
 		t.Fatal("safe exact credential recovery failed", e)
 	}

@@ -81,7 +81,13 @@ func TestWorkspaceCollectorEncryptedCommitAndFinalization(t *testing.T) {
 			must(e)
 			inputHandler, e := b.WorkspaceAgentInputControllerHandler(controllerCA.cert)
 			must(e)
+			phaseIssuer, e := WorkspacePhaseIssuerHandler(controllerCA.cert, a, j)
+			must(e)
+			if _, e = WorkspacePhaseIssuerHandler(ca.cert, a, j); e == nil {
+				t.Fatal("phase CA accepted as controller CA")
+			}
 			controllerMux := http.NewServeMux()
+			controllerMux.Handle(workspacePhaseIssuePath, phaseIssuer)
 			controllerMux.Handle(workspaceAgentInputPath, inputHandler)
 			controllerMux.Handle("/internal/workspaces/", resultHandler)
 			rs := httptest.NewUnstartedServer(controllerMux)
@@ -101,6 +107,12 @@ func TestWorkspaceCollectorEncryptedCommitAndFinalization(t *testing.T) {
 			trusted := controller(controllerCA, r.HolderID)
 			wrongHolder := controller(controllerCA, uuid.New())
 			wrongIssuer := controller(ca, r.HolderID)
+			phaseClient, e := NewWorkspacePhaseClient(trusted, ca.cert)
+			must(e)
+			phaseWrongHolder, e := NewWorkspacePhaseClient(wrongHolder, ca.cert)
+			must(e)
+			phaseWrongIssuer, e := NewWorkspacePhaseClient(wrongIssuer, ca.cert)
+			must(e)
 
 			do := func(client *http.Client, method, path string, body []byte, proof string, want int) ([]byte, string) {
 				t.Helper()
@@ -178,8 +190,40 @@ func TestWorkspaceCollectorEncryptedCommitAndFinalization(t *testing.T) {
 					must(e)
 					csr, e := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, key)
 					must(e)
-					cert, e := a.Issue(ctx, j, r, id, csr, time.Now().Add(2*time.Minute))
+					deadline := time.Now().Add(10 * time.Minute)
+					for _, bad := range []*WorkspacePhaseClient{phaseWrongHolder, phaseWrongIssuer} {
+						if _, e = bad.IssueWorkspacePhase(ctx, r, id, csr, deadline); e == nil {
+							t.Fatal("untrusted controller issued phase certificate")
+						}
+					}
+					badID := id
+					badID.PodUID = uuid.NewString()
+					if _, e = phaseClient.IssueWorkspacePhase(ctx, r, badID, csr, deadline); e == nil {
+						t.Fatal("foreign pod issued phase certificate")
+					}
+					cert, e := phaseClient.IssueWorkspacePhase(ctx, r, id, csr, deadline)
 					must(e)
+					if _, e = phaseClient.IssueWorkspacePhase(ctx, r, id, csr, deadline); e == nil {
+						t.Fatal("phase credential reissued")
+					}
+					if _, e = a.Verifier().VerifyIssued(r, badID, csr, cert.DER, deadline); e == nil {
+						t.Fatal("foreign pod certificate accepted")
+					}
+					wrongCA, e := workspace.NewPhaseVerifier(controllerCA.cert)
+					must(e)
+					if _, e = wrongCA.VerifyIssued(r, id, csr, cert.DER, deadline); e == nil {
+						t.Fatal("wrong issuer certificate accepted")
+					}
+					wrongKey, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+					must(e)
+					wrongCSR, e := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, wrongKey)
+					must(e)
+					if _, e = a.Verifier().VerifyIssued(r, id, wrongCSR, cert.DER, deadline); e == nil {
+						t.Fatal("wrong CSR key accepted")
+					}
+					if _, e = a.Verifier().VerifyIssued(r, id, csr, cert.DER, time.Now().Add(-time.Minute)); e == nil {
+						t.Fatal("expired deadline accepted")
+					}
 					cred = tls.Certificate{Certificate: [][]byte{cert.DER}, PrivateKey: key}
 				}
 				must(j.RequestActivate(ctx, r, id))
@@ -189,6 +233,13 @@ func TestWorkspaceCollectorEncryptedCommitAndFinalization(t *testing.T) {
 					must(j.RecordAgentCredential(ctx, r, id.PodUID, strings.Repeat("c", 64), time.Now().Add(time.Minute).UTC()))
 				}
 				return id, cred, secret(id)
+			}
+			stageKey, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			must(e)
+			stageCSR, e := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, stageKey)
+			must(e)
+			if _, e = phaseClient.IssueWorkspacePhase(ctx, r, stage, stageCSR, time.Now().Add(time.Minute)); e == nil {
+				t.Fatal("existing credential reissued")
 			}
 			must(j.RequestActivate(ctx, r, stage))
 			must(j.ConfirmActivation(ctx, r, stage))
