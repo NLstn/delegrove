@@ -1,0 +1,4 @@
+FROM scratch
+COPY opencode-relay-fixture /opencode-relay-fixture
+USER 10001:10001
+ENTRYPOINT ["/opencode-relay-fixture"]

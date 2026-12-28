@@ -98,6 +98,7 @@ type inferenceFixture struct {
 	lastUser       atomic.Value
 	callID         uuid.UUID
 	cancelObserved chan struct{}
+	fixturePath    atomic.Value
 }
 
 func makeInferenceFixture(t *testing.T) *inferenceFixture {
@@ -145,6 +146,70 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 			case 2:
 				w.WriteHeader(422)
 				_, _ = w.Write([]byte(`{"error":{"type":"budget_exceeded","message":"` + key + `"}}`))
+				return
+			}
+			if x.mode.Load() == 5 {
+				w.Header().Set("x-litellm-call-id", uuid.NewString())
+				w.Header().Set("Content-Type", "text/event-stream")
+				var msgs []struct {
+					Role    string          `json:"role"`
+					Content json.RawMessage `json:"content"`
+				}
+				var tools []struct {
+					Function struct {
+						Name       string `json:"name"`
+						Parameters struct {
+							Properties map[string]json.RawMessage `json:"properties"`
+						} `json:"parameters"`
+					} `json:"function"`
+				}
+				if json.Unmarshal(doc["messages"], &msgs) != nil {
+					w.WriteHeader(400)
+					return
+				}
+				_ = json.Unmarshal(doc["tools"], &tools)
+				toolResult, marker := false, false
+				for _, msg := range msgs {
+					if msg.Role == "tool" {
+						toolResult = true
+						marker = marker || strings.Contains(string(msg.Content), "DELEGROVE_SYNTHETIC_MARKER")
+					}
+				}
+				if toolResult && !marker {
+					w.WriteHeader(400)
+					return
+				}
+				finish := "stop"
+				content := "Synthetic title"
+				delta := chunkDelta{Role: "assistant", Content: &content}
+				if toolResult {
+					content = "Synthetic tool result verified."
+				} else {
+					for _, tool := range tools {
+						if tool.Function.Name == "read" {
+							field := "path"
+							if _, ok := tool.Function.Parameters.Properties["filePath"]; ok {
+								field = "filePath"
+							}
+							path := "/workspace/marker.txt"
+							if v := x.fixturePath.Load(); v != nil {
+								path = v.(string)
+							}
+							args, _ := json.Marshal(map[string]string{field: path})
+							arg := string(args)
+							delta = chunkDelta{Role: "assistant", ToolCalls: []chunkTool{{Index: 0, ID: "call_fixture", Type: "function", Function: &chunkFunction{Name: "read", Arguments: &arg}}}}
+							finish = "tool_calls"
+							break
+						}
+					}
+				}
+				for _, choice := range []chunkChoice{{Delta: delta}, {FinishReason: &finish}} {
+					encoded, _ := json.Marshal(chatChunk{ID: "synthetic", Object: "chat.completion.chunk", Created: 1, Model: "gateway-small", Choices: []chunkChoice{choice}})
+					fmt.Fprintf(w, "data: %s\n\n", encoded)
+					w.(http.Flusher).Flush()
+				}
+				fmt.Fprint(w, "data: [DONE]\n\n")
+				w.(http.Flusher).Flush()
 				return
 			}
 			w.Header().Set("X-Unsafe-Upstream", key)

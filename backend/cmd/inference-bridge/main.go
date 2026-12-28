@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -39,7 +40,7 @@ func run() error {
 		return errors.New("invalid broker CA")
 	}
 	st, e := os.Stat(os.Getenv("INFERENCE_WORKLOAD_KEY_FILE"))
-	if e != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 {
+	if e != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0037 != 0 {
 		return errors.New("invalid workload key file")
 	}
 	certificate, e := tls.LoadX509KeyPair(os.Getenv("INFERENCE_WORKLOAD_CERT_FILE"), os.Getenv("INFERENCE_WORKLOAD_KEY_FILE"))
@@ -51,7 +52,15 @@ func run() error {
 		return e
 	}
 	defer transport.CloseIdleConnections()
-	h, e := runner.InferenceBridge(os.Getenv("INFERENCE_BROKER_ORIGIN"), transport)
+	local, e := runner.ReadInferenceCapabilityFile(os.Getenv("INFERENCE_LOCAL_TOKEN_FILE"))
+	if e != nil {
+		return e
+	}
+	ticketFile := os.Getenv("INFERENCE_TICKET_FILE")
+	if _, e = runner.ReadInferenceCapabilityFile(ticketFile); e != nil {
+		return e
+	}
+	h, e := runner.InferenceBridge(os.Getenv("INFERENCE_BROKER_ORIGIN"), transport, runner.BridgeCredentials{LocalCapability: local, Ticket: func(context.Context) (string, error) { return runner.ReadInferenceCapabilityFile(ticketFile) }})
 	if e != nil {
 		return e
 	}

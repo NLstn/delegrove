@@ -83,8 +83,9 @@ It cannot undo a request already dispatched to the gateway.
 The `cmd/inference-bridge` component is designed for a separate, restricted
 runner sidecar. It listens only on 127.0.0.1, forwards only
 `GET /v1/models` and `POST /v1/chat/completions` to the fixed trusted
-HTTPS listener, strips caller-supplied headers other than the scoped bearer,
-content type and accept, and never follows upstream redirects. Its
+HTTPS listener, authenticates a separate random local bearer, loads the current broker
+ticket from a protected sidecar-only file for each request, strips all
+caller-supplied headers except content type and accept, and never follows upstream redirects. Its
 operator-provisioned client private key must not be mounted in the agent
 container:
 
@@ -94,11 +95,13 @@ INFERENCE_BROKER_ORIGIN=https://inference.control.example.internal:8444
 INFERENCE_BROKER_CA_FILE=/run/secrets/broker-ca.pem
 INFERENCE_WORKLOAD_CERT_FILE=/run/secrets/workload-cert.pem
 INFERENCE_WORKLOAD_KEY_FILE=/run/secrets/workload-key.pem
+INFERENCE_LOCAL_TOKEN_FILE=/run/secrets/local-capability
+INFERENCE_TICKET_FILE=/run/secrets/broker-ticket
 ```
 
 The generated OpenCode v2.2 configuration sets a single custom
 OpenAI-compatible `delegrove` provider at the loopback bridge; it refers to
-the scoped capability in `DELEGROVE_INFERENCE_TOKEN` without embedding
+the fixed local capability in `DELEGROVE_INFERENCE_TOKEN` without embedding
 the value in its configuration, chooses the approved model alias, and denies
 other providers. The initial text/tool-call profile uses a conservative
 32k context / 2k output configuration. The gateway still owns model budgets
@@ -108,13 +111,24 @@ direct provider network route. The configuration is not by itself a network
 security boundary.
 
 The current Kubernetes worker still launches **synthetic probes only**.
-Actual trusted controller certificate issuance, delivery of the ticket to
-the agent and certificate only to the bridge, the real runner image/materialized
-workspace, and egress enforcement for that runner must be validated together
-before enabling real shared OpenCode sessions. The broker/listener, bridge
-and pinned CLI protocol are executable and covered by the disposable
-integration fixture; merely enabling the listener does not enable minting
-from the workload.
+A separate controller-only provisioning handler authenticates the
+controller installation and lease holder using its own mTLS CA. It derives
+the workload identity from the persisted live fence/Pod, signs a P-256 CSR
+with a trusted workload CA, and issues or renews a ticket transactionally.
+The controller handler is not wired to production; issuance, delivery of
+only the local capability to the agent and the ticket/certificate to the
+bridge, the real runner image/workspace, and egress enforcement must be
+validated together before enabling real shared OpenCode sessions. The
+separate `kubernetes-opencode` partition is reserved for a fixed synthetic
+fixture; production server/worker configuration refuses it. The hosted
+sandbox smoke test provisions a gated Pod with a bounded native sidecar,
+installs Pod-bound credentials only after exact activation, exercises the
+pinned CLI using a synthetic marker and a local deterministic gateway, and
+requires terminal evidence from both containers before deleting the
+Pod-owned credentials. The normal probe identity cannot read the Secrets,
+and the agent receives no sidecar volume or Kubernetes API token. This
+fixture does not materialize user repositories or execute arbitrary tasks;
+real LiteLLM behavior is independently validated by its dedicated fixture.
 
 ## Data boundary
 

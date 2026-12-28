@@ -225,6 +225,18 @@ func (f *brokerFixture) request(t *testing.T, scope model.Scope, method, path, b
 }
 func (f *brokerFixture) execution(t *testing.T, scope model.Scope) ExecutionRef {
 	t.Helper()
+	return f.executionAdapter(t, scope, model.KubernetesProbeAdapter)
+}
+
+func (f *brokerFixture) executionAdapter(t *testing.T, scope model.Scope, adapter string) ExecutionRef {
+	t.Helper()
+	h, err := api.NewSharedWithAdapter(f.db, adapter, f.bind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := f.h
+	f.h = h
+	defer func() { f.h = previous }()
 	b, _ := json.Marshal(map[string]string{"Title": "Synthetic", "Prompt": "Synthetic task", "Repository": "https://github.com/NLstn/delegrove", "RepositoryCommit": strings.Repeat("d", 40), "TeamID": scope.Team.String(), "ProfileID": f.profile.ID.String()})
 	var s model.Session
 	if e := json.Unmarshal(f.request(t, scope, "POST", "/odata/Sessions", string(b), 201), &s); e != nil || s.EnvironmentDigest == "" {
@@ -242,7 +254,7 @@ func (f *brokerFixture) execution(t *testing.T, scope model.Scope) ExecutionRef 
 			return f.db.Model(&exec).Updates(map[string]any{"status": model.Running, "started_at": now}).Error
 		},
 		func() error {
-			return f.db.Create(&model.WorkerLease{ExecutionID: exec.ID, SessionID: s.ID, HolderID: ref.HolderID, Fence: ref.Fence, OwnerID: &scope.Owner, TeamID: &scope.Team, Adapter: model.KubernetesProbeAdapter, Binding: f.bind, Phase: "executing", ExpiresAt: now.Add(2 * time.Minute), Deadline: now.Add(3 * time.Minute)}).Error
+			return f.db.Create(&model.WorkerLease{ExecutionID: exec.ID, SessionID: s.ID, HolderID: ref.HolderID, Fence: ref.Fence, OwnerID: &scope.Owner, TeamID: &scope.Team, Adapter: adapter, Binding: f.bind, Phase: "executing", ExpiresAt: now.Add(2 * time.Minute), Deadline: now.Add(3 * time.Minute)}).Error
 		},
 		func() error {
 			return f.db.Create(&model.ExternalWorkload{ExecutionID: exec.ID, SessionID: s.ID, Binding: f.bind, LaunchFence: ref.Fence, Namespace: "synthetic", NamespaceUID: uuid.NewString(), Name: "fixture-" + uuid.NewString(), PodUID: ref.PodUID, PlanDigest: "synthetic", PlannedAt: now, BoundAt: &now, ActivatedAt: &now}).Error

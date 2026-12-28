@@ -68,6 +68,10 @@ func (c *Controller) Prepare(ctx context.Context, a Attempt, probe Probe) (Handl
 	if err != nil {
 		return Handle{}, err
 	}
+	return c.prepareExpected(ctx, expected)
+}
+
+func (c *Controller) prepareExpected(ctx context.Context, expected *core.Pod) (Handle, error) {
 	h := Handle{Name: expected.Name}
 	actual, err := c.pods.Create(ctx, expected.DeepCopy(), meta.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
@@ -130,6 +134,10 @@ func (c *Controller) Activate(ctx context.Context, h Handle, a Attempt, probe Pr
 	if err != nil {
 		return err
 	}
+	return c.activateExpected(ctx, h, expected)
+}
+
+func (c *Controller) activateExpected(ctx context.Context, h Handle, expected *core.Pod) error {
 	p, err := c.get(ctx, h)
 	if err != nil {
 		return err
@@ -208,11 +216,15 @@ func Terminated(p *core.Pod) bool {
 // object is attempted. This relies on trusted kubelet/node status; it is not
 // a substitute for node fencing when kubelet status cannot be trusted.
 func (c *Controller) ReleaseTerminated(ctx context.Context, h Handle) (bool, error) {
+	return c.releaseTerminated(ctx, h, Terminated, nil)
+}
+
+func (c *Controller) releaseTerminated(ctx context.Context, h Handle, terminated func(*core.Pod) bool, beforeRelease func(context.Context, *core.Pod) error) (bool, error) {
 	p, err := c.get(ctx, h)
 	if err != nil {
 		return false, err
 	}
-	if !Terminated(p) {
+	if !terminated(p) {
 		return false, ErrNotTerminated
 	}
 	if p.DeletionTimestamp == nil {
@@ -223,8 +235,13 @@ func (c *Controller) ReleaseTerminated(ctx context.Context, h Handle) (bool, err
 		if err != nil {
 			return false, err
 		}
-		if p.DeletionTimestamp == nil || !Terminated(p) {
+		if p.DeletionTimestamp == nil || !terminated(p) {
 			return false, ErrNotTerminated
+		}
+	}
+	if beforeRelease != nil {
+		if err = beforeRelease(ctx, p); err != nil {
+			return false, err
 		}
 	}
 	index := -1

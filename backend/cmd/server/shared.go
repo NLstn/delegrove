@@ -23,7 +23,7 @@ func sharedAssignment(get func(string) string) (string, string, error) {
 	if adapter == "" {
 		adapter = model.DemoAdapter
 	}
-	if !model.ValidSharedAssignment(adapter, binding) || (adapter == model.KubernetesProbeAdapter && get("SHARED_CONFIRM_SYNTHETIC_PROBE") != "1") {
+	if adapter == model.KubernetesOpenCodeAdapter || !model.ValidSharedAssignment(adapter, binding) || (adapter == model.KubernetesProbeAdapter && get("SHARED_CONFIRM_SYNTHETIC_PROBE") != "1") {
 		return "", "", errors.New("invalid shared execution assignment; Kubernetes probe requires explicit synthetic-only confirmation and verified installation binding")
 	}
 	return adapter, binding, nil

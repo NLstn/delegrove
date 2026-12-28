@@ -2,7 +2,9 @@ package broker
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net"
@@ -183,7 +185,12 @@ func TestLiteLLMLiveGateway(t *testing.T) {
 // mint route, actual worker provisioning or a reusable gateway key.
 func runPinnedCLI(t *testing.T, binary string, client *http.Client, base, ticket string, keys liveKeys) {
 	t.Helper()
-	h, e := runner.InferenceBridge(base, client.Transport)
+	var localRaw [32]byte
+	if _, e := rand.Read(localRaw[:]); e != nil {
+		t.Fatal(e)
+	}
+	local := base64.RawURLEncoding.EncodeToString(localRaw[:])
+	h, e := runner.InferenceBridge(base, client.Transport, runner.BridgeCredentials{LocalCapability: local, Ticket: func(context.Context) (string, error) { return ticket, nil }})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -213,7 +220,7 @@ func runPinnedCLI(t *testing.T, binary string, client *http.Client, base, ticket
 	if e = os.WriteFile(path, raw, 0600); e != nil {
 		t.Fatal(e)
 	}
-	env := []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "XDG_CONFIG_HOME=" + filepath.Join(home, "config"), "XDG_DATA_HOME=" + filepath.Join(home, "data"), "XDG_CACHE_HOME=" + filepath.Join(home, "cache"), "OPENCODE_CONFIG=" + path, "OPENCODE_DISABLE_AUTOUPDATE=true", "OPENCODE_DISABLE_MODELS_FETCH=true", "OPENCODE_DISABLE_DEFAULT_PLUGINS=true", "DELEGROVE_INFERENCE_TOKEN=" + ticket, "CI=true"}
+	env := []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "XDG_CONFIG_HOME=" + filepath.Join(home, "config"), "XDG_DATA_HOME=" + filepath.Join(home, "data"), "XDG_CACHE_HOME=" + filepath.Join(home, "cache"), "OPENCODE_CONFIG=" + path, "OPENCODE_DISABLE_AUTOUPDATE=true", "OPENCODE_DISABLE_MODELS_FETCH=true", "OPENCODE_DISABLE_DEFAULT_PLUGINS=true", "DELEGROVE_INFERENCE_TOKEN=" + local, "CI=true"}
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	version := exec.CommandContext(ctx, binary, "--version")
@@ -237,7 +244,7 @@ func runPinnedCLI(t *testing.T, binary string, client *http.Client, base, ticket
 	if e != nil || !strings.Contains(string(out), "DELEGROVE_SYNTHETIC_MARKER") || !strings.Contains(string(out), "Synthetic tool result verified.") {
 		t.Fatalf("pinned OpenCode failed synthetic tool call (error %v)", e)
 	}
-	for _, secret := range []string{keys.Alice, keys.Bob, keys.Throttled, keys.Budget, ticket} {
+	for _, secret := range []string{keys.Alice, keys.Bob, keys.Throttled, keys.Budget, ticket, local} {
 		if strings.Contains(string(out), secret) {
 			t.Fatal("credential or scoped ticket leaked in CLI output")
 		}
@@ -262,12 +269,12 @@ func runPinnedCLI(t *testing.T, binary string, client *http.Client, base, ticket
 			t.Error("could not inspect isolated CLI file")
 			return nil
 		}
-		for _, secret := range []string{keys.Alice, keys.Bob, keys.Throttled, keys.Budget} {
+		for _, secret := range []string{keys.Alice, keys.Bob, keys.Throttled, keys.Budget, ticket} {
 			if strings.Contains(string(data), secret) {
 				t.Error("gateway key leaked into OpenCode isolated workspace")
 			}
 		}
 		return nil
 	})
-	t.Log("Pinned OpenCode v2.2.0 streamed a real synthetic read-tool call through the certificate-authenticated broker and actual LiteLLM.")
+	t.Log("Pinned OpenCode v2.2.0 streamed a real synthetic read-tool call through the certificate-authenticated inference broker.")
 }

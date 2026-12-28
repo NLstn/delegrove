@@ -1,0 +1,7 @@
+# CI-only pinned synthetic CLI runner; never accepts arbitrary user work.
+FROM node@sha256:1e2a191da7ef812346099744c3eabe9206ad21fdde53e9c2f5d2eaa76aeb60e0
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY opencode /usr/local/bin/opencode
+COPY opencode-fixture /opencode-fixture
+USER 10001:10001
+ENTRYPOINT ["/opencode-fixture"]

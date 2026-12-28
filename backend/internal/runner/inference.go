@@ -1,14 +1,19 @@
 package runner
 
 import (
+	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -18,7 +23,7 @@ var modelAliasPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 
 // RenderOpenCodeInferenceConfig generates the pinned CLI's configuration
 // without writing a credential into the manifest or file. The runtime
-// receives only its short-lived Delegrove capability in its isolated env.
+// receives only its per-attempt local capability in its isolated env.
 func RenderOpenCodeInferenceConfig(alias, bridgeOrigin string) ([]byte, error) {
 	u, e := url.Parse(bridgeOrigin)
 	if e != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || !modelAliasPattern.MatchString(alias) {
@@ -39,24 +44,64 @@ func RenderOpenCodeInferenceConfig(alias, bridgeOrigin string) ([]byte, error) {
 
 // InferenceBridge is the narrow loopback transport from a workload to the
 // trusted mTLS inference broker. Only a separate bridge container receives
-// the workload client certificate/private key. The agent sees a scoped
-// ticket, not the gateway credential or the certificate key. Network
+// the workload client certificate/private key. The agent sees a local
+// capability, not the broker ticket, gateway credential or certificate key. Network
 // isolation must prevent all direct provider access; config is not a
 // security boundary by itself.
-func InferenceBridge(brokerOrigin string, transport http.RoundTripper) (http.Handler, error) {
+// BridgeCredentials keep the renewable broker ticket on the sidecar only.
+// The agent receives a different fixed per-attempt local capability. Renew
+// the protected sidecar's ticket file atomically without restarting OpenCode.
+type BridgeCredentials struct {
+	LocalCapability string
+	Ticket          func(context.Context) (string, error)
+}
+
+func validCapability(value string) bool {
+	if len(value) != 43 {
+		return false
+	}
+	raw, e := base64.RawURLEncoding.Strict().DecodeString(value)
+	return e == nil && len(raw) == 32
+}
+func ReadInferenceCapabilityFile(path string) (string, error) {
+	file, e := os.Open(path)
+	if e != nil {
+		return "", errors.New("inference capability unavailable")
+	}
+	defer file.Close()
+	st, e := file.Stat()
+	if e != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0037 != 0 {
+		return "", errors.New("invalid inference capability file")
+	}
+	data, e := io.ReadAll(io.LimitReader(file, 128))
+	if e != nil {
+		return "", errors.New("inference capability unavailable")
+	}
+	value := strings.TrimSpace(string(data))
+	if !validCapability(value) {
+		return "", errors.New("invalid inference capability")
+	}
+	return value, nil
+}
+
+type ticketContextKey struct{}
+
+func InferenceBridge(brokerOrigin string, transport http.RoundTripper, credentials BridgeCredentials) (http.Handler, error) {
 	target, e := url.Parse(brokerOrigin)
-	if e != nil || target.Scheme != "https" || target.Hostname() == "" || target.User != nil || target.Path != "" || target.RawQuery != "" || target.ForceQuery || target.Fragment != "" || transport == nil {
+	if e != nil || target.Scheme != "https" || target.Hostname() == "" || target.User != nil || target.Path != "" || target.RawQuery != "" || target.ForceQuery || target.Fragment != "" || transport == nil || !validCapability(credentials.LocalCapability) || credentials.Ticket == nil {
 		return nil, errors.New("invalid trusted inference broker endpoint")
 	}
 	rp := &httputil.ReverseProxy{Transport: transport, FlushInterval: -1,
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(target)
 			r.Out.Header = make(http.Header)
-			for _, name := range []string{"Authorization", "Accept", "Content-Type"} {
+			for _, name := range []string{"Accept", "Content-Type"} {
 				if value := r.In.Header.Get(name); value != "" {
 					r.Out.Header.Set(name, value)
 				}
 			}
+			ticket, _ := r.In.Context().Value(ticketContextKey{}).(string)
+			r.Out.Header.Set("Authorization", "Bearer "+ticket)
 		},
 		ModifyResponse: func(r *http.Response) error {
 			if r.StatusCode >= 300 && r.StatusCode < 400 {
@@ -87,7 +132,7 @@ func InferenceBridge(brokerOrigin string, transport http.RoundTripper) (http.Han
 			return
 		}
 		auth := r.Header.Values("Authorization")
-		if len(auth) != 1 || !strings.HasPrefix(auth[0], "Bearer ") {
+		if len(auth) != 1 || subtle.ConstantTimeCompare([]byte(auth[0]), []byte("Bearer "+credentials.LocalCapability)) != 1 {
 			http.Error(w, "Missing execution capability.", 401)
 			return
 		}
@@ -100,7 +145,12 @@ func InferenceBridge(brokerOrigin string, transport http.RoundTripper) (http.Han
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1024*1024)
-		rp.ServeHTTP(w, r)
+		ticket, e := credentials.Ticket(r.Context())
+		if e != nil || !validCapability(ticket) {
+			http.Error(w, "Inference authorization unavailable.", 503)
+			return
+		}
+		rp.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ticketContextKey{}, ticket)))
 	}), nil
 }
 
