@@ -1,0 +1,4 @@
+FROM scratch
+COPY inference-bridge /inference-bridge
+USER 10002:10002
+ENTRYPOINT ["/inference-bridge"]

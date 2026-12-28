@@ -21,11 +21,15 @@ type executionAssignment struct{ Adapter, Binding string }
 const DemoAdapter = "demo"
 const KubernetesProbeAdapter = "kubernetes-probe"
 
+// KubernetesOpenCodeAdapter is reserved for the isolated integration fixture.
+// The production server and worker do not enable this partition yet.
+const KubernetesOpenCodeAdapter = "kubernetes-opencode"
+
 var sandboxBindingPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 func ValidExecutionBinding(binding string) bool { return sandboxBindingPattern.MatchString(binding) }
 func ValidSharedAssignment(adapter, binding string) bool {
-	return (adapter == DemoAdapter && binding == "") || (adapter == KubernetesProbeAdapter && ValidExecutionBinding(binding))
+	return (adapter == DemoAdapter && binding == "") || ((adapter == KubernetesProbeAdapter || adapter == KubernetesOpenCodeAdapter) && ValidExecutionBinding(binding))
 }
 
 // WithExecutionAdapter assigns a trusted server-selected queue partition.

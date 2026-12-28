@@ -22,7 +22,7 @@ func TestSharedAssignment(t *testing.T) {
 	if a, b, err = sharedAssignment(get); err != nil || a != model.KubernetesProbeAdapter || b != m["SHARED_EXECUTION_BINDING"] {
 		t.Fatal(err)
 	}
-	m["SHARED_EXECUTION_ADAPTER"] = "opencode"
+	m["SHARED_EXECUTION_ADAPTER"] = model.KubernetesOpenCodeAdapter
 	if _, _, err = sharedAssignment(get); err == nil {
 		t.Fatal("real adapter accepted")
 	}

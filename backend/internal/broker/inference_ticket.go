@@ -71,47 +71,61 @@ func (b *Broker) IssueInferenceTicket(ctx context.Context, ref ExecutionRef, con
 	if !namePattern.MatchString(connection) {
 		return "", ErrInvalid
 	}
-	var raw [32]byte
-	if _, e := rand.Read(raw[:]); e != nil {
-		return "", ErrUnavailable
-	}
-	token := base64.RawURLEncoding.EncodeToString(raw[:])
-	digest, _ := grantDigest(token)
+	var token string
 	e := b.trustedTx(ctx, func(tx *gorm.DB) error {
 		live, e := b.live(tx, ref)
 		if e != nil {
 			return e
 		}
-		c, g, a, e := b.loadActive(tx, live.scope, connection)
-		if e != nil {
-			return e
-		}
-		if a.binding.Provider != "litellm" {
-			return ErrDenied
-		}
-		r, e := model.CheckSessionEnvironment(tx, ref.SessionID, live.scope)
-		if e != nil {
-			return ErrDenied
-		}
-		alias := r.Manifest.ModelAlias
-		if _, ok := a.binding.ModelAliases[alias]; !ok {
-			return ErrDenied
-		}
-		expiry := live.now.Add(inferenceTicketLife)
-		if live.lease.Deadline.Before(expiry) {
-			expiry = live.lease.Deadline
-		}
-		if !live.now.Before(expiry) {
-			return ErrDenied
-		}
-		ticket := model.InferenceTicket{Digest: digest, ConnectionID: c.ID, ConnectionRevision: c.Revision, GenerationID: g.ID, PolicyDigest: a.digest, AccessRevision: live.revision, OwnerID: live.scope.Owner, TeamID: live.scope.Team, ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, HolderID: ref.HolderID, Fence: ref.Fence, PodUID: ref.PodUID, ExecutionBinding: ref.Binding, ModelAlias: alias, ExpiresAt: expiry}
-		return tx.Create(&ticket).Error
+		token, e = b.issueInferenceTicket(tx, ref, live, connection, live.lease.Deadline)
+		return e
 	})
 	if e != nil {
 		return "", e
 	}
 	return token, nil
 }
+
+// issueInferenceTicket shares the locked live execution with the trusted
+// provisioner, so a credential is never returned after a failed transaction.
+func (b *Broker) issueInferenceTicket(tx *gorm.DB, ref ExecutionRef, live liveExecution, connection string, maxExpiry time.Time) (string, error) {
+	var raw [32]byte
+	if _, e := rand.Read(raw[:]); e != nil {
+		return "", ErrUnavailable
+	}
+	token := base64.RawURLEncoding.EncodeToString(raw[:])
+	digest, _ := grantDigest(token)
+	c, g, a, e := b.loadActive(tx, live.scope, connection)
+	if e != nil {
+		return "", e
+	}
+	if a.binding.Provider != "litellm" {
+		return "", ErrDenied
+	}
+	r, e := model.CheckSessionEnvironment(tx, ref.SessionID, live.scope)
+	if e != nil {
+		return "", ErrDenied
+	}
+	alias := r.Manifest.ModelAlias
+	if _, ok := a.binding.ModelAliases[alias]; !ok {
+		return "", ErrDenied
+	}
+	expiry := live.now.Add(inferenceTicketLife)
+	for _, limit := range []time.Time{live.lease.Deadline, maxExpiry} {
+		if limit.Before(expiry) {
+			expiry = limit
+		}
+	}
+	if !live.now.Before(expiry) {
+		return "", ErrDenied
+	}
+	ticket := model.InferenceTicket{Digest: digest, ConnectionID: c.ID, ConnectionRevision: c.Revision, GenerationID: g.ID, PolicyDigest: a.digest, AccessRevision: live.revision, OwnerID: live.scope.Owner, TeamID: live.scope.Team, ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, HolderID: ref.HolderID, Fence: ref.Fence, PodUID: ref.PodUID, ExecutionBinding: ref.Binding, ModelAlias: alias, ExpiresAt: expiry}
+	if e := tx.Create(&ticket).Error; e != nil {
+		return "", e
+	}
+	return token, nil
+}
+
 func (b *Broker) authorizeInference(tx *gorm.DB, digest string, proof WorkloadProof, alias string) (ticketAuthorization, error) {
 	var auth ticketAuthorization
 	var t model.InferenceTicket

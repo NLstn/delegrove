@@ -324,3 +324,142 @@ test "$(k -n delegrove-sandbox-ci get pods -o json | jq '.items | length')" = 0
 kill -0 "$usage_observer"
 test -s "$tmp/host-evidence/usage.jsonl"
 echo "Actual gVisor + Calico synthetic fixture and durable coordinator passed; no production installation was touched."
+
+# Second, separate fixed synthetic OpenCode installation. No production
+# runner mode is enabled. Build a verified CLI on a pinned platform image
+# and two minimal static binaries, then pin the actual imported manifests.
+mkdir "$tmp/opencode-images"
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$tmp/opencode-images/opencode-fixture" ./cmd/opencode-fixture
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$tmp/opencode-images/inference-bridge" ./cmd/inference-bridge
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$tmp/opencode-images/opencode-relay-fixture" ./cmd/opencode-relay-fixture
+(
+  cd "$tmp/opencode-images"
+  archive="$(npm pack @opencode/cli-linux-x64@2.2.0 --silent)"
+  test "$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)" = 'XTGFTiZTgugps6rgTXp4mPjOM8klsa5uHn/Shcms2o3k1bjSA3Sgl6O4yJ48y18WWxn9My5Pxt7JKcLID7LOHg=='
+  tar xzf "$archive" package/bin/opencode
+  mv package/bin/opencode opencode
+  chmod 0755 opencode
+  rm -rf package "$archive"
+)
+fixture_image() {
+  local name="$1" dockerfile="$2" ref="$registry:5000/$1:fixture" manifest
+  docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+    --output "type=docker,dest=$tmp/$name.tar" -f "$root/runner/$dockerfile" -t "$ref" "$tmp/opencode-images" >&2
+  docker exec -i "$control" ctr -n k8s.io images import --no-unpack - < "$tmp/$name.tar" >&2
+  docker exec "$control" ctr -n k8s.io images push --plain-http "$ref" >&2
+  manifest="$(docker exec "$control" ctr -n k8s.io images list | awk -v ref="$ref" '$1 == ref { print $3 }')"
+  [[ "$manifest" =~ ^sha256:[0-9a-f]{64}$ ]]
+  printf '%s:5000/%s@%s' "$registry" "$name" "$manifest"
+}
+runner_digest="$(fixture_image delegrove-opencode-runner Dockerfile.opencode-fixture)"
+bridge_digest="$(fixture_image delegrove-opencode-bridge Dockerfile.inference-fixture-bridge)"
+relay_digest="$(fixture_image delegrove-opencode-relay Dockerfile.opencode-fixture-relay)"
+# A TCP relay in the approved fixture namespace forwards TLS unchanged to the
+# disposable test process bound only to the private kind bridge interface.
+hostbridge="$(docker network inspect kind --format '{{(index .IPAM.Config 0).Gateway}}')"
+[[ "$hostbridge" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+relay_port="$(python3 - "$hostbridge" <<'PY'
+import socket, sys
+with socket.socket() as sock:
+    sock.bind((sys.argv[1], 0))
+    print(sock.getsockname()[1])
+PY
+)"
+export DELEGROVE_TEST_OPENCODE_RELAY_TARGET="$hostbridge:$relay_port"
+k create namespace delegrove-inference-fixtures
+k apply -f - <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  namespace: delegrove-inference-fixtures
+  name: relay
+  labels:
+    delegrove.io/sandbox-route: broker
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  containers:
+  - name: relay
+    image: $relay_digest
+    imagePullPolicy: Always
+    args: ["--target", "$DELEGROVE_TEST_OPENCODE_RELAY_TARGET"]
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 10001
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    resources:
+      requests: {cpu: "50m", memory: "32Mi"}
+      limits: {cpu: "100m", memory: "64Mi"}
+    readinessProbe:
+      tcpSocket: {port: 8443}
+YAML
+k -n delegrove-inference-fixtures wait --for=condition=Ready pod/relay --timeout=120s
+fixture delegrove-inference-fixtures wrong-label denied 8443
+relay_ip="$(podip delegrove-inference-fixtures relay)"
+k -n delegrove-control create serviceaccount opencode-fixture-check
+cat > "$tmp/opencode-sandbox-policy.json" <<JSON
+{"namespace":"delegrove-sandbox-opencode-ci","runtimeClass":"delegrove-gvisor","handler":"runsc","pool":"sandbox-ci","probeImage":"$digest","pidLimit":128,"routes":[{"name":"broker","namespace":"delegrove-inference-fixtures","port":8443}]}
+JSON
+"$tmp/sandbox-check" render --policy "$tmp/opencode-sandbox-policy.json" --controller-namespace delegrove-control --controller-account opencode-fixture-check | k apply -f -
+# Only this separately scoped, disposable coordinator may create per-attempt
+# secrets. The existing probe worker and workload account remain unprivileged.
+k apply -f - <<'YAML'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: delegrove-sandbox-opencode-ci
+  name: opencode-fixture-secrets
+rules:
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["create", "get", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  namespace: delegrove-sandbox-opencode-ci
+  name: opencode-fixture-secrets
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: opencode-fixture-secrets
+subjects:
+- kind: ServiceAccount
+  namespace: delegrove-control
+  name: opencode-fixture-check
+YAML
+test "$(k auth can-i get secrets -n delegrove-sandbox-opencode-ci --as=system:serviceaccount:delegrove-sandbox-opencode-ci:delegrove-workload || true)" = no
+test "$(k auth can-i get secrets -n delegrove-sandbox-opencode-ci --as=system:serviceaccount:delegrove-control:sandbox-check || true)" = no
+test "$(k auth can-i list secrets -n delegrove-sandbox-opencode-ci --as=system:serviceaccount:delegrove-control:opencode-fixture-check || true)" = no
+(umask 077; k -n delegrove-control create token opencode-fixture-check --duration=15m > "$tmp/opencode-token")
+(umask 077; kubectl --kubeconfig "$KUBECONFIG" config view --raw -o json | jq --rawfile fixtureToken "$tmp/opencode-token" '
+   .users = [{"name":"opencode-fixture-controller","user":{"token":($fixtureToken | rtrimstr("\n"))}}] |
+   .contexts |= map(.context.user = "opencode-fixture-controller")
+ ' > "$tmp/opencode-kubeconfig")
+export DELEGROVE_TEST_OPENCODE_KUBECONFIG="$tmp/opencode-kubeconfig"
+export DELEGROVE_TEST_OPENCODE_POLICY="$tmp/opencode-policy.json"
+jq -n --slurpfile sandbox "$tmp/opencode-sandbox-policy.json" \
+  --arg runner "$runner_digest" --arg bridge "$bridge_digest" --arg origin "https://$relay_ip:8443" \
+  --arg wronglabel "$(podip delegrove-inference-fixtures wrong-label):8443" --arg wrongns "$(podip delegrove-other wrong-namespace):8443" --arg database "$pgip:5432" \
+  '{sandbox:$sandbox[0],runnerImage:$runner,bridgeImage:$bridge,brokerOrigin:$origin,modelAlias:"small",deniedCanaries:[$wronglabel,$wrongns,$database]}' > "$DELEGROVE_TEST_OPENCODE_POLICY"
+(
+  for _ in $(seq 1 800); do
+    if docker exec "$worker" ctr -n k8s.io containers list | awk '/delegrove-opencode-runner/ && /io.containerd.runsc.v1/ {found=1} END{exit !found}'; then
+      touch "$tmp/opencode-runsc-observed"
+      exit 0
+    fi
+    sleep 0.5
+  done
+  exit 1
+) &
+observer=$!
+go test ./internal/broker -run '^TestOpenCodeFixtureLiveSandbox$' -count=1 -v -timeout=5m
+kill "$observer" 2>/dev/null || true
+wait "$observer" 2>/dev/null || true
+test -f "$tmp/opencode-runsc-observed"
+test "$(k -n delegrove-sandbox-opencode-ci get pods -o json | jq '.items | length')" = 0
+test "$(k -n delegrove-sandbox-opencode-ci get secrets -o json | jq '.items | length')" = 0
+echo "Actual pinned OpenCode gVisor runtime, mTLS inference path and Secret cleanup passed. No deployment enabled."

@@ -57,7 +57,7 @@ func (b *Broker) live(tx *gorm.DB, ref ExecutionRef) (liveExecution, error) {
 	if e = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "owner_id", "team_id", "status", "runner_mode", "execution_adapter", "execution_binding").Take(&s, "id = ?", ref.SessionID).Error; e != nil {
 		return l, ErrDenied
 	}
-	if s.OwnerID == nil || s.TeamID == nil || s.RunnerMode != "shared" || s.ExecutionAdapter != model.KubernetesProbeAdapter || s.ExecutionBinding != ref.Binding || s.Status != model.Running {
+	if s.OwnerID == nil || s.TeamID == nil || s.RunnerMode != "shared" || (s.ExecutionAdapter != model.KubernetesProbeAdapter && s.ExecutionAdapter != model.KubernetesOpenCodeAdapter) || s.ExecutionBinding != ref.Binding || s.Status != model.Running {
 		return l, ErrDenied
 	}
 	l.scope = model.Scope{Owner: *s.OwnerID, Team: *s.TeamID}
