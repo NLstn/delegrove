@@ -160,10 +160,15 @@ func (c *WorkspacePhaseClient) Collect(ctx context.Context, mount *os.Root, limi
 	if e != nil {
 		return errWorkspaceTransfer
 	}
+	output, e := artifact.CaptureWorkspaceOutput(ctx, mount)
+	if e != nil {
+		return errWorkspaceTransfer
+	}
+	defer clear(output)
 	reader, writer := io.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		got, e := artifact.EncodeSnapshotTransfer(ctx, writer, snapshot, proof.GitTree, limits, nil)
+		got, e := artifact.EncodeWorkspaceCollectorTransfer(ctx, writer, snapshot, proof.GitTree, output, limits, nil)
 		if e == nil && got != proof {
 			e = errWorkspaceTransfer
 		}

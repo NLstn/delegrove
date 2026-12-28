@@ -313,7 +313,12 @@ func (f *fixture) start(phase string) PhaseIdentity {
 	return id
 }
 func proof(id PhaseIdentity) TransferEvidence {
-	return TransferEvidence{Identity: id, TransferID: uuid.New(), GitTree: strings.Repeat("e", 40), WireSHA256: strings.Repeat("f", 64), Files: 2, ContentBytes: 2048}
+	ev := TransferEvidence{Identity: id, TransferID: uuid.New(), GitTree: strings.Repeat("e", 40), WireSHA256: strings.Repeat("f", 64), Files: 2, ContentBytes: 2048}
+	if id.Phase == Collector {
+		ev.OutputSHA256 = strings.Repeat("a", 64)
+		ev.OutputBytes = 12
+	}
+	return ev
 }
 func terminalEvidence(id PhaseIdentity, success bool) TerminalEvidence {
 	now := time.Now().UTC().Truncate(time.Microsecond)
@@ -832,4 +837,55 @@ func TestWorkspaceJournalLostActivationDoesNotProveNoLaunch(t *testing.T) {
 		ok(t, j.Finish(ctx, r))
 		f.assertFinished(model.Failed, model.UsageInfrastructureFailure)
 	})
+}
+
+func TestWorkspaceHeartbeatCancelsActiveCollector(t *testing.T) {
+	for _, reason := range []string{"cancellation", "suspension", "deadline"} {
+		t.Run(reason, func(t *testing.T) {
+			testDatabases(t, func(t *testing.T, db *gorm.DB) {
+				f := makeFixture(t, db)
+				j, r, ctx := f.j, f.ref, f.ctx
+				f.allocate()
+				f.stageDone()
+				f.stop(f.start(Agent), true)
+				id := f.start(Collector)
+				cleaning, e := j.Heartbeat(ctx, r, time.Minute)
+				ok(t, e)
+				if !cleaning || f.leaseNow().Result != model.Succeeded {
+					t.Fatal("authorized collector aborted")
+				}
+				want := model.Cancelled
+				switch reason {
+				case "cancellation":
+					ok(t, db.Model(&model.Session{}).Where("id = ?", r.SessionID).Update("status", model.CancelRequested).Error)
+				case "suspension":
+					ok(t, db.Model(&model.User{}).Where("id = ?", f.scope.Owner).Update("suspended", true).Error)
+				case "deadline":
+					ok(t, db.Model(&model.WorkerLease{}).Where("execution_id = ?", r.ExecutionID).Update("deadline", time.Now().Add(-time.Second)).Error)
+					want = model.Failed
+				}
+				cleaning, e = j.Heartbeat(ctx, r, time.Minute)
+				ok(t, e)
+				if !cleaning || f.leaseNow().Result != want {
+					t.Fatal("active collector not aborted", reason)
+				}
+				w, _, e := j.Inspect(ctx, r)
+				ok(t, e)
+				if w.AbortedAt == nil {
+					t.Fatal("missing abort receipt")
+				}
+				ok(t, j.CheckPhaseCancel(ctx, r, id))
+				denied(t, f.recordTransfer(ctx, r, CollectorProof, proof(id), f.verifyTransfer))
+				// No reclaim until the active reader stops and is absent.
+				denied(t, j.RequestReclaim(ctx, r, f.reclaimProof(f.bound)))
+				f.stop(id, false)
+				ok(t, j.RequestReclaim(ctx, r, f.reclaimProof(f.bound)))
+				ok(t, j.ObserveReclaimed(ctx, r, f.reclaimProof(f.bound)))
+				ok(t, j.Finish(ctx, r))
+				if f.leaseNow().Result != want {
+					t.Fatal("incorrect terminal result")
+				}
+			})
+		})
+	}
 }

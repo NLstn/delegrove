@@ -104,7 +104,7 @@ func TestWorkspacePhaseTLSRoundTrip(t *testing.T) {
 				w.WriteHeader(400)
 				return
 			}
-			if _, e = artifact.DecodeSnapshotTransfer(r.Context(), r.Body, got, limits, nil); e != nil {
+			if _, output, err := artifact.DecodeWorkspaceCollectorTransfer(r.Context(), r.Body, got, limits, nil); err != nil || string(output) != "synthetic test output\n" {
 				w.WriteHeader(400)
 				return
 			}
@@ -155,6 +155,12 @@ func TestWorkspacePhaseTLSRoundTrip(t *testing.T) {
 	}
 	if data, e = mount.ReadFile("source/synthetic.txt"); e != nil || string(data) != "after" {
 		t.Fatal("overwrote workspace")
+	}
+	if e := reader.Collect(t.Context(), mount, limits); e == nil {
+		t.Fatal("missing output accepted")
+	}
+	if e := mount.WriteFile(artifact.WorkspaceOutputName, []byte("synthetic test output\n"), 0600); e != nil {
+		t.Fatal(e)
 	}
 	if e := reader.Collect(t.Context(), mount, limits); e != nil || collected.Load() != 1 {
 		t.Fatal("authenticated collector failed", e)

@@ -164,6 +164,9 @@ func (j *Journal) transaction(ctx context.Context, r Ref, requireRow bool, fn fu
 				return e
 			}
 			lk.row = &w
+			if !validAgentInputPin(w) {
+				return ErrUncertain
+			}
 			if w.FinalizedAt != nil || (w.ClaimUID == "") != (w.ClaimObservedAt == nil) ||
 				(w.ClaimObservedAt != nil && w.ClaimCreateRequestedAt == nil) ||
 				(w.ClaimUID != "" && !exactID(w.ClaimUID)) ||
@@ -630,6 +633,8 @@ type TransferEvidence struct {
 	WireSHA256   string
 	Files        int
 	ContentBytes int64
+	OutputSHA256 string `json:",omitempty"`
+	OutputBytes  int    `json:",omitempty"`
 }
 
 const (
@@ -646,6 +651,13 @@ func (e TransferEvidence) digest(sizeMiB int64) (string, error) {
 	if e.TransferID == uuid.Nil || !hashValid(e.GitTree, 20) || !hashValid(e.WireSHA256, 32) ||
 		e.Files < 0 || e.Files > 16384 || e.ContentBytes < 0 || e.ContentBytes > 256<<20 ||
 		e.ContentBytes > sizeMiB<<20 || (e.Files == 0 && e.ContentBytes != 0) {
+		return "", ErrUncertain
+	}
+	if e.Identity.Phase == Collector {
+		if !hashValid(e.OutputSHA256, 32) || e.OutputBytes < 0 || e.OutputBytes > 1<<20 {
+			return "", ErrUncertain
+		}
+	} else if e.OutputSHA256 != "" || e.OutputBytes != 0 {
 		return "", ErrUncertain
 	}
 	return digest(e)
@@ -1251,11 +1263,19 @@ func (j *Journal) Heartbeat(ctx context.Context, r Ref, ttl time.Duration) (bool
 	}
 	var cleaning bool
 	err := j.transaction(ctx, r, true, func(l *locked) error {
-		if _, e := l.phases(); e != nil {
+		all, e := l.phases()
+		if e != nil {
 			return e
 		}
 		cleaning = l.lease.Phase == Cleaning
-		if !cleaning && l.authorize() != nil {
+		// Cleaning includes the still-authorized collector after agent
+		// success. It is not necessarily cleanup-only. Revoke/cancel or
+		// deadline while it is active must transition to abort, preventing
+		// new transfer and allowing guarded cancellation. After collector
+		// absence or reclaim intent, finalization rechecks authorization.
+		collectorPending := cleaning && l.lease.Result == model.Succeeded && l.row.AbortedAt == nil && l.row.ReclaimRequestedAt == nil &&
+			(all[Collector] == nil || all[Collector].AbsentAt == nil)
+		if (!cleaning || collectorPending) && l.authorize() != nil {
 			result := model.Failed
 			if l.session.Status == model.CancelRequested || l.scope.CheckMembership(l.tx, false) != nil ||
 				l.row.AccessRevision != l.revision {

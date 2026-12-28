@@ -22,9 +22,10 @@ type WorkspaceCandidate struct {
 	payload      sealedResult
 	base, result TransferProof
 	ref          RepositoryCredentialRef
+	output       WorkspaceOutputProof
 }
 
-func (s *ResultStore) PrepareWorkspaceCandidate(ctx context.Context, source *GitHubSource, stopped Snapshot, proof TransferProof, reference RepositoryCredentialRef, token string) (*WorkspaceCandidate, error) {
+func (s *ResultStore) PrepareWorkspaceCandidate(ctx context.Context, source *GitHubSource, stopped Snapshot, proof TransferProof, output []byte, reference RepositoryCredentialRef, token string) (*WorkspaceCandidate, error) {
 	if s == nil || source == nil || !reference.valid() || !validGithubToken(token) {
 		return nil, ErrArtifactDenied
 	}
@@ -48,7 +49,15 @@ func (s *ResultStore) PrepareWorkspaceCandidate(ctx context.Context, source *Git
 	if patch.ResultTree != proof.GitTree {
 		return nil, ErrArtifactDenied
 	}
-	return &WorkspaceCandidate{payload: sealedResult{Binding: a.binding, BaseCommit: patch.BaseCommit, BaseTree: patch.BaseTree, ResultTree: patch.ResultTree, Changes: patch.Changes, Patch: patch.Data}, base: base, result: actual, ref: reference}, nil
+	outProof, err := ProveWorkspaceOutput(output)
+	if err != nil {
+		return nil, err
+	}
+	log, redacted, err := redactTestOutput(output, canaries)
+	if err != nil {
+		return nil, err
+	}
+	return &WorkspaceCandidate{payload: sealedResult{Binding: a.binding, BaseCommit: patch.BaseCommit, BaseTree: patch.BaseTree, ResultTree: patch.ResultTree, Changes: patch.Changes, Patch: patch.Data, TestOutput: log, TestOutputRedacted: redacted}, base: base, result: actual, ref: reference, output: outProof}, nil
 }
 
 func phaseIdentity(w model.ExecutionWorkspace, p model.WorkspacePhase) workspace.PhaseIdentity {
@@ -125,7 +134,7 @@ func (s *ResultStore) PersistWorkspaceCandidate(tx *gorm.DB, scope model.Scope, 
 	w, source, finished, err := workspaceFacts(tx, scope, id, session, p.Binding, p.BaseCommit)
 	if err != nil || w.FinalizedAt != nil || w.ReclaimRequestedAt != nil || w.ArtifactID != nil ||
 		candidate.base != (TransferProof{GitTree: source.GitTree, WireSHA256: source.WireSHA256, Files: source.Files, ContentBytes: source.ContentBytes}) ||
-		candidate.result != (TransferProof{GitTree: ev.GitTree, WireSHA256: ev.WireSHA256, Files: ev.Files, ContentBytes: ev.ContentBytes}) {
+		candidate.result != (TransferProof{GitTree: ev.GitTree, WireSHA256: ev.WireSHA256, Files: ev.Files, ContentBytes: ev.ContentBytes}) || candidate.output != (WorkspaceOutputProof{SHA256: ev.OutputSHA256, Bytes: ev.OutputBytes}) {
 		return ErrArtifactDenied
 	}
 	var collector model.WorkspacePhase
@@ -164,7 +173,7 @@ func (s *ResultStore) PersistWorkspaceCandidate(tx *gorm.DB, scope model.Scope, 
 		prior, e := s.cipher.open(previous)
 		if e != nil || !prior.matchesFinished(finished) || prior.WorkspaceStageID == nil || *prior.WorkspaceStageID != source.StageID ||
 			prior.WorkspaceCollectorDigest != digest || prior.Binding != p.Binding || prior.BaseCommit != p.BaseCommit ||
-			prior.BaseTree != p.BaseTree || prior.ResultTree != p.ResultTree || !bytes.Equal(prior.Patch, p.Patch) || !slices.Equal(prior.Changes, p.Changes) {
+			prior.BaseTree != p.BaseTree || prior.ResultTree != p.ResultTree || !bytes.Equal(prior.Patch, p.Patch) || !slices.Equal(prior.Changes, p.Changes) || prior.TestOutput != p.TestOutput || prior.TestOutputRedacted != p.TestOutputRedacted {
 			return ErrArtifactConflict
 		}
 		return nil

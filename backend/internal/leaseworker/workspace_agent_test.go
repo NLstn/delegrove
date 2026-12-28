@@ -22,7 +22,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/broker"
+	env "github.com/nlstn/delegrove/backend/internal/environment"
 	"github.com/nlstn/delegrove/backend/internal/model"
+	"github.com/nlstn/delegrove/backend/internal/runner"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
 	"gorm.io/gorm"
@@ -31,6 +33,19 @@ import (
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
+
+type syntheticAgentInput struct {
+	journal *workspace.Journal
+	calls   int
+}
+
+func (s *syntheticAgentInput) WorkspaceAgentInput(ctx context.Context, ref workspace.Ref) ([]byte, error) {
+	s.calls++
+	input, e := s.journal.PrepareAgentInput(ctx, ref, func(frozen env.Resolution, prompt string) ([]byte, string, error) {
+		return runner.EncodeWorkspaceAgentInput(runner.WorkspaceAgentInput{Resolution: frozen, Prompt: prompt})
+	})
+	return input.Data, e
+}
 
 type syntheticAgentProvisioner struct {
 	j     *workspace.Journal
@@ -125,14 +140,15 @@ func TestWorkspaceSchedulerAgentController(t *testing.T) {
 		t.Fatal("stage cleanup", e)
 	}
 	provisioner := &syntheticAgentProvisioner{j: j}
-	cfg := agentProviderConfig{Pods: pods, Secrets: secrets, Storage: api, Sandbox: policy, Runtime: rc, BridgeImage: "registry.example.test/delegrove/bridge@sha256:" + strings.Repeat("d", 64), BrokerOrigin: "https://10.42.0.4:8443", BrokerCA: brokerCA, Provisioner: provisioner}
+	inputSource := &syntheticAgentInput{journal: j}
+	cfg := agentProviderConfig{Pods: pods, Secrets: secrets, Storage: api, Sandbox: policy, Runtime: rc, BridgeImage: "registry.example.test/delegrove/bridge@sha256:" + strings.Repeat("d", 64), BrokerOrigin: "https://10.42.0.4:8443", BrokerCA: brokerCA, Provisioner: provisioner, InputSource: inputSource}
 	secrets.loseCreate = true
 	agent, e := a.startWorkspaceAgent(ctx, c, g, cfg)
 	if e == nil || provisioner.calls != 1 || pods.creates != 2 || secrets.creates != 2 {
 		t.Fatal("lost agent Secret reply not held", e)
 	}
 	again, e := a.startWorkspaceAgent(ctx, c, g, cfg)
-	if e != nil || again != agent || provisioner.calls != 1 || pods.creates != 2 || secrets.creates != 2 {
+	if e != nil || again != agent || inputSource.calls != 1 || provisioner.calls != 1 || pods.creates != 2 || secrets.creates != 2 {
 		t.Fatal("agent recovery duplicated issuance", e)
 	}
 	raw, _ := json.Marshal(pods.pod)
@@ -150,8 +166,8 @@ func TestWorkspaceSchedulerAgentController(t *testing.T) {
 	}
 	pods.pod.Status.InitContainerStatuses = []core.ContainerStatus{terminated("inference-bridge")}
 	done, e = a.finishWorkspaceAgent(ctx, c, g, cfg)
-	if !done || e != nil {
-		t.Fatal("agent cleanup", e)
+	if !done || e != nil || inputSource.calls != 1 {
+		t.Fatal("agent cleanup read prompt or failed", e)
 	}
 	var ext model.ExternalWorkload
 	must(db.Take(&ext, "execution_id = ?", x.ID).Error)
