@@ -11,6 +11,15 @@ if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ||
   exit 1
 fi
 
+# The worker now runs the same actual memory and PID verification as
+# the dedicated sandbox smoke. A resident cap with host swap enabled
+# can page a larger dirty guest working set instead of returning OOM.
+# This is the explicitly guarded disposable GitHub-hosted CI VM only.
+echo "Fixture host swap before configuration:"
+cat /proc/swaps
+if [[ "$(wc -l < /proc/swaps)" -gt 1 ]]; then sudo swapoff -a; fi
+test "$(wc -l < /proc/swaps)" -eq 1
+
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp="$(mktemp -d)"
 cluster="delegrove-workspace-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -29,6 +38,9 @@ cleanup() {
   if [[ -n ${connected_pg:-} ]]; then docker network disconnect kind "$connected_pg" >/dev/null 2>&1 || true; fi
   if [[ $created == true && -f "$KUBECONFIG" ]]; then
     if [[ $result != 0 ]]; then
+      echo "Trusted node cgroup observations for disposable fixture:"
+      tail -60 "$tmp/host-evidence/observations.jsonl" 2>/dev/null || true
+      tail -20 "$tmp/host-observer.stderr" 2>/dev/null || true
       kubectl --kubeconfig "$KUBECONFIG" get pods,pvc -A -o wide || true
       kubectl --kubeconfig "$KUBECONFIG" get pv || true
       kubectl --kubeconfig "$KUBECONFIG" get events -A --sort-by=.lastTimestamp | tail -80 || true
@@ -181,6 +193,11 @@ docker exec "$control" sh -ec '
   else
     printf "\npodPidsLimit: 128\n" >> "$file"
   fi
+  if grep -q "^failSwapOn:" "$file"; then
+    sed -i "s/^failSwapOn:.*/failSwapOn: true/" "$file"
+  else
+    printf "\nfailSwapOn: true\n" >> "$file"
+  fi
   systemctl restart kubelet
 '
 k apply --server-side -f "$tmp/calico.yaml"
@@ -188,6 +205,8 @@ k -n kube-system rollout status daemonset/calico-node --timeout=300s
 k -n kube-system rollout status deployment/calico-kube-controllers --timeout=300s
 k wait --for=condition=Ready node --all --timeout=180s
 test "$(k get --raw "/api/v1/nodes/$control/proxy/configz" | jq -r '.kubeletconfig.podPidsLimit')" = 128
+test "$(k get --raw "/api/v1/nodes/$control/proxy/configz" | jq -r '.kubeletconfig.failSwapOn')" = true
+docker exec "$control" sh -ec 'test "$(wc -l < /proc/swaps)" -eq 1'
 
 k label node "$cluster-control-plane" delegrove.io/workspace-ci=true delegrove.node-restriction.kubernetes.io/pool=workspace-ci
 k apply -f - <<'YAML'
