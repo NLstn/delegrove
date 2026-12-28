@@ -104,7 +104,7 @@ func (b *Broker) WorkspaceCollectorHandler(authority *workspace.PhaseVerifier, p
 		limits.TotalBytes = min(limits.TotalBytes, grant.ContentMiB<<20)
 		limits.FileBytes = min(limits.FileBytes, limits.TotalBytes)
 		limits.PatchBytes = min(limits.PatchBytes, limits.TotalBytes)
-		capBytes := limits.TotalBytes + (4 << 20) + int64(limits.Files)*13 + 32
+		capBytes := limits.TotalBytes + (4 << 20) + int64(limits.Files)*13 + 32 + artifact.WorkspaceOutputLimit + 64
 		if r.ContentLength > capBytes {
 			w.WriteHeader(http.StatusRequestEntityTooLarge)
 			return
@@ -131,11 +131,12 @@ func (b *Broker) WorkspaceCollectorHandler(authority *workspace.PhaseVerifier, p
 				return nil
 			})
 		}
-		stopped, e := artifact.DecodeSnapshotTransfer(ctx, http.MaxBytesReader(w, r.Body, capBytes), proof, limits, nil)
+		stopped, output, e := artifact.DecodeWorkspaceCollectorTransfer(ctx, http.MaxBytesReader(w, r.Body, capBytes), proof, limits, nil)
 		if e != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		defer clear(output)
 		token, e := b.GitHubCredentials().Read(ctx, auth.source.scope, auth.source.github.credential)
 		if e != nil || guard(ctx) != nil {
 			w.WriteHeader(http.StatusForbidden)
@@ -151,7 +152,7 @@ func (b *Broker) WorkspaceCollectorHandler(authority *workspace.PhaseVerifier, p
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		candidate, e := store.PrepareWorkspaceCandidate(ctx, base, stopped, proof, auth.source.github.credential, token)
+		candidate, e := store.PrepareWorkspaceCandidate(ctx, base, stopped, proof, output, auth.source.github.credential, token)
 		if e != nil {
 			w.WriteHeader(http.StatusForbidden)
 			return
@@ -173,6 +174,12 @@ func (b *Broker) WorkspaceCollectorHandler(authority *workspace.PhaseVerifier, p
 			return
 		}
 		ev := workspaceStageEvidence(grant.Identity, transfer, proof)
+		outputProof, e := artifact.ProveWorkspaceOutput(output)
+		if e != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		ev.OutputSHA256, ev.OutputBytes = outputProof.SHA256, outputProof.Bytes
 		e = j.RecordAuthenticatedTransfer(ctx, c, workspace.CollectorProof, ev, func(tx *gorm.DB, scope model.Scope, session uuid.UUID, kind string, evidence workspace.TransferEvidence) error {
 			current, err := b.collectorLocked(tx, c, grant)
 			if err != nil || current != auth || scope != auth.source.scope || session != grant.Ref.SessionID || evidence != ev {

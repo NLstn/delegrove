@@ -311,6 +311,14 @@ the same pinned source with current repository permission, rechecks
 local authorization around every GitHub request, and independently
 decodes the uploaded tree and proof.
 
+The collector framing includes bounded output bytes and their independently
+verified digest before the unchanged snapshot frames. The agent wrapper
+keeps its sanitized tool/test output in a fixed private file outside the
+source tree, not the Git patch or Kubernetes logs. Treat it as untrusted
+text; the broker re-sanitizes against its current credential canaries,
+strips controls and withholds recognizable tokens. Exact replay includes
+the output digest; a different output with the same tree is rejected.
+
 The encrypted candidate uses the existing result keyring, owner-wide
 storage quota and retention anchored to the agent's positive terminal
 timestamp. Its authenticated payload includes the stage ID, collector

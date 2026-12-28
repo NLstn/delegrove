@@ -222,9 +222,11 @@ func runWorkspaceAgent(ctx context.Context, in WorkspaceAgentInput, root, scratc
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 4096), 1<<20)
 	var count, used int
+	truncated := false
+	const truncatedMarker = "[Delegrove: output truncated]\n"
 	for scanner.Scan() {
 		line := strings.ReplaceAll(scanner.Text(), capability, "[REDACTED]") + "\n"
-		if count < 8192 && used+len(line) <= 1<<20 {
+		if count < 8192 && used+len(line) <= (1<<20)-len(truncatedMarker) {
 			if _, e = io.WriteString(output, line); e != nil {
 				_ = cmd.Process.Kill()
 				_ = cmd.Wait()
@@ -232,6 +234,8 @@ func runWorkspaceAgent(ctx context.Context, in WorkspaceAgentInput, root, scratc
 			}
 			count++
 			used += len(line)
+		} else {
+			truncated = true
 		}
 	}
 	scanErr := scanner.Err()
@@ -240,6 +244,11 @@ func runWorkspaceAgent(ctx context.Context, in WorkspaceAgentInput, root, scratc
 	}
 	if e = cmd.Wait(); e != nil || scanErr != nil || ctx.Err() != nil {
 		return errWorkspaceAgent
+	}
+	if truncated {
+		if _, e = io.WriteString(output, truncatedMarker); e != nil {
+			return errWorkspaceAgent
+		}
 	}
 	return nil
 }

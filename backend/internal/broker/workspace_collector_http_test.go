@@ -203,7 +203,8 @@ func TestWorkspaceCollectorEncryptedCommitAndFinalization(t *testing.T) {
 			snap, proof, e := artifact.CaptureWorkspaceTransfer(ctx, osroot, artifact.DefaultLimits(), nil)
 			must(e)
 			var body bytes.Buffer
-			_, e = artifact.EncodeSnapshotTransfer(ctx, &body, snap, proof.GitTree, artifact.DefaultLimits(), nil)
+			rawOutput := []byte("synthetic tests passed: " + githubAliceToken + "\n")
+			_, e = artifact.EncodeWorkspaceCollectorTransfer(ctx, &body, snap, proof.GitTree, rawOutput, artifact.DefaultLimits(), nil)
 			must(e)
 			h := encodeWorkspaceStageProof(proof)
 			do(stageClient, "POST", workspaceCollectorPath, body.Bytes(), h, 403)
@@ -232,6 +233,10 @@ func TestWorkspaceCollectorEncryptedCommitAndFinalization(t *testing.T) {
 			if bytes.Contains(row.Ciphertext, []byte("synthetic reviewed edit")) || bytes.Contains(row.Ciphertext, []byte(githubAliceToken)) {
 				t.Fatal("plaintext candidate")
 			}
+			var otherLog bytes.Buffer
+			_, e = artifact.EncodeWorkspaceCollectorTransfer(ctx, &otherLog, snap, proof.GitTree, []byte("different output"), artifact.DefaultLimits(), nil)
+			must(e)
+			do(collectorClient, "POST", workspaceCollectorPath, otherLog.Bytes(), h, 403)
 			do(collectorClient, "POST", workspaceCollectorPath, body.Bytes(), h, 204)
 			must(f.f.db.Take(&row, "execution_id = ?", r.ExecutionID).Error)
 			if artifact.ArtifactDigest(row) != first {
@@ -241,7 +246,7 @@ func TestWorkspaceCollectorEncryptedCommitAndFinalization(t *testing.T) {
 			different, otherProof, e := artifact.CaptureWorkspaceTransfer(ctx, osroot, artifact.DefaultLimits(), nil)
 			must(e)
 			var otherBody bytes.Buffer
-			_, e = artifact.EncodeSnapshotTransfer(ctx, &otherBody, different, otherProof.GitTree, artifact.DefaultLimits(), nil)
+			_, e = artifact.EncodeWorkspaceCollectorTransfer(ctx, &otherBody, different, otherProof.GitTree, rawOutput, artifact.DefaultLimits(), nil)
 			must(e)
 			do(collectorClient, "POST", workspaceCollectorPath, otherBody.Bytes(), encodeWorkspaceStageProof(otherProof), 403)
 
@@ -317,6 +322,9 @@ func TestWorkspaceCollectorEncryptedCommitAndFinalization(t *testing.T) {
 			} else {
 				got, e := store.Get(ctx, f.f.alice, r.ExecutionID)
 				must(e)
+				if !strings.Contains(got.TestOutput, "synthetic tests passed") || strings.Contains(got.TestOutput, githubAliceToken) || !got.TestOutputRedacted {
+					t.Fatal("missing or unredacted retained output")
+				}
 				if !bytes.Contains(got.Patch, []byte("synthetic reviewed edit")) || got.BaseTree != stageProof.GitTree || got.ResultTree != proof.GitTree {
 					t.Fatal("wrong result patch")
 				}

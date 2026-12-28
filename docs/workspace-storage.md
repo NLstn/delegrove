@@ -122,6 +122,13 @@ its pinned OpenCode process runs without reusable provider credentials.
 Stage and collector use separate authenticated phase-mTLS routes, fixed
 helper images and short-lived certificates scoped to the exact original
 lease and Pod. The stage sender and receiver commit matching source proof.
+The agent wrapper captures bounded sanitized tool/test output into a fixed
+private PVC sibling, outside the source tree; no raw output is emitted to
+Pod logs by the wrapper. Treat this file as untrusted, not as evidence of
+what commands really ran. The collector independently rejects links,
+missing/oversize output, and invalid frames, and binds its output digest
+alongside the snapshot proof. The result service re-sanitizes output
+against its own canaries before encrypted retention.
 The collector accepts only bounded framed snapshots from an authorized
 collector after the stage and agent stopped and their Pods and Secrets
 were removed. It independently reloads the authorized pinned GitHub base,

@@ -313,7 +313,12 @@ func (f *fixture) start(phase string) PhaseIdentity {
 	return id
 }
 func proof(id PhaseIdentity) TransferEvidence {
-	return TransferEvidence{Identity: id, TransferID: uuid.New(), GitTree: strings.Repeat("e", 40), WireSHA256: strings.Repeat("f", 64), Files: 2, ContentBytes: 2048}
+	ev := TransferEvidence{Identity: id, TransferID: uuid.New(), GitTree: strings.Repeat("e", 40), WireSHA256: strings.Repeat("f", 64), Files: 2, ContentBytes: 2048}
+	if id.Phase == Collector {
+		ev.OutputSHA256 = strings.Repeat("a", 64)
+		ev.OutputBytes = 12
+	}
+	return ev
 }
 func terminalEvidence(id PhaseIdentity, success bool) TerminalEvidence {
 	now := time.Now().UTC().Truncate(time.Microsecond)

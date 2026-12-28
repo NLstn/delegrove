@@ -481,6 +481,9 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 	combinedMust(t, controller.FinishWorkspace(ctx, r))
 	got, e := resultStore.Get(ctx, f.f.alice, r.ExecutionID)
 	combinedMust(t, e)
+	if !strings.Contains(got.TestOutput, "Synthetic tool result verified") || strings.Contains(got.TestOutput, githubAliceToken) || strings.Contains(got.TestOutput, aliceKey) {
+		t.Fatal("actual bounded output missing or unsafe")
+	}
 	if got.BaseCommit != f.a.commit || got.BaseTree != f.a.tree || got.ResultTree == f.a.tree || !bytes.Contains(got.Patch, []byte("DELEGROVE_WORKSPACE_UPDATED")) || len(got.Changes) != 1 || got.Changes[0].Path != "nested/source.txt" || got.Changes[0].Kind != "modified" {
 		t.Fatal("wrong encrypted patch result")
 	}
@@ -588,7 +591,7 @@ func TestWorkspaceCombinedInferenceCLI(t *testing.T) {
 	defer cancel()
 	var out bytes.Buffer
 	e = runner.RunWorkspaceAgent(ctx, runner.WorkspaceAgentInput{Resolution: frozen, Prompt: "Read nested/source.txt and replace it with DELEGROVE_WORKSPACE_UPDATED followed by a newline."}, root, scratch, binary, capability, &out)
-	if e != nil || !x.workspaceWrite.Load() || !x.workspaceEdited.Load() || x.chatCalls.Load() < 3 || strings.Contains(out.String(), capability) {
+	if e != nil || !x.workspaceWrite.Load() || !x.workspaceEdited.Load() || x.chatCalls.Load() < 3 || !strings.Contains(out.String(), "Synthetic tool result verified") || strings.Contains(out.String(), capability) {
 		t.Fatalf("actual CLI/bridge write fixture failed (%v, calls=%d)", e, x.chatCalls.Load())
 	}
 	got, e := os.ReadFile(file)

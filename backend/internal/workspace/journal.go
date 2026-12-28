@@ -630,6 +630,8 @@ type TransferEvidence struct {
 	WireSHA256   string
 	Files        int
 	ContentBytes int64
+	OutputSHA256 string `json:",omitempty"`
+	OutputBytes  int    `json:",omitempty"`
 }
 
 const (
@@ -646,6 +648,13 @@ func (e TransferEvidence) digest(sizeMiB int64) (string, error) {
 	if e.TransferID == uuid.Nil || !hashValid(e.GitTree, 20) || !hashValid(e.WireSHA256, 32) ||
 		e.Files < 0 || e.Files > 16384 || e.ContentBytes < 0 || e.ContentBytes > 256<<20 ||
 		e.ContentBytes > sizeMiB<<20 || (e.Files == 0 && e.ContentBytes != 0) {
+		return "", ErrUncertain
+	}
+	if e.Identity.Phase == Collector {
+		if !hashValid(e.OutputSHA256, 32) || e.OutputBytes < 0 || e.OutputBytes > 1<<20 {
+			return "", ErrUncertain
+		}
+	} else if e.OutputSHA256 != "" || e.OutputBytes != 0 {
 		return "", ErrUncertain
 	}
 	return digest(e)
