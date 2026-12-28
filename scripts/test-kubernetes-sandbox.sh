@@ -356,8 +356,14 @@ bridge_digest="$(fixture_image delegrove-opencode-bridge Dockerfile.inference-fi
 relay_digest="$(fixture_image delegrove-opencode-relay Dockerfile.opencode-fixture-relay)"
 # A TCP relay in the approved fixture namespace forwards TLS unchanged to the
 # disposable test process bound only to the private kind bridge interface.
-hostbridge="$(docker network inspect kind --format '{{(index .IPAM.Config 0).Gateway}}')"
-[[ "$hostbridge" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+# The kind network can list IPv6 IPAM before IPv4. Read the actual
+# controller container's IPv4 gateway, not an arbitrary IPAM array entry.
+hostbridge="$(docker inspect --format '{{(index .NetworkSettings.Networks "kind").Gateway}}' "$control")"
+if [[ ! "$hostbridge" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "Disposable kind controller has no IPv4 gateway: $hostbridge" >&2
+  exit 1
+fi
+echo "Disposable fixture relay interface: $hostbridge"
 relay_port="$(python3 - "$hostbridge" <<'PY'
 import socket, sys
 with socket.socket() as sock:
