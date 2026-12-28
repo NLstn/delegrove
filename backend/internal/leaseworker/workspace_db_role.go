@@ -47,7 +47,7 @@ func CheckWorkspaceWorkerRole(ctx context.Context, db *gorm.DB) error {
 		{"session_events", "message", "SELECT, UPDATE"}, {"execution_usage", "outcome", "SELECT, UPDATE"},
 		{"environment_revisions", "payload", "UPDATE, INSERT"}, {"session_environments", "payload", "UPDATE, INSERT"},
 		{"access_policies", "group_policy", "SELECT, UPDATE"},
-		{"execution_workspaces", "agent_input_digest", "UPDATE"}, {"execution_workspaces", "stage_sender_digest", "UPDATE"},
+		{"execution_workspaces", "agent_input_digest", "UPDATE"}, {"execution_workspaces", "agent_jira_enabled", "UPDATE"}, {"execution_workspaces", "stage_sender_digest", "UPDATE"},
 		{"execution_workspaces", "stage_receiver_digest", "UPDATE"}, {"execution_workspaces", "collector_digest", "UPDATE"},
 		{"execution_workspaces", "artifact_id", "UPDATE"}, {"execution_workspaces", "artifact_digest", "UPDATE"},
 		{"execution_workspaces", "finalized_at", "UPDATE"}, {"execution_workspaces", "plan_digest", "UPDATE"},
