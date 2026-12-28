@@ -32,13 +32,63 @@ type InferenceTicket struct {
 // responses, tokens, provider headers, auth material, or traces.
 type InferenceAttempt struct {
 	ID            uuid.UUID  `gorm:"type:uuid;primaryKey"`
-	OwnerID       uuid.UUID  `gorm:"type:uuid;not null;index:idx_inference_owner,priority:1"`
-	TeamID        uuid.UUID  `gorm:"type:uuid;not null;index:idx_inference_owner,priority:2"`
+	OwnerID       uuid.UUID  `gorm:"type:uuid;not null;index:idx_inference_owner,priority:1;index:idx_inference_scope_finish,priority:1"`
+	TeamID        uuid.UUID  `gorm:"type:uuid;not null;index:idx_inference_owner,priority:2;index:idx_inference_scope_finish,priority:2;index:idx_inference_team_finish,priority:1"`
 	ExecutionID   uuid.UUID  `gorm:"type:uuid;not null;index"`
-	SessionID     uuid.UUID  `gorm:"type:uuid;not null"`
+	SessionID     uuid.UUID  `gorm:"type:uuid;not null;index"`
 	ModelAlias    string     `gorm:"not null"`
 	State         string     `gorm:"not null"`
-	GatewayCallID *uuid.UUID `gorm:"type:uuid;index"`
-	StartedAt     time.Time
-	FinishedAt    *time.Time
+	GatewayCallID *uuid.UUID `gorm:"type:uuid;index;index:idx_inference_attribution,priority:3"`
+	StartedAt     time.Time  `gorm:"index"`
+	FinishedAt    *time.Time `gorm:"index;index:idx_inference_scope_finish,priority:3;index:idx_inference_team_finish,priority:2"`
+	// These private, nullable-on-migration fields bind observed charges to
+	// the exact gateway credential generation and approved mapping in use
+	// at dispatch. Legacy receipts without them are unknown, not backfilled
+	// using a newer connection. No reusable credential is persisted.
+	ConnectionID          *uuid.UUID `gorm:"type:uuid"`
+	ConnectionRevision    int64
+	GenerationID          *uuid.UUID `gorm:"type:uuid"`
+	PolicyDigest          string     `gorm:"size:64"`
+	GatewayAudienceDigest string     `gorm:"size:64;index:idx_inference_attribution,priority:1"`
+	GatewayKeyDigest      string     `gorm:"size:64;index:idx_inference_attribution,priority:2"`
+	GatewayUser           string     `gorm:"size:256"`
+	GatewayTeam           string     `gorm:"size:256"`
+	GatewayTarget         string     `gorm:"size:200"`
 }
+
+// InferenceUsage is a mutable reconciliation observation, not a local bill.
+// One row per attempt, no raw gateway data or reusable credentials. The
+// last retrieval status is separate from the most recent validated metrics.
+// Absent observations remain NULL; a failed refresh cannot invent zero.
+// Never register this private table as an OData entity.
+type InferenceUsage struct {
+	AttemptID        uuid.UUID `gorm:"type:uuid;primaryKey"`
+	OwnerID          uuid.UUID `gorm:"type:uuid;not null;index:idx_model_usage_scope,priority:1"`
+	TeamID           uuid.UUID `gorm:"type:uuid;not null;index:idx_model_usage_scope,priority:2"`
+	SessionID        uuid.UUID `gorm:"type:uuid;not null;index"`
+	ExecutionID      uuid.UUID `gorm:"type:uuid;not null;index"`
+	ModelAlias       string    `gorm:"not null"`
+	SpendUSD         *string   `gorm:"size:64"`
+	PromptTokens     *int64
+	CompletionTokens *int64
+	TotalTokens      *int64
+	ObservedAt       *time.Time
+	LastCheckedAt    time.Time  `gorm:"not null"`
+	CheckStatus      string     `gorm:"not null"`
+	CheckCount       int64      `gorm:"not null"`
+	NextCheckAt      *time.Time `gorm:"index"`
+	CheckLeaseID     *uuid.UUID `gorm:"type:uuid"`
+	CheckLeaseUntil  *time.Time `gorm:"index"`
+}
+
+const (
+	ModelUsageChecking              = "checking"
+	ModelUsageObserved              = "observed"
+	ModelUsageMissing               = "missing"
+	ModelUsageAmbiguous             = "ambiguous"
+	ModelUsageUnattributed          = "unattributed"
+	ModelUsageConnectionUnavailable = "connection_unavailable"
+	ModelUsageDenied                = "denied"
+	ModelUsageRateLimited           = "rate_limited"
+	ModelUsageUnavailable           = "unavailable"
+)

@@ -186,34 +186,43 @@ approved broker/artifact endpoints, not routes to the control-plane database
 or Vault. Managed PostgreSQL and an existing company vault are compatible
 with both topologies. Containerized services do not require one VM each.
 
-## Usage reconciliation compatibility (initial read-only lookup)
+## Usage reconciliation (opt-in)
 
-Issue #24 can use the existing virtual key itself on the pinned LiteLLM
-1.115.1 `/spend/logs/v2` endpoint. The compatibility fixture checks two
-separately owned keys and a denied foreign-key query with the real TLS
-gateway. The lookup is not yet a production API, background job, or persisted
-usage report. See the [LiteLLM spend tracking API](https://docs.litellm.ai/docs/proxy/cost_tracking).
+The pinned LiteLLM 1.115.1 gateway supports reading usage through each
+existing virtual key's own `/spend/logs/v2` endpoint without giving Delegrove
+a gateway administrator token. The live compatibility fixture checks two
+independently owned keys and a denied foreign-key query with the real TLS
+gateway. See the [LiteLLM spend tracking API](https://docs.litellm.ai/docs/proxy/cost_tracking).
 
-The reader explicitly supplies the exact recorded call ID, **hashed** key
-identifier (never a raw key in the URL), a bounded UTC time window and a
-small page limit. It rechecks current upstream key ownership before and after
-reading. Validate the returned key hash, user/team fields and key-owner
-metadata, execution/session/team metadata, logical model routing, time window,
-and exact call ID. The gateway's provider `request_id` may differ; it is not
-used as the join key. No raw metadata, prompts, responses, keys, or upstream
-payload leave the reader. A missing row is **unknown**, not zero cost;
-multiple or conflicting rows are ambiguous and cannot be summed. Only an
-independently verified row can report zero, exact gateway-provided decimal
-spend and token counters. Rate limits and authorization failures remain
-distinct, and the reader does not automatically retry.
+Each dispatch records a private receipt binding the connection generation
+and revision, key digest, upstream ownership, gateway and approved model
+mapping. The reader explicitly supplies the exact recorded call ID, **hashed**
+key identifier (never a raw key in the URL), bounded UTC time window and
+small page limit. It verifies upstream key ownership before and after the
+query and validates the returned attribution, logical model routing, time
+window and exact call ID. The gateway's provider request ID may differ; it
+is not the join key. No raw metadata, prompts, responses, keys or upstream
+payload leave the reader.
 
-Production reconciliation must extend the private dispatch receipt to bind
-its current connection generation, exact key hash, user/team and approved
-model mapping at dispatch. The reconciler must authorize present membership
-and same active connection revision before vault access, immediately before
-the upstream query and again before committing a safe idempotent usage record.
-Never retain revoked or rotated reusable keys to recover old usage. If that
-key is no longer available and no separately authorized scoped read source
-exists, show historical usage as unknown, not zero. Gateway administration,
-optional virtual-key issuance and Enterprise JWT are not required for this
-verified existing-key read path; those alternative modes remain untested.
+The reconciler checks current membership and the exact active connection
+before vault access, each upstream request and the final database write.
+It persists only validated counters and exact decimal spend, replacing the
+single observation for each attempt rather than adding duplicate totals.
+A missing or conflicting receipt is **unknown**, not zero cost. Rotating or
+revoking a key prevents further reads with it; existing verified observations
+are retained as historical measurements, not estimated prices.
+
+Enable the optional shared-server background job with
+`BROKER_RECONCILE_USAGE=1` (off by default). It checks up to eight due receipts
+per minute, at most two per key per pass and five attempts per receipt, with
+durable leases, per-key rate-limit cooldown and a 30-day horizon.
+The Usage dashboard and `GET /access/model-usage?team=<id>[&session=<id>]`
+report personal verified model totals and recent entries, including unknown
+and stale observations. Team administrators may see aggregate totals for
+their authorized team, not other users' individual receipts; the session
+filter is personal only. Summaries cover up to the latest 20,000 matching
+attempts in the 30-day window, explicitly flagging truncation, and show up
+to 50 recent entries. Spend and aggregate token totals are exact strings.
+
+No real shared agent execution is enabled by this feature alone. Optional
+virtual-key issuance and Enterprise JWT modes remain separate, untested paths.

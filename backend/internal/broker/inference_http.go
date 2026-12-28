@@ -259,7 +259,7 @@ func (b *Broker) serveChat(w http.ResponseWriter, r *http.Request, digest string
 	defer res.Body.Close()
 	if call, e := uuid.Parse(res.Header.Get("x-litellm-call-id")); e == nil && call != uuid.Nil {
 		// No raw provider-supplied header values in receipts.
-		if e = b.recordGatewayCall(work, attempt.ID, call); e != nil {
+		if e = b.recordGatewayCall(work, attempt.ID, call, digestKey(secret)); e != nil {
 			proxyError(w, 503, "unavailable", 0)
 			return
 		}

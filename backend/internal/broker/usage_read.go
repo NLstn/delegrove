@@ -10,28 +10,56 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	env "github.com/nlstn/delegrove/backend/internal/environment"
+	"github.com/nlstn/delegrove/backend/internal/model"
 )
 
 var errUsageRateLimited = errors.New("gateway usage lookup rate limited")
 var errUsageAmbiguous = errors.New("gateway usage attribution is missing or ambiguous")
-var decimalSpend = regexp.MustCompile(`^(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]{1,2})?$`)
+var errUsageBudget = errors.New("gateway budget prevents usage lookup")
+
+type usageRateLimitError struct{ after time.Duration }
+
+func (e usageRateLimitError) Error() string { return errUsageRateLimited.Error() }
+func (e usageRateLimitError) Unwrap() error { return errUsageRateLimited }
+func usageRetryAfter(value string) time.Duration {
+	if value == "" {
+		return 0
+	}
+	if n, e := strconv.ParseInt(value, 10, 64); e == nil {
+		if n <= 0 {
+			return 0
+		}
+		if n > 30*24*3600 {
+			return 31 * 24 * time.Hour
+		}
+		return time.Duration(n) * time.Second
+	}
+	if at, e := http.ParseTime(value); e == nil {
+		d := time.Until(at)
+		if d > 30*24*time.Hour {
+			return 31 * 24 * time.Hour
+		}
+		if d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
 var digestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // usageExpectation is trusted receipt data, never a browser request or an
-// arbitrary model log ID. The future persisted receipt must bind the exact
-// connection generation, key digest and gateway identity at dispatch. The
-// current fixture constructs it from real scoped receipts and synthetic keys.
-// This helper is not a public route, background reconciliation or data store.
+// arbitrary model log ID. The private persisted receipt binds the exact
+// connection generation, key digest and gateway identity at dispatch.
+// The reconciler also checks current local authorization before each request.
 type usageExpectation struct {
 	CallID, ExecutionID, SessionID, TeamID                  uuid.UUID
 	KeyDigest, GatewayUser, GatewayTeam, ModelAlias, Target string
@@ -65,14 +93,30 @@ func usagePath(x usageExpectation) string {
 // spend; duplicates/conflicting identities fail closed. All gateway response
 // fields except validated typed spend/usage are discarded. No retries here.
 func readLiteLLMUsage(ctx context.Context, h *http.Client, a approved, secret string, x usageExpectation) (usageObservation, error) {
+	return readLiteLLMUsageChecked(ctx, h, a, secret, x, nil)
+}
+
+func readLiteLLMUsageChecked(ctx context.Context, h *http.Client, a approved, secret string, x usageExpectation, recheck func(context.Context) error) (usageObservation, error) {
 	unknown := usageObservation{ModelAlias: x.ModelAlias}
+	guard := func() error {
+		if recheck != nil {
+			return recheck(ctx)
+		}
+		return nil
+	}
 	if h == nil || h.Transport == nil || !x.valid(a, secret) {
 		return unknown, ErrDenied
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	client := &http.Client{Transport: h.Transport, Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if e := guard(); e != nil {
+		return unknown, e
+	}
 	if e := verifyLiteLLMKey(ctx, client, a, secret); e != nil {
+		return unknown, e
+	}
+	if e := guard(); e != nil {
 		return unknown, e
 	}
 	req, e := http.NewRequestWithContext(ctx, "GET", a.binding.Audience+usagePath(x), nil)
@@ -89,9 +133,16 @@ func readLiteLLMUsage(ctx context.Context, h *http.Client, a approved, secret st
 	defer res.Body.Close()
 	switch res.StatusCode {
 	case 429:
-		return unknown, errUsageRateLimited
-	case 401, 403:
+		return unknown, usageRateLimitError{after: usageRetryAfter(res.Header.Get("Retry-After"))}
+	case 403:
+		if res.Header.Get("Retry-After") != "" || res.Header.Get("X-RateLimit-Remaining") == "0" {
+			return unknown, usageRateLimitError{after: usageRetryAfter(res.Header.Get("Retry-After"))}
+		}
 		return unknown, ErrDenied
+	case 401:
+		return unknown, ErrDenied
+	case 402:
+		return unknown, errUsageBudget
 	case 200:
 	default:
 		return unknown, ErrUnavailable
@@ -107,7 +158,13 @@ func readLiteLLMUsage(ctx context.Context, h *http.Client, a approved, secret st
 	// The caller must additionally recheck local membership/connection revision
 	// before a vault read, before dispatch and after response. Upstream key
 	// identity is checked again to fail closed on mid-request key revocation.
+	if e = guard(); e != nil {
+		return unknown, e
+	}
 	if e = verifyLiteLLMKey(ctx, client, a, secret); e != nil {
+		return unknown, e
+	}
+	if e = guard(); e != nil {
 		return unknown, e
 	}
 	if parsed.Known {
@@ -215,20 +272,8 @@ func usageTime(s string) (time.Time, error) {
 }
 func usageSpend(raw json.RawMessage) (string, error) {
 	s := string(raw)
-	if len(s) == 0 || len(s) > 64 || !decimalSpend.MatchString(s) {
+	if _, ok := model.ParseReportedUSD(s); !ok {
 		return "", errUsageAmbiguous
 	}
-	if i := strings.IndexAny(s, "eE"); i >= 0 {
-		exponent, e := strconv.Atoi(s[i+1:])
-		if e != nil || exponent < -18 || exponent > 18 {
-			return "", errUsageAmbiguous
-		}
-	}
-	value, ok := new(big.Rat).SetString(s)
-	if !ok || value.Sign() < 0 || value.Cmp(big.NewRat(1_000_000_000, 1)) > 0 {
-		return "", errUsageAmbiguous
-	}
-	// Preserve the reported decimal exactly, without float rounding or local
-	// price calculations. Zero is observed zero only on a verified record.
 	return s, nil
 }
