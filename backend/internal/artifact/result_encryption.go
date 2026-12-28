@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"regexp"
@@ -92,6 +94,15 @@ func newResultCipher(k ResultKeyring) (*resultCipher, error) {
 // Authenticate every plaintext index field along with the envelope format.
 // Moving ciphertext to another user/team/session/execution, changing key ID,
 // or modifying creation/expiry timestamps invalidates authentication.
+// ArtifactDigest binds the encrypted record, including every indexed identity
+// and retention field, to the private workspace journal.
+func ArtifactDigest(r model.ExecutionArtifact) string {
+	h := sha256.New()
+	h.Write(artifactAAD(r))
+	h.Write(r.Ciphertext)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func artifactAAD(r model.ExecutionArtifact) []byte {
 	aad := struct {
 		Format                                  string
@@ -104,20 +115,22 @@ func artifactAAD(r model.ExecutionArtifact) []byte {
 }
 
 type sealedResult struct {
-	Binding            GitHubBinding `json:"binding"`
-	BaseCommit         string        `json:"baseCommit"`
-	BaseTree           string        `json:"baseTree"`
-	ResultTree         string        `json:"resultTree"`
-	Changes            []Change      `json:"changes"`
-	Patch              []byte        `json:"patch"`
-	TestOutput         string        `json:"testOutput"`
-	TestOutputRedacted bool          `json:"testOutputRedacted"`
-	ExitCode           int32         `json:"exitCode"`
-	TerminalFence      int64         `json:"terminalFence"`
-	TerminalDigest     string        `json:"terminalDigest"`
-	WorkloadBinding    string        `json:"workloadBinding"`
-	PodUID             string        `json:"podUid"`
-	FinishedMillis     int64         `json:"finishedMillis"`
+	Binding                  GitHubBinding `json:"binding"`
+	BaseCommit               string        `json:"baseCommit"`
+	BaseTree                 string        `json:"baseTree"`
+	ResultTree               string        `json:"resultTree"`
+	Changes                  []Change      `json:"changes"`
+	Patch                    []byte        `json:"patch"`
+	TestOutput               string        `json:"testOutput"`
+	TestOutputRedacted       bool          `json:"testOutputRedacted"`
+	ExitCode                 int32         `json:"exitCode"`
+	TerminalFence            int64         `json:"terminalFence"`
+	TerminalDigest           string        `json:"terminalDigest"`
+	WorkloadBinding          string        `json:"workloadBinding"`
+	PodUID                   string        `json:"podUid"`
+	FinishedMillis           int64         `json:"finishedMillis"`
+	WorkspaceCollectorDigest string        `json:"workspaceCollectorDigest,omitempty"`
+	WorkspaceStageID         *uuid.UUID    `json:"workspaceStageId,omitempty"`
 }
 
 func (c *resultCipher) seal(row *model.ExecutionArtifact, payload sealedResult) error {
@@ -152,6 +165,10 @@ func (c *resultCipher) open(row model.ExecutionArtifact) (sealedResult, error) {
 		return sealedResult{}, ErrArtifactUnavailable
 	}
 	if !out.Binding.valid() || !hashPattern.MatchString(out.BaseCommit) || !hashPattern.MatchString(out.BaseTree) || !hashPattern.MatchString(out.ResultTree) || len(out.Patch) > 32<<20 || !validChanges(out.Changes) || len(out.TestOutput) > maximumTestOutput || out.ExitCode < 0 || out.ExitCode > 255 || out.TerminalFence < 1 || !validSHA256Digest(out.TerminalDigest) || !model.ValidExecutionBinding(out.WorkloadBinding) || out.PodUID == "" || out.FinishedMillis <= 0 || (len(out.Changes) == 0) != (len(out.Patch) == 0) {
+		return sealedResult{}, ErrArtifactUnavailable
+	}
+	if (out.WorkspaceStageID == nil) != (out.WorkspaceCollectorDigest == "") ||
+		(out.WorkspaceStageID != nil && (*out.WorkspaceStageID == uuid.Nil || !validSHA256Digest(out.WorkspaceCollectorDigest))) {
 		return sealedResult{}, ErrArtifactUnavailable
 	}
 	return out, nil

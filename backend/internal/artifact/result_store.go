@@ -134,10 +134,12 @@ func refFor(ctx context.Context, tx *gorm.DB, s *ResultStore, scope model.Scope,
 }
 
 type completedExecution struct {
-	session                                 uuid.UUID
-	exit                                    int32
-	fence, finishedMillis                   int64
-	terminalDigest, workloadBinding, podUID string
+	session                                  uuid.UUID
+	exit                                     int32
+	fence, finishedMillis                    int64
+	terminalDigest, workloadBinding, podUID  string
+	workspaceStageID                         uuid.UUID
+	workspaceCollectorDigest, artifactDigest string
 }
 
 func (s *ResultStore) completedLocked(tx *gorm.DB, scope model.Scope, id uuid.UUID, binding GitHubBinding, commit string) (completedExecution, error) {
@@ -163,6 +165,16 @@ func (s *ResultStore) completedLocked(tx *gorm.DB, scope model.Scope, id uuid.UU
 	var lease model.WorkerLease
 	if e := scope.Rows(tx).Take(&lease, "execution_id = ? AND session_id = ?", id, session.ID).Error; e != nil || lease.HolderID == uuid.Nil || lease.Fence < 1 || lease.Phase != "terminal" || lease.Result != exec.Status || lease.Binding != session.ExecutionBinding || lease.Adapter != session.ExecutionAdapter || lease.WorkStartedAt == nil {
 		return out, ErrArtifactDenied
+	}
+	if session.ExecutionAdapter == model.WorkspaceAdapter {
+		if exec.Status != model.Succeeded {
+			return out, ErrArtifactDenied
+		}
+		finished, e := s.finalizedWorkspaceLocked(tx, scope, id, session.ID, binding, commit)
+		if e != nil || finished.workloadBinding != lease.Binding || finished.fence < 1 || finished.fence > lease.Fence {
+			return out, ErrArtifactDenied
+		}
+		return finished, nil
 	}
 	var receipt model.ExternalWorkload
 	if e := tx.Take(&receipt, "execution_id = ? AND session_id = ?", id, session.ID).Error; e != nil {
@@ -194,7 +206,11 @@ func (s *ResultStore) completedLocked(tx *gorm.DB, scope model.Scope, id uuid.UU
 }
 
 func (p sealedResult) matchesFinished(f completedExecution) bool {
-	return p.ExitCode == f.exit && p.TerminalFence == f.fence && p.TerminalDigest == f.terminalDigest && p.WorkloadBinding == f.workloadBinding && p.PodUID == f.podUID && p.FinishedMillis == f.finishedMillis
+	markers := p.WorkspaceStageID == nil && f.workspaceStageID == uuid.Nil && p.WorkspaceCollectorDigest == "" && f.workspaceCollectorDigest == ""
+	if p.WorkspaceStageID != nil {
+		markers = *p.WorkspaceStageID == f.workspaceStageID && f.workspaceStageID != uuid.Nil && p.WorkspaceCollectorDigest == f.workspaceCollectorDigest
+	}
+	return markers && p.ExitCode == f.exit && p.TerminalFence == f.fence && p.TerminalDigest == f.terminalDigest && p.WorkloadBinding == f.workloadBinding && p.PodUID == f.podUID && p.FinishedMillis == f.finishedMillis
 }
 func (s *ResultStore) checkCurrent(ctx context.Context, scope model.Scope, id uuid.UUID, b GitHubBinding, commit string, expected completedExecution, ref RepositoryCredentialRef) error {
 	return s.tx(ctx, scope, func(tx *gorm.DB) error {
@@ -259,6 +275,9 @@ func (s *ResultStore) Save(ctx context.Context, scope model.Scope, id uuid.UUID,
 		finished, e = s.completedLocked(tx, scope, id, a.binding, a.commit)
 		if e != nil {
 			return e
+		}
+		if finished.workspaceStageID != uuid.Nil {
+			return ErrArtifactDenied
 		}
 		now, e := capacity.Now(tx)
 		if e != nil {
@@ -401,7 +420,7 @@ func (s *ResultStore) Get(ctx context.Context, scope model.Scope, id uuid.UUID) 
 			return e
 		}
 		finished, e = s.completedLocked(tx, scope, id, payload.Binding, payload.BaseCommit)
-		if e != nil || finished.session != row.SessionID || !payload.matchesFinished(finished) {
+		if e != nil || finished.session != row.SessionID || !payload.matchesFinished(finished) || (finished.artifactDigest != "" && ArtifactDigest(row) != finished.artifactDigest) {
 			return ErrArtifactDenied
 		}
 		ref, e = refFor(ctx, tx, s, scope, payload.Binding)

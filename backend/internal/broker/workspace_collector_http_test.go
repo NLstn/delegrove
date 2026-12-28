@@ -1,0 +1,294 @@
+//go:build linux
+
+package broker
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/artifact"
+	"github.com/nlstn/delegrove/backend/internal/model"
+	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
+	"github.com/nlstn/delegrove/backend/internal/workspace"
+	"gorm.io/gorm"
+	"k8s.io/apimachinery/pkg/types"
+)
+
+func TestWorkspaceCollectorEncryptedCommitAndFinalization(t *testing.T) {
+	for _, cancelled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "success", true: "cancel-after-upload"}[cancelled], func(t *testing.T) {
+			f := makeGitHubBrokerFixture(t)
+			b := f.f.b
+			f.put(t, f.f.alice, 0, githubAliceToken)
+			f.put(t, f.f.bob, 0, githubBobToken)
+			ca := makeWorkloadCA(t)
+			a, e := workspace.NewPhaseAuthority(ca.cert, ca.key)
+			must := func(e error) {
+				t.Helper()
+				if e != nil {
+					t.Fatal(e)
+				}
+			}
+			must(e)
+			ref := f.claim(t, f.f.alice, f.a, f.a.commit)
+			j, r, stage, stageTLS := prepareWorkspaceStage(t, f, ref, a)
+			ctx := t.Context()
+			parent := t.TempDir()
+			must(os.Chmod(parent, 0700))
+			var key [32]byte
+			_, e = rand.Read(key[:])
+			must(e)
+			store, e := artifact.NewResultStore(f.f.db, artifact.ResultKeyring{Active: "result", Keys: map[string][]byte{"result": key[:]}}, b.github, b.GitHubCredentials(), artifact.DefaultResultConfig())
+			must(e)
+			sh, e := b.WorkspaceStageHandler(a.Verifier(), parent)
+			must(e)
+			ch, e := b.WorkspaceCollectorHandler(a.Verifier(), parent, store)
+			must(e)
+			mux := http.NewServeMux()
+			mux.Handle(workspaceStagePath, sh)
+			mux.Handle(workspaceStageAckPath, sh)
+			mux.Handle(workspaceCollectorPath, ch)
+			server := httptest.NewUnstartedServer(mux)
+			server.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: ca.pool}
+			server.StartTLS()
+			defer server.Close()
+			stageClient := inferenceClient(t, server, stageTLS)
+			do := func(client *http.Client, method, path string, body []byte, proof string, want int) ([]byte, string) {
+				t.Helper()
+				var rd io.Reader
+				if body != nil {
+					rd = bytes.NewReader(body)
+				}
+				req, e := http.NewRequestWithContext(ctx, method, server.URL+path, rd)
+				must(e)
+				if body != nil {
+					req.Header.Set("Content-Type", workspaceMediaType)
+				}
+				if proof != "" {
+					req.Header.Set(workspaceProofHeader, proof)
+				}
+				response, e := client.Do(req)
+				must(e)
+				defer response.Body.Close()
+				got, e := io.ReadAll(response.Body)
+				must(e)
+				if response.StatusCode != want {
+					t.Fatalf("%s: status=%d want=%d body=%q", path, response.StatusCode, want, got)
+				}
+				return got, response.Header.Get(workspaceProofHeader)
+			}
+			secret := func(id workspace.PhaseIdentity) kube.WorkspacePhaseSecretReceipt {
+				t.Helper()
+				must(j.RequestPhaseSecret(ctx, r, id))
+				_, rows, e := j.Inspect(ctx, r)
+				must(e)
+				for _, p := range rows {
+					if p.Phase == id.Phase {
+						name := id.Name + "-transfer"
+						if id.Phase == workspace.Agent {
+							name = id.Name + "-agent"
+						}
+						v := kube.WorkspacePhaseSecretReceipt{Name: name, UID: types.UID(uuid.NewString()), CertificateDigest: p.CredentialDigest, DataDigest: strings.Repeat("a", 64)}
+						must(j.ObservePhaseSecret(ctx, r, id, v))
+						return v
+					}
+				}
+				t.Fatal("missing phase")
+				return kube.WorkspacePhaseSecretReceipt{}
+			}
+			stop := func(id workspace.PhaseIdentity, sec kube.WorkspacePhaseSecretReceipt) {
+				t.Helper()
+				now := time.Now().UTC().Truncate(time.Microsecond)
+				s := kube.WorkspacePhaseStopReceipt{Handle: kube.Handle{Name: id.Name, UID: types.UID(id.PodUID)}, PlanDigest: id.PlanDigest, Kind: kube.WorkspacePhaseTerminated, NodeName: "fixture-node", ContainerID: "fixture://" + uuid.NewString(), StartedAt: now.Add(-time.Second), FinishedAt: now, Phase: "Succeeded", Reason: "Completed"}
+				if id.Phase == workspace.Agent {
+					s.SidecarDigest = strings.Repeat("b", 64)
+				}
+				raw, e := json.Marshal(s)
+				must(e)
+				d := sha256.Sum256(raw)
+				s.Digest = hex.EncodeToString(d[:])
+				digest, e := j.ObserveProviderStop(ctx, r, id, s)
+				must(e)
+				must(j.RequestPhaseSecretRemoval(ctx, r, id, s, sec))
+				must(j.ObservePhaseSecretRemoved(ctx, r, id, s, sec))
+				must(j.ObserveAbsent(ctx, r, id, digest))
+			}
+			start := func(phase string) (workspace.PhaseIdentity, tls.Certificate, kube.WorkspacePhaseSecretReceipt) {
+				t.Helper()
+				id := stage
+				id.Phase = phase
+				id.Name = workspace.ExpectedPhaseName(r.ExecutionID, r.Fence, phase)
+				id.PodUID = uuid.NewString()
+				plan := workspace.PhasePlan{Phase: phase, Name: id.Name, Digest: id.PlanDigest, RunSeconds: 60}
+				must(j.PlanPhase(ctx, r, plan))
+				must(j.RequestPhaseCreate(ctx, r, plan))
+				must(j.ObservePod(ctx, r, id))
+				var cred tls.Certificate
+				if phase != workspace.Agent {
+					key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+					must(e)
+					csr, e := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, key)
+					must(e)
+					cert, e := a.Issue(ctx, j, r, id, csr, time.Now().Add(2*time.Minute))
+					must(e)
+					cred = tls.Certificate{Certificate: [][]byte{cert.DER}, PrivateKey: key}
+				}
+				must(j.RequestActivate(ctx, r, id))
+				must(j.ConfirmActivation(ctx, r, id))
+				if phase == workspace.Agent {
+					must(j.RequestAgentCredential(ctx, r, id.PodUID))
+					must(j.RecordAgentCredential(ctx, r, id.PodUID, strings.Repeat("c", 64), time.Now().Add(time.Minute).UTC()))
+				}
+				return id, cred, secret(id)
+			}
+			must(j.RequestActivate(ctx, r, stage))
+			must(j.ConfirmActivation(ctx, r, stage))
+			stageSecret := secret(stage)
+			data, header := do(stageClient, "GET", workspaceStagePath, nil, "", 200)
+			stageProof, e := decodeWorkspaceStageProof([]string{header})
+			must(e)
+			do(stageClient, "POST", workspaceStageAckPath, nil, header, 204)
+			mount := t.TempDir()
+			dest, e := artifact.MaterializeSnapshotTransfer(ctx, mount, bytes.NewReader(data), stageProof, artifact.DefaultLimits(), nil)
+			must(e)
+			must(os.Rename(dest, filepath.Join(mount, "source")))
+			stop(stage, stageSecret)
+			agent, _, agentSecret := start(workspace.Agent)
+			must(os.WriteFile(filepath.Join(mount, "source", "nested", "source.txt"), []byte("synthetic reviewed edit\n"), 0600))
+			stop(agent, agentSecret)
+			collector, collectorTLS, collectorSecret := start(workspace.Collector)
+			collectorClient := inferenceClient(t, server, collectorTLS)
+			osroot, e := os.OpenRoot(mount)
+			must(e)
+			defer osroot.Close()
+			snap, proof, e := artifact.CaptureWorkspaceTransfer(ctx, osroot, artifact.DefaultLimits(), nil)
+			must(e)
+			var body bytes.Buffer
+			_, e = artifact.EncodeSnapshotTransfer(ctx, &body, snap, proof.GitTree, artifact.DefaultLimits(), nil)
+			must(e)
+			h := encodeWorkspaceStageProof(proof)
+			do(stageClient, "POST", workspaceCollectorPath, body.Bytes(), h, 403)
+			do(collectorClient, "POST", workspaceCollectorPath, append(append([]byte(nil), body.Bytes()...), 0), h, 400)
+			f.mode.Store("revoked")
+			do(collectorClient, "POST", workspaceCollectorPath, body.Bytes(), h, 403)
+			f.mode.Store("")
+			var count int64
+			must(f.f.db.Model(&model.ExecutionArtifact{}).Where("execution_id = ?", r.ExecutionID).Count(&count).Error)
+			if count != 0 {
+				t.Fatal("unverified candidate persisted")
+			}
+			// The original source proof is a mandatory part of the
+			// candidate, even if the pinned GitHub tree still agrees.
+			f.mutate(t, func(tx *gorm.DB) error {
+				return tx.Model(&model.SourceStageReceipt{}).Where("execution_id = ?", r.ExecutionID).Update("wire_sha256", strings.Repeat("0", 64)).Error
+			})
+			do(collectorClient, "POST", workspaceCollectorPath, body.Bytes(), h, 403)
+			f.mutate(t, func(tx *gorm.DB) error {
+				return tx.Model(&model.SourceStageReceipt{}).Where("execution_id = ?", r.ExecutionID).Update("wire_sha256", stageProof.WireSHA256).Error
+			})
+			do(collectorClient, "POST", workspaceCollectorPath, body.Bytes(), h, 204)
+			var row model.ExecutionArtifact
+			must(f.f.db.Take(&row, "execution_id = ?", r.ExecutionID).Error)
+			first := artifact.ArtifactDigest(row)
+			if bytes.Contains(row.Ciphertext, []byte("synthetic reviewed edit")) || bytes.Contains(row.Ciphertext, []byte(githubAliceToken)) {
+				t.Fatal("plaintext candidate")
+			}
+			do(collectorClient, "POST", workspaceCollectorPath, body.Bytes(), h, 204)
+			must(f.f.db.Take(&row, "execution_id = ?", r.ExecutionID).Error)
+			if artifact.ArtifactDigest(row) != first {
+				t.Fatal("replay overwrote ciphertext")
+			}
+			must(os.WriteFile(filepath.Join(mount, "source", "nested", "source.txt"), []byte("different replay\n"), 0600))
+			different, otherProof, e := artifact.CaptureWorkspaceTransfer(ctx, osroot, artifact.DefaultLimits(), nil)
+			must(e)
+			var otherBody bytes.Buffer
+			_, e = artifact.EncodeSnapshotTransfer(ctx, &otherBody, different, otherProof.GitTree, artifact.DefaultLimits(), nil)
+			must(e)
+			do(collectorClient, "POST", workspaceCollectorPath, otherBody.Bytes(), encodeWorkspaceStageProof(otherProof), 403)
+
+			if _, e = store.Get(ctx, f.f.alice, r.ExecutionID); e == nil {
+				t.Fatal("prefinal candidate readable")
+			}
+			if e = store.ObserveWorkspaceResult(ctx, r); e == nil {
+				t.Fatal("live collector accepted")
+			}
+			stop(collector, collectorSecret)
+			do(collectorClient, "POST", workspaceCollectorPath, body.Bytes(), h, 403)
+			must(store.ObserveWorkspaceResult(ctx, r))
+			if _, e = store.Get(ctx, f.f.alice, r.ExecutionID); e == nil {
+				t.Fatal("unreclaimed candidate readable")
+			}
+			w, _, e := j.Inspect(ctx, r)
+			must(e)
+			var plan kube.WorkspacePlan
+			must(json.Unmarshal([]byte(w.PlanJSON), &plan))
+			bound := kube.BoundWorkspace{Claim: kube.ClaimReceipt{Name: w.ClaimName, UID: types.UID(w.ClaimUID), PlanDigest: w.PlanDigest}, PVName: w.PVName, PVUID: types.UID(w.PVUID), VolumeDigest: w.VolumeDigest}
+			digest, e := kube.ReclaimDigest(plan, bound)
+			must(e)
+			reclaim := kube.ReclaimProof{Bound: bound, Digest: digest}
+			must(j.RequestReclaim(ctx, r, reclaim))
+			must(j.ObserveReclaimed(ctx, r, reclaim))
+			if cancelled {
+				f.mutate(t, func(tx *gorm.DB) error {
+					return tx.Model(&model.Session{}).Where("id = ?", r.SessionID).Update("status", model.CancelRequested).Error
+				})
+			} else {
+				// A candidate changed or lost after attachment cannot finalize success.
+				f.mutate(t, func(tx *gorm.DB) error {
+					return tx.Model(&model.ExecutionArtifact{}).Where("execution_id = ?", r.ExecutionID).Update("ciphertext", []byte("corrupt")).Error
+				})
+				if e = store.FinishWorkspace(ctx, r); e == nil {
+					t.Fatal("corrupted candidate finalized")
+				}
+				f.mutate(t, func(tx *gorm.DB) error {
+					return tx.Model(&model.ExecutionArtifact{}).Where("execution_id = ?", r.ExecutionID).Update("ciphertext", row.Ciphertext).Error
+				})
+				if e = j.Finish(ctx, r); e == nil {
+					t.Fatal("finalization without verifier")
+				}
+			}
+			must(store.FinishWorkspace(ctx, r))
+			if cancelled {
+				must(f.f.db.Model(&model.ExecutionArtifact{}).Where("execution_id = ?", r.ExecutionID).Count(&count).Error)
+				if count != 0 {
+					t.Fatal("cancelled candidate retained")
+				}
+				if _, e = store.Get(ctx, f.f.alice, r.ExecutionID); e == nil {
+					t.Fatal("cancelled candidate readable")
+				}
+			} else {
+				got, e := store.Get(ctx, f.f.alice, r.ExecutionID)
+				must(e)
+				if !bytes.Contains(got.Patch, []byte("synthetic reviewed edit")) || got.BaseTree != stageProof.GitTree || got.ResultTree != proof.GitTree {
+					t.Fatal("wrong result patch")
+				}
+				if _, e = store.Get(ctx, f.f.bob, r.ExecutionID); e == nil {
+					t.Fatal("other owner read candidate")
+				}
+				f.mode.Store("revoked")
+				if _, e = store.Get(ctx, f.f.alice, r.ExecutionID); e == nil {
+					t.Fatal("revoked repository result readable")
+				}
+			}
+			if entries, e := os.ReadDir(parent); e != nil || len(entries) != 0 {
+				t.Fatal("trusted scratch not cleared", e)
+			}
+		})
+	}
+}

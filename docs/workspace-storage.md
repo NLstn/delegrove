@@ -113,21 +113,29 @@ guard and increments the fence atomically with the journal transition;
 missing or ambiguous evidence holds the allocation. It cannot start a
 second attempt or create a new provider resource.
 
-No production caller, phase Pod dispatch or transfer authentication is
-connected yet. The future trusted coordinator must
-recheck live storage and Kubernetes admission before activating, verify
-all expected container statuses (including sidecars) for positive
-termination and recheck the exact namespace incarnation and graceful
-absence. The agent's existing external workload record consumed by the
-credential broker must be kept atomically consistent with this journal;
-no second independent agent execution may be launched. Stage/collector
-have separate fixed helper images and distinct short-lived per-phase
-authentication, never reusable Git/provider credentials. Use the actual
-source broker receipts for the sender and a genuinely authenticated
-receiver/collector, not the synthetic verifier from unit tests. Use
-`CaptureWorkspace` from the artifact stack only on the trusted mounted
-PVC descriptor after stopping all writers; do not follow agent root paths.
-Integrate verified encrypted artifact persistence before release.
+No production coordinator or publicly assignable shared execution is
+enabled. The private stage, agent and collector phase provider now records
+positive admission, immutable Secret and Pod identities, positive terminal
+status and absence. The agent's external workload receipt consumed by
+the inference broker is atomically mirrored with its phase journal, and
+its pinned OpenCode process runs without reusable provider credentials.
+Stage and collector use separate authenticated phase-mTLS routes, fixed
+helper images and short-lived certificates scoped to the exact original
+lease and Pod. The stage sender and receiver commit matching source proof.
+The collector accepts only bounded framed snapshots from an authorized
+collector after the stage and agent stopped and their Pods and Secrets
+were removed. It independently reloads the authorized pinned GitHub base,
+compares it to the durable source receipt, constructs a patch and commits
+an encrypted private candidate atomically with the collector transfer
+proof, before returning HTTP 204. Replayed identical uploads cannot
+replace ciphertext. The candidate is not publicly visible until collector
+termination, absence, artifact verification, storage reclamation and a
+final successful journal commit, which rechecks the exact artifact.
+Cancellation removes the candidate; current repository authorization is
+required for retrieval. The trusted result service owns this private
+database access; a restricted worker must not be granted direct access.
+The installation-bound coordinator and combined live three-phase test
+remain to be integrated.
 
 The private guarded reclaimer records a durable witness of the exact bound
 PV's CSI external-provisioner deletion finalizer before requesting normal
