@@ -90,28 +90,9 @@ func newWorkspaceCapabilityClient(origin string, caPEM []byte, p WorkspaceCapabi
 		token.ExpiresAt.After(time.Now().Add(11*time.Minute)) {
 		return nil, ErrUncertain
 	}
-	u, e := url.Parse(origin)
-	if e != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawPath != "" || u.RawQuery != "" ||
-		u.ForceQuery || u.Fragment != "" || u.Opaque != "" || u.String() != origin || len(caPEM) == 0 || len(caPEM) > 64<<10 {
-		return nil, ErrUncertain
-	}
-	roots := x509.NewCertPool()
-	// Require explicit CA certificates only, with no system-root fallback.
-	restPEM := bytes.TrimSpace(caPEM)
-	for len(restPEM) != 0 {
-		if !bytes.HasPrefix(restPEM, []byte("-----BEGIN CERTIFICATE-----")) {
-			return nil, ErrUncertain
-		}
-		block, remaining := pem.Decode(restPEM)
-		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
-			return nil, ErrUncertain
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil || !cert.IsCA || cert.KeyUsage&x509.KeyUsageCertSign == 0 {
-			return nil, ErrUncertain
-		}
-		roots.AddCert(cert)
-		restPEM = bytes.TrimSpace(remaining)
+	u, roots, e := workspaceCapabilityEndpoint(origin, caPEM)
+	if e != nil {
+		return nil, e
 	}
 	base := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}, TLSHandshakeTimeout: 5 * time.Second,
 		ResponseHeaderTimeout: 10 * time.Second, DisableCompression: true, IdleConnTimeout: 15 * time.Second}
@@ -190,4 +171,40 @@ func AcceptWorkspaceCapabilityHandoff(p WorkspaceCapabilityPlan, digest, bearer 
 		return WorkspaceCapabilityToken{}, ErrUncertain
 	}
 	return WorkspaceCapabilityToken{bearer: bearer, planDigest: d, ExpiresAt: expiry}, nil
+}
+
+// ValidateWorkspaceCapabilityEndpoint rejects malformed or ambient API
+// trust before a worker can request its first one-shot capability.
+func ValidateWorkspaceCapabilityEndpoint(origin string, caPEM []byte) error {
+	_, _, e := workspaceCapabilityEndpoint(origin, caPEM)
+	return e
+}
+func workspaceCapabilityEndpoint(origin string, caPEM []byte) (*url.URL, *x509.CertPool, error) {
+	u, e := url.Parse(origin)
+	if e != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawPath != "" || u.RawQuery != "" ||
+		u.ForceQuery || u.Fragment != "" || u.Opaque != "" || u.String() != origin || len(caPEM) == 0 || len(caPEM) > 64<<10 {
+		return nil, nil, ErrUncertain
+	}
+	roots := x509.NewCertPool()
+	// Require explicit CA certificates only, with no system-root fallback.
+	restPEM := bytes.TrimSpace(caPEM)
+	if len(restPEM) == 0 {
+		return nil, nil, ErrUncertain
+	}
+	for len(restPEM) != 0 {
+		if !bytes.HasPrefix(restPEM, []byte("-----BEGIN CERTIFICATE-----")) {
+			return nil, nil, ErrUncertain
+		}
+		block, remaining := pem.Decode(restPEM)
+		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
+			return nil, nil, ErrUncertain
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil || !cert.IsCA || cert.KeyUsage&x509.KeyUsageCertSign == 0 {
+			return nil, nil, ErrUncertain
+		}
+		roots.AddCert(cert)
+		restPEM = bytes.TrimSpace(remaining)
+	}
+	return u, roots, nil
 }
