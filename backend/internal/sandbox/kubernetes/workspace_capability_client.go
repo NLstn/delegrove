@@ -159,3 +159,15 @@ func (c *WorkspaceCapabilityClient) Close() {
 		c.transport.close()
 	}
 }
+
+// AcceptWorkspaceCapabilityHandoff reconstructs the transient token only
+// after a trusted controller client has authenticated its private mTLS
+// response and independently verified the exact plan/digest. It is not a
+// credential verifier: Kubernetes authenticates the bearer itself.
+func AcceptWorkspaceCapabilityHandoff(p WorkspaceCapabilityPlan, digest, bearer string, expiry time.Time) (WorkspaceCapabilityToken, error) {
+	d, e := p.Digest()
+	if e != nil || d != digest || !validCapabilityBearer(bearer) || !expiry.After(time.Now()) || expiry.After(time.Now().Add(11*time.Minute)) {
+		return WorkspaceCapabilityToken{}, ErrUncertain
+	}
+	return WorkspaceCapabilityToken{bearer: bearer, planDigest: d, ExpiresAt: expiry}, nil
+}
