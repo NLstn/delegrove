@@ -139,6 +139,15 @@ func (b *Broker) Mint(ctx context.Context, ref ExecutionRef, name, operation str
 	return b.mintScoped(ctx, ref, name, operation, "")
 }
 func (b *Broker) mintScoped(ctx context.Context, ref ExecutionRef, name, operation, argument string) (string, error) {
+	return b.mintScopedWithGuard(ctx, ref, name, operation, argument, nil)
+}
+
+// Only the internal MCP path can supply its authenticated ticket and budget
+// guard. Generic mint/use remains unable to access the workspace adapter.
+func (b *Broker) mintScopedWithGuard(ctx context.Context, ref ExecutionRef, name, operation, argument string, guard jiraGrantGuard) (string, error) {
+	if guard != nil && operation != jiraIssueOperation {
+		return "", ErrDenied
+	}
 	if !namePattern.MatchString(name) || !namePattern.MatchString(operation) {
 		return "", ErrInvalid
 	}
@@ -149,7 +158,7 @@ func (b *Broker) mintScoped(ctx context.Context, ref ExecutionRef, name, operati
 	token := base64.RawURLEncoding.EncodeToString(raw[:])
 	digest, _ := grantDigest(token)
 	e := b.trustedTx(ctx, func(tx *gorm.DB) error {
-		live, e := b.live(tx, ref)
+		live, e := b.liveChecked(tx, ref, guard != nil)
 		if e != nil {
 			return e
 		}
@@ -173,6 +182,11 @@ func (b *Broker) mintScoped(ctx context.Context, ref ExecutionRef, name, operati
 			return ErrDenied
 		}
 		receipt := model.ConnectionGrant{Digest: digest, ConnectionID: c.ID, ConnectionRevision: c.Revision, GenerationID: g.ID, PolicyDigest: a.digest, OwnerID: live.scope.Owner, TeamID: live.scope.Team, ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, HolderID: ref.HolderID, Fence: ref.Fence, PodUID: ref.PodUID, ExecutionBinding: ref.Binding, AccessRevision: live.revision, Audience: a.binding.Audience, Operation: operation, ArgumentDigest: grantArgumentDigest(argument), ExpiresAt: expiry}
+		if guard != nil {
+			if e := guard(tx, receipt, a); e != nil {
+				return e
+			}
+		}
 		return tx.Create(&receipt).Error
 	})
 	if e != nil {
@@ -184,9 +198,15 @@ func (b *Broker) checkGrant(tx *gorm.DB, ref ExecutionRef, digest, operation str
 	return b.checkScopedGrant(tx, ref, digest, operation, "", consumed)
 }
 func (b *Broker) checkScopedGrant(tx *gorm.DB, ref ExecutionRef, digest, operation, argument string, consumed bool) (model.ConnectionGrant, approved, error) {
+	return b.checkScopedGrantWithGuard(tx, ref, digest, operation, argument, consumed, nil)
+}
+func (b *Broker) checkScopedGrantWithGuard(tx *gorm.DB, ref ExecutionRef, digest, operation, argument string, consumed bool, guard jiraGrantGuard) (model.ConnectionGrant, approved, error) {
 	var grant model.ConnectionGrant
 	var a approved
-	live, e := b.live(tx, ref)
+	if guard != nil && operation != jiraIssueOperation {
+		return grant, a, ErrDenied
+	}
+	live, e := b.liveChecked(tx, ref, guard != nil)
 	if e != nil {
 		return grant, a, e
 	}
@@ -212,6 +232,11 @@ func (b *Broker) checkScopedGrant(tx *gorm.DB, ref ExecutionRef, digest, operati
 	}
 	if e = approvedForExecution(tx, ref, live, a); e != nil {
 		return grant, a, e
+	}
+	if guard != nil {
+		if e := guard(tx, grant, a); e != nil {
+			return grant, a, e
+		}
 	}
 	if !consumed {
 		r := tx.Model(&grant).Where("consumed_at IS NULL").Update("consumed_at", live.now)
