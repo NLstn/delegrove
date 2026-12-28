@@ -1,10 +1,11 @@
 # Repository staging and reviewable patch artifacts
 
-Issue #25 now has Linux-only, bounded GitHub source staging and patch
-construction primitives. Neither is wired to the worker or public API. The
-current tests use synthetic repositories and loopback TLS, not actual user
-credentials or private GitHub repositories. The OAuth flow, encrypted credential
-storage, execution authorization, artifact access and expiry remain required.
+Issue #25 now has Linux-only, bounded GitHub source staging, patch
+construction and authenticated encrypted result-storage primitives. These
+are not wired to the production worker or public API. Current tests use
+synthetic repositories and loopback TLS, not actual user credentials or
+private GitHub repositories. The GitHub OAuth/vault resolver and trusted
+workspace coordinator remain required before production use.
 
 ## Trusted boundaries
 
@@ -28,9 +29,8 @@ storage, execution authorization, artifact access and expiry remain required.
    does not trust an agent-created commit.
 4. Known credential canaries in paths, either file snapshot or the resulting
    patch fail the export; the collector does not silently rewrite patch bytes
-   or claim that arbitrary unknown secrets can be reliably detected. Redacted
-   diagnostic logs, owner-only artifact retrieval, encryption, durable
-   lifecycle/retention and revocation checks remain separately required.
+   or claim that arbitrary unknown secrets can be reliably detected. The separate result service below adds redacted logs, encrypted
+   storage, owner-only retrieval, retention and current access checks.
 
 The initial defaults are 4,096 files, 8 MiB per file, 64 MiB total snapshot,
 8 MiB maximum patch; an operator may set bounded limits. Unsupported symlink
@@ -100,3 +100,83 @@ new tip and proves a patch from the staged result applies to that original Git
 base. A token revoked after blob reads causes removal of the local stage. These
 are synthetic official-protocol tests, not a claim that a real GitHub App has
 been installed or authenticated.
+
+## Encrypted result storage and retrieval
+
+The trusted `ResultStore` is a private database-backed primitive and a
+separate HTTP handler, not an OData entity. The server does **not** mount it in
+a production deployment yet: the GitHub App user-token/vault resolver and
+stopped-workspace execution coordinator must first be implemented and tested.
+It will not accept a token, owner identity, repository URL, key, storage path
+or receipt from a browser or from an agent pod.
+
+The storage path validates a current owner/team membership, immutable pinned
+session/repository, terminal execution, matching lease/fence and durable
+sandbox termination/cleanup evidence. The coordinator must capture the
+immutable stopped snapshot before destroying the filesystem and pass only
+trusted snapshots and bounded output to this service. The exit code comes
+from the actual terminal container receipt, not agent-authored text.
+Cancelled or unproven attempts cannot publish a result. The terminal receipt
+identity is authenticated inside the encrypted result.
+
+- The database holds only indexed ownership/execution/session IDs, expiry,
+  key ID and authenticated ciphertext. The ciphertext contains base SHA,
+  changed-file inventory, patch bytes, sanitized output, exit code and
+  the exact repository and terminal proof. Worker grants do not permit
+  reads or writes on this table.
+- AES-256-GCM uses random nonces and authenticates all plaintext index fields
+  as associated data. A trusted operator supplies a separate active data key
+  and a bounded ring of previous keys. They are never provided to a runner or
+  stored with the result rows. Rotation writes new results with the active key;
+  retained older keys can decrypt previous results. Removing a key denies
+  decryption of its old artifacts. A production key provisioning/rotation
+  process is still required (for example via existing vault infrastructure).
+- Known raw credential canaries and common encodings cause patch export to
+  fail rather than corrupting a patch by editing it. Conservative token
+  patterns also deny changed files containing likely reusable credentials,
+  including binary changes. Bounded diagnostic output is normalized to
+  inert UTF-8, known tokens and common encodings are redacted; suspected
+  residual credentials/private keys cause the log to be withheld. No scanner
+  can establish that arbitrary unknown or transformed secrets are absent.
+  Reusable credentials must remain outside the agent sandbox.
+- Defaults: seven days from the execution's terminal timestamp (not the
+  time of a retry), at most 100 retained artifacts and 128 MiB of ciphertext
+  per owner across teams; 1 MiB of diagnostic output and changed-path inventory, bounded patch/snapshot
+  limits above, and one immutable result per execution. Operator configuration
+  can lower or raise these within documented code bounds. Read checks expire
+  the result even before maintenance deletes the row. The trusted purge
+  removes at most 100 expired rows per pass; recurring maintenance and backup
+  retention must be configured with the production service. This does not
+  promise physical erasure from old database backups.
+
+For every metadata or patch request the service checks the requesting owner
+and current team role (including for administrators), exact completion proof,
+expiry and current approved credential generation. It reads a usable user
+token through the trusted resolver, never the old token from a saved result,
+and revalidates the live GitHub user/installation/repository/approved branch
+and base tree. It rechecks local authorization immediately before and after
+each upstream authorization GET and again before returning content. Local
+membership removal, disconnection, suspended or removed GitHub installation,
+repository access removal or removal of the pinned commit from approved
+history all deny retrieval. A freshly authorized replacement credential can
+retrieve the prior result if still authorized. The token is not stored in
+the artifact. No GitHub writes or installation-only fallback credentials.
+
+The authenticated handler supports `GET /artifacts/{executionId}` for JSON
+metadata and `GET /artifacts/{executionId}/patch` for the binary-safe exact
+Git patch attachment. Both independently recheck access and send private,
+no-store responses. The patch is not embedded in JSON; downloads do not use
+runner-provided filenames or reusable presigned URLs. No generic listing or
+write route is provided. The standard OIDC/team middleware must wrap the
+handler. A production user interface is deferred until the coordinator and
+credential resolver are integrated.
+
+The synthetic integration tests exercise the exact HTTP handler over loopback
+and apply the **downloaded** patch to a real pinned disposable Git commit,
+verifying the exact result tree and terminal exit code. They test two users,
+two teams, platform/team admins without cross-owner access, no upstream reads
+on unauthorized requests, live GitHub and local mid-request revocation, key
+rotation and tamper denial, expiry and purge, concurrent immutable saves,
+cross-team storage quota and known token redaction. Tests run on SQLite and
+PostgreSQL 17 in CI; no production credential, private repository, real
+user data, push or PR operation is exercised.

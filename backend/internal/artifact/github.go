@@ -195,14 +195,35 @@ func pageQuery(page int) string { return "?per_page=100&page=" + strconv.Itoa(pa
 // exact repository, not from a browser-supplied tree or another repo URL.
 // Use again immediately before dispatch/result retrieval in the coordinator.
 func (m *GitHubMaterializer) Authorize(ctx context.Context, b GitHubBinding, commit, token string) (GitHubAuthorization, error) {
+	return m.authorizeChecked(ctx, b, commit, token, nil)
+}
+
+// recheck is supplied only by trusted service code. Revalidate local
+// authority immediately before and after each read, not only around the
+// complete multi-request repository authorization sequence.
+func (m *GitHubMaterializer) authorizeChecked(ctx context.Context, b GitHubBinding, commit, token string, recheck func(context.Context) error) (GitHubAuthorization, error) {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	var out GitHubAuthorization
 	if !b.valid() || !hashPattern.MatchString(commit) || !validGithubToken(token) {
 		return out, ErrRepositoryAccess
 	}
+	get := func(path string, limit int64, out any) error {
+		if recheck != nil {
+			if e := recheck(ctx); e != nil {
+				return e
+			}
+		}
+		if e := m.get(ctx, token, path, limit, out); e != nil {
+			return e
+		}
+		if recheck != nil {
+			return recheck(ctx)
+		}
+		return nil
+	}
 	var user githubIdentity
-	if e := m.get(ctx, token, "/user", 1<<20, &user); e != nil {
+	if e := get("/user", 1<<20, &user); e != nil {
 		return out, e
 	}
 	if user.ID != b.UserID {
@@ -214,7 +235,7 @@ func (m *GitHubMaterializer) Authorize(ctx context.Context, b GitHubBinding, com
 			Total int                  `json:"total_count"`
 			Items []githubInstallation `json:"installations"`
 		}
-		if e := m.get(ctx, token, "/user/installations"+pageQuery(page), 4<<20, &list); e != nil {
+		if e := get("/user/installations"+pageQuery(page), 4<<20, &list); e != nil {
 			return out, e
 		}
 		if list.Total < 0 || len(list.Items) > 100 || len(list.Items) > list.Total {
@@ -242,7 +263,7 @@ func (m *GitHubMaterializer) Authorize(ctx context.Context, b GitHubBinding, com
 			Items []githubRepository `json:"repositories"`
 		}
 		path := "/user/installations/" + strconv.FormatInt(b.InstallationID, 10) + "/repositories" + pageQuery(page)
-		if e := m.get(ctx, token, path, 4<<20, &list); e != nil {
+		if e := get(path, 4<<20, &list); e != nil {
 			return out, e
 		}
 		if list.Total < 0 || len(list.Items) > 100 || len(list.Items) > list.Total {
@@ -266,7 +287,7 @@ func (m *GitHubMaterializer) Authorize(ctx context.Context, b GitHubBinding, com
 	// Revalidate the canonical name immediately before using the name-based Git
 	// data API. This catches rename/transfer/recreation under the old path.
 	var repo githubRepository
-	if e := m.get(ctx, token, b.repositoryPath(), 2<<20, &repo); e != nil {
+	if e := get(b.repositoryPath(), 2<<20, &repo); e != nil {
 		return out, e
 	}
 	if !repositoryMatches(b, repo) || !repo.Permissions["pull"] {
@@ -282,7 +303,7 @@ func (m *GitHubMaterializer) Authorize(ctx context.Context, b GitHubBinding, com
 			SHA  string `json:"sha"`
 		} `json:"object"`
 	}
-	if e := m.get(ctx, token, b.repositoryPath()+"/git/ref/heads/"+b.Branch, 1<<20, &ref); e != nil {
+	if e := get(b.repositoryPath()+"/git/ref/heads/"+b.Branch, 1<<20, &ref); e != nil {
 		return out, e
 	}
 	if ref.Ref != "refs/heads/"+b.Branch || ref.Object.Type != "commit" || !hashPattern.MatchString(ref.Object.SHA) {
@@ -300,7 +321,7 @@ func (m *GitHubMaterializer) Authorize(ctx context.Context, b GitHubBinding, com
 				SHA string `json:"sha"`
 			} `json:"merge_base_commit"`
 		}
-		if e := m.get(ctx, token, b.repositoryPath()+"/compare/"+commit+"..."+ref.Object.SHA+"?per_page=1", 4<<20, &comparison); e != nil {
+		if e := get(b.repositoryPath()+"/compare/"+commit+"..."+ref.Object.SHA+"?per_page=1", 4<<20, &comparison); e != nil {
 			return out, e
 		}
 		if comparison.Status != "ahead" || comparison.Behind != 0 || comparison.Ahead <= 0 || comparison.Base.SHA != commit || comparison.MergeBase.SHA != commit {
@@ -313,7 +334,7 @@ func (m *GitHubMaterializer) Authorize(ctx context.Context, b GitHubBinding, com
 			SHA string `json:"sha"`
 		} `json:"tree"`
 	}
-	if e := m.get(ctx, token, b.repositoryPath()+"/git/commits/"+commit, 2<<20, &c); e != nil {
+	if e := get(b.repositoryPath()+"/git/commits/"+commit, 2<<20, &c); e != nil {
 		return out, e
 	}
 	if c.SHA != commit || !hashPattern.MatchString(c.Tree.SHA) {
