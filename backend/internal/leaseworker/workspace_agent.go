@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
-	"time"
 
 	"github.com/nlstn/delegrove/backend/internal/broker"
 	"github.com/nlstn/delegrove/backend/internal/runner"
@@ -98,7 +97,7 @@ func (s *Store) agentPhaseState(ctx context.Context, c *Claim, g *Guard, cfg age
 		if e != nil {
 			return out, nil, e
 		}
-		seconds = min(int64(600), int64(c.Lease.Deadline.Sub(now)/time.Second))
+		seconds = workspacePhaseSeconds(c.Lease.Deadline.Sub(now), 600)
 	}
 	a := kube.Attempt{ExecutionID: c.Execution.ID, Fence: w.LaunchFence, CPUMilli: c.Session.CPUMilli, MemoryMiB: c.Session.MemoryMiB, ScratchMiB: c.Session.ScratchMiB, Processes: c.Session.Processes, Seconds: seconds}
 	policy := kube.WorkspaceAgentPolicy{Sandbox: cfg.Sandbox, AgentImage: pin.Image, BridgeImage: cfg.BridgeImage, BrokerOrigin: cfg.BrokerOrigin, ModelAlias: pin.ModelAlias, ManifestDigest: w.EnvironmentDigest, InputDigest: pin.Digest}
