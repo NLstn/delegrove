@@ -1,0 +1,54 @@
+package broker
+
+import (
+	"errors"
+	"github.com/nlstn/delegrove/backend/internal/model"
+	"gorm.io/gorm"
+)
+
+// CheckWorkspaceControlRole catches accidental reuse of the migration,
+// browser API or queue-worker login. The control process necessarily reads
+// authorized prompts and owns private signing/receipt state, but it does
+// not create sessions, assign adapters, change memberships or update PATs.
+func CheckWorkspaceControlRole(db *gorm.DB, expectedRole string) error {
+	denied := errors.New("dedicated non-administrative workspace control PostgreSQL role required")
+	if expectedRole == "" || model.CheckManagedRuntimeRole(db) != nil {
+		return denied
+	}
+	var same bool
+	if e := db.Raw("SELECT current_user = ?", expectedRole).Scan(&same).Error; e != nil || !same {
+		return denied
+	}
+	for _, table := range []string{"credentials", "browser_sessions", "login_attempts", "access_events"} {
+		var allowed bool
+		if e := db.Raw(`SELECT has_any_column_privilege(current_user, ?, 'SELECT,INSERT,UPDATE,REFERENCES') OR has_table_privilege(current_user, ?, 'DELETE,TRUNCATE,TRIGGER')`, table, table).Scan(&allowed).Error; e != nil || allowed {
+			return denied
+		}
+	}
+	for _, table := range []string{"users", "memberships", "teams", "profiles", "session_environments", "environment_revisions", "connections", "vault_generations", "platform_quota", "team_quota", "user_quota", "member_quota"} {
+		var allowed bool
+		if e := db.Raw(`SELECT has_any_column_privilege(current_user, ?, 'INSERT,UPDATE,REFERENCES') OR has_table_privilege(current_user, ?, 'DELETE,TRUNCATE,TRIGGER')`, table, table).Scan(&allowed).Error; e != nil || allowed {
+			return denied
+		}
+	}
+	for _, table := range []string{"sessions", "executions", "worker_leases", "external_workloads", "execution_workspaces", "workspace_phases"} {
+		var allowed bool
+		if e := db.Raw(`SELECT has_any_column_privilege(current_user, ?, 'INSERT') OR has_table_privilege(current_user, ?, 'DELETE,TRUNCATE,TRIGGER')`, table, table).Scan(&allowed).Error; e != nil || allowed {
+			return denied
+		}
+	}
+	for _, p := range []struct{ table, column string }{{"sessions", "execution_adapter"}, {"sessions", "execution_binding"}, {"sessions", "prompt"}, {"sessions", "repository"}, {"sessions", "owner_id"}, {"sessions", "team_id"}, {"worker_leases", "holder_id"}, {"worker_leases", "fence"}, {"worker_leases", "binding"}, {"access_policies", "group_policy"}, {"external_workloads", "pod_uid"}, {"external_workloads", "terminal_digest"}, {"external_workloads", "cleanup_confirmed_at"}, {"execution_workspaces", "plan_digest"}, {"execution_workspaces", "launch_fence"}, {"execution_workspaces", "claim_uid"}, {"execution_workspaces", "reclaimed_at"}, {"workspace_phases", "pod_uid"}, {"workspace_phases", "terminal_digest"}, {"workspace_phases", "absent_at"}, {"workspace_phases", "provider_stop_json"}} {
+		var allowed bool
+		if e := db.Raw("SELECT has_column_privilege(current_user, ?, ?, 'UPDATE')", p.table, p.column).Scan(&allowed).Error; e != nil || allowed {
+			return denied
+		}
+	}
+	// Catch obviously incomplete roles before performing expensive runtime probes.
+	for _, p := range []struct{ table, column, verb string }{{"sessions", "prompt", "SELECT"}, {"sessions", "status", "UPDATE"}, {"access_policies", "revision", "UPDATE"}, {"execution_workspaces", "agent_input_digest", "UPDATE"}, {"workspace_phases", "credential_digest", "UPDATE"}, {"workspace_capability_grants", "digest", "INSERT"}, {"inference_tickets", "digest", "INSERT"}, {"mcp_invocations", "id", "INSERT"}, {"execution_artifacts", "execution_id", "INSERT"}, {"execution_usage", "execution_id", "INSERT"}} {
+		var allowed bool
+		if e := db.Raw("SELECT has_column_privilege(current_user, ?, ?, ?)", p.table, p.column, p.verb).Scan(&allowed).Error; e != nil || !allowed {
+			return denied
+		}
+	}
+	return nil
+}
