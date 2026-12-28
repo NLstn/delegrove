@@ -134,8 +134,15 @@ final successful journal commit, which rechecks the exact artifact.
 Cancellation removes the candidate; current repository authorization is
 required for retrieval. The trusted result service owns this private
 database access; a restricted worker must not be granted direct access.
-The installation-bound coordinator and combined live three-phase test
-remain to be integrated.
+The separate controller-mTLS result endpoint pins its dedicated issuer,
+derives the holder and installation from the certificate, and receives only
+the execution/session/fence. The worker's completion path checks stopped
+phase evidence, requests exact artifact verification, then reclaims the
+workspace and asks the service to finalize. A lost final acknowledgement
+is reconciled from the matching terminal lease, session and execution
+transaction. No candidate bytes or patch cross this controller boundary.
+The public assignment, production dispatcher, and combined live
+three-phase test remain to be integrated.
 
 The private guarded reclaimer records a durable witness of the exact bound
 PV's CSI external-provisioner deletion finalizer before requesting normal

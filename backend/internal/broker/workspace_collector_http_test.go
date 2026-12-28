@@ -69,6 +69,29 @@ func TestWorkspaceCollectorEncryptedCommitAndFinalization(t *testing.T) {
 			server.StartTLS()
 			defer server.Close()
 			stageClient := inferenceClient(t, server, stageTLS)
+			// The result controller has a separate pinned issuer. Even a
+			// synthetically forged controller URI from the phase CA is denied.
+			controllerCA := makeWorkloadCA(t)
+			resultHandler, e := WorkspaceResultControllerHandler(controllerCA.cert, store)
+			must(e)
+			rs := httptest.NewUnstartedServer(resultHandler)
+			combined := controllerCA.pool.Clone()
+			combined.AddCert(ca.cert)
+			rs.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: combined}
+			rs.StartTLS()
+			defer rs.Close()
+			roots := x509.NewCertPool()
+			roots.AddCert(rs.Certificate())
+			controller := func(issuer workloadCA, holder uuid.UUID) *ControllerClient {
+				client, e := NewControllerClient(rs.URL, roots, ca.pool, controllerCredential(t, issuer, r.Binding, holder))
+				must(e)
+				t.Cleanup(client.Close)
+				return client
+			}
+			trusted := controller(controllerCA, r.HolderID)
+			wrongHolder := controller(controllerCA, uuid.New())
+			wrongIssuer := controller(ca, r.HolderID)
+
 			do := func(client *http.Client, method, path string, body []byte, proof string, want int) ([]byte, string) {
 				t.Helper()
 				var rd io.Reader
@@ -230,7 +253,20 @@ func TestWorkspaceCollectorEncryptedCommitAndFinalization(t *testing.T) {
 			}
 			stop(collector, collectorSecret)
 			do(collectorClient, "POST", workspaceCollectorPath, body.Bytes(), h, 403)
-			must(store.ObserveWorkspaceResult(ctx, r))
+			if e = wrongHolder.ObserveWorkspaceResult(ctx, r); e == nil {
+				t.Fatal("other controller holder attached result")
+			}
+			if e = wrongIssuer.ObserveWorkspaceResult(ctx, r); e == nil {
+				t.Fatal("other issuer attached result")
+			}
+			stale := r
+			stale.Fence++
+			if e = trusted.ObserveWorkspaceResult(ctx, stale); e == nil {
+				t.Fatal("stale fence attached result")
+			}
+			must(trusted.ObserveWorkspaceResult(ctx, r))
+			must(trusted.ObserveWorkspaceResult(ctx, r))
+
 			if _, e = store.Get(ctx, f.f.alice, r.ExecutionID); e == nil {
 				t.Fatal("unreclaimed candidate readable")
 			}
@@ -253,7 +289,7 @@ func TestWorkspaceCollectorEncryptedCommitAndFinalization(t *testing.T) {
 				f.mutate(t, func(tx *gorm.DB) error {
 					return tx.Model(&model.ExecutionArtifact{}).Where("execution_id = ?", r.ExecutionID).Update("ciphertext", []byte("corrupt")).Error
 				})
-				if e = store.FinishWorkspace(ctx, r); e == nil {
+				if e = trusted.FinishWorkspace(ctx, r); e == nil {
 					t.Fatal("corrupted candidate finalized")
 				}
 				f.mutate(t, func(tx *gorm.DB) error {
@@ -263,7 +299,13 @@ func TestWorkspaceCollectorEncryptedCommitAndFinalization(t *testing.T) {
 					t.Fatal("finalization without verifier")
 				}
 			}
-			must(store.FinishWorkspace(ctx, r))
+			if e = wrongHolder.FinishWorkspace(ctx, r); e == nil {
+				t.Fatal("other controller finalized result")
+			}
+			if e = wrongIssuer.FinishWorkspace(ctx, r); e == nil {
+				t.Fatal("wrong issuer finalized result")
+			}
+			must(trusted.FinishWorkspace(ctx, r))
 			if cancelled {
 				must(f.f.db.Model(&model.ExecutionArtifact{}).Where("execution_id = ?", r.ExecutionID).Count(&count).Error)
 				if count != 0 {
