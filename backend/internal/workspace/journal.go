@@ -638,6 +638,10 @@ const (
 	CollectorProof = "collector"
 )
 
+// Digest returns the canonical transfer receipt digest. It does not grant
+// authority; the authenticated journal must still verify the phase and proof.
+func (e TransferEvidence) Digest(sizeMiB int64) (string, error) { return e.digest(sizeMiB) }
+
 func (e TransferEvidence) digest(sizeMiB int64) (string, error) {
 	if e.TransferID == uuid.Nil || !hashValid(e.GitTree, 20) || !hashValid(e.WireSHA256, 32) ||
 		e.Files < 0 || e.Files > 16384 || e.ContentBytes < 0 || e.ContentBytes > 256<<20 ||
@@ -1124,7 +1128,7 @@ func (j *Journal) FinalizationReady(ctx context.Context, r Ref) error {
 // terminal-and-absent phases and exact storage reclamation. Revocation or
 // cancellation during cleanup overrides success. This is still only a
 // private primitive; the future real adapter is not assignable/claimable.
-func (j *Journal) Finish(ctx context.Context, r Ref) error {
+func (j *Journal) Finish(ctx context.Context, r Ref, verify ...ResultVerifier) error {
 	return j.transaction(ctx, r, true, func(l *locked) error {
 		all, e := l.phases()
 		if e != nil {
@@ -1153,6 +1157,18 @@ func (j *Journal) Finish(ctx context.Context, r Ref) error {
 		if !validResult(result) {
 			return ErrUncertain
 		}
+		// An expired, purged or corrupted candidate must not turn into
+		// a successful execution merely because an earlier observation
+		// attached a digest. Check persisted ciphertext again under this lock.
+		if result == model.Succeeded {
+			if len(verify) != 1 || verify[0] == nil || l.row.ArtifactID == nil {
+				return ErrUncertain
+			}
+			ev := ResultEvidence{Collector: l.identity(all[Collector]), CollectorDigest: l.row.CollectorDigest, ArtifactID: *l.row.ArtifactID, ArtifactDigest: l.row.ArtifactDigest}
+			if e = verify[0](l.tx, l.scope, l.session.ID, ev); e != nil {
+				return ErrUncertain
+			}
+		}
 		if reason == "" {
 			switch result {
 			case model.Succeeded:
@@ -1166,6 +1182,13 @@ func (j *Journal) Finish(ctx context.Context, r Ref) error {
 		workspaceUpdates := map[string]any{"finalized_at": l.now}
 		if result != model.Succeeded && l.row.AbortedAt == nil {
 			workspaceUpdates["aborted_at"] = l.now
+		}
+		// A prefinal candidate is private and must not survive unsuccessful
+		// finalization. Scope the deletion to the exact execution/owner/team.
+		if result != model.Succeeded {
+			if e = l.tx.Where("execution_id = ? AND session_id = ? AND owner_id = ? AND team_id = ?", l.execution.ID, l.session.ID, l.scope.Owner, l.scope.Team).Delete(&model.ExecutionArtifact{}).Error; e != nil {
+				return e
+			}
 		}
 		if e = l.update(workspaceUpdates); e != nil {
 			return e

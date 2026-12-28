@@ -553,7 +553,7 @@ func TestWorkspaceJournalSuccessfulSequence(t *testing.T) {
 		}
 		duplicate := model.ExecutionUsage{ExecutionID: r.ExecutionID, SessionID: r.SessionID, OwnerID: f.scope.Owner, TeamID: f.scope.Team, Adapter: model.WorkspaceAdapter, ReleasedAt: time.Now(), Outcome: model.Failed, EndReason: model.UsageInfrastructureFailure}
 		ok(t, db.Create(&duplicate).Error)
-		if e = j.Finish(ctx, r); e == nil {
+		if e = j.Finish(ctx, r, verify); e == nil {
 			t.Fatal("duplicate usage allowed terminal commit")
 		}
 		w, _, e = j.Inspect(ctx, r)
@@ -568,7 +568,7 @@ func TestWorkspaceJournalSuccessfulSequence(t *testing.T) {
 		answers := make(chan error, 4)
 		for i := 0; i < 4; i++ {
 			wg.Add(1)
-			go func() { defer wg.Done(); answers <- j.Finish(ctx, r) }()
+			go func() { defer wg.Done(); answers <- j.Finish(ctx, r, verify) }()
 		}
 		wg.Wait()
 		close(answers)

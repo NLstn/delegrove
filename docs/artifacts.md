@@ -4,8 +4,9 @@ Issue #25 now has Linux-only, bounded GitHub source staging, patch
 construction and authenticated encrypted result-storage primitives. These
 are not wired to the production worker or public API. Current tests use
 synthetic repositories and loopback TLS, not actual user credentials or
-private GitHub repositories. The GitHub OAuth/vault resolver and trusted
-workspace coordinator remain required before production use.
+private GitHub repositories. The GitHub vault resolver and private workspace stage/collector mTLS handlers
+now exist; production enrollment, deployment and the integrated runner
+coordinator remain required before production use.
 
 ## Trusted boundaries
 
@@ -296,3 +297,33 @@ would defeat confinement. The lower-level `Capture` also rejects a final
 root symlink but is for control-plane-owned paths. Neither helper establishes
 that a mount is correct, read-only or that the previous writer has stopped;
 the durable coordinator must prove those conditions independently.
+
+
+## Private workspace collection
+
+The collector POST is separate from public HTTP and inference. A pinned
+phase certificate and exact active collector journal grant are required.
+The request has no user-selected repository, execution ID, credentials,
+patch, or storage destination. The source receipt binds the original
+stage, GitHub user/App/installation/repository, credential generation,
+environment and canonical framed bytes. The trusted collector reloads
+the same pinned source with current repository permission, rechecks
+local authorization around every GitHub request, and independently
+decodes the uploaded tree and proof.
+
+The encrypted candidate uses the existing result keyring, owner-wide
+storage quota and retention anchored to the agent's positive terminal
+timestamp. Its authenticated payload includes the stage ID, collector
+proof and original launch fence. An exact replay leaves the original
+ciphertext unchanged; a different proof is rejected. The journal stores
+the digest of the authenticated envelope and ciphertext only after
+collector terminal status and absence. The final transaction rechecks
+the candidate before success. Cancellation/failure deletes the candidate
+and never exposes a patch; expiration and current repository/user access
+are enforced on every read. No upstream GitHub write is performed.
+The existing legacy result path is unchanged.
+
+This is exercised with synthetic repository bytes, actual loopback
+mutual TLS, deterministic Git patch construction and durable journal
+transitions. The combined live Kubernetes/CSI/OpenCode run is not yet
+verified.

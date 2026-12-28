@@ -3,6 +3,7 @@ package workspace
 import (
 	"context"
 	"encoding/json"
+	"time"
 
 	"github.com/nlstn/delegrove/backend/internal/model"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
@@ -191,6 +192,23 @@ func checkProviderStop(l *locked, p *model.WorkspacePhase, id PhaseIdentity, sto
 		return ErrUncertain
 	}
 	return nil
+}
+
+// VerifyCompletedProviderPhase revalidates the persisted provider receipt
+// for a completed phase. This is a read-only integrity check for the trusted
+// result store, not permission to perform an operation or infer absence.
+func VerifyCompletedProviderPhase(id PhaseIdentity, p model.WorkspacePhase, now time.Time) error {
+	if !completed(&p) || p.SecretRemovedAt == nil || p.AbsentAt.Before(*p.SecretRemovedAt) ||
+		p.ExecutionID != id.ExecutionID || p.Phase != id.Phase || p.PodName != id.Name ||
+		p.PodUID != id.PodUID || p.LaunchFence != id.LaunchFence || p.NamespaceUID != id.NamespaceUID || p.PlanDigest != id.PlanDigest {
+		return ErrUncertain
+	}
+	stop, e := loadProviderStop(&p, id)
+	if e != nil || stop.Kind != kube.WorkspacePhaseTerminated ||
+		!p.TerminalFinishedAt.Equal(stop.FinishedAt.UTC().Truncate(time.Microsecond)) {
+		return ErrUncertain
+	}
+	return checkProviderStop(&locked{now: now}, &p, id, stop)
 }
 
 // ObserveProviderStop records the full non-secret, immutable provider receipt
