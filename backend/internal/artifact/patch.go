@@ -1,7 +1,8 @@
-// Package artifact collects bounded, reviewable patches from stopped, isolated
-// synthetic workspaces. It never trusts the agent's Git repository, config or
-// index and never communicates with a remote. The production repository
-// authorization, materializer, artifact encryption/expiry and API are separate.
+// Package artifact contains bounded repository staging and reviewable patch
+// construction. Patch construction never trusts the agent's Git repository,
+// config or index and never communicates with a remote. The GitHub staging
+// primitive is separate and read-only; production vault/dispatch/storage and
+// API integration remain separate.
 package artifact
 
 import (
