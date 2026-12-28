@@ -118,7 +118,7 @@ func (j *Journal) transaction(ctx context.Context, r Ref, requireRow bool, fn fu
 			return e
 		}
 		var policy model.AccessPolicy
-		if e := tx.Take(&policy, "id = ?", 1).Error; e != nil {
+		if e := tx.Select("id", "revision").Take(&policy, "id = ?", 1).Error; e != nil {
 			return e
 		}
 		var s model.Session
