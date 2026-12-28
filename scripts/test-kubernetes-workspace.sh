@@ -25,6 +25,8 @@ cleanup() {
   local result=$?
   trap - EXIT
   if [[ -n ${observer:-} ]]; then kill "$observer" 2>/dev/null || true; wait "$observer" 2>/dev/null || true; fi
+  if [[ -n ${pid_observer:-} ]]; then kill "$pid_observer" 2>/dev/null || true; wait "$pid_observer" 2>/dev/null || true; fi
+  if [[ -n ${connected_pg:-} ]]; then docker network disconnect kind "$connected_pg" >/dev/null 2>&1 || true; fi
   if [[ $created == true && -f "$KUBECONFIG" ]]; then
     if [[ $result != 0 ]]; then
       kubectl --kubeconfig "$KUBECONFIG" get pods,pvc -A -o wide || true
@@ -138,6 +140,9 @@ created=true
 # The CSI daemon itself uses the standard privileged infrastructure runtime;
 # only synthetic stage/agent/collector Pods use runsc. The pinned runsc and
 # shim are mounted into the disposable node read-only, not into workloads.
+mkdir -m 0700 "$tmp/host-evidence"
+touch "$tmp/host-evidence/observations.jsonl"
+chmod 0600 "$tmp/host-evidence/observations.jsonl"
 cat > "$tmp/kind.yaml" <<YAML
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
@@ -147,6 +152,9 @@ networking:
 nodes:
 - role: control-plane
   extraMounts:
+  - hostPath: $tmp/host-evidence
+    containerPath: /var/lib/delegrove-host-evidence
+    readOnly: true
   - hostPath: $tmp/gvisor/runsc
     containerPath: /usr/local/bin/runsc
     readOnly: true
@@ -332,3 +340,91 @@ while read -r container; do
   grep -Fxq "$container" "$tmp/runtime-observed"
 done < "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS"
 echo "Verified exact stage, agent, bridge and collector container IDs using actual runsc"
+
+# Exercise the compiled private workspace-worker in the trusted kind node.
+# Keep the manual combined test above as an independent provider check.
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$tmp/workspace-images/sandbox-probe" ./cmd/sandbox-probe
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$tmp/workspace-worker" ./cmd/workspace-worker
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$tmp/sandbox-host-observer" ./cmd/sandbox-host-observer
+cp "$root/runner/root-write-probe" "$tmp/workspace-images/"
+export DELEGROVE_WORKSPACE_LIVE_PROBE_IMAGE="$(fixture_image delegrove-workspace-probe Dockerfile.sandbox-probe)"
+# Same approved labels and ports, plus an intentionally denied label.
+# The probe canaries serve TCP independently of the synthetic TLS services.
+canary() {
+  local name="$1" label="$2"
+  k apply -f - <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  namespace: delegrove-workspace-gateways
+  name: $name
+  labels:
+    delegrove.io/sandbox-route: $label
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  containers:
+  - name: canary
+    image: $DELEGROVE_WORKSPACE_LIVE_PROBE_IMAGE
+    imagePullPolicy: Always
+    args: ["serve", "8443"]
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 10001
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    resources:
+      requests: {cpu: "50m", memory: "32Mi"}
+      limits: {cpu: "100m", memory: "64Mi"}
+    readinessProbe:
+      tcpSocket: {port: 8443}
+YAML
+  k -n delegrove-workspace-gateways wait --for=condition=Ready "pod/$name" --timeout=120s
+}
+canary probe-broker broker
+canary probe-artifact artifact
+canary probe-denied denied
+podip() { k -n delegrove-workspace-gateways get pod "$1" -o jsonpath='{.status.podIP}'; }
+export DELEGROVE_WORKSPACE_LIVE_PROBE_ALLOW="$(podip probe-broker):8443,$(podip probe-artifact):8443"
+export DELEGROVE_WORKSPACE_LIVE_PROBE_DENY="$(podip probe-denied):8443"
+"$kind" get kubeconfig --internal --name "$cluster" > "$tmp/internal-kubeconfig"
+export DELEGROVE_WORKSPACE_LIVE_INTERNAL_KUBECONFIG="$tmp/internal-kubeconfig"
+export DELEGROVE_WORKSPACE_LIVE_PROCESS_NODE="$control"
+docker exec -i "$control" sh -ec 'umask 077; cat >/usr/local/bin/delegrove-fixture-workspace-worker; chmod 700 /usr/local/bin/delegrove-fixture-workspace-worker' < "$tmp/workspace-worker"
+docker exec -i "$control" sh -ec 'umask 077; cat >/usr/local/bin/delegrove-fixture-host-observer; chmod 700 /usr/local/bin/delegrove-fixture-host-observer' < "$tmp/sandbox-host-observer"
+docker exec "$control" /usr/local/bin/delegrove-fixture-host-observer --node "$control" >> "$tmp/host-evidence/observations.jsonl" 2>"$tmp/host-observer.stderr" &
+pid_observer=$!
+sleep 0.3
+kill -0 "$pid_observer"
+# Attach only this job's disposable PostgreSQL service, never arbitrary DBs.
+pgid="${DELEGROVE_WORKSPACE_TEST_PG_CONTAINER_ID:?}"
+[[ "$pgid" =~ ^[0-9a-f]{64}$ ]]
+docker network connect --alias "$cluster-postgres" kind "$pgid"
+connected_pg="$pgid"
+pgip="$(docker inspect --format '{{(index .NetworkSettings.Networks "kind").IPAddress}}' "$pgid")"
+[[ "$pgip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+timeout 5 bash -c 'exec 3<>/dev/tcp/"$1"/5432' _ "$pgip"
+export DELEGROVE_WORKSPACE_LIVE_PG_IP="$pgip"
+export DELEGROVE_TEST_POSTGRES="postgres://delegrove_test:ephemeral-ci-only@$pgip:5432/delegrove_test?sslmode=disable"
+export DELEGROVE_WORKSPACE_LIVE_RECEIPTS="$tmp/process-receipts"
+: > "$tmp/process-runtime-observed"
+(
+  while true; do
+    docker exec "$control" ctr -n k8s.io containers list | awk '/delegrove-workspace-(transfer|agent|bridge)/ && /io.containerd.runsc.v1/ {print $1}' >> "$tmp/process-runtime-observed"
+    sleep 0.5
+  done
+) &
+observer=$!
+go test -v ./internal/broker -run '^TestWorkspaceLiveWorkerProcess$' -count=1 -timeout=18m
+kill "$observer" 2>/dev/null || true
+wait "$observer" 2>/dev/null || true
+observer=
+test "$(sort -u "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS" | wc -l)" = 4
+while read -r container; do
+  [[ "$container" =~ ^[0-9a-f]{64}$ ]]
+  grep -Fxq "$container" "$tmp/process-runtime-observed"
+done < "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS"
+kill -0 "$pid_observer"
+echo "Verified actual private worker process and four exact runsc container IDs"
