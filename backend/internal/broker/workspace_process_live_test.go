@@ -1,0 +1,456 @@
+package broker
+
+// This fixture runs only in the explicitly named hosted disposable kind
+// cluster. It never uses an operator's current kubeconfig, runs a real user
+// task, or makes an upstream provider write.
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/nlstn/delegrove/backend/internal/artifact"
+	"github.com/nlstn/delegrove/backend/internal/model"
+	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
+	"github.com/nlstn/delegrove/backend/internal/workspace"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+	auth "k8s.io/api/authentication/v1"
+	core "k8s.io/api/core/v1"
+	rbac "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/clientcmd"
+	clientapi "k8s.io/client-go/tools/clientcmd/api"
+)
+
+const processWorkerBin = "/usr/local/bin/delegrove-fixture-workspace-worker"
+
+func processControlIdentity(t *testing.T, ip net.IP) tls.Certificate {
+	t.Helper()
+	ca := makeWorkloadCA(t)
+	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	combinedMust(t, e)
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(913), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), IPAddresses: []net.IP{ip}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, BasicConstraintsValid: true}
+	der, e := x509.CreateCertificate(rand.Reader, leaf, ca.cert, &key.PublicKey, ca.key)
+	combinedMust(t, e)
+	return tls.Certificate{Certificate: [][]byte{der, ca.cert.Raw}, PrivateKey: key}
+}
+
+func processRole(t *testing.T, db *gorm.DB) string {
+	t.Helper()
+	var schema string
+	combinedMust(t, db.Raw("SELECT current_schema()").Scan(&schema).Error)
+	if !regexp.MustCompile(`^broker_[a-f0-9]{32}$`).MatchString(schema) {
+		t.Fatal("not a disposable broker schema")
+	}
+	role := "workspace_fixture_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	pw := strings.ReplaceAll(uuid.NewString(), "-", "")
+	// Only the generated disposable role and generated schema are SQL identifiers.
+	if e := db.Exec("CREATE ROLE " + role + " LOGIN PASSWORD '" + pw + "'").Error; e != nil {
+		t.Fatal("cannot create disposable restricted role")
+	}
+	t.Cleanup(func() {
+		if e := db.Exec("DROP OWNED BY " + role).Error; e != nil {
+			t.Error("cannot drop fixture role grants")
+		}
+		if e := db.Exec("DROP ROLE " + role).Error; e != nil {
+			t.Error("cannot drop fixture role")
+		}
+	})
+	combinedMust(t, db.Exec("GRANT USAGE ON SCHEMA "+schema+" TO "+role).Error)
+	raw, e := os.ReadFile("../../../scripts/workspace-worker-grants.sql")
+	combinedMust(t, e)
+	combinedMust(t, db.Transaction(func(tx *gorm.DB) error {
+		for _, stmt := range strings.Split(strings.Join(stripGrantComments(string(raw)), "\n"), ";") {
+			stmt = strings.TrimSpace(stmt)
+			if stmt == "" || stmt == "BEGIN" || stmt == "COMMIT" {
+				continue
+			}
+			if e := tx.Exec(strings.ReplaceAll(stmt, "delegrove_workspace_worker", role)).Error; e != nil {
+				return e
+			}
+		}
+		return nil
+	}))
+	dsn, e := url.Parse(os.Getenv("DELEGROVE_TEST_POSTGRES"))
+	combinedMust(t, e)
+	q := dsn.Query()
+	q.Set("search_path", schema)
+	dsn.RawQuery = q.Encode()
+	dsn.User = url.UserPassword(role, pw)
+	return dsn.String()
+}
+
+func stripGrantComments(raw string) []string {
+	lines := strings.Split(raw, "\n")
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "--") {
+			lines[i] = ""
+		}
+	}
+	return lines
+}
+
+func processProbeRoles(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, p kube.Policy, ns string) {
+	t.Helper()
+	_, e := admin.CoreV1().ServiceAccounts(ns).Create(ctx, &core.ServiceAccount{ObjectMeta: meta.ObjectMeta{Name: "probe"}}, meta.CreateOptions{})
+	combinedMust(t, e)
+	objects, e := p.Objects(ns, "probe")
+	combinedMust(t, e)
+	// The policy objects already exist from the shared fixture setup.
+	// Install only the explicitly rendered static probe RBAC.
+	count := 0
+	for _, o := range objects {
+		switch v := o.(type) {
+		case *rbac.Role:
+			_, e = admin.RbacV1().Roles(v.Namespace).Create(ctx, v, meta.CreateOptions{})
+		case *rbac.RoleBinding:
+			_, e = admin.RbacV1().RoleBindings(v.Namespace).Create(ctx, v, meta.CreateOptions{})
+		case *rbac.ClusterRole:
+			_, e = admin.RbacV1().ClusterRoles().Create(ctx, v, meta.CreateOptions{})
+		case *rbac.ClusterRoleBinding:
+			_, e = admin.RbacV1().ClusterRoleBindings().Create(ctx, v, meta.CreateOptions{})
+		default:
+			continue
+		}
+		combinedMust(t, e)
+		count++
+	}
+	if count != 4 {
+		t.Fatal("unexpected probe RBAC object count")
+	}
+}
+
+func processNodeFile(t *testing.T, ctx context.Context, node, path string, b []byte) {
+	t.Helper()
+	cmd := exec.CommandContext(ctx, "docker", "exec", "-i", node, "sh", "-ec", `umask 077; cat > "$1"`, "fixture", path)
+	cmd.Stdin = bytes.NewReader(b)
+	if e := cmd.Run(); e != nil {
+		t.Fatal("could not write protected fixture file")
+	}
+}
+
+func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, allocation kube.WorkspacePlan, controlNS string, controlUID types.UID, audience string,
+	ref workspace.Ref, client tls.Certificate, controlServerCA, controllerCA, workloadCA, phaseCA, transferCA, inferenceCA []byte,
+	controlOrigin, transferImage, bridgeImage string, phaseIP, inferenceIP net.IP, f *githubBrokerFixture, x *inferenceFixture, results *artifact.ResultStore, receiptsPath string) {
+	t.Helper()
+	node := os.Getenv("DELEGROVE_WORKSPACE_LIVE_PROCESS_NODE")
+	expected := "delegrove-workspace-ci-" + os.Getenv("GITHUB_RUN_ID") + "-" + os.Getenv("GITHUB_RUN_ATTEMPT") + "-control-plane"
+	if node != expected || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" {
+		t.Fatal("unexpected disposable node")
+	}
+	processProbeRoles(t, ctx, admin, policy, controlNS)
+	token := func(account string) string {
+		t.Helper()
+		made, e := admin.CoreV1().ServiceAccounts(controlNS).CreateToken(ctx, account, &auth.TokenRequest{Spec: auth.TokenRequestSpec{Audiences: []string{audience}, ExpirationSeconds: combinedPtr(int64(1800))}}, meta.CreateOptions{})
+		combinedMust(t, e)
+		if made.Status.Token == "" || time.Until(made.Status.ExpirationTimestamp.Time) < 15*time.Minute {
+			t.Fatal("short disposable login lifetime")
+		}
+		return made.Status.Token
+	}
+	probeToken, storageToken := token("probe"), token("provisioner")
+	if probeToken == storageToken {
+		t.Fatal("shared storage and verifier token")
+	}
+	raw, e := clientcmd.LoadFromFile(os.Getenv("DELEGROVE_WORKSPACE_LIVE_INTERNAL_KUBECONFIG"))
+	combinedMust(t, e)
+	expectedContext := "kind-" + strings.TrimSuffix(node, "-control-plane")
+	if raw.CurrentContext != expectedContext || len(raw.Contexts) != 1 || len(raw.Clusters) != 1 || len(raw.AuthInfos) != 1 {
+		t.Fatal("unexpected internal kubeconfig")
+	}
+	original, e := clientcmd.NewNonInteractiveClientConfig(*raw, expectedContext, &clientcmd.ConfigOverrides{}, nil).ClientConfig()
+	combinedMust(t, e)
+	u, e := url.Parse(original.Host)
+	combinedMust(t, e)
+	if u.Scheme != "https" || u.Hostname() != node || u.Port() != "6443" || original.Insecure || len(original.CAData) == 0 {
+		t.Fatal("unexpected internal API origin")
+	}
+	binding, e := kube.InstallationBinding(policy, string(allocation.NamespaceUID), original.CAData)
+	combinedMust(t, e)
+	if binding != ref.Binding {
+		t.Fatal("external/internal API binding mismatch")
+	}
+	cfg := clientapi.Config{CurrentContext: expectedContext, Contexts: map[string]*clientapi.Context{expectedContext: {Cluster: "fixture", AuthInfo: "probe"}}, Clusters: map[string]*clientapi.Cluster{"fixture": {Server: original.Host, CertificateAuthorityData: original.CAData}}, AuthInfos: map[string]*clientapi.AuthInfo{"probe": {Token: probeToken}}}
+	rawCfg, e := clientcmd.Write(cfg)
+	combinedMust(t, e)
+
+	// Generated directory and exact process binary are private to the
+	// disposable node; no admin kubeconfig or DB credentials are copied.
+	dir := "/tmp/delegrove-workspace-process-" + strings.ReplaceAll(ref.ExecutionID.String(), "-", "")
+	makeDir := exec.CommandContext(ctx, "docker", "exec", node, "mkdir", "-m", "700", dir)
+	combinedMust(t, makeDir.Run())
+	defer func() {
+		c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = exec.CommandContext(c, "docker", "exec", node, "rm", "-rf", "--", dir).Run()
+	}()
+	write := func(name string, b []byte) string {
+		p := dir + "/" + name
+		processNodeFile(t, ctx, node, p, b)
+		return p
+	}
+	pemCert := func(b []byte) []byte { return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: b}) }
+	clientKey, e := x509.MarshalPKCS8PrivateKey(client.PrivateKey)
+	combinedMust(t, e)
+	defer clear(clientKey)
+	template := allocation
+	template.ExecutionID, template.LaunchFence, template.SizeMiB = uuid.Nil, 0, 0
+	allow := strings.Split(os.Getenv("DELEGROVE_WORKSPACE_LIVE_PROBE_ALLOW"), ",")
+	deny := strings.Split(os.Getenv("DELEGROVE_WORKSPACE_LIVE_PROBE_DENY"), ",")
+	rawConfig, e := json.Marshal(map[string]any{
+		"ExpectedBinding": ref.Binding, "Sandbox": policy, "ProbeKubeconfig": write("probe.yaml", rawCfg), "ProbeContext": expectedContext,
+		"HostObservations": "/var/lib/delegrove-host-evidence/observations.jsonl", "AllowCanaries": allow, "DenyCanaries": deny, "StorageTemplate": template,
+		"RunnerAPIOrigin": original.Host, "RunnerAPICAPath": write("api-ca.pem", original.CAData), "StorageTokenPath": write("storage-token", []byte(storageToken)),
+		"TransferImage": transferImage, "TransferOrigin": "https://" + net.JoinHostPort(phaseIP.String(), "8443"), "TransferCAPath": write("transfer-ca.pem", transferCA),
+		"BridgeImage": bridgeImage, "InferenceOrigin": "https://" + net.JoinHostPort(inferenceIP.String(), "8443"), "InferenceCAPath": write("inference-ca.pem", inferenceCA),
+		"ControllerOrigin": controlOrigin, "ControllerServerCAPath": write("server-ca.pem", pemCert(controlServerCA)),
+		"ControllerCertPath": write("client-cert.pem", pemCert(client.Certificate[0])), "ControllerKeyPath": write("client-key.pem", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: clientKey})),
+		"ControllerIssuerPath": write("controller-issuer.pem", pemCert(controllerCA)), "WorkloadIssuerPath": write("workload-issuer.pem", pemCert(workloadCA)), "PhaseIssuerPath": write("phase-issuer.pem", pemCert(phaseCA)),
+		"ControlNamespace": controlNS, "ControlNamespaceUID": controlUID, "LeaseSeconds": 120, "RuntimeSeconds": 600, "APIQPS": 20, "APIBurst": 40,
+	})
+	combinedMust(t, e)
+	configPath := write("worker.json", rawConfig)
+	dsn := processRole(t, f.f.db)
+	logFile, e := os.CreateTemp(t.TempDir(), "workspace-process-*.log")
+	combinedMust(t, e)
+	defer logFile.Close()
+	pidFile := dir + "/worker.pid"
+	cmd := exec.CommandContext(ctx, "docker", "exec", "-e", "WORKSPACE_WORKER_DATABASE_URL", node, "sh", "-ec", `umask 077; echo $$ > "$1"; exec /usr/local/bin/delegrove-fixture-workspace-worker --config "$2" --confirm-disposable`, "fixture", pidFile, configPath)
+	cmd.Env = append(os.Environ(), "WORKSPACE_WORKER_DATABASE_URL="+dsn)
+	cmd.Stdout, cmd.Stderr = logFile, logFile
+	combinedMust(t, cmd.Start())
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	joined := false
+	logText := func() string { b, _ := os.ReadFile(logFile.Name()); return string(b) }
+	stop := func() {
+		if joined {
+			return
+		}
+		c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		// Stop only this exact compiled executable, never another node process.
+		s := exec.CommandContext(c, "docker", "exec", node, "sh", "-ec", `if test -f "$1"; then p="$(cat "$1")"; case "$p" in (*[!0-9]*|"") exit 1;; esac; if test "$(readlink "/proc/$p/exe" 2>/dev/null || true)" = /usr/local/bin/delegrove-fixture-workspace-worker; then kill -TERM "$p"; fi; rm -f -- "$1"; fi`, "fixture", pidFile)
+		if e := s.Run(); e != nil {
+			t.Error("failed to stop exact disposable worker")
+		}
+		select {
+		case e := <-done:
+			joined = true
+			if e != nil {
+				t.Errorf("worker exit: %v\n%s", e, logText())
+			}
+		case <-c.Done():
+			t.Error("disposable worker did not exit")
+			_ = cmd.Process.Kill()
+			<-done
+			joined = true
+		}
+	}
+	defer stop()
+
+	// Wait for the worker itself to reserve, launch, observe, retire and
+	// finalize. The trusted fixture never writes a running lease or phase.
+	bridgeID := ""
+	agentPod := workspace.ExpectedPhaseName(ref.ExecutionID, ref.Fence, workspace.Agent)
+	bridgeName := "inference-bridge"
+	lastPhase := ""
+	for {
+		select {
+		case e := <-done:
+			joined = true
+			t.Fatalf("worker stopped before result: %v\n%s", e, logText())
+		case <-ctx.Done():
+			t.Fatalf("worker fixture timed out\n%s", logText())
+		default:
+		}
+		pod, e := admin.CoreV1().Pods(policy.Namespace).Get(ctx, agentPod, meta.GetOptions{})
+		if e == nil {
+			for _, status := range pod.Status.InitContainerStatuses {
+				if status.Name == bridgeName && status.ContainerID != "" {
+					bridgeID = strings.TrimPrefix(status.ContainerID, "containerd://")
+				}
+			}
+		} else if !apierrors.IsNotFound(e) {
+			combinedMust(t, e)
+		}
+		var lease model.WorkerLease
+		e = f.f.db.Take(&lease, "execution_id = ?", ref.ExecutionID).Error
+		if e == nil {
+			if lease.HolderID != ref.HolderID || lease.Fence != ref.Fence || lease.Binding != ref.Binding {
+				t.Fatal("worker claim identity was not exact")
+			}
+			if lease.Phase != lastPhase {
+				t.Logf("Actual worker lease phase %s", lease.Phase)
+				lastPhase = lease.Phase
+			}
+			if lease.Phase == "terminal" {
+				if lease.Result != model.Succeeded {
+					t.Fatalf("worker terminal outcome %s\n%s", lease.Result, logText())
+				}
+				break
+			}
+		} else if !errors.Is(e, gorm.ErrRecordNotFound) {
+			combinedMust(t, e)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	stop()
+	if !strings.Contains(logText(), "Synthetic verification passed") || !strings.Contains(logText(), "Disposable private workspace worker started") {
+		t.Fatal("actual startup verification not observed")
+	}
+	if !x.workspaceWrite.Load() || !x.workspaceEdited.Load() || x.chatCalls.Load() < 3 {
+		t.Fatal("actual agent tool round trips not observed")
+	}
+	var row model.ExecutionWorkspace
+	combinedMust(t, f.f.db.Take(&row, "execution_id = ?", ref.ExecutionID).Error)
+	if row.FinalizedAt == nil || row.ReclaimedAt == nil || row.ArtifactID == nil || row.ClaimUID == "" || row.PVUID == "" || row.OwnerID != f.f.alice.Owner || row.TeamID != f.f.alice.Team {
+		t.Fatal("worker did not produce final durable allocation and artifact")
+	}
+	var phases []model.WorkspacePhase
+	combinedMust(t, f.f.db.Where("execution_id = ?", ref.ExecutionID).Find(&phases).Error)
+	if len(phases) != 3 {
+		t.Fatal("worker did not complete all phases")
+	}
+	ids := []string{bridgeID}
+	for _, p := range phases {
+		var receipt kube.WorkspacePhaseStopReceipt
+		combinedMust(t, json.Unmarshal([]byte(p.ProviderStopJSON), &receipt))
+		if p.AbsentAt == nil || p.SecretRemovedAt == nil || p.TerminalObservedAt == nil || !p.TerminalSuccess || receipt.NodeName != node || (p.Phase == workspace.Agent && receipt.SidecarDigest == "") {
+			t.Fatal("positive phase or cleanup evidence missing")
+		}
+		ids = append(ids, strings.TrimPrefix(receipt.ContainerID, "containerd://"))
+	}
+	for _, id := range ids {
+		if !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(id) {
+			t.Fatal("missing actual runtime container identity")
+		}
+	}
+	var grants []model.WorkspaceCapabilityGrant
+	combinedMust(t, f.f.db.Where("execution_id = ?", ref.ExecutionID).Find(&grants).Error)
+	if len(grants) != 7 {
+		t.Fatalf("expected seven scoped launch/cleanup grants, got %d", len(grants))
+	}
+	for _, g := range grants {
+		if g.RevokedAt == nil || g.RevocationDigest == "" || g.TokenExpiresAt == nil {
+			t.Fatal("result published before exact capability revocation")
+		}
+	}
+	got, e := results.Get(ctx, f.f.alice, ref.ExecutionID)
+	combinedMust(t, e)
+	if got.BaseCommit != f.a.commit || got.BaseTree != f.a.tree || got.ResultTree == f.a.tree || !bytes.Contains(got.Patch, []byte("DELEGROVE_WORKSPACE_UPDATED")) || len(got.Changes) != 1 || got.Changes[0].Path != "nested/source.txt" || !strings.Contains(got.TestOutput, "Synthetic tool result verified") {
+		t.Fatal("worker produced wrong candidate")
+	}
+	if _, e = results.Get(ctx, f.f.bob, ref.ExecutionID); e == nil {
+		t.Fatal("other team read worker artifact")
+	}
+	download := func(scope model.Scope, want int) []byte {
+		req := httptest.NewRequest(http.MethodGet, "/artifacts/"+ref.ExecutionID.String()+"/patch", nil)
+		req = req.WithContext(model.WithScope(req.Context(), scope))
+		w := httptest.NewRecorder()
+		results.Handler().ServeHTTP(w, req)
+		if w.Code != want {
+			t.Fatalf("artifact download status %d want %d", w.Code, want)
+		}
+		return w.Body.Bytes()
+	}
+	if !bytes.Equal(download(f.f.alice, http.StatusOK), got.Patch) {
+		t.Fatal("owner browser patch differs")
+	}
+	download(f.f.bob, http.StatusNotFound)
+	patchFile := filepath.Join(t.TempDir(), "worker.patch")
+	combinedMust(t, os.WriteFile(patchFile, got.Patch, 0600))
+	fixtureGit(t, f.a.root, "apply", "--index", patchFile)
+	edited, e := os.ReadFile(filepath.Join(f.a.root, "nested", "source.txt"))
+	combinedMust(t, e)
+	if string(edited) != "DELEGROVE_WORKSPACE_UPDATED\n" || f.unexpected.Load() != 0 {
+		t.Fatal("incorrect patch apply or unexpected upstream operation")
+	}
+	var inferenceRows []model.InferenceAttempt
+	combinedMust(t, f.f.db.Where("execution_id = ?", ref.ExecutionID).Find(&inferenceRows).Error)
+	completed := 0
+	for _, a := range inferenceRows {
+		if a.OwnerID != f.f.alice.Owner || a.TeamID != f.f.alice.Team || a.SessionID != ref.SessionID || a.GatewayUser != "alice-upstream" || a.GatewayTeam != "alpha" {
+			t.Fatal("incorrect inference attribution")
+		}
+		if a.State == "completed" && a.GatewayCallID != nil {
+			completed++
+		}
+	}
+	if completed < 3 {
+		t.Fatal("missing durable inferred round trips")
+	}
+	if _, e = admin.CoreV1().PersistentVolumeClaims(policy.Namespace).Get(ctx, row.ClaimName, meta.GetOptions{}); !apierrors.IsNotFound(e) {
+		t.Fatal("worker retained PVC")
+	}
+	if _, e = admin.CoreV1().PersistentVolumes().Get(ctx, row.PVName, meta.GetOptions{}); !apierrors.IsNotFound(e) {
+		t.Fatal("worker retained PV")
+	}
+	pods, e := admin.CoreV1().Pods(policy.Namespace).List(ctx, meta.ListOptions{})
+	combinedMust(t, e)
+	secrets, e := admin.CoreV1().Secrets(policy.Namespace).List(ctx, meta.ListOptions{})
+	combinedMust(t, e)
+	if len(pods.Items) != 0 || len(secrets.Items) != 0 {
+		t.Fatal("worker retained pods or secrets")
+	}
+	var count int64
+	combinedMust(t, f.f.db.Model(&model.ExecutionUsage{}).Where("execution_id = ?", ref.ExecutionID).Count(&count).Error)
+	if count != 1 {
+		t.Fatal("worker did not commit exactly one usage receipt")
+	}
+	combinedMust(t, os.WriteFile(receiptsPath, []byte(strings.Join(ids, "\n")+"\n"), 0600))
+	t.Log("Actual private worker startup, queued claim, synthetic OpenCode edit, owner-only artifact and exact grant/storage cleanup passed")
+}
+
+func TestWorkspaceProcessRoleFixture(t *testing.T) {
+	if os.Getenv("DELEGROVE_TEST_POSTGRES") == "" {
+		t.Skip("requires disposable PostgreSQL")
+	}
+	admin := brokerDB(t)
+	dsn := processRole(t, admin)
+	worker, e := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if e != nil {
+		t.Fatal("cannot connect using generated fixture role")
+	}
+	pool, e := worker.DB()
+	combinedMust(t, e)
+	defer pool.Close()
+	var name string
+	combinedMust(t, worker.Raw("SELECT current_user").Scan(&name).Error)
+	if !strings.HasPrefix(name, "workspace_fixture_") {
+		t.Fatal("unexpected restricted role")
+	}
+	for _, q := range []string{"SELECT prompt FROM sessions", "SELECT 1 FROM workspace_capability_grants", "SELECT 1 FROM execution_artifacts", "SELECT 1 FROM credentials"} {
+		var pg *pgconn.PgError
+		if e = worker.Exec(q).Error; !errors.As(e, &pg) || pg.Code != "42501" {
+			t.Fatalf("worker role did not deny %s", q)
+		}
+	}
+	combinedMust(t, worker.Exec("SELECT id, repository_commit FROM sessions").Error)
+}
