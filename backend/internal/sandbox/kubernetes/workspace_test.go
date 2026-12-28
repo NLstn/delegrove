@@ -319,3 +319,31 @@ func TestWorkspaceAPIRecoveryAndReplacement(t *testing.T) {
 		t.Fatal("claim swapped during observation")
 	}
 }
+
+func TestWorkspaceGatedNeverScheduledEvidence(t *testing.T) {
+	p, a := testPolicy(), testAttempt()
+	rc := testClass(p)
+	expected, actual := admitted(t, p, a, rc)
+	d, e := GatedNeverScheduled(expected, actual, rc)
+	if e != nil || !exactSHA256(d) {
+		t.Fatal("valid gated unscheduled proof rejected", e)
+	}
+	for _, change := range []func(*core.Pod){
+		func(p *core.Pod) { p.Spec.SchedulingGates = nil },
+		func(p *core.Pod) { p.Spec.NodeName = "assigned" },
+		func(p *core.Pod) { p.Status.PodIP = "10.0.0.1" },
+		func(p *core.Pod) {
+			p.Status.Conditions = []core.PodCondition{{Type: core.PodScheduled, Status: core.ConditionTrue}}
+		},
+		func(p *core.Pod) { p.Status.ContainerStatuses = []core.ContainerStatus{{Name: "probe"}} },
+		func(p *core.Pod) { n := meta.Now(); p.Status.StartTime = &n },
+		func(p *core.Pod) { p.Status.Phase = core.PodSucceeded },
+		func(p *core.Pod) { n := meta.Now(); p.DeletionTimestamp = &n },
+	} {
+		x := actual.DeepCopy()
+		change(x)
+		if _, e = GatedNeverScheduled(expected, x, rc); e == nil {
+			t.Fatal("nonpositive no-launch evidence accepted")
+		}
+	}
+}

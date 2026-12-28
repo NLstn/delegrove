@@ -65,6 +65,10 @@ jobs:
         env:
           DELEGROVE_TEST_POSTGRES: postgres://delegrove_test:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/delegrove_test?sslmode=disable
         run: go test -race ./internal/broker -run '^TestBrokerGitHub' -count=1
+      - name: Test workspace fencing and atomic reclamation on PostgreSQL
+        env:
+          DELEGROVE_TEST_POSTGRES: postgres://delegrove_test:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/delegrove_test?sslmode=disable
+        run: go test -race ./internal/workspace -run '^TestWorkspaceJournal' -count=1
       - name: Test real disposable TLS OpenBao KV-v2 and browser API
         run: bash ../scripts/test-vault-broker.sh
   litellm:
