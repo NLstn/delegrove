@@ -303,23 +303,6 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 	combinedMust(t, e)
 	phaseIssuer, e := WorkspacePhaseIssuerHandler(controllerCA.cert, authority, j)
 	combinedMust(t, e)
-	controlMux := http.NewServeMux()
-	controlMux.Handle(workspacePhaseIssuePath, phaseIssuer)
-	controlMux.Handle(workspaceAgentInputPath, inputController)
-	controlMux.Handle("/internal/workloads/", provisioner.Handler())
-	controlMux.Handle("/internal/workspaces/", resultController)
-	cs := httptest.NewUnstartedServer(controlMux)
-	cs.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: controllerCA.pool}
-	cs.StartTLS()
-	defer cs.Close()
-	roots := x509.NewCertPool()
-	roots.AddCert(cs.Certificate())
-	controller, e := NewControllerClient(cs.URL, roots, workloadCA.pool, controllerCredential(t, controllerCA, r.Binding, r.HolderID))
-	combinedMust(t, e)
-	defer controller.Close()
-	phaseClient, e := NewWorkspacePhaseClient(controller, phaseCA.cert)
-	combinedMust(t, e)
-
 	// The static provisioning reader above is separate. All actual phase
 	// and reclaim operations now use the durable manager and per-execution
 	// short-lived tokens, not the fixture's admin impersonation client.
@@ -338,38 +321,51 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 		t.Fatal("unexpected disposable API token audience")
 	}
 	manager := workspace.CapabilityManager{Journal: j, Provider: kube.WorkspaceCapabilityProvider{Core: admin.CoreV1(), RBAC: admin.RbacV1(), Authorization: admin.AuthorizationV1()}, Audience: apiAudience}
-	// The fixture is a single trusted coordinator with no competing worker.
-	// Each manager operation also rechecks the current fenced journal;
-	// production must additionally hold its dedicated advisory guard.
-	fenceGuard := func(ctx context.Context) error {
-		_, _, e := j.Inspect(ctx, r)
-		return e
-	}
+	// The trusted authority serializes management operations in PostgreSQL
+	// independently of the worker and derives the entire plan itself.
 	launchGuard := func(ctx context.Context) error {
-		if e := fenceGuard(ctx); e != nil {
-			return e
-		}
 		return storeAPI.RecheckBound(ctx, allocation, bound)
 	}
+	capAuthority, e := workspace.NewCapabilityController(manager, r.Binding, controllerNS, controlNS.UID, launchGuard)
+	combinedMust(t, e)
+	capHandler, e := WorkspaceCapabilityControllerHandler(controllerCA.cert, capAuthority)
+	combinedMust(t, e)
+	controlMux := http.NewServeMux()
+	controlMux.Handle(workspacePhaseIssuePath, phaseIssuer)
+	controlMux.Handle(workspaceAcquireCapabilityPath, capHandler)
+	controlMux.Handle(workspaceRetireCapabilityPath, capHandler)
+	controlMux.Handle(workspaceAgentInputPath, inputController)
+	controlMux.Handle("/internal/workloads/", provisioner.Handler())
+	controlMux.Handle("/internal/workspaces/", resultController)
+	cs := httptest.NewUnstartedServer(controlMux)
+	cs.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: controllerCA.pool}
+	cs.StartTLS()
+	defer cs.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(cs.Certificate())
+	controller, e := NewControllerClient(cs.URL, roots, workloadCA.pool, controllerCredential(t, controllerCA, r.Binding, r.HolderID))
+	combinedMust(t, e)
+	defer controller.Close()
+	phaseClient, e := NewWorkspacePhaseClient(controller, phaseCA.cert)
+	combinedMust(t, e)
+
+	capabilityClient, e := NewWorkspaceCapabilityControllerClient(controller, cfg.Host, cfg.CAData, controllerNS, controlNS.UID)
+	combinedMust(t, e)
 	acquire := func(actor, mode string, generation int64) (kube.WorkspaceCapabilityPlan, *kube.WorkspaceCapabilityClient) {
 		t.Helper()
-		p := kube.WorkspaceCapabilityPlan{Workspace: allocation, Bound: bound, ControlNamespace: controllerNS, ControlNamespaceUID: controlNS.UID, HolderID: r.HolderID, Fence: r.Fence, Generation: generation, Actor: actor, Mode: mode}
-		guard := launchGuard
-		if actor == kube.WorkspaceReclaimActor {
-			guard = fenceGuard
-		}
 		for i := 0; i < 12; i++ {
-			advance, e := manager.ProvisionStep(ctx, r, p, guard)
+			advance, e := capabilityClient.Acquire(ctx, r, allocation, bound, actor, mode)
 			combinedMust(t, e)
-			if advance.Ready {
-				client, e := kube.NewWorkspaceCapabilityClient(cfg.Host, cfg.CAData, p, advance.Token)
-				combinedMust(t, e)
-				t.Cleanup(client.Close)
-				return p, client
+			if advance.RetireDigest != "" || advance.Plan.Generation != generation {
+				t.Fatal("unexpected derived generation or required rotation")
+			}
+			if advance.Client != nil {
+				t.Cleanup(advance.Client.Close)
+				return advance.Plan, advance.Client
 			}
 		}
-		t.Fatal("capability manager did not issue within bounded steps")
-		return p, nil
+		t.Fatal("capability controller did not issue within bounded steps")
+		return kube.WorkspaceCapabilityPlan{}, nil
 	}
 	retire := func(p kube.WorkspaceCapabilityPlan, client *kube.WorkspaceCapabilityClient) {
 		t.Helper()
@@ -377,13 +373,13 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 		d, e := p.Digest()
 		combinedMust(t, e)
 		wait(30*time.Second, func() (bool, error) {
-			done, e := manager.RevokeStep(ctx, r, d, fenceGuard)
-			if errors.Is(e, kube.ErrUncertain) {
+			done, e := capabilityClient.Retire(ctx, r, p.Actor, d)
+			if errors.Is(e, ErrUnavailable) || errors.Is(e, workspace.ErrCapabilityBusy) {
 				return false, nil
 			}
 			return done, e
 		})
-		t.Logf("Durable %s generation %d revoked with exact Kubernetes denial witness", p.Actor, p.Generation)
+		t.Logf("Private mTLS controller retired durable %s generation %d with exact Kubernetes denial witness", p.Actor, p.Generation)
 	}
 	phaseClients := func(p kube.WorkspaceCapabilityPlan, client *kube.WorkspaceCapabilityClient, phase string) (kube.PodAPI, kube.PhaseSecretAPI) {
 		t.Helper()
