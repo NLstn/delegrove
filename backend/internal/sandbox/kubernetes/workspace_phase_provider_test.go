@@ -18,7 +18,9 @@ import (
 	"time"
 
 	core "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -54,6 +56,7 @@ func syntheticPhaseCredential(t *testing.T) (WorkspacePhaseCredentials, string) 
 type strictPhasePods struct {
 	*fakePods
 	loseCreate, losePatch, loseDelete bool
+	conflictDelete, conflictPatch     bool
 }
 
 func (p *strictPhasePods) Create(ctx context.Context, o *core.Pod, opt meta.CreateOptions) (*core.Pod, error) {
@@ -64,6 +67,11 @@ func (p *strictPhasePods) Create(ctx context.Context, o *core.Pod, opt meta.Crea
 	return got, e
 }
 func (p *strictPhasePods) Patch(ctx context.Context, n string, pt types.PatchType, raw []byte, o meta.PatchOptions, sub ...string) (*core.Pod, error) {
+	if p.conflictPatch {
+		p.conflictPatch = false
+		p.p.ResourceVersion = "101"
+		return nil, apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, n, errors.New("resourceVersion advanced"))
+	}
 	got, e := p.fakePods.Patch(ctx, n, pt, raw, o, sub...)
 	if e == nil && p.losePatch {
 		return nil, errors.New("lost patch reply")
@@ -73,6 +81,12 @@ func (p *strictPhasePods) Patch(ctx context.Context, n string, pt types.PatchTyp
 func (p *strictPhasePods) Delete(ctx context.Context, n string, o meta.DeleteOptions) error {
 	if p.p == nil || o.Preconditions == nil || o.Preconditions.ResourceVersion == nil || *o.Preconditions.ResourceVersion != p.p.ResourceVersion {
 		return ErrUncertain
+	}
+	if p.conflictDelete {
+		p.conflictDelete = false
+		p.p.ResourceVersion = "100"
+		p.p.Status.Conditions = append(p.p.Status.Conditions, core.PodCondition{Type: core.PodScheduled, Status: core.ConditionFalse, Reason: "SchedulingGated"})
+		return apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, n, errors.New("resourceVersion advanced"))
 	}
 	e := p.fakePods.Delete(ctx, n, o)
 	if e == nil && p.loseDelete {
@@ -309,5 +323,36 @@ func TestWorkspacePhaseProviderLostActivationAndReplacement(t *testing.T) {
 	pods.p.UID = "foreign"
 	if done, e := c.ReleasePod(ctx, stop, guard); done || e == nil || pods.deletes != 0 {
 		t.Fatal("foreign Pod removed")
+	}
+}
+
+func TestWorkspacePhaseCleanupRechecksRejectedResourceVersion(t *testing.T) {
+	c, pods, secrets, _ := phaseProviderFixture(t, "stage")
+	ctx := t.Context()
+	guard := func(context.Context) error { return nil }
+	h, e := c.Prepare(ctx, guard)
+	if e != nil {
+		t.Fatal(e)
+	}
+	stop, e := c.ObserveStop(ctx, h, WorkspacePhaseNeverActivated, guard)
+	if e != nil {
+		t.Fatal(e)
+	}
+	pods.conflictDelete = true
+	if done, e := c.ReleasePod(ctx, stop, guard); done || e != nil || pods.deletes != 0 || pods.patches != 0 || pods.p.DeletionTimestamp != nil {
+		t.Fatal("RV rejection did not hold exact Pod", e)
+	}
+	pods.conflictPatch = true
+	if done, e := c.ReleasePod(ctx, stop, guard); done || e != nil || pods.deletes != 1 || pods.patches != 0 || pods.p.DeletionTimestamp == nil {
+		t.Fatal("finalizer RV rejection did not hold cleanup", e)
+	}
+	replacement := pods.p.DeepCopy()
+	pods.p.UID = "replacement"
+	if done, e := c.ReleasePod(ctx, stop, guard); done || e == nil || pods.patches != 0 {
+		t.Fatal("replacement Pod accepted", e)
+	}
+	pods.p = replacement
+	if done, e := c.ReleasePod(ctx, stop, guard); !done || e != nil || pods.deletes != 1 || pods.patches != 1 || len(secrets.items) != 0 {
+		t.Fatal("exact revalidated finalizer release failed", e)
 	}
 }
