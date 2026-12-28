@@ -320,10 +320,7 @@ func (b *Broker) useJiraIssue(ctx context.Context, ref ExecutionRef, token strin
 	defer cancel()
 	e = b.trustedTx(work, func(tx *gorm.DB) error {
 		var e error
-		grant, a, e = b.checkScopedGrant(tx, ref, digest, jiraIssueOperation, args.Key, false)
-		if e == nil && guard != nil {
-			return guard(tx, grant, a)
-		}
+		grant, a, e = b.checkScopedGrantWithGuard(tx, ref, digest, jiraIssueOperation, args.Key, false, guard)
 		return e
 	})
 	if e != nil {
@@ -331,10 +328,7 @@ func (b *Broker) useJiraIssue(ctx context.Context, ref ExecutionRef, token strin
 	}
 	recheck := func() error {
 		return b.trustedTx(work, func(tx *gorm.DB) error {
-			g, a, e := b.checkScopedGrant(tx, ref, digest, jiraIssueOperation, args.Key, true)
-			if e == nil && guard != nil {
-				return guard(tx, g, a)
-			}
+			_, _, e := b.checkScopedGrantWithGuard(tx, ref, digest, jiraIssueOperation, args.Key, true, guard)
 			return e
 		})
 	}
