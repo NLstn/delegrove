@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { modelUsage, type ModelUsageSummary, type ModelUsageView } from "./api";
+import { attemptOutcome } from "./model-usage-status";
 
 const usd = (value: string | null) => value == null ? "Unknown" : `USD ${value}`;
 const tokens = (value: number | string | null) => {
@@ -79,15 +80,18 @@ export function ModelUsageDashboard({ team, refresh }: { team: string; refresh: 
       <section className="panel">
         <div className="panel-head"><h2>Your recent model attempts</h2><span className="hint">Latest 50</span></div>
         <div className="table-scroll"><table className="directory-table usage-table">
-          <thead><tr><th>Session / attempt</th><th>Model</th><th>Reported USD</th><th>Tokens</th><th>Usage status</th><th>Freshness</th></tr></thead>
-          <tbody>{view.recent.map(r=><tr key={r.attemptId}>
+          <thead><tr><th>Session / attempt</th><th>Model / request outcome</th><th>Reported USD</th><th>Tokens</th><th>Usage status</th><th>Freshness</th></tr></thead>
+          <tbody>{view.recent.map(r=>{
+            const outcome = attemptOutcome(r.attemptState);
+            return <tr key={r.attemptId}>
             <td><span title={r.sessionId}>{r.sessionId.slice(0,8)}</span><br/><small title={r.attemptId}>{r.attemptId.slice(0,8)} · {time(r.finishedAt)}</small></td>
-            <td>{r.modelAlias}<br/><small>{r.attemptState.replaceAll("_"," ")}</small></td>
+            <td>{r.modelAlias}<br/><small>{outcome.label}</small>{outcome.guidance && <small className="usage-attempt-guidance">{outcome.guidance}</small>}</td>
             <td>{usd(r.spendUsd)}</td>
             <td>{tokens(r.totalTokens)}<br/><small>{tokens(r.promptTokens)} in / {tokens(r.completionTokens)} out</small></td>
             <td>{statusLabel(r.checkStatus)}</td>
             <td>Observed: {time(r.observedAt)}<br/><small>Last check: {time(r.lastCheckedAt)}{r.nextCheckAt && <><br/>Next check: {time(r.nextCheckAt)}</>}</small></td>
-          </tr>)}</tbody>
+          </tr>;
+          })}</tbody>
         </table></div>
         {!view.recent.length && <div className="empty">No finalized model attempts in this period.</div>}
       </section>
