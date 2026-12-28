@@ -24,6 +24,7 @@ type WorkspaceAgentPolicy struct {
 	ModelAlias     string
 	ManifestDigest string
 	InputDigest    string
+	JiraEnabled    bool `json:",omitempty"`
 }
 
 // ValidateWorkspaceAgentInstallation checks the static native bridge
@@ -120,6 +121,9 @@ func BuildWorkspaceAgentPod(p WorkspaceAgentPolicy, a Attempt, allocation Worksp
 	bridge.SecurityContext.RunAsUser = ptr(int64(10002))
 	bridge.SecurityContext.RunAsGroup = ptr(int64(10002))
 	bridge.Env = []core.EnvVar{{Name: "INFERENCE_BRIDGE_ADDR", Value: "127.0.0.1:8081"}, {Name: "INFERENCE_BROKER_ORIGIN", Value: p.BrokerOrigin}, {Name: "INFERENCE_BROKER_CA_FILE", Value: "/run/bridge/broker-ca.pem"}, {Name: "INFERENCE_WORKLOAD_CERT_FILE", Value: "/run/bridge/workload-cert.pem"}, {Name: "INFERENCE_WORKLOAD_KEY_FILE", Value: "/run/bridge/workload-key.pem"}, {Name: "INFERENCE_LOCAL_TOKEN_FILE", Value: "/run/local/local-capability"}, {Name: "INFERENCE_TICKET_FILE", Value: "/run/bridge/broker-ticket"}}
+	if p.JiraEnabled {
+		bridge.Env = append(bridge.Env, core.EnvVar{Name: "INFERENCE_JIRA_FIXTURE", Value: "1"})
+	}
 	bridge.VolumeMounts = []core.VolumeMount{{Name: "bridge-credentials", MountPath: "/run/bridge", ReadOnly: true}, {Name: "local-capability", MountPath: "/run/local", ReadOnly: true}}
 	pod.Spec.InitContainers = []core.Container{*bridge}
 	pod.Spec.Volumes = append(pod.Spec.Volumes, volume,
