@@ -411,7 +411,15 @@ func TestWorkspaceLiveCSI(t *testing.T) {
 	if e != nil || !exactSHA256(stop.Digest) {
 		t.Fatal("actual gated no-launch evidence invalid", e)
 	}
-	waitFor(30*time.Second, func() (bool, error) { return provider.ReleasePod(ctx, stop, guard) })
+	waitFor(30*time.Second, func() (bool, error) {
+		done, e := provider.ReleasePod(ctx, stop, guard)
+		if e != nil {
+			if actual, x := pods.Get(ctx, gated.Name, meta.GetOptions{}); x == nil {
+				t.Logf("gated cleanup failure: rv=%s deleting=%t finalizers=%v phase=%s nodeAssigned=%t conditions=%v", actual.ResourceVersion, actual.DeletionTimestamp != nil, actual.Finalizers, actual.Status.Phase, actual.Spec.NodeName != "", actual.Status.Conditions)
+			}
+		}
+		return done, e
+	})
 	if _, e = pods.Get(ctx, gated.Name, meta.GetOptions{}); !apierrors.IsNotFound(e) {
 		t.Fatal("actual Pod absence not confirmed", e)
 	}

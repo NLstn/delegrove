@@ -74,19 +74,22 @@ func (p *WorkspacePhaseProvider) check(ctx context.Context, g PhaseGuard) error 
 		return ErrUncertain
 	}
 	if e := g(ctx); e != nil {
-		return e
+		return fmt.Errorf("%w: phase guard before storage", ErrUncertain)
 	}
 	if e := p.storage.RecheckBound(ctx, p.allocation, p.bound); e != nil {
-		return e
+		return fmt.Errorf("phase storage recheck: %w", e)
 	}
-	return g(ctx)
+	if e := g(ctx); e != nil {
+		return fmt.Errorf("%w: phase guard after storage", ErrUncertain)
+	}
+	return nil
 }
 func (p *WorkspacePhaseProvider) readPod(ctx context.Context, h Handle, g PhaseGuard) (*core.Pod, error) {
 	if h.Name != p.expected.Name || h.UID == "" {
 		return nil, ErrUncertain
 	}
 	if e := p.check(ctx, g); e != nil {
-		return nil, ErrUncertain
+		return nil, e
 	}
 	o, e := p.pods.Get(ctx, h.Name, meta.GetOptions{})
 	if e != nil {
@@ -96,7 +99,7 @@ func (p *WorkspacePhaseProvider) readPod(ctx context.Context, h Handle, g PhaseG
 		return nil, ErrUncertain
 	}
 	if e = p.check(ctx, g); e != nil {
-		return nil, ErrUncertain
+		return nil, e
 	}
 	return o, nil
 }
@@ -617,18 +620,22 @@ func (p *WorkspacePhaseProvider) ReleaseCredential(ctx context.Context, r Worksp
 // a rejected concurrency precondition is safely retryable, and only after
 // independent revalidation of the original stopped Pod and Secret absence.
 // Ambiguous transport errors and replacements remain uncertain.
-func (p *WorkspacePhaseProvider) retryCleanupConflict(ctx context.Context, r WorkspacePhaseStopReceipt, before *core.Pod, g PhaseGuard) (bool, error) {
+func (p *WorkspacePhaseProvider) retryCleanupConflict(ctx context.Context, r WorkspacePhaseStopReceipt, before *core.Pod, explicitConflict bool, g PhaseGuard) (bool, error) {
 	current, e := p.confirmStop(ctx, r, g)
 	if e != nil {
-		return false, e
+		return false, fmt.Errorf("recheck stopped Pod after cleanup precondition rejection: %w", e)
 	}
 	if e = p.assertSecretAbsent(ctx, g); e != nil {
-		return false, e
+		return false, fmt.Errorf("recheck Secret absence after cleanup precondition rejection: %w", e)
 	}
-	if current == nil || current.ResourceVersion != before.ResourceVersion {
+	// An explicit conflict is a rejected operation, not an ambiguous
+	// transport result. Even if the fresh read still shows the same RV,
+	// a later guarded attempt may safely retry; the caller bounds retries.
+	// Invalid JSON Patch needs positive evidence the RV advanced.
+	if explicitConflict || current == nil || current.ResourceVersion != before.ResourceVersion {
 		return false, nil
 	}
-	return false, ErrUncertain
+	return false, fmt.Errorf("%w: finalizer patch rejected without resource-version advance", ErrUncertain)
 }
 
 // ReleasePod is only called after durable positive stop and credential
@@ -640,29 +647,29 @@ func (p *WorkspacePhaseProvider) ReleasePod(ctx context.Context, r WorkspacePhas
 		return false, fmt.Errorf("confirm stopped Pod before release: %w", e)
 	}
 	if e = p.assertSecretAbsent(ctx, g); e != nil {
-		return false, e
+		return false, fmt.Errorf("verify Secret absence before release: %w", e)
 	}
 	if o == nil {
 		return true, nil
 	}
 	if o.DeletionTimestamp == nil {
 		if e = p.check(ctx, g); e != nil {
-			return false, e
+			return false, fmt.Errorf("verify storage and guard before Pod deletion: %w", e)
 		}
 		uid, rv := o.UID, o.ResourceVersion
 		if e = p.pods.Delete(ctx, o.Name, meta.DeleteOptions{Preconditions: &meta.Preconditions{UID: &uid, ResourceVersion: &rv}, GracePeriodSeconds: ptr(int64(10))}); e != nil {
 			if apierrors.IsConflict(e) {
-				return p.retryCleanupConflict(ctx, r, o, g)
+				return p.retryCleanupConflict(ctx, r, o, true, g)
 			}
 			return false, fmt.Errorf("%w: preconditioned Pod deletion", ErrUncertain)
 		}
 		o, e = p.confirmStop(ctx, r, g)
 		if e != nil {
-			return false, e
+			return false, fmt.Errorf("confirm stopped Pod after normal delete: %w", e)
 		}
 		if o == nil {
 			if e = p.assertSecretAbsent(ctx, g); e != nil {
-				return false, e
+				return false, fmt.Errorf("confirm Secret absence after Pod delete: %w", e)
 			}
 			return true, nil
 		}
@@ -672,7 +679,7 @@ func (p *WorkspacePhaseProvider) ReleasePod(ctx context.Context, r WorkspacePhas
 	}
 	if len(o.Finalizers) == 1 && o.Finalizers[0] == Finalizer {
 		if e = p.assertSecretAbsent(ctx, g); e != nil {
-			return false, e
+			return false, fmt.Errorf("confirm Secret absence before finalizer patch: %w", e)
 		}
 		raw := guardedPatch(o, patchOperation{Op: "test", Path: "/metadata/finalizers/0", Value: Finalizer}, patchOperation{Op: "remove", Path: "/metadata/finalizers/0"})
 		_, e = p.pods.Patch(ctx, o.Name, types.JSONPatchType, raw, meta.PatchOptions{})
@@ -681,20 +688,20 @@ func (p *WorkspacePhaseProvider) ReleasePod(ctx context.Context, r WorkspacePhas
 			// rather than Conflict. A changed RV on the revalidated exact
 			// object is the only permitted retry signal.
 			if apierrors.IsConflict(e) || apierrors.IsInvalid(e) {
-				return p.retryCleanupConflict(ctx, r, o, g)
+				return p.retryCleanupConflict(ctx, r, o, apierrors.IsConflict(e), g)
 			}
 			return false, fmt.Errorf("%w: exact Pod finalizer patch", ErrUncertain)
 		}
 	} else if len(o.Finalizers) != 0 {
-		return false, ErrUncertain
+		return false, fmt.Errorf("%w: unexpected Pod finalizer", ErrUncertain)
 	}
 	o, e = p.confirmStop(ctx, r, g)
 	if e != nil {
-		return false, e
+		return false, fmt.Errorf("confirm stopped Pod after finalizer patch: %w", e)
 	}
 	if o == nil {
 		if e = p.assertSecretAbsent(ctx, g); e != nil {
-			return false, e
+			return false, fmt.Errorf("verify Secret absence after finalizer patch: %w", e)
 		}
 		return true, nil
 	}
