@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/user"
+	"time"
 
 	"github.com/nlstn/delegrove/backend/internal/access"
 	"github.com/nlstn/delegrove/backend/internal/api"
@@ -88,6 +89,7 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
+	mux.Handle("GET /readyz", readinessHandler(db, os.Getenv("SCHEMA_MANAGED_EXTERNALLY") == "1"))
 	// Shared execution remains synthetic; the operator may explicitly select a verified probe partition.
 	if err := model.SeedShared(db, "Shared default profile", env("AGENT_MODEL", "openai/gpt-4.1-mini")); err != nil {
 		_ = frontend.Close()
@@ -142,4 +144,24 @@ func updateUser(db *gorm.DB, args []string) error {
 	}
 	log.Print("Account updated")
 	return nil
+}
+
+// Liveness only says the HTTP process is alive. Readiness independently checks
+// PostgreSQL connectivity and, in managed mode, the committed schema revision.
+// Return status only (no driver error, credential, or server metadata).
+func readinessHandler(db *gorm.DB, managed bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probe, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		pool, e := db.DB()
+		if e != nil || pool.PingContext(probe) != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if managed && model.RequireManagedSchema(db.WithContext(probe)) != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 }
