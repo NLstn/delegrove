@@ -237,3 +237,58 @@ worker and trusted controller connections, including denied operations,
 phase rotation, cancellation and recovery. Public real-workspace assignment
 and production deployment are still disabled. This is not a production
 installation recipe.
+
+### Private disposable workspace worker executable
+
+The separately built `workspace-worker` command wires the reviewed
+installation, storage provisioner, private mTLS controller and scoped
+Kubernetes actor clients into the private workspace loop. It is not a public
+assignment mechanism and is not a production deployment recipe. The
+existing demo/probe worker stays unchanged.
+
+Prepare a dedicated disposable cluster with the verified sandbox baseline,
+approved digest-pinned images, CSI pin and independently reviewed storage
+provisioner permissions, private phase/inference/controller endpoints and
+three distinct credential issuers. The [example configuration](examples/disposable-workspace-worker.json)
+is intentionally incomplete: replace all pins and network addresses with
+actual reviewed values, including the complete storage pin from
+`InspectWorkspaceStorage` and the verified installation binding. Do not
+derive a new pin automatically from changed infrastructure. The storage
+template must not contain a session/execution ID, launch fence or allocation
+size; the admitted attempt supplies these.
+
+Use separate, short-lived, explicitly provisioned static service account
+tokens for the disposable probe and storage provisioner. The probe
+kubeconfig must have one explicit context, one cluster, one static bearer
+identity, and embedded CA data matching the runner API CA file. The storage
+token file must be distinct. The controller client certificate must carry
+the reviewed installation binding and holder identity, with validity
+covering the configured runtime and cleanup window. Keep token, kubeconfig
+and private key files owner-readable only (mode 0600), mounted solely in the
+trusted process. Neither the worker nor its credentials belong in the
+untrusted runner Pod. In production, the worker must not retain a powerful
+probe identity; use independent installation attestation and separate
+trusted provisioning.
+
+After provisioning the restricted database login above, inject its
+PostgreSQL connection string through `WORKSPACE_WORKER_DATABASE_URL`, then
+start the command explicitly:
+
+```sh
+cd backend
+go build -o workspace-worker ./cmd/workspace-worker
+./workspace-worker --config /etc/delegrove/disposable/worker.json --confirm-disposable
+```
+
+Startup rejects an administrative/inherited database login, broad effective
+access to protected tables or columns, missing distinguishing grants,
+malformed or mismatched TLS pins and identity material, and a storage
+identity with representative broad workload/grant permissions. The storage
+check makes positive read/authorization checks without allocating a PVC.
+It then runs the actual fixed disposable runtime, network and host resource
+probes, checks the pinned storage installation and starts the coordinator
+only when the opaque verification and controller identity agree. The
+checks help catch misconfiguration; they do not prove all RBAC rules, node
+isolation or future changes are safe. The next integration step is a
+clean disposable installation exercising this actual command with the
+private controller and synthetic queued sessions, not production dispatch.
