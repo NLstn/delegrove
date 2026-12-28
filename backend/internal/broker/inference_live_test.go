@@ -124,6 +124,60 @@ func TestLiteLLMLiveGateway(t *testing.T) {
 	if binary := os.Getenv("DELEGROVE_TEST_OPENCODE_BINARY"); binary != "" {
 		runPinnedCLI(t, binary, aliceClient, server.URL, aTicket, keys)
 	}
+	// Probe the actual pinned gateway's own-key spend-log API before rotating
+	// the disposable user keys. No master credential or gateway DB is available
+	// here. Each lookup must match the specific broker receipt, not a global
+	// spend view or the provider's unrelated response ID.
+	var actualUsage []usageExpectation
+	for _, item := range []struct {
+		ref    ExecutionRef
+		scope  model.Scope
+		secret string
+	}{{aRef, f.alice, keys.Alice}, {bRef, f.bob, keys.Bob}} {
+		var receipt model.InferenceAttempt
+		if e = f.db.Where("execution_id = ? AND state = ?", item.ref.ExecutionID, "completed").Order("started_at").First(&receipt).Error; e != nil || receipt.GatewayCallID == nil || receipt.FinishedAt == nil {
+			t.Fatal("missing precise fixture receipt for usage", e)
+		}
+		approval, e := engine.policy.approval(item.scope, "litellm-personal")
+		if e != nil {
+			t.Fatal(e)
+		}
+		x := usageExpectation{CallID: *receipt.GatewayCallID, ExecutionID: receipt.ExecutionID, SessionID: receipt.SessionID, TeamID: receipt.TeamID, KeyDigest: digestKey(item.secret), GatewayUser: approval.identity.Subject, GatewayTeam: approval.identity.Team, ModelAlias: receipt.ModelAlias, Target: approval.binding.ModelAliases[receipt.ModelAlias], StartedAt: receipt.StartedAt, FinishedAt: *receipt.FinishedAt}
+		actualUsage = append(actualUsage, x)
+		deadline := time.Now().Add(60 * time.Second)
+		for {
+			observed, e := readLiteLLMUsage(t.Context(), engine.http, approval, item.secret, x)
+			if e != nil {
+				t.Fatalf("actual own-key spend-log lookup failed: %v", e)
+			}
+			if observed.Known {
+				if observed.ModelAlias != receipt.ModelAlias || observed.ObservedAt.IsZero() || observed.SpendUSD == "" {
+					t.Fatal("actual usage observation incomplete")
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("actual own-key spend log did not become visible")
+			}
+			time.Sleep(time.Second)
+		}
+	}
+	// Independently assert the real pinned gateway, not merely our local
+	// reader, rejects querying Bob's hashed key and call ID with Alice's key.
+	foreignReq, e := http.NewRequestWithContext(t.Context(), "GET", addr+usagePath(actualUsage[1]), nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	foreignReq.Header.Set("Authorization", "Bearer "+keys.Alice)
+	foreignRes, e := engine.http.Do(foreignReq)
+	if e != nil {
+		t.Fatal("foreign usage denial request failed", e)
+	}
+	foreignRes.Body.Close()
+	if foreignRes.StatusCode != http.StatusForbidden {
+		t.Fatalf("gateway did not explicitly deny foreign spend read: HTTP %d", foreignRes.StatusCode)
+	}
+	t.Log("Actual LiteLLM v1.115.1 own virtual keys returned exact typed usage for two separate teams; foreign key query denied. No admin credential.")
 	// Cancel a live model stream via native OData. The broker must stop
 	// delivering output and refuse the same ticket after cancellation.
 	cancelRef := f.execution(t, f.bob)

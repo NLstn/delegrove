@@ -185,3 +185,35 @@ untrusted execution boundary; network policy should allow only explicitly
 approved broker/artifact endpoints, not routes to the control-plane database
 or Vault. Managed PostgreSQL and an existing company vault are compatible
 with both topologies. Containerized services do not require one VM each.
+
+## Usage reconciliation compatibility (initial read-only lookup)
+
+Issue #24 can use the existing virtual key itself on the pinned LiteLLM
+1.115.1 `/spend/logs/v2` endpoint. The compatibility fixture checks two
+separately owned keys and a denied foreign-key query with the real TLS
+gateway. The lookup is not yet a production API, background job, or persisted
+usage report. See the [LiteLLM spend tracking API](https://docs.litellm.ai/docs/proxy/cost_tracking).
+
+The reader explicitly supplies the exact recorded call ID, **hashed** key
+identifier (never a raw key in the URL), a bounded UTC time window and a
+small page limit. It rechecks current upstream key ownership before and after
+reading. Validate the returned key hash, user/team fields and key-owner
+metadata, execution/session/team metadata, logical model routing, time window,
+and exact call ID. The gateway's provider `request_id` may differ; it is not
+used as the join key. No raw metadata, prompts, responses, keys, or upstream
+payload leave the reader. A missing row is **unknown**, not zero cost;
+multiple or conflicting rows are ambiguous and cannot be summed. Only an
+independently verified row can report zero, exact gateway-provided decimal
+spend and token counters. Rate limits and authorization failures remain
+distinct, and the reader does not automatically retry.
+
+Production reconciliation must extend the private dispatch receipt to bind
+its current connection generation, exact key hash, user/team and approved
+model mapping at dispatch. The reconciler must authorize present membership
+and same active connection revision before vault access, immediately before
+the upstream query and again before committing a safe idempotent usage record.
+Never retain revoked or rotated reusable keys to recover old usage. If that
+key is no longer available and no separately authorized scoped read source
+exists, show historical usage as unknown, not zero. Gateway administration,
+optional virtual-key issuance and Enterprise JWT are not required for this
+verified existing-key read path; those alternative modes remain untested.
