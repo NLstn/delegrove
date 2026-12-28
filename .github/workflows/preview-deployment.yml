@@ -1,0 +1,60 @@
+name: Control plane preview deployment
+on:
+  pull_request:
+    paths:
+      - 'deploy/**'
+      - 'scripts/test-helm-preview.py'
+      - 'scripts/test-kubernetes-preview.sh'
+      - 'scripts/preview-worker-grants.sql'
+      - 'backend/cmd/server/**'
+      - 'backend/cmd/worker/**'
+      - 'backend/internal/model/**'
+      - 'backend/internal/leaseworker/**'
+      - 'backend/go.mod'
+      - 'backend/go.sum'
+      - 'frontend/**'
+      - '.github/workflows/preview-deployment.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'deploy/**'
+      - 'scripts/test-helm-preview.py'
+      - 'scripts/test-kubernetes-preview.sh'
+      - 'scripts/preview-worker-grants.sql'
+      - 'backend/cmd/server/**'
+      - 'backend/cmd/worker/**'
+      - 'backend/internal/model/**'
+      - 'backend/internal/leaseworker/**'
+      - 'backend/go.mod'
+      - 'backend/go.sum'
+      - 'frontend/**'
+      - '.github/workflows/preview-deployment.yml'
+permissions:
+  contents: read
+concurrency:
+  group: preview-deployment-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  clean-preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17.12-bookworm@sha256:b05ed042e6779f57c6a9b67eb475035c254a7ac8b6dfb1280491aa5bd83da3b8
+        env:
+          POSTGRES_USER: delegrove_test
+          POSTGRES_PASSWORD: ephemeral-ci-only
+          POSTGRES_DB: delegrove_test
+        options: >-
+          --health-cmd "pg_isready -U delegrove_test -d delegrove_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install synthetic control plane with restricted roles on clean kind/Calico
+        env:
+          DELEGROVE_PREVIEW_PG_CONTAINER_ID: ${{ job.services.postgres.id }}
+        run: bash scripts/test-kubernetes-preview.sh
