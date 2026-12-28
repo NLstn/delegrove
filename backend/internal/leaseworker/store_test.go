@@ -448,6 +448,9 @@ func TestKilledWorkerReconciliation(t *testing.T) {
 // API/migration account. The disposable CI PostgreSQL account can create roles.
 func TestWorkerRoleBoundary(t *testing.T) {
 	db, dsn := pgDB(t)
+	if err := model.MigrateManaged(db); err != nil {
+		t.Fatal(err)
+	}
 	f := newFixture(t, db)
 	session, execution := f.queue(t, "least privilege")
 	parsed, err := url.Parse(dsn)
@@ -469,23 +472,32 @@ func TestWorkerRoleBoundary(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	grants := []string{
-		"GRANT USAGE ON SCHEMA " + schema + " TO " + role,
-		"GRANT SELECT (id,owner_id,team_id,status,runner_mode,execution_adapter,execution_binding,created_at,runner_size,runner_size_revision,runner_weight_milli,cpu_milli,memory_mib,scratch_mib,processes,queue_reason), UPDATE (status,updated_at,runner_size,runner_size_revision,runner_weight_milli,cpu_milli,memory_mib,scratch_mib,processes,queue_reason) ON sessions TO " + role,
-		"GRANT SELECT, UPDATE (status,started_at,finished_at,updated_at) ON executions TO " + role,
-		"GRANT INSERT, SELECT (id) ON session_events TO " + role,
-		"GRANT INSERT, SELECT (execution_id) ON execution_usage TO " + role,
-		"GRANT SELECT, INSERT, UPDATE (holder_id,fence,phase,expires_at,result,output_count,work_started_at,end_reason) ON worker_leases TO " + role,
-		"GRANT SELECT, INSERT, UPDATE ON scheduling_cursors TO " + role,
-		"GRANT SELECT ON platform_quota, team_quota, user_quota, member_quota TO " + role,
-		"GRANT SELECT (id,suspended) ON users TO " + role,
-		"GRANT SELECT ON memberships TO " + role,
-		"GRANT SELECT (id,revision), UPDATE (revision) ON access_policies TO " + role,
+	if err = db.Exec("GRANT USAGE ON SCHEMA " + schema + " TO " + role).Error; err != nil {
+		t.Fatal(err)
 	}
-	for _, grant := range grants {
-		if err = db.Exec(grant).Error; err != nil {
-			t.Fatal(err)
+	raw, err := os.ReadFile("../../../scripts/preview-worker-grants.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.ReplaceAll(string(raw), "delegrove_preview_worker", role), "\n")
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "--") {
+			lines[i] = ""
 		}
+	}
+	if err = db.Transaction(func(tx *gorm.DB) error {
+		for _, stmt := range strings.Split(strings.Join(lines, "\n"), ";") {
+			stmt = strings.TrimSpace(stmt)
+			if stmt == "" || stmt == "BEGIN" || stmt == "COMMIT" {
+				continue
+			}
+			if e := tx.Exec(stmt).Error; e != nil {
+				return e
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	parsed.User = url.UserPassword(role, password)
 	workerDB, err := gorm.Open(postgres.Open(parsed.String()), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
@@ -498,13 +510,35 @@ func TestWorkerRoleBoundary(t *testing.T) {
 	}
 	pool.SetMaxOpenConns(4)
 	t.Cleanup(func() { _ = pool.Close() })
+	if CheckPreviewWorkerRole(db) == nil || CheckPreviewWorkerRole(workerDB) != nil {
+		t.Fatal("preview role boundary rejected")
+	}
+	if err := db.Exec("GRANT SELECT (prompt) ON sessions TO " + role).Error; err != nil {
+		t.Fatal(err)
+	}
+	if CheckPreviewWorkerRole(workerDB) == nil {
+		t.Fatal("preview worker accepted prompt privilege")
+	}
+	if err := db.Exec("GRANT SELECT ON mcp_invocations TO " + role).Error; err != nil {
+		t.Fatal(err)
+	}
+	if CheckPreviewWorkerRole(workerDB) == nil {
+		t.Fatal("preview worker accepted private MCP audit")
+	}
+	if err := db.Exec("REVOKE SELECT ON mcp_invocations FROM " + role).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.Exec("REVOKE SELECT (prompt) ON sessions FROM " + role).Error; err != nil {
+		t.Fatal(err)
+	}
 	if !workerDB.Migrator().HasTable("worker_leases") {
 		t.Fatal("worker role cannot check schema")
 	}
 	if binary := os.Getenv("DELEGROVE_WORKER_BINARY"); binary != "" {
 		// Optional manual smoke: launch the separately built deployable worker.
 		cmd := exec.Command(binary)
-		cmd.Env = append(os.Environ(), "WORKER_DATABASE_URL="+parsed.String(), "RUNNER_MODE=demo")
+		cmd.Env = append(os.Environ(), "WORKER_DATABASE_URL="+parsed.String(), "RUNNER_MODE=demo", "WORKER_MANAGED_DEPLOYMENT=1")
 		if err = cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
