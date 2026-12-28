@@ -90,6 +90,9 @@ func NewDisposableWorkspaceWorker(ctx context.Context, db *gorm.DB, o Disposable
 	if o.TransferPolicy.Sandbox.Namespace != o.StorageTemplate.Namespace {
 		return nil, workspace.ErrUncertain
 	}
+	if e = CheckWorkspaceWorkerRole(ctx, db); e != nil {
+		return nil, e
+	}
 	if e = o.StorageAPI.CheckWorkspaceInstallation(ctx, o.StorageTemplate); e != nil {
 		return nil, e
 	}
