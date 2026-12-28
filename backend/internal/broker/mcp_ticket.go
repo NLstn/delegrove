@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/model"
+	"github.com/nlstn/delegrove/backend/internal/workspace"
 	"gorm.io/gorm"
 )
 
@@ -32,9 +33,19 @@ func (b *Broker) authorizeMCP(tx *gorm.DB, digest string, proof WorkloadProof) (
 		return out, ErrDenied
 	}
 	ref := ExecutionRef{ExecutionID: t.ExecutionID, SessionID: t.SessionID, HolderID: t.HolderID, Fence: t.Fence, PodUID: t.PodUID, Binding: t.ExecutionBinding}
-	live, e := b.live(tx, ref)
-	if e != nil || live.lease.Adapter != model.KubernetesOpenCodeAdapter {
+	live, e := b.liveForInference(tx, ref)
+	if e != nil || live.lease.Adapter != model.KubernetesOpenCodeAdapter && live.lease.Adapter != model.WorkspaceAdapter {
 		return out, ErrDenied
+	}
+	if live.lease.Adapter == model.WorkspaceAdapter {
+		var row model.ExecutionWorkspace
+		if tx.Take(&row, "execution_id = ?", ref.ExecutionID).Error != nil {
+			return out, ErrDenied
+		}
+		pin, e := workspace.PinnedAgentInput(row)
+		if e != nil || !pin.JiraEnabled {
+			return out, ErrDenied
+		}
 	}
 	s, e := b.jiraSelectionLocked(tx, ref, live)
 	if e != nil {
@@ -119,10 +130,6 @@ func (b *Broker) invokeMCPJira(ctx context.Context, digest string, proof Workloa
 	// The token is only used within the trusted broker, never passed to the
 	// workload. Even if policy changes between mint and consume the locked
 	// guard below denies the new generation before a vault read.
-	token, e := b.MintJiraIssue(work, auth.ref, auth.jira.definition.connection, args)
-	if e != nil {
-		return empty, e
-	}
 	guard := func(tx *gorm.DB, g model.ConnectionGrant, a approved) error {
 		current, e := b.authorizeMCP(tx, digest, proof)
 		if e != nil {
@@ -136,6 +143,10 @@ func (b *Broker) invokeMCPJira(ctx context.Context, digest string, proof Workloa
 			return ErrDenied
 		}
 		return nil
+	}
+	token, e := b.mintScopedWithGuard(work, auth.ref, auth.jira.definition.connection, jiraIssueOperation, args.Key, guard)
+	if e != nil {
+		return empty, e
 	}
 	out, e := b.useJiraIssue(work, auth.ref, token, args, guard)
 	if e != nil {
