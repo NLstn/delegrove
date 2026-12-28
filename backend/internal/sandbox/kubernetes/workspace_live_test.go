@@ -427,6 +427,86 @@ func TestWorkspaceLiveCSI(t *testing.T) {
 	cap.Actor = WorkspaceReclaimActor
 	proveCapability(cap)
 	t.Log("Actual short-lived per-holder controller tokens enforced named phase/Secret/PV access and revoked bindings; successor cleanup-only cannot create")
+	// Exercise the exact management provider now used by the durable
+	// capability manager. This fixture-only guard stands in for the
+	// journal, whose crash/recovery tests run against PostgreSQL.
+	managementAuth, e := authclient.NewForConfig(cfg)
+	if e != nil {
+		t.Fatal(e)
+	}
+	capProvider := WorkspaceCapabilityProvider{Core: admin, RBAC: rb, Authorization: managementAuth}
+	cap.Actor = WorkspaceAgentActor
+	cap.Generation = 2
+	capGuard := func(context.Context) error { return nil }
+	want, e := cap.ExpectedCapabilityObjects()
+	if e != nil {
+		t.Fatal(e)
+	}
+	d, e := cap.Digest()
+	if e != nil {
+		t.Fatal(e)
+	}
+	grant := WorkspaceCapabilityReceipt{PlanDigest: d}
+	for i := range want {
+		id, e := capProvider.CreateCapabilityObject(ctx, cap, i, capGuard)
+		if e != nil {
+			t.Fatal("guarded capability create", e)
+		}
+		recovered, e := capProvider.RecoverCapabilityObject(ctx, cap, i, capGuard)
+		if e != nil || recovered != id {
+			t.Fatal("guarded capability recovery", e)
+		}
+		grant.Objects = append(grant.Objects, id)
+	}
+	// The disposable kind API uses the kubeadm default service-account
+	// issuer as its default audience. Inspect the actual trusted fixture
+	// configuration and refuse an unexpected value.
+	apiPod, e := admin.Pods("kube-system").Get(ctx, "kube-apiserver-"+nodes.Items[0].Name, meta.GetOptions{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	const expectedAudience = "https://kubernetes.default.svc.cluster.local"
+	audienceOK := false
+	for _, c := range apiPod.Spec.Containers {
+		for _, arg := range append(append([]string{}, c.Command...), c.Args...) {
+			if arg == "--service-account-issuer="+expectedAudience {
+				audienceOK = true
+			}
+		}
+	}
+	if !audienceOK {
+		t.Fatal("unexpected disposable API token audience")
+	}
+	token, e := capProvider.IssueCapabilityToken(ctx, cap, grant, expectedAudience, capGuard)
+	if e != nil {
+		t.Fatal("guarded explicit-audience token issuance", e)
+	}
+	tokenCfg := rest.AnonymousClientConfig(cfg)
+	tokenCfg.BearerToken = token.BearerToken()
+	tokenAgentName := "dg-" + strings.ReplaceAll(plan.ExecutionID.String(), "-", "") + "-" + fmt.Sprint(plan.LaunchFence)
+	checkAuth(tokenCfg, "get", "", "secrets", ns.Name, tokenAgentName+"-agent", true)
+	checkAuth(tokenCfg, "get", "", "secrets", ns.Name, tokenAgentName+"-s-transfer", false)
+	checkAuth(tokenCfg, "create", "", "pods", ns.Name, "", false)
+	for i := len(grant.Objects) - 1; i >= 0; i-- {
+		waitFor(15*time.Second, func() (bool, error) {
+			return capProvider.ReconcileCapabilityRemoval(ctx, cap, i, grant.Objects[i], capGuard)
+		})
+	}
+	waitFor(20*time.Second, func() (bool, error) {
+		proof, e := capProvider.VerifyCapabilityRevocation(ctx, cap, grant.Objects, capGuard)
+		if errors.Is(e, ErrUncertain) {
+			return false, nil
+		}
+		if e != nil {
+			return false, e
+		}
+		expected, e := CapabilityRevocationDigest(cap, grant.Objects)
+		if e != nil || proof != expected {
+			return false, ErrUncertain
+		}
+		return true, nil
+	})
+	t.Log("Management provider issued exact explicit-audience token and verified all retired capability rules denied after exact object removal")
 	pods := admin.Pods(ns.Name)
 	start := func(p WorkspacePlan, b BoundWorkspace, phase, name, script string, ready bool) *core.Pod {
 		t.Helper()
