@@ -796,6 +796,11 @@ func writeSnapshot(ctx context.Context, dir string, s Snapshot) error {
 		return ErrUnsafe
 	}
 	defer root.Close()
+	return writeSnapshotRoot(ctx, root, s, false)
+}
+
+func writeSnapshotRoot(ctx context.Context, root *os.Root, s Snapshot, durable bool) error {
+	dirs := map[string]bool{".": true}
 	paths := make([]string, 0, len(s.files))
 	for path := range s.files {
 		paths = append(paths, path)
@@ -810,8 +815,13 @@ func writeSnapshot(ctx context.Context, dir string, s Snapshot) error {
 			return ErrUnsafe
 		}
 		parent := filepath.ToSlash(filepath.Dir(path))
+		if durable {
+			for d := parent; d != "."; d = filepath.ToSlash(filepath.Dir(d)) {
+				dirs[d] = true
+			}
+		}
 		if parent != "." {
-			if e = root.MkdirAll(parent, 0700); e != nil {
+			if e := root.MkdirAll(parent, 0700); e != nil {
 				return ErrUnsafe
 			}
 		}
@@ -824,9 +834,33 @@ func writeSnapshot(ctx context.Context, dir string, s Snapshot) error {
 			return ErrUnsafe
 		}
 		n, e := f.Write(v.data)
+		if durable && e == nil {
+			e = f.Sync()
+		}
 		ce := f.Close()
 		if e != nil || ce != nil || n != len(v.data) {
 			return ErrUnsafe
+		}
+	}
+	if durable {
+		names := make([]string, 0, len(dirs))
+		for name := range dirs {
+			names = append(names, name)
+		}
+		sort.Slice(names, func(i, j int) bool { return len(names[i]) > len(names[j]) })
+		for _, name := range names {
+			if e := ctx.Err(); e != nil {
+				return e
+			}
+			dir, e := root.Open(name)
+			if e != nil {
+				return ErrUnsafe
+			}
+			se := dir.Sync()
+			ce := dir.Close()
+			if se != nil || ce != nil {
+				return ErrUnsafe
+			}
 		}
 	}
 	return nil
