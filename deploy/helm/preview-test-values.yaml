@@ -1,0 +1,29 @@
+# Synthetic documentation-range endpoints: no actual services or credentials.
+image: registry.example.test/delegrove@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+publicOrigin: https://delegrove.example.test
+oidc:
+  issuer: https://issuer.example.test/realms/preview
+  clientID: delegrove-preview
+  clientSecretRef: test-oidc
+  allowedEmails: alice@example.test,bob@example.test
+database:
+  migrationSecretRef: test-migrate
+  apiSecretRef: test-api
+  workerSecretRef: test-worker
+  egress: [{cidr: 192.0.2.10/32, port: 5432}]
+apiEgress: [{cidr: 192.0.2.20/32, port: 443}, {cidr: 192.0.2.30/32, port: 443}]
+trustBundleConfigMap: test-trust
+broker:
+  enabled: true
+  policyConfigMap: test-policy
+  vaultOrigin: https://vault.example.test
+  vaultTokenSecretRef: test-vault
+  reconcileUsage: true
+worker:
+  enabled: true
+ingress:
+  enabled: true
+  controllerNamespace: ingress-nginx
+  className: nginx
+  tlsSecretRef: test-tls
+nodeSelector: {delegrove.example.test/pool: trusted}
