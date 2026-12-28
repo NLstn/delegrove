@@ -83,6 +83,13 @@ func restrictedWorkspaceDB(t *testing.T, admin *gorm.DB, dsn string) *gorm.DB {
 	pool.SetMaxOpenConns(4)
 	t.Cleanup(func() { _ = pool.Close() })
 
+	if err := CheckWorkspaceWorkerRole(t.Context(), db); err != nil {
+		t.Fatal("documented worker role rejected", err)
+	}
+	if err := CheckWorkspaceWorkerRole(t.Context(), admin); err == nil {
+		t.Fatal("database owner accepted")
+	}
+
 	denied := func(query string) {
 		t.Helper()
 		var pg *pgconn.PgError
@@ -139,5 +146,38 @@ func TestWorkspaceRoleRejectsRevokedQueuedAttempt(t *testing.T) {
 	var usage model.ExecutionUsage
 	if err := db.Take(&usage, "execution_id = ?", execution.ID).Error; err != nil || usage.EndReason != model.UsageAccessRevokedBeforeClaim {
 		t.Fatalf("missing pre-claim usage: %v", err)
+	}
+}
+
+func TestWorkspaceRoleRejectsAccidentalBroadGrant(t *testing.T) {
+	db, dsn := pgDB(t)
+	worker := restrictedWorkspaceDB(t, db, dsn)
+	var role string
+	if err := worker.Raw("SELECT current_user").Scan(&role).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`^workspace_role_[a-f0-9]{32}$`).MatchString(role) {
+		t.Fatal("unexpected disposable role")
+	}
+	for _, grant := range []string{
+		"SELECT (prompt) ON sessions",
+		"SELECT ON workspace_capability_grants",
+		"UPDATE (artifact_digest) ON execution_workspaces",
+		"SELECT (message) ON session_events",
+		"UPDATE (manual_role) ON memberships",
+		"SELECT (email) ON users",
+	} {
+		if err := db.Exec("GRANT " + grant + " TO " + role).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckWorkspaceWorkerRole(t.Context(), worker); err == nil {
+			t.Fatalf("broad grant accepted: %s", grant)
+		}
+		if err := db.Exec("REVOKE " + grant + " FROM " + role).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckWorkspaceWorkerRole(t.Context(), worker); err != nil {
+			t.Fatal("restored narrow role rejected", err)
+		}
 	}
 }
