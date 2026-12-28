@@ -74,6 +74,9 @@ func TestVerificationCannotBeImpliedByConfiguration(t *testing.T) {
 	if _, _, err := zero.Recheck(context.Background()); err == nil || zero.Binding() != "" {
 		t.Fatal("empty verification result accepted")
 	}
+	if guard, err := zero.WorkspaceLaunchGuard(sb.Policy{}, "synthetic", "synthetic"); guard != nil || err == nil {
+		t.Fatal("configuration-only workspace guard accepted")
+	}
 	var out bytes.Buffer
 	if v, err := Verify(context.Background(), Options{}, &out); err == nil || v != nil {
 		t.Fatal("missing explicit confirmation accepted")

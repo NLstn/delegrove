@@ -113,15 +113,32 @@ guard and increments the fence atomically with the journal transition;
 missing or ambiguous evidence holds the allocation. It cannot start a
 second attempt or create a new provider resource.
 
-No production coordinator or publicly assignable shared execution is
-enabled. The private stage, agent and collector phase provider now records
+The internal coordinator can advance one guarded step at a time: renew the
+lease, inspect the durable allocation/phase records, provision or recover
+the exact storage intent, start/observe the stage, agent and collector in
+sequence, then verify the result and reclaim before terminal commit.
+A cancelled or recovered attempt performs cleanup only; an allocation with
+a prior lost create response may be observed but never recreated. A lost
+credential/activation boundary before Secret intent aborts instead of
+issuing another credential. Each new Pod, gate activation and credential/Secret requires a current
+installation check, derived from the exact policy and namespace/runtime
+incarnations that passed real verification. A drifted installation aborts
+the active attempt without preventing independently guarded cleanup.
+The deployed capability factory and worker loop are still required; no
+production coordinator or publicly assignable shared execution is enabled. The private stage, agent and collector phase
+provider now records
 positive admission, immutable Secret and Pod identities, positive terminal
 status and absence. The agent's external workload receipt consumed by
 the inference broker is atomically mirrored with its phase journal, and
 its pinned OpenCode process runs without reusable provider credentials.
 Stage and collector use separate authenticated phase-mTLS routes, fixed
 helper images and short-lived certificates scoped to the exact original
-lease and Pod. The stage sender and receiver commit matching source proof. The helper
+lease and Pod. A private pinned-controller mTLS endpoint derives the
+exact admitted phase identity from the journal, signs the coordinator's
+locally generated CSR once and returns only the leaf certificate. The
+coordinator independently checks the direct public phase CA, key,
+identity and expiry before activation; it never receives the CA signing
+key. Lost issuance is held for cleanup rather than reissued. The stage sender and receiver commit matching source proof. The helper
 decodes the complete bounded snapshot, exclusively reserves the fixed
 source directory, creates all files with no replacement, syncs and
 recaptures the exact final bytes. An interrupted reservation remains

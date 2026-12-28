@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -64,9 +66,10 @@ func ReadPolicy(path string) (sb.Policy, error) {
 // identity, while the non-nil verified controller represents completed
 // actual network/resource probes from this process, not a JSON attestation.
 type Verified struct {
-	controller            *sb.Controller
-	reader                sb.InstallationReader
-	binding, namespaceUID string
+	controller                        *sb.Controller
+	reader                            sb.InstallationReader
+	binding, namespaceUID, runtimeUID string
+	policy                            sb.Policy
 }
 
 func (v *Verified) Binding() string {
@@ -86,6 +89,21 @@ func (v *Verified) Recheck(ctx context.Context) (*sb.Controller, sb.Installation
 	return v.controller, v.reader, nil
 }
 
+// WorkspaceLaunchGuard binds future workspace create/activation checks to
+// the exact policy and namespace/runtime incarnations that passed real
+// verification. Passing a policy or a binding string alone cannot supply
+// this capability. A changed installation fails closed. This guard is not
+// required for cleanup of a previously verified workload.
+func (v *Verified) WorkspaceLaunchGuard(p sb.Policy, namespaceUID, runtimeUID string) (sb.PhaseGuard, error) {
+	if v == nil || v.controller == nil || v.binding == "" || namespaceUID == "" || runtimeUID == "" || namespaceUID != v.namespaceUID || runtimeUID != v.runtimeUID || !reflect.DeepEqual(p, v.policy) {
+		return nil, sb.ErrUncertain
+	}
+	return func(ctx context.Context) error {
+		_, _, e := v.Recheck(ctx)
+		return e
+	}, nil
+}
+
 // Verify refuses missing prerequisites and creates only harmless fixed probes
 // in the explicitly confirmed disposable namespace. Verify from the trusted
 // controller network so both denied and allowed canaries are independently
@@ -95,6 +113,7 @@ func Verify(ctx context.Context, o Options, out io.Writer) (*Verified, error) {
 		return nil, fmt.Errorf("verify requires explicit --kubeconfig, --context and --confirm-disposable")
 	}
 	p := o.Policy
+	p.Routes = slices.Clone(p.Routes)
 	probe := sb.Probe{Mode: "basics", Allow: o.Allow, Deny: o.Deny}
 	if _, err := sb.BuildProbePod(p, attempt(p, 128, 90), probe); err != nil {
 		return nil, err
@@ -161,8 +180,12 @@ func Verify(ctx context.Context, o Options, out io.Writer) (*Verified, error) {
 		return nil, err
 	}
 	reader := sb.InstallationReader{Namespaces: c.Namespaces(), ServiceAccounts: c.ServiceAccounts(p.Namespace), NetworkPolicies: n.NetworkPolicies(p.Namespace), RuntimeClasses: r.RuntimeClasses(), PriorityClasses: priority.PriorityClasses()}
-	result := &Verified{controller: controller, reader: reader, binding: binding, namespaceUID: uid}
-	if _, _, err = result.Recheck(ctx); err != nil {
+	result := &Verified{controller: controller, reader: reader, binding: binding, namespaceUID: uid, runtimeUID: string(rc.UID), policy: p}
+	guard, err := result.WorkspaceLaunchGuard(p, uid, string(rc.UID))
+	if err != nil {
+		return nil, err
+	}
+	if err = guard(ctx); err != nil {
 		return nil, err
 	}
 	fmt.Fprintln(out, "Synthetic verification passed for this installation and these canaries. Real agent execution remains disabled.")
