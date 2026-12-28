@@ -225,10 +225,16 @@ Revocation is observed through the token's actual API access reviews; it
 is not assumed instantaneous. This is not a production token issuer.
 RBAC is additive and top-level create cannot be name-restricted; an
 installation must exclude unrelated grants and retain actual sandbox
-admission and journal guards. The next factory step needs one-shot
-per-object create intent, exact observed UIDs, current lease authorization,
-token expiry/renewal and revocation before capacity release. No durable
-capability issuance or automated production RBAC deployment exists yet.
+admission and journal guards. The private capability journal now freezes each generation and ordered
+per-object create intent, checks exact observed UIDs and current
+lease authorization, records only one-shot token request/expiry metadata,
+then reverses the object order during revocation. A lost create cannot be
+reissued by a successor; a missing unobserved object retains capacity.
+Rotation uses a distinct generation (or new holder/fence) only after
+the previous grant is revoked. Finalization rejects any remaining grant;
+a trusted verifier must attest negative authorization after exact
+object absence, and no token bytes are stored. No actual durable
+capability issuer or automated production RBAC deployment is enabled yet.
 
 ## Disposable verification
 

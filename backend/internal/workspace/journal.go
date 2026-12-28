@@ -1102,6 +1102,9 @@ func (j *Journal) ObserveReclaimed(ctx context.Context, r Ref, proof kube.Reclai
 }
 
 func (l *locked) finalizationEvidence(all map[string]*model.WorkspacePhase) error {
+	if e := l.capabilitiesRevoked(); e != nil {
+		return e
+	}
 	if e := l.readyForReclaim(all); e != nil {
 		return e
 	}
