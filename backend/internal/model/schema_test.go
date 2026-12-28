@@ -1,0 +1,119 @@
+package model
+
+import (
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/google/uuid"
+	"gorm.io/driver/postgres"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+func TestManagedSchemaPostgreSQL(t *testing.T) {
+	dsn := os.Getenv("DELEGROVE_TEST_POSTGRES")
+	if dsn == "" {
+		t.Skip("requires disposable PostgreSQL")
+	}
+	base, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal("database open failed")
+	}
+	pool, _ := base.DB()
+	defer pool.Close()
+	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")
+	schema := "managed_" + suffix
+	reader := "managed_reader_" + suffix
+	if e := base.Exec("CREATE SCHEMA " + schema).Error; e != nil {
+		t.Fatal(e)
+	}
+	defer base.Exec("DROP SCHEMA " + schema + " CASCADE")
+	if e := base.Exec("CREATE ROLE " + reader + " NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS").Error; e != nil {
+		t.Fatal(e)
+	}
+	defer base.Exec("DROP ROLE " + reader)
+	u, e := url.Parse(dsn)
+	if e != nil {
+		t.Fatal(e)
+	}
+	q := u.Query()
+	q.Set("search_path", schema)
+	u.RawQuery = q.Encode()
+	db, e := gorm.Open(postgres.Open(u.String()), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if e != nil {
+		t.Fatal("scoped DB open failed")
+	}
+	p, _ := db.DB()
+	defer p.Close()
+	if RequireManagedSchema(db) == nil {
+		t.Fatal("unmigrated schema admitted")
+	}
+	// Two migration invocations serialize on the same scoped advisory lock.
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for range 2 {
+		wg.Add(1)
+		go func() { defer wg.Done(); errs <- MigrateManaged(db) }()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if e := RequireManagedSchema(db); e != nil {
+		t.Fatal(e)
+	}
+	if CheckManagedRuntimeRole(db) == nil {
+		t.Fatal("migration owner accepted as runtime")
+	}
+	if e := db.Exec("GRANT USAGE ON SCHEMA " + schema + " TO " + reader).Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("GRANT SELECT ON schema_revisions TO " + reader).Error; e != nil {
+		t.Fatal(e)
+	}
+	defer db.Exec("REVOKE USAGE ON SCHEMA " + schema + " FROM " + reader)
+	defer db.Exec("REVOKE SELECT ON schema_revisions FROM " + reader)
+	if e := db.Transaction(func(tx *gorm.DB) error {
+		if e := tx.Exec("SET LOCAL ROLE " + reader).Error; e != nil {
+			return e
+		}
+		return RequireManagedSchema(tx)
+	}); e != nil {
+		t.Fatal("read-only API role cannot verify revision", e)
+	}
+	if e := db.Transaction(func(tx *gorm.DB) error {
+		if e := tx.Exec("SET LOCAL ROLE " + reader).Error; e != nil {
+			return e
+		}
+		return tx.Exec("UPDATE schema_revisions SET revision=999 WHERE id=1").Error
+	}); e == nil {
+		t.Fatal("reader changed marker")
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=? WHERE id=1", ManagedSchemaRevision+1).Error; e != nil {
+		t.Fatal(e)
+	}
+	if RequireManagedSchema(db) == nil || MigrateManaged(db) == nil {
+		t.Fatal("future schema accepted or downgraded")
+	}
+	var revision schemaRevision
+	if e := db.Take(&revision, 1).Error; e != nil || revision.Revision != ManagedSchemaRevision+1 {
+		t.Fatal("future revision changed", e)
+	}
+}
+
+func TestManagedSchemaRejectsSQLite(t *testing.T) {
+	db, e := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if MigrateManaged(db) == nil || RequireManagedSchema(db) == nil {
+		t.Fatal("managed migration accepted SQLite")
+	}
+}
