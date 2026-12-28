@@ -124,6 +124,9 @@ func grantDigest(token string) (string, error) {
 // Mint creates a short-lived, single-operation capability for one currently
 // fenced execution, connection revision, exact audience and operation.
 func (b *Broker) Mint(ctx context.Context, ref ExecutionRef, name, operation string) (string, error) {
+	return b.mintScoped(ctx, ref, name, operation, "")
+}
+func (b *Broker) mintScoped(ctx context.Context, ref ExecutionRef, name, operation, argument string) (string, error) {
 	if !namePattern.MatchString(name) || !namePattern.MatchString(operation) {
 		return "", ErrInvalid
 	}
@@ -142,7 +145,7 @@ func (b *Broker) Mint(ctx context.Context, ref ExecutionRef, name, operation str
 		if e != nil {
 			return e
 		}
-		if _, ok := a.binding.Operations[operation]; !ok {
+		if !grantOperationApproved(a, operation, argument) {
 			return ErrDenied
 		}
 		if e = approvedForExecution(tx, ref, live, a); e != nil {
@@ -157,7 +160,7 @@ func (b *Broker) Mint(ctx context.Context, ref ExecutionRef, name, operation str
 		if !live.now.Before(expiry) {
 			return ErrDenied
 		}
-		receipt := model.ConnectionGrant{Digest: digest, ConnectionID: c.ID, ConnectionRevision: c.Revision, GenerationID: g.ID, PolicyDigest: a.digest, OwnerID: live.scope.Owner, TeamID: live.scope.Team, ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, HolderID: ref.HolderID, Fence: ref.Fence, PodUID: ref.PodUID, ExecutionBinding: ref.Binding, AccessRevision: live.revision, Audience: a.binding.Audience, Operation: operation, ExpiresAt: expiry}
+		receipt := model.ConnectionGrant{Digest: digest, ConnectionID: c.ID, ConnectionRevision: c.Revision, GenerationID: g.ID, PolicyDigest: a.digest, OwnerID: live.scope.Owner, TeamID: live.scope.Team, ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, HolderID: ref.HolderID, Fence: ref.Fence, PodUID: ref.PodUID, ExecutionBinding: ref.Binding, AccessRevision: live.revision, Audience: a.binding.Audience, Operation: operation, ArgumentDigest: grantArgumentDigest(argument), ExpiresAt: expiry}
 		return tx.Create(&receipt).Error
 	})
 	if e != nil {
@@ -166,6 +169,9 @@ func (b *Broker) Mint(ctx context.Context, ref ExecutionRef, name, operation str
 	return token, nil
 }
 func (b *Broker) checkGrant(tx *gorm.DB, ref ExecutionRef, digest, operation string, consumed bool) (model.ConnectionGrant, approved, error) {
+	return b.checkScopedGrant(tx, ref, digest, operation, "", consumed)
+}
+func (b *Broker) checkScopedGrant(tx *gorm.DB, ref ExecutionRef, digest, operation, argument string, consumed bool) (model.ConnectionGrant, approved, error) {
 	var grant model.ConnectionGrant
 	var a approved
 	live, e := b.live(tx, ref)
@@ -175,7 +181,7 @@ func (b *Broker) checkGrant(tx *gorm.DB, ref ExecutionRef, digest, operation str
 	if e = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Take(&grant, "digest = ?", digest).Error; e != nil {
 		return grant, a, ErrDenied
 	}
-	if grant.ExecutionID != ref.ExecutionID || grant.SessionID != ref.SessionID || grant.HolderID != ref.HolderID || grant.Fence != ref.Fence || grant.PodUID != ref.PodUID || grant.ExecutionBinding != ref.Binding || grant.OwnerID != live.scope.Owner || grant.TeamID != live.scope.Team || grant.AccessRevision != live.revision || grant.Operation != operation || !live.now.Before(grant.ExpiresAt) || (grant.ConsumedAt != nil) != consumed {
+	if grant.ExecutionID != ref.ExecutionID || grant.SessionID != ref.SessionID || grant.HolderID != ref.HolderID || grant.Fence != ref.Fence || grant.PodUID != ref.PodUID || grant.ExecutionBinding != ref.Binding || grant.OwnerID != live.scope.Owner || grant.TeamID != live.scope.Team || grant.AccessRevision != live.revision || grant.Operation != operation || grant.ArgumentDigest != grantArgumentDigest(argument) || !live.now.Before(grant.ExpiresAt) || (grant.ConsumedAt != nil) != consumed {
 		return grant, a, ErrDenied
 	}
 	var c model.Connection
@@ -189,7 +195,7 @@ func (b *Broker) checkGrant(tx *gorm.DB, ref ExecutionRef, digest, operation str
 	if c.ID != grant.ConnectionID || c.Revision != grant.ConnectionRevision || g.ID != grant.GenerationID || a.digest != grant.PolicyDigest || a.binding.Audience != grant.Audience {
 		return grant, a, ErrDenied
 	}
-	if _, ok := a.binding.Operations[operation]; !ok {
+	if !grantOperationApproved(a, operation, argument) {
 		return grant, a, ErrDenied
 	}
 	if e = approvedForExecution(tx, ref, live, a); e != nil {

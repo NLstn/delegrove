@@ -55,6 +55,7 @@ type ConnectionGrant struct {
 	AccessRevision     uint64    `gorm:"not null"`
 	Audience           string    `gorm:"not null"`
 	Operation          string    `gorm:"not null"`
+	ArgumentDigest     string    `gorm:"not null;default:''"`
 	ExpiresAt          time.Time `gorm:"not null;index"`
 	ConsumedAt         *time.Time
 }
