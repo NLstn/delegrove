@@ -1,0 +1,76 @@
+{{- define "delegrove.name" -}}
+{{- printf "%s-delegrove" .Release.Name | trunc 48 | trimSuffix "-" -}}
+{{- end -}}
+{{- define "delegrove.labels" -}}
+app.kubernetes.io/name: delegrove
+app.kubernetes.io/instance: {{ .Release.Name | quote }}
+{{- end -}}
+{{- define "delegrove.podSecurity" -}}
+runAsNonRoot: true
+runAsUser: 65532
+runAsGroup: 65532
+fsGroup: 65532
+seccompProfile:
+  type: RuntimeDefault
+{{- end -}}
+{{- define "delegrove.containerSecurity" -}}
+allowPrivilegeEscalation: false
+readOnlyRootFilesystem: true
+capabilities:
+  drop: [ALL]
+{{- end -}}
+{{- define "delegrove.validate" -}}
+{{- if gt (len .Release.Name) 37 }}{{ fail "release name must be at most 37 characters" }}{{ end -}}
+{{- if ne .Values.mode "synthetic-preview" }}{{ fail "only synthetic-preview is supported; there is no production shared-workspace deployment" }}{{ end -}}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9.:/_-]*@sha256:[a-f0-9]{64}$" .Values.image) }}{{ fail "image must be an immutable repository@sha256 digest" }}{{ end -}}
+{{- if not (regexMatch "^https://[a-zA-Z0-9.-]+(:[0-9]+)?$" .Values.publicOrigin) }}{{ fail "publicOrigin must be an HTTPS origin without path" }}{{ end -}}
+{{- if not (hasPrefix "https://" .Values.oidc.issuer) }}{{ fail "OIDC HTTPS issuer required" }}{{ end -}}
+{{- $migration := required "migration database Secret required" .Values.database.migrationSecretRef -}}
+{{- $api := required "API database Secret required" .Values.database.apiSecretRef -}}
+{{- $oidc := required "OIDC client Secret required" .Values.oidc.clientSecretRef -}}
+{{- if or (eq $migration $api) (eq $api $oidc) (eq $migration $oidc) }}{{ fail "migration, API and OIDC Secrets must be distinct" }}{{ end -}}
+{{- if and (not .Values.api.enabled) (or .Values.worker.enabled .Values.ingress.enabled) }}{{ fail "migration-only mode cannot enable worker or ingress" }}{{ end -}}
+{{- if .Values.worker.enabled -}}
+{{- $worker := required "dedicated worker database Secret required" .Values.database.workerSecretRef -}}
+{{- if or (eq $worker $migration) (eq $worker $api) (eq $worker $oidc) }}{{ fail "worker must use a distinct DB Secret" }}{{ end -}}
+{{- end -}}
+{{- if not .Values.oidc.clientID }}{{ fail "OIDC clientID required" }}{{ end -}}
+{{- if not .Values.oidc.allowedEmails }}{{ fail "explicit allowed email list required" }}{{ end -}}
+{{- if not .Values.database.egress }}{{ fail "explicit PostgreSQL egress CIDR and port required" }}{{ end -}}
+{{- if not .Values.apiEgress }}{{ fail "explicit OIDC egress CIDR and port required" }}{{ end -}}
+{{- range concat .Values.database.egress .Values.apiEgress -}}
+{{- if or (hasSuffix "/0" .cidr) (not .cidr) (not .port) }}{{ fail "network egress must have a specific CIDR (no catch-all) and port" }}{{ end -}}
+{{- end -}}
+{{- if .Values.ingress.enabled -}}
+{{- if or (not .Values.ingress.controllerNamespace) (not .Values.ingress.className) (not .Values.ingress.tlsSecretRef) (contains ":" (trimPrefix "https://" .Values.publicOrigin)) }}{{ fail "ingress requires controller namespace, class, TLS Secret and public HTTPS hostname without port" }}{{ end -}}
+{{- end -}}
+{{- if .Values.broker.enabled -}}
+{{- if or (not .Values.broker.policyConfigMap) (not .Values.broker.vaultTokenSecretRef) (not (hasPrefix "https://" .Values.broker.vaultOrigin)) (not .Values.broker.vaultMount) }}{{ fail "broker requires approved policy ConfigMap, token Secret and HTTPS KV-v2 origin" }}{{ end -}}
+{{- $token := .Values.broker.vaultTokenSecretRef -}}
+{{- if or (eq $token $migration) (eq $token $api) (eq $token $oidc) (eq $token .Values.database.workerSecretRef) }}{{ fail "vault token must use a separate Secret" }}{{ end -}}
+{{- else if .Values.broker.reconcileUsage }}{{ fail "usage reconciliation requires the broker" }}{{ end -}}
+{{- end -}}
+{{- define "delegrove.dbEnv" -}}
+- name: DATABASE_URL
+  valueFrom:
+    secretKeyRef:
+      name: {{ . | quote }}
+      key: database-url
+{{- end -}}
+{{- define "delegrove.trustEnv" -}}
+- name: SSL_CERT_FILE
+  value: /trust/ca-bundle.pem
+{{- end -}}
+{{- define "delegrove.trustMount" -}}
+- name: trust-bundle
+  mountPath: /trust
+  readOnly: true
+{{- end -}}
+{{- define "delegrove.trustVolume" -}}
+- name: trust-bundle
+  configMap:
+    name: {{ .Values.trustBundleConfigMap | quote }}
+    items:
+      - key: ca-bundle.pem
+        path: ca-bundle.pem
+{{- end -}}
