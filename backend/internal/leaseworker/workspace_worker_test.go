@@ -174,10 +174,10 @@ func (c autoReclaimFixtureClaims) Patch(ctx context.Context, n string, pt types.
 // and terminal result acknowledgement. Kubernetes is a fixture here;
 // hosted combined tests independently exercise actual CSI.
 func TestPrivateWorkspaceWorkerRunsScopedCancellationToTerminal(t *testing.T) {
-	db, _ := pgDB(t)
+	db, dsn := pgDB(t)
 	f, template := workspaceFixture(t, db)
 	binding := "sha256:" + strings.Repeat("a", 64)
-	store := wsStore(t, db, binding, template)
+	store := wsStore(t, restrictedWorkspaceDB(t, db, dsn), binding, template)
 	session, x := queueWorkspace(t, f, binding)
 	ctx := t.Context()
 	c, g, e := store.claimWorkspace(ctx)
@@ -224,10 +224,11 @@ func TestPrivateWorkspaceWorkerRunsScopedCancellationToTerminal(t *testing.T) {
 // The actual long-lived scheduler loop recovers first and refuses a
 // separate queued attempt when the new-claim installation guard fails.
 func TestPrivateWorkspaceWorkerRunRecoversBeforeNewClaim(t *testing.T) {
-	db, _ := pgDB(t)
+	db, dsn := pgDB(t)
 	f, template := workspaceFixture(t, db)
 	binding := "sha256:" + strings.Repeat("a", 64)
-	store := wsStore(t, db, binding, template)
+	workerDB := restrictedWorkspaceDB(t, db, dsn)
+	store := wsStore(t, workerDB, binding, template)
 	session, x := queueWorkspace(t, f, binding)
 	c, g, e := store.claimWorkspace(t.Context())
 	if e != nil {
@@ -237,7 +238,7 @@ func TestPrivateWorkspaceWorkerRunRecoversBeforeNewClaim(t *testing.T) {
 	expireExternal(t, db, c)
 	g.Close()
 	queued, qx := queueWorkspace(t, f, binding)
-	successor := wsStore(t, db, binding, template)
+	successor := wsStore(t, workerDB, binding, template)
 	result := &resultControllerFixture{journal: workspace.New(db)}
 	source := &neverWorkerCapabilities{}
 	var checked atomic.Int32
