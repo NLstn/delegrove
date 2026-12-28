@@ -32,7 +32,8 @@ const workspaceFixtureImage = "registry.k8s.io/e2e-test-images/busybox:1.36.1-1@
 
 // The non-production upstream hostpath CSI driver runs only inside this
 // disposable one-node kind cluster. This is a real API/CSI/scheduler/mount
-// test, not a production storage or encryption attestation, nor gVisor test.
+// mounted inside an actual gVisor Pod; not a production storage or
+// encryption attestation or CNI isolation test.
 // Never point it at a personal/default/production cluster.
 func TestWorkspaceLiveCSI(t *testing.T) {
 	path := os.Getenv("DELEGROVE_WORKSPACE_FIXTURE_KUBECONFIG")
@@ -255,7 +256,7 @@ func TestWorkspaceLiveCSI(t *testing.T) {
 			c.ReadinessProbe = &core.Probe{ProbeHandler: core.ProbeHandler{Exec: &core.ExecAction{Command: []string{"/bin/sh", "-c", "test -f /workspace/staged"}}}, PeriodSeconds: 1}
 		}
 		pod, e := pods.Create(ctx, &core.Pod{ObjectMeta: meta.ObjectMeta{Name: name, Namespace: ns.Name}, Spec: core.PodSpec{
-			ServiceAccountName: ServiceAccount, AutomountServiceAccountToken: ptr(false), EnableServiceLinks: ptr(false), RestartPolicy: core.RestartPolicyNever,
+			ServiceAccountName: ServiceAccount, AutomountServiceAccountToken: ptr(false), EnableServiceLinks: ptr(false), RestartPolicy: core.RestartPolicyNever, RuntimeClassName: ptr("delegrove-workspace-gvisor"),
 			ActiveDeadlineSeconds: ptr(int64(120)), TerminationGracePeriodSeconds: ptr(int64(5)),
 			SecurityContext: &core.PodSecurityContext{RunAsNonRoot: ptr(true), RunAsUser: ptr(int64(10001)), RunAsGroup: ptr(int64(10001)), FSGroup: ptr(int64(10001)), SeccompProfile: &core.SeccompProfile{Type: core.SeccompProfileTypeRuntimeDefault}},
 			Containers:      []core.Container{c}, Volumes: []core.Volume{volume},
@@ -263,7 +264,7 @@ func TestWorkspaceLiveCSI(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		if pod.UID == "" || len(pod.Spec.Volumes) != 1 || pod.Spec.Volumes[0].PersistentVolumeClaim == nil ||
+		if pod.UID == "" || pod.Spec.RuntimeClassName == nil || *pod.Spec.RuntimeClassName != "delegrove-workspace-gvisor" || len(pod.Spec.Volumes) != 1 || pod.Spec.Volumes[0].PersistentVolumeClaim == nil ||
 			pod.Spec.Volumes[0].PersistentVolumeClaim.ClaimName != b.Claim.Name || pod.Spec.Volumes[0].PersistentVolumeClaim.ReadOnly != volume.PersistentVolumeClaim.ReadOnly ||
 			len(pod.Spec.Containers) != 1 || len(pod.Spec.Containers[0].VolumeMounts) != 1 || pod.Spec.Containers[0].VolumeMounts[0].ReadOnly != mount.ReadOnly {
 			t.Fatal("fixture Pod mount mutated")
@@ -402,5 +403,5 @@ func TestWorkspaceLiveCSI(t *testing.T) {
 			return false, nil
 		})
 	}
-	t.Log("Actual CSI RWOP rejection of simultaneous mount, sequential writer/reader, read-only collection, separate fresh volume and PV reclamation verified in disposable single-node fixture")
+	t.Log("Actual CSI RWOP rejection of simultaneous mount, sequential writer/reader, read-only collection, separate fresh volume and PV reclamation verified in disposable single-node gVisor fixture")
 }

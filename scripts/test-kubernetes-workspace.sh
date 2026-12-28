@@ -21,6 +21,7 @@ created=false
 cleanup() {
   local result=$?
   trap - EXIT
+  if [[ -n ${observer:-} ]]; then kill "$observer" 2>/dev/null || true; wait "$observer" 2>/dev/null || true; fi
   if [[ $created == true && -f "$KUBECONFIG" ]]; then
     if [[ $result != 0 ]]; then
       kubectl --kubeconfig "$KUBECONFIG" get pods,pvc -A -o wide || true
@@ -48,6 +49,11 @@ download https://dl.k8s.io/release/v1.35.8/bin/linux/amd64/kubectl \
   874d5e72dbb819f43cff16bcd1e4f8bac5b7f2361fe1e55049b0a6c676fb0cbf "$tmp/kubectl"
 chmod +x "$kind" "$tmp/kubectl"
 export PATH="$tmp:$PATH"
+download https://github.com/gvisor/gvisor/releases/download/release-20261226.0/gvisor-x86_64.tar.bz2 \
+  6b8ecf65d857759fb55a8dbf265d902873a4156de016e6c7185813b7985209a2 "$tmp/gvisor.tar.bz2"
+mkdir "$tmp/gvisor"
+tar -xjf "$tmp/gvisor.tar.bz2" -C "$tmp/gvisor"
+chmod +x "$tmp/gvisor/runsc" "$tmp/gvisor/containerd-shim-runsc-v1"
 
 # Inspect and pin the upstream release's deployment manifests and matching
 # controller RBAC; do not execute its deployment scripts or pull floating
@@ -117,11 +123,45 @@ if "$kind" get clusters | grep -Fxq "$cluster"; then
   exit 1
 fi
 created=true
-"$kind" create cluster --name "$cluster" --kubeconfig "$KUBECONFIG" \
+# The CSI daemon itself uses the standard privileged infrastructure runtime;
+# only synthetic stage/agent/collector Pods use runsc. The pinned runsc and
+# shim are mounted into the disposable node read-only, not into workloads.
+cat > "$tmp/kind.yaml" <<YAML
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+  extraMounts:
+  - hostPath: $tmp/gvisor/runsc
+    containerPath: /usr/local/bin/runsc
+    readOnly: true
+  - hostPath: $tmp/gvisor/containerd-shim-runsc-v1
+    containerPath: /usr/local/bin/containerd-shim-runsc-v1
+    readOnly: true
+  - hostPath: $tmp/gvisor/gvisor-bin
+    containerPath: /usr/local/bin/gvisor-bin
+    readOnly: true
+containerdConfigPatches:
+- |-
+  [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runsc]
+    runtime_type = "io.containerd.runsc.v1"
+YAML
+"$kind" create cluster --name "$cluster" --kubeconfig "$KUBECONFIG" --config "$tmp/kind.yaml" \
   --image kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0 \
   --wait 120s
 k() { kubectl --kubeconfig "$KUBECONFIG" --context "kind-$cluster" "$@"; }
-k label node "$cluster-control-plane" delegrove.io/workspace-ci=true
+k label node "$cluster-control-plane" delegrove.io/workspace-ci=true delegrove.node-restriction.kubernetes.io/pool=workspace-ci
+k apply -f - <<'YAML'
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: delegrove-workspace-gvisor
+handler: runsc
+scheduling:
+  nodeSelector:
+    delegrove.node-restriction.kubernetes.io/pool: workspace-ci
+YAML
+docker exec "$cluster-control-plane" runsc --version
 k apply -f "$tmp/volumesnapshotclasses.yaml" -f "$tmp/volumesnapshotcontents.yaml" -f "$tmp/volumesnapshots.yaml"
 k wait --for=condition=Established --timeout=90s crd/volumesnapshots.snapshot.storage.k8s.io
 k apply -f "$tmp/driver/deploy/kubernetes-1.35/hostpath/csi-hostpath-driverinfo.yaml"
@@ -138,4 +178,18 @@ done
 test "$registered" = true
 cd "$root/backend"
 export DELEGROVE_WORKSPACE_FIXTURE_KUBECONFIG="$KUBECONFIG"
+# Observe actual containerd runtime on the trusted node while the stage
+# holds the volume; no fallback to runc passes this assertion.
+(
+  while true; do
+    if docker exec "$cluster-control-plane" ctr -n k8s.io containers list | awk '/e2e-test-images\/busybox/ && /io.containerd.runsc.v1/ {found=1} END{exit !found}'; then
+      touch "$tmp/runsc-observed"
+      exit 0
+    fi
+    sleep 1
+  done
+) &
+observer=$!
 go test -v ./internal/sandbox/kubernetes -run '^TestWorkspaceLiveCSI$' -count=1 -timeout=10m
+test -f "$tmp/runsc-observed"
+echo "Trusted node observed actual runsc runtime for the CSI workspace fixture"
