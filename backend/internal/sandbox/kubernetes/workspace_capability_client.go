@@ -72,6 +72,19 @@ func (t *workspaceCapabilityTransport) close() {
 // origin and CA bundle, plus the token actually issued for this exact plan.
 // It intentionally has no rest.Config or kubeconfig input.
 func NewWorkspaceCapabilityClient(origin string, caPEM []byte, p WorkspaceCapabilityPlan, token WorkspaceCapabilityToken) (*WorkspaceCapabilityClient, error) {
+	return newWorkspaceCapabilityClient(origin, caPEM, p, token, nil)
+}
+
+// NewWorkspaceCapabilityClientWithBudget shares an explicit process-local
+// API throttle across separately authenticated scoped clients. No other
+// transport or authentication settings can be supplied.
+func NewWorkspaceCapabilityClientWithBudget(origin string, caPEM []byte, p WorkspaceCapabilityPlan, token WorkspaceCapabilityToken, budget *WorkspaceAPIBudget) (*WorkspaceCapabilityClient, error) {
+	if budget == nil {
+		return nil, ErrUncertain
+	}
+	return newWorkspaceCapabilityClient(origin, caPEM, p, token, budget)
+}
+func newWorkspaceCapabilityClient(origin string, caPEM []byte, p WorkspaceCapabilityPlan, token WorkspaceCapabilityToken, budget *WorkspaceAPIBudget) (*WorkspaceCapabilityClient, error) {
 	d, e := p.Digest()
 	if e != nil || token.planDigest != d || !validCapabilityBearer(token.bearer) || !token.ExpiresAt.After(time.Now()) ||
 		token.ExpiresAt.After(time.Now().Add(11*time.Minute)) {
@@ -105,6 +118,13 @@ func NewWorkspaceCapabilityClient(origin string, caPEM []byte, p WorkspaceCapabi
 	transport := &workspaceCapabilityTransport{base: base, origin: u.Host, bearer: token.bearer, expiry: token.ExpiresAt}
 	httpClient := &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	cfg := &rest.Config{Host: origin}
+	if budget != nil {
+		cfg, e = budget.Apply(cfg)
+		if e != nil {
+			transport.close()
+			return nil, ErrUncertain
+		}
+	}
 	core, e := coreclient.NewForConfigAndClient(cfg, httpClient)
 	if e != nil {
 		transport.close()
