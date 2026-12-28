@@ -349,7 +349,7 @@ export DELEGROVE_WORKSPACE_LIVE_RECEIPTS="$tmp/combined-receipts"
   done
 ) &
 observer=$!
-DELEGROVE_TEST_OPENCODE="$tmp/workspace-images/opencode" go test -v ./internal/broker -run '^(TestWorkspaceCombinedInferenceCLI|TestWorkspaceLiveCombinedSession)$' -count=1 -timeout=10m
+DELEGROVE_TEST_OPENCODE="$tmp/workspace-images/opencode" go test -v ./internal/broker -run '^(TestWorkspaceCombinedInferenceCLI|TestWorkspaceLiveCombinedSession|TestBrokerWorkspaceInferenceAgentBoundary)$' -count=1 -timeout=10m
 kill "$observer" 2>/dev/null || true
 wait "$observer" 2>/dev/null || true
 observer=
