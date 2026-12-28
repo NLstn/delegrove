@@ -321,6 +321,19 @@ type WorkspaceAPI struct {
 	}
 }
 
+// CheckWorkspaceInstallation attests only the configured allocation
+// template's namespace, storage class and driver; it never creates or
+// adopts a PVC. Startup still requires the separate live sandbox
+// verification and each allocation independently rechecks its exact pin.
+func (a WorkspaceAPI) CheckWorkspaceInstallation(ctx context.Context, template WorkspacePlan) error {
+	if template.ExecutionID != uuid.Nil || template.LaunchFence != 0 || template.SizeMiB != 0 {
+		return ErrUncertain
+	}
+	p := template
+	p.ExecutionID, p.LaunchFence, p.SizeMiB = uuid.New(), 1, 1
+	return a.check(ctx, p)
+}
+
 func (a WorkspaceAPI) check(ctx context.Context, p WorkspacePlan) error {
 	if !p.valid() || a.Namespaces == nil || a.Claims == nil || a.Volumes == nil || a.Classes == nil || a.Drivers == nil {
 		return ErrUncertain
