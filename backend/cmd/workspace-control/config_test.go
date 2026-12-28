@@ -140,13 +140,16 @@ func TestControlExplicitPrivateConfigAndCommand(t *testing.T) {
 		if e = exec.Command(bin, "--config", path, "--check-config").Run(); e == nil {
 			t.Fatal("implicit disposable confirmation accepted")
 		}
-		for _, mode := range []string{"--check-config", "--render-roles"} {
+		for _, mode := range []string{"--check-config", "--render-roles", "--render-admission"} {
 			out, e := exec.Command(bin, "--config", path, "--confirm-disposable", mode).CombinedOutput()
 			if e != nil {
 				t.Fatal("actual private command failed", e, string(out))
 			}
 			if strings.Contains(string(out), "synthetic-management-token") || strings.Contains(string(out), "synthetic-vault-token") {
 				t.Fatal("command exposed secret")
+			}
+			if mode == "--render-admission" && (!strings.Contains(string(out), "ValidatingAdmissionPolicyBinding") || !strings.Contains(string(out), "workspace manager may only mutate")) {
+				t.Fatal("wrong static admission render")
 			}
 			if mode == "--render-roles" && (!strings.Contains(string(out), "ClusterRoleBinding") || strings.Contains(string(out), "escalate") || strings.Contains(string(out), `"kind": "Namespace"`) || strings.Contains(string(out), `"kind": "NetworkPolicy"`)) {
 				t.Fatal("wrong static role render")
