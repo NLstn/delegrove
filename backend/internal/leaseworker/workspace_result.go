@@ -29,22 +29,8 @@ func (s *Store) completeWorkspace(ctx context.Context, c *Claim, g *Guard, resul
 		return false, e
 	}
 	ref := workspaceRef(c)
-	if w.AbortedAt == nil && w.ArtifactID == nil {
-		if len(rows) != 3 || w.CollectorDigest == "" {
-			return false, workspace.ErrUncertain
-		}
-		for _, p := range rows {
-			if p.AbsentAt == nil || p.TerminalObservedAt == nil || !p.TerminalSuccess {
-				return false, workspace.ErrUncertain
-			}
-		}
-
-		if e = s.workspaceGuard(ctx, c, g); e != nil {
-			return false, e
-		}
-		if e = result.ObserveWorkspaceResult(ctx, ref); e != nil {
-			return false, e
-		}
+	if e = s.observeWorkspaceCandidate(ctx, c, g, result, w, rows); e != nil {
+		return false, e
 	}
 	if w.ClaimCreateRequestedAt != nil {
 		if w.BoundAt == nil {
@@ -105,4 +91,33 @@ func (s *Store) workspaceFinished(ctx context.Context, c *Claim, g *Guard) (bool
 		return false, workspace.ErrUncertain
 	}
 	return true, nil
+}
+
+// observeWorkspaceCandidate verifies positive lifecycle state before the
+// trusted result controller observes its encrypted candidate. It never
+// finalizes the result or releases capacity.
+func (s *Store) observeWorkspaceCandidate(ctx context.Context, c *Claim, g *Guard, result workspaceResultController, w model.ExecutionWorkspace, rows []model.WorkspacePhase) error {
+	if result == nil {
+		return workspace.ErrUncertain
+	}
+	ref := workspaceRef(c)
+	var e error
+	if w.AbortedAt == nil && w.ArtifactID == nil {
+		if len(rows) != 3 || w.CollectorDigest == "" {
+			return workspace.ErrUncertain
+		}
+		for _, p := range rows {
+			if p.AbsentAt == nil || p.TerminalObservedAt == nil || !p.TerminalSuccess {
+				return workspace.ErrUncertain
+			}
+		}
+
+		if e = s.workspaceGuard(ctx, c, g); e != nil {
+			return e
+		}
+		if e = result.ObserveWorkspaceResult(ctx, ref); e != nil {
+			return e
+		}
+	}
+	return nil
 }
