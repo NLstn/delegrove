@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -82,7 +83,16 @@ func combinedFixtureServer(t *testing.T, h http.Handler, ca workloadCA, target s
 // synthetic lease; this is not the public dispatcher or production worker
 // process. Every subsequent Kubernetes, TLS, journal and artifact receipt
 // is real. Only synthetic GitHub and model gateways are contacted.
-func TestWorkspaceLiveCombinedSession(t *testing.T) {
+func TestWorkspaceLiveCombinedSession(t *testing.T) { testWorkspaceLiveSession(t, false) }
+
+func TestWorkspaceLiveWorkerProcess(t *testing.T) {
+	if os.Getenv("DELEGROVE_WORKSPACE_LIVE_PROCESS_NODE") == "" {
+		t.Skip("requires disposable worker process fixture")
+	}
+	testWorkspaceLiveSession(t, true)
+}
+
+func testWorkspaceLiveSession(t *testing.T, process bool) {
 	path := os.Getenv("DELEGROVE_WORKSPACE_FIXTURE_KUBECONFIG")
 	receiptsPath := os.Getenv("DELEGROVE_WORKSPACE_LIVE_RECEIPTS")
 	if receiptsPath == "" {
@@ -105,7 +115,17 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 		t.Fatal("not the pinned disposable API")
 	}
 	pg, e := url.Parse(os.Getenv("DELEGROVE_TEST_POSTGRES"))
-	if e != nil || pg.Scheme != "postgres" || pg.Hostname() != "127.0.0.1" || pg.Path != "/delegrove_test" || pg.User == nil || pg.User.Username() != "delegrove_test" {
+	if e != nil {
+		t.Fatal("invalid fixture database URL")
+	}
+	pgHost := "127.0.0.1"
+	if process {
+		pgHost = os.Getenv("DELEGROVE_WORKSPACE_LIVE_PG_IP")
+		if ip := net.ParseIP(pgHost); ip == nil || !ip.IsPrivate() || pg.Port() != "5432" {
+			t.Fatal("unexpected disposable postgres bridge")
+		}
+	}
+	if e != nil || pg.Scheme != "postgres" || pg.Hostname() != pgHost || pg.Path != "/delegrove_test" || pg.User == nil || pg.User.Username() != "delegrove_test" {
 		t.Fatal("only the disposable postgres service is allowed")
 	}
 	pw, ok := pg.User.Password()
@@ -120,7 +140,11 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 	cfg, e = budget.Apply(cfg)
 	combinedMust(t, e)
 	t.Log("Shared trusted Kubernetes API budget: 20 QPS, burst 40; management concurrency 4")
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
+	timeout := 8 * time.Minute
+	if process {
+		timeout = 17 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	admin, e := kubernetes.NewForConfig(cfg)
 	combinedMust(t, e)
@@ -155,7 +179,14 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 		}
 	}
 	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
-	policy := kube.Policy{Namespace: "delegrove-sandbox-combined-" + suffix, RuntimeClass: "delegrove-workspace-gvisor", Handler: "runsc", Pool: "workspace-ci", ProbeImage: combinedFixtureProbe, PIDLimit: 128, Routes: []kube.Route{{Name: "artifact", Namespace: gatewayNS, Port: 8443}, {Name: "broker", Namespace: gatewayNS, Port: 8443}}}
+	probeImage := combinedFixtureProbe
+	if process {
+		probeImage = os.Getenv("DELEGROVE_WORKSPACE_LIVE_PROBE_IMAGE")
+		if !strings.HasPrefix(probeImage, expectedRegistry) || !strings.Contains(probeImage, "@sha256:") {
+			t.Fatal("not a pinned local probe image")
+		}
+	}
+	policy := kube.Policy{Namespace: "delegrove-sandbox-combined-" + suffix, RuntimeClass: "delegrove-workspace-gvisor", Handler: "runsc", Pool: "workspace-ci", ProbeImage: probeImage, PIDLimit: 128, Routes: []kube.Route{{Name: "artifact", Namespace: gatewayNS, Port: 8443}, {Name: "broker", Namespace: gatewayNS, Port: 8443}}}
 	combinedMust(t, policy.Validate())
 	ns, e := admin.CoreV1().Namespaces().Create(ctx, policy.NamespaceObject(), meta.CreateOptions{})
 	combinedMust(t, e)
@@ -220,20 +251,47 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 	small := "small"
 	platform := env.PlatformPolicy{ID: "platform", Version: 2, Image: agentImage, CLI: env.OpenCodeVersion, AllowedModels: []string{small}, Defaults: env.Preferences{Model: &small}}
 	combinedMust(t, model.InstallEnvironmentBundle(f.f.db, model.EnvironmentBundle{Platform: &platform, Teams: []model.TeamEnvironment{{TeamID: f.f.alice.Team, Version: 2, AllowedModels: []string{small}}, {TeamID: f.f.bob.Team, Version: 2, AllowedModels: []string{small}}}}))
-	sourceRef := f.claimPrompt(t, f.f.alice, f.a, f.a.commit, "Read nested/source.txt, replace its contents with DELEGROVE_WORKSPACE_UPDATED followed by a newline, then report the edit.")
-	r := workspace.Ref{ExecutionID: sourceRef.ExecutionID, SessionID: sourceRef.SessionID, HolderID: sourceRef.HolderID, Fence: sourceRef.Fence, Binding: sourceRef.Binding}
+	var r workspace.Ref
 	var session model.Session
-	combinedMust(t, f.f.db.Take(&session, "id = ?", r.SessionID).Error)
 	deadline := time.Now().UTC().Add(7 * time.Minute).Truncate(time.Second)
-	combinedMust(t, f.f.db.Model(&session).Update("execution_adapter", model.WorkspaceAdapter).Error)
-	combinedMust(t, f.f.db.Model(&model.WorkerLease{}).Where("execution_id = ?", r.ExecutionID).Updates(map[string]any{"adapter": model.WorkspaceAdapter, "reserved_size": session.RunnerSize, "reserved_cpu_milli": session.CPUMilli, "reserved_memory_mib": session.MemoryMiB, "expires_at": deadline, "deadline": deadline}).Error)
+	if process {
+		binding, e := kube.InstallationBinding(policy, string(ns.UID), cfg.CAData)
+		combinedMust(t, e)
+		// The API still refuses workspace assignment. The trusted disposable
+		// fixture marks only this synthetic queued session for the private worker.
+		body, _ := json.Marshal(map[string]string{"Title": "Synthetic source", "Prompt": "Read nested/source.txt, replace its contents with DELEGROVE_WORKSPACE_UPDATED followed by a newline, then report the edit.", "Repository": "https://github.com/" + f.a.binding.Owner + "/" + f.a.binding.Repository, "RepositoryCommit": f.a.commit, "TeamID": f.f.alice.Team.String(), "ProfileID": f.f.profile.ID.String()})
+		combinedMust(t, json.Unmarshal(f.f.request(t, f.f.alice, "POST", "/odata/Sessions", string(body), 201), &session))
+		if session.Status != model.Queued || session.EnvironmentDigest == "" {
+			t.Fatal("fixture session not queued")
+		}
+		var execution model.Execution
+		combinedMust(t, f.f.db.Take(&execution, "session_id = ?", session.ID).Error)
+		if execution.Status != model.Queued {
+			t.Fatal("execution not queued")
+		}
+		combinedMust(t, f.f.db.Model(&model.Session{}).Where("id = ? AND status = ?", session.ID, model.Queued).Updates(map[string]any{"execution_adapter": model.WorkspaceAdapter, "execution_binding": binding}).Error)
+		r = workspace.Ref{ExecutionID: execution.ID, SessionID: session.ID, HolderID: uuid.New(), Fence: 1, Binding: binding}
+		var n int64
+		combinedMust(t, f.f.db.Model(&model.WorkerLease{}).Where("execution_id = ?", r.ExecutionID).Count(&n).Error)
+		if n != 0 {
+			t.Fatal("fixture precreated worker lease")
+		}
+	} else {
+		sourceRef := f.claimPrompt(t, f.f.alice, f.a, f.a.commit, "Read nested/source.txt, replace its contents with DELEGROVE_WORKSPACE_UPDATED followed by a newline, then report the edit.")
+		r = workspace.Ref{ExecutionID: sourceRef.ExecutionID, SessionID: sourceRef.SessionID, HolderID: sourceRef.HolderID, Fence: sourceRef.Fence, Binding: sourceRef.Binding}
+		combinedMust(t, f.f.db.Take(&session, "id = ?", r.SessionID).Error)
+		combinedMust(t, f.f.db.Model(&session).Update("execution_adapter", model.WorkspaceAdapter).Error)
+		combinedMust(t, f.f.db.Model(&model.WorkerLease{}).Where("execution_id = ?", r.ExecutionID).Updates(map[string]any{"adapter": model.WorkspaceAdapter, "reserved_size": session.RunnerSize, "reserved_cpu_milli": session.CPUMilli, "reserved_memory_mib": session.MemoryMiB, "expires_at": deadline, "deadline": deadline}).Error)
+	}
 	frozen, e := model.CheckSessionEnvironment(f.f.db, r.SessionID, f.f.alice)
 	combinedMust(t, e)
 	x.mode.Store(7)
 	x.fixturePath.Store("/workspace/source/nested/source.txt")
 	j := workspace.New(f.f.db)
 	allocation := kube.WorkspacePlan{Namespace: ns.Name, NamespaceUID: ns.UID, ExecutionID: r.ExecutionID, LaunchFence: r.Fence, SizeMiB: 64, Storage: pin}
-	combinedMust(t, j.PlanAllocation(ctx, r, allocation))
+	if !process {
+		combinedMust(t, j.PlanAllocation(ctx, r, allocation))
+	}
 	storageActor := as("provisioner")
 	roles, e := kube.WorkspaceAccessObjects(allocation, controllerNS, "provisioner")
 	combinedMust(t, e)
@@ -241,10 +299,13 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 		createRole(o)
 	}
 	storeAPI := workspaceAPI(storageActor)
-	combinedMust(t, j.RequestClaimCreate(ctx, r))
-	claim, e := storeAPI.CreateClaimGuarded(ctx, allocation, func(ctx context.Context) error { return j.CheckAllocationCreate(ctx, r, allocation) })
-	combinedMust(t, e)
-	combinedMust(t, j.ObserveClaim(ctx, r, claim))
+	var claim kube.ClaimReceipt
+	if !process {
+		combinedMust(t, j.RequestClaimCreate(ctx, r))
+		claim, e = storeAPI.CreateClaimGuarded(ctx, allocation, func(ctx context.Context) error { return j.CheckAllocationCreate(ctx, r, allocation) })
+		combinedMust(t, e)
+		combinedMust(t, j.ObserveClaim(ctx, r, claim))
+	}
 	wait := func(timeout time.Duration, fn func() (bool, error)) {
 		t.Helper()
 		end := time.Now().Add(timeout)
@@ -261,26 +322,29 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 		}
 	}
 	var bound kube.BoundWorkspace
-	wait(90*time.Second, func() (bool, error) {
-		c, e := admin.CoreV1().PersistentVolumeClaims(ns.Name).Get(ctx, claim.Name, meta.GetOptions{})
-		if e != nil {
-			return false, e
-		}
-		if c.Status.Phase != core.ClaimBound || c.Spec.VolumeName == "" {
-			return false, nil
-		}
-		pv, e := admin.CoreV1().PersistentVolumes().Get(ctx, c.Spec.VolumeName, meta.GetOptions{})
-		if e != nil {
-			return false, e
-		}
-		if pv.Status.Phase != core.VolumeBound {
-			return false, nil
-		}
-		bound, e = storeAPI.ObserveBound(ctx, allocation, claim)
-		return e == nil, e
-	})
-	combinedMust(t, j.ObserveBound(ctx, r, bound))
-	t.Log("Exact live CSI claim and PV bound")
+	if !process {
+		wait(90*time.Second, func() (bool, error) {
+			c, e := admin.CoreV1().PersistentVolumeClaims(ns.Name).Get(ctx, claim.Name, meta.GetOptions{})
+			if e != nil {
+				return false, e
+			}
+			if c.Status.Phase != core.ClaimBound || c.Spec.VolumeName == "" {
+				return false, nil
+			}
+			pv, e := admin.CoreV1().PersistentVolumes().Get(ctx, c.Spec.VolumeName, meta.GetOptions{})
+			if e != nil {
+				return false, e
+			}
+			if pv.Status.Phase != core.VolumeBound {
+				return false, nil
+			}
+			bound, e = storeAPI.ObserveBound(ctx, allocation, claim)
+			return e == nil, e
+		})
+		combinedMust(t, j.ObserveBound(ctx, r, bound))
+		t.Log("Exact live CSI claim and PV bound")
+
+	}
 
 	phaseCA, workloadCA, controllerCA := makeWorkloadCA(t), makeWorkloadCA(t), makeWorkloadCA(t)
 	authority, e := workspace.NewPhaseAuthority(phaseCA.cert, phaseCA.key)
@@ -327,10 +391,34 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 	launchGuard := func(ctx context.Context) error {
 		return storeAPI.RecheckBound(ctx, allocation, bound)
 	}
+	if process {
+		staticController, e := kube.NewController(admin.CoreV1().Pods(ns.Name), policy, rc)
+		combinedMust(t, e)
+		reader := kube.InstallationReader{Namespaces: admin.CoreV1().Namespaces(), ServiceAccounts: admin.CoreV1().ServiceAccounts(ns.Name), NetworkPolicies: admin.NetworkingV1().NetworkPolicies(ns.Name), RuntimeClasses: admin.NodeV1().RuntimeClasses(), PriorityClasses: admin.SchedulingV1().PriorityClasses()}
+		template := allocation
+		template.ExecutionID, template.LaunchFence, template.SizeMiB = uuid.Nil, 0, 0
+		launchGuard = func(ctx context.Context) error {
+			uid, e := staticController.RecheckInstallation(ctx, reader)
+			if e != nil || uid != string(ns.UID) {
+				return kube.ErrUncertain
+			}
+			return storeAPI.CheckWorkspaceInstallation(ctx, template)
+		}
+	}
 	capAuthority, e := workspace.NewCapabilityControllerWithConcurrency(manager, r.Binding, controllerNS, controlNS.UID, launchGuard, 4)
 	combinedMust(t, e)
 	controlIdentity, roots := workspaceControlTestIdentity(t)
-	controlServer, e := NewWorkspaceControlServer("127.0.0.1:0", controlIdentity, WorkspaceControlServices{Binding: r.Binding, ControllerCA: controllerCA.cert, PhaseAuthority: authority, Journal: j, Broker: b, ResultStore: resultStore, WorkloadProvisioner: provisioner, Capabilities: capAuthority})
+	controlAddr := "127.0.0.1:0"
+	if process {
+		host, _, e := net.SplitHostPort(os.Getenv("DELEGROVE_WORKSPACE_LIVE_PHASE_TARGET"))
+		combinedMust(t, e)
+		if ip := net.ParseIP(host); ip == nil || !ip.IsPrivate() {
+			t.Fatal("invalid control bridge")
+		}
+		controlIdentity = processControlIdentity(t, net.ParseIP(host))
+		controlAddr = net.JoinHostPort(host, "0")
+	}
+	controlServer, e := NewWorkspaceControlServer(controlAddr, controlIdentity, WorkspaceControlServices{Binding: r.Binding, ControllerCA: controllerCA.cert, PhaseAuthority: authority, Journal: j, Broker: b, ResultStore: resultStore, WorkloadProvisioner: provisioner, Capabilities: capAuthority})
 	combinedMust(t, e)
 	listener, e := net.Listen("tcp", controlServer.Addr)
 	combinedMust(t, e)
@@ -342,6 +430,10 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 			t.Error("private control listener failed")
 		}
 	}()
+	if process {
+		runLiveWorkspaceProcess(t, ctx, admin, policy, allocation, controllerNS, controlNS.UID, apiAudience, r, controllerCredential(t, controllerCA, r.Binding, r.HolderID), controlIdentity.Certificate[1], controllerCA.cert.Raw, workloadCA.cert.Raw, phaseCA.cert.Raw, phaseServerCA, inferenceServerCA, "https://"+listener.Addr().String(), transferImage, bridgeImage, phaseIP, inferenceIP, f, x, resultStore, receiptsPath)
+		return
+	}
 	controller, e := NewControllerClient("https://"+listener.Addr().String(), roots, workloadCA.pool, controllerCredential(t, controllerCA, r.Binding, r.HolderID))
 	combinedMust(t, e)
 	defer controller.Close()
