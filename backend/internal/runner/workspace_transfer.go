@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -128,21 +129,21 @@ func (c *WorkspacePhaseClient) Stage(ctx context.Context, mount *os.Root, limits
 	}
 	res, e := c.request(ctx, http.MethodGet, WorkspaceStagePath, nil, nil)
 	if e != nil {
-		return e
+		return fmt.Errorf("%w: stage TLS request", errWorkspaceTransfer)
 	}
 	proof, e := DecodeWorkspaceProof(res.Header.Values(WorkspaceProofHeader))
 	if e != nil || res.StatusCode != http.StatusOK || res.Header.Get("Content-Type") != workspaceMediaType || res.Header.Get("Content-Encoding") != "" {
 		res.Body.Close()
-		return errWorkspaceTransfer
+		return fmt.Errorf("%w: stage response status %d or proof", errWorkspaceTransfer, res.StatusCode)
 	}
 	e = artifact.ReceiveWorkspace(ctx, mount, res.Body, proof, limits, nil)
 	closeErr := res.Body.Close()
 	if e != nil || closeErr != nil {
-		return errWorkspaceTransfer
+		return fmt.Errorf("%w: staged source receive: %v", errWorkspaceTransfer, e)
 	}
 	ack, e := c.request(ctx, http.MethodPost, WorkspaceStageAckPath, nil, &proof)
 	if e != nil || !emptyAcknowledgement(ack) {
-		return errWorkspaceTransfer
+		return fmt.Errorf("%w: stage acknowledgment", errWorkspaceTransfer)
 	}
 	return nil
 }

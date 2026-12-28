@@ -356,3 +356,44 @@ func TestWorkspacePhaseCleanupRechecksRejectedResourceVersion(t *testing.T) {
 		t.Fatal("exact revalidated finalizer release failed", e)
 	}
 }
+
+func TestWorkspacePhaseActiveCalicoMetadataIsNarrow(t *testing.T) {
+	c, pods, _, _ := phaseProviderFixture(t, "stage")
+	ctx := t.Context()
+	guard := func(context.Context) error { return nil }
+	h, e := c.Prepare(ctx, guard)
+	if e != nil {
+		t.Fatal(e)
+	}
+	pods.p.Annotations["cni.projectcalico.org/podIP"] = "192.168.10.2/32"
+	if _, e = c.RecoverPrepared(ctx, guard); e == nil {
+		t.Fatal("CNI annotation accepted on unassigned Pod")
+	}
+	delete(pods.p.Annotations, "cni.projectcalico.org/podIP")
+	if e = c.Activate(ctx, h, guard); e != nil {
+		t.Fatal(e)
+	}
+	helperTerminal(pods.p, "stage")
+	pods.p.Status.PodIP = "192.168.10.2"
+	pods.p.Status.PodIPs = []core.PodIP{{IP: "192.168.10.2"}}
+	pods.p.Annotations["cni.projectcalico.org/containerID"] = strings.Repeat("a", 64)
+	pods.p.Annotations["cni.projectcalico.org/podIP"] = "192.168.10.2/32"
+	pods.p.Annotations["cni.projectcalico.org/podIPs"] = "192.168.10.2/32"
+	if _, e = c.ObserveStop(ctx, h, WorkspacePhaseTerminated, guard); e != nil {
+		t.Fatal("legitimate CNI metadata rejected", e)
+	}
+	pods.p.Annotations["cni.projectcalico.org/podIP"] = "192.168.10.3/32"
+	if _, e = c.ObserveStop(ctx, h, WorkspacePhaseTerminated, guard); e == nil {
+		t.Fatal("mismatched IP accepted")
+	}
+	pods.p.Annotations["cni.projectcalico.org/podIP"] = "192.168.10.2/32"
+	pods.p.Annotations["cni.projectcalico.org/ipAddrs"] = "unexpected"
+	if _, e = c.ObserveStop(ctx, h, WorkspacePhaseTerminated, guard); e == nil {
+		t.Fatal("arbitrary CNI annotation accepted")
+	}
+	delete(pods.p.Annotations, "cni.projectcalico.org/ipAddrs")
+	pods.p.Annotations["unapproved.example/route"] = "unexpected"
+	if _, e = c.ObserveStop(ctx, h, WorkspacePhaseTerminated, guard); e == nil {
+		t.Fatal("unknown annotation accepted")
+	}
+}

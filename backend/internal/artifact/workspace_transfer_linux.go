@@ -5,6 +5,7 @@ package artifact
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 
@@ -30,7 +31,7 @@ func ReceiveWorkspace(ctx context.Context, mount *os.Root, r io.Reader, proof Tr
 	}
 	tmp := ".stage-" + uuid.NewString()
 	if e := mount.Mkdir(tmp, 0700); e != nil {
-		return ErrUnsafe
+		return fmt.Errorf("%w: stage directory creation", ErrUnsafe)
 	}
 	published := false
 	defer func() {
@@ -74,11 +75,11 @@ func ReceiveWorkspace(ctx context.Context, mount *os.Root, r io.Reader, proof Tr
 	// descriptor. An unsupported CSI filesystem fails closed.
 	fd := int(parent.Fd())
 	if e = unix.Renameat2(fd, tmp, fd, "source", unix.RENAME_NOREPLACE); e != nil {
-		return ErrUnsafe
+		return fmt.Errorf("%w: no-replace source publication: %v", ErrUnsafe, e)
 	}
 	published = true
 	if e = parent.Sync(); e != nil {
-		return ErrUnsafe
+		return fmt.Errorf("%w: source directory sync", ErrUnsafe)
 	}
 	after, e := mount.Lstat("source")
 	if e != nil || !after.IsDir() || !os.SameFile(before, after) {

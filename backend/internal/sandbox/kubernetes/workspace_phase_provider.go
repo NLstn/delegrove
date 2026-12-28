@@ -7,7 +7,9 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"fmt"
+	"net/netip"
 	"reflect"
+	"strings"
 	"time"
 
 	core "k8s.io/api/core/v1"
@@ -315,6 +317,62 @@ func (p *WorkspacePhaseProvider) ObserveActivated(ctx context.Context, h Handle,
 	return p.assertSecretAbsent(ctx, g)
 }
 
+// Calico writes three informational CNI annotations after a Pod is assigned.
+// These are not trusted inputs to routing or authorization. Accept only the
+// exact known metadata shape on an assigned Pod, checking any reported IPs
+// against the kubelet status. No arbitrary annotation or spec mutation is
+// permitted; creation/gated admission still compares all annotations exactly.
+func normalizeWorkspaceCNI(o *core.Pod) error {
+	const prefix = "cni.projectcalico.org/"
+	for k, v := range o.Annotations {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		if o.Spec.NodeName == "" {
+			return ErrUncertain
+		}
+		terminal := o.Status.Phase == core.PodSucceeded || o.Status.Phase == core.PodFailed || o.DeletionTimestamp != nil
+		switch k {
+		case prefix + "containerID":
+			if v == "" && terminal {
+				break
+			}
+			if !exactSHA256(v) {
+				return ErrUncertain
+			}
+		case prefix + "podIP", prefix + "podIPs":
+			if v == "" && terminal {
+				break
+			}
+			parts := strings.Split(v, ",")
+			if len(parts) > 2 || (k == prefix+"podIP" && len(parts) != 1) {
+				return ErrUncertain
+			}
+			seen := map[netip.Addr]bool{}
+			for i, part := range parts {
+				ip, e := netip.ParsePrefix(part)
+				if e != nil || ip.Bits() != ip.Addr().BitLen() || ip.Addr().IsUnspecified() || ip.Addr().IsLoopback() || seen[ip.Addr()] {
+					return ErrUncertain
+				}
+				seen[ip.Addr()] = true
+				if k == prefix+"podIP" && o.Status.PodIP != "" && ip.Addr().String() != o.Status.PodIP {
+					return ErrUncertain
+				}
+				if k == prefix+"podIPs" && len(o.Status.PodIPs) > 0 && (i >= len(o.Status.PodIPs) || ip.Addr().String() != o.Status.PodIPs[i].IP) {
+					return ErrUncertain
+				}
+			}
+			if k == prefix+"podIPs" && len(o.Status.PodIPs) > 0 && len(parts) != len(o.Status.PodIPs) {
+				return ErrUncertain
+			}
+		default:
+			return ErrUncertain
+		}
+		delete(o.Annotations, k)
+	}
+	return nil
+}
+
 // validateActive permits scheduler assignment and normal graceful deletion,
 // not arbitrary changes to spec/credentials or unknown finalizers. A missing
 // finalizer is accepted only during independently proven stopped cleanup.
@@ -325,6 +383,9 @@ func (p *WorkspacePhaseProvider) validateActive(o *core.Pod, h Handle, cleanup b
 	expected := p.expected.DeepCopy()
 	expected.Spec.SchedulingGates = nil
 	got := o.DeepCopy()
+	if e := normalizeWorkspaceCNI(got); e != nil {
+		return e
+	}
 	got.Spec.NodeName = ""
 	if cleanup {
 		got.DeletionTimestamp = nil

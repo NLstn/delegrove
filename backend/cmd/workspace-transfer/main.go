@@ -17,8 +17,8 @@ import (
 )
 
 func main() {
-	if run() != nil {
-		log.Fatal("workspace phase not confirmed")
+	if e := run(); e != nil {
+		log.Fatal("workspace phase not confirmed: ", e)
 	}
 }
 
