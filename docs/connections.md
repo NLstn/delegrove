@@ -288,7 +288,20 @@ before/after provider operations and before returning any result. An
 execution can reserve at most 64 tool calls across renewed tickets, one
 in flight at a time; failed or interrupted attempts consume the reservation,
 and a crashed handler's 15-second lease expires. These are private bounded
-execution records, not provider spend estimates or raw issue data.
+execution records, not provider spend estimates or raw issue data. Each reserved provider operation
+atomically records a private fixed tool name, execution/session, owner/team,
+fence, start/expiry and safe final outcome (success, denial, unavailable,
+rate-limited, conflict or interrupted). No issue key, argument, raw error,
+upstream URL, result or credential is stored. Each invocation is bounded by
+the same 64-call reservation budget. A success is committed under the current
+workload authorization before the result is returned; the receipt attests
+broker acceptance, not proof the client received or read the response. A
+crashed `started`
+receipt beyond expiry is unknown until a successor retires it as interrupted;
+late old handlers cannot overwrite a successor. Requests rejected before
+reservation never dispatch an upstream operation or create unbounded audit
+rows. Records are private to the trusted broker/audit boundary, not exposed
+through OData or worker credentials. Production retention is tracked in #28.
 
 The pinned CLI exposed an important practical distinction during actual
 fixture testing: a newly started isolated OpenCode process may begin a
