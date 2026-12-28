@@ -64,6 +64,10 @@ type resultCipher struct {
 	keys   map[string]cipher.AEAD
 }
 
+// ValidateResultKeyring uses the exact result cipher constructor without
+// persisting or opening an artifact. Private deployment config checks use it.
+func ValidateResultKeyring(k ResultKeyring) error { _, e := newResultCipher(k); return e }
+
 func newResultCipher(k ResultKeyring) (*resultCipher, error) {
 	if len(k.Keys) == 0 || len(k.Keys) > 8 || !keyIDPattern.MatchString(k.Active) {
 		return nil, ErrArtifactUnavailable
