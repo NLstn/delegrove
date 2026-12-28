@@ -152,3 +152,67 @@ and validate transactional migrations against disposable PostgreSQL. The
 remaining #27/#28 work includes the independently attested real workspace
 control/runner services, installation preflight, artifact endpoint/UI and the
 end-to-end two-team pilot including actual revocation and cleanup.
+
+## Private workspace control process (disposable qualification only)
+
+The trusted image includes `delegrove-workspace-control` and
+`delegrove-workspace-worker`. Neither is started by the Helm preview chart.
+The separate control executable has only three private mutual-TLS listeners:
+worker control operations, phase-scoped source/result transfer, and
+workload-scoped inference and approved MCP. It does not expose a browser,
+OData or general credential endpoint and does not enable shared task admission.
+
+For a **dedicated disposable runner installation**, use
+[the configuration shape](examples/disposable-workspace-control.json) as a
+template only. Its UIDs, digests, addresses and image are placeholders; replace
+them with the actual independently verified installation pins. Set the
+workspace template ExecutionID, LaunchFence and SizeMiB to zero as shown;
+the individual execution fills them. The control namespace must be distinct
+from the sandbox and trusted identities namespace. Provision three separate
+service accounts for static management, storage inspection, and the live
+installation probe. Use explicit, expiring credentials tied to those
+identities with the pinned API server CA; the probe kubeconfig must contain
+one context with embedded CA and static token, no credential helper. Restart
+the preview process before token or certificate expiry; automatic credential
+rotation is not yet provided. Use a separate CA for worker controller clients,
+and separate P-256 signing CA/key pairs for phase and workload certificates.
+The TLS server keys must be distinct from those client keys; certificates must
+verify against the exact advertised private IP. The phase and inference
+ports must match the approved artifact/broker gateway routes. Use dedicated
+0600 mounts for tokens, keys, result keyring and configuration; create the
+transfer scratch directory with mode 0700. The optional upstream CA bundle
+contains only explicitly trusted private provider/vault roots, never a
+workload/client CA. The broker policy and result keyring use their existing
+documented formats, and no secret values belong in this example.
+
+With the reviewed config on a trusted host, run the no-network validation
+and print the proposed Kubernetes roles for inspection:
+
+```sh
+delegrove-workspace-control --config /etc/delegrove/workspace-control/config.json \
+  --confirm-disposable --check-config
+delegrove-workspace-control --config /etc/delegrove/workspace-control/config.json \
+  --confirm-disposable --render-roles > reviewed-roles.json
+```
+
+These commands do not configure a cluster or attest an installation. The sandbox namespace, RuntimeClass, workload account, priority class and network policies must be provisioned and verified separately. The
+rendered static manager permissions cover creation and binding of narrower
+short-lived execution roles without wildcard, bind, escalate or impersonate
+privileges. Kubernetes RBAC cannot constrain dynamic ClusterRole creation
+and deletion to a name prefix. Use only a dedicated disposable runner
+cluster here; production requires independent admission constraints and
+validation. Inspection is read-only and separately scoped. Inspect and
+provision the roles and identities explicitly. Run the managed migration,
+then as database owner grant schema USAGE to the separate
+`delegrove_workspace_control` login and apply
+`scripts/workspace-control-grants.sql` using the intended schema's search
+path. Do not assign these grants to the API, queue worker or workloads.
+The control process refuses broad administrative credentials and writes to
+browser identity, membership, stored connections, worker fences and stop
+evidence. With `WORKSPACE_CONTROL_DATABASE_URL` mounted independently,
+starting the executable without either dry-run flag performs live runner
+verification and checks the exact role and storage pins before opening any
+listener. The hosted lifecycle test uses restricted control DB/manager/
+inspection identities, but a full separately launched controller process
+and two-team preview deployment remain qualification gates. Do not expose
+these listeners publicly or use real provider credentials before that review.
