@@ -120,8 +120,16 @@ func TestOpenCodeFixtureLiveSandbox(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	f := makeInferenceFixture(t)
-	f.mode.Store(5)
+	var f *inferenceFixture
+	var jira *mcpFixture
+	if policy.JiraFixture {
+		jira = makeMCPFixture(t)
+		f = jira.inferenceFixture
+		f.mode.Store(6)
+	} else {
+		f = makeInferenceFixture(t)
+		f.mode.Store(5)
+	}
 	f.f.bind = controller.Binding()
 	ref := f.f.executionAdapter(t, f.f.alice, model.KubernetesOpenCodeAdapter)
 	attempt := sandbox.Attempt{ExecutionID: ref.ExecutionID, Fence: ref.Fence, CPUMilli: 1000, MemoryMiB: 768, ScratchMiB: 512, Processes: 128, Seconds: 180}
@@ -155,6 +163,9 @@ func TestOpenCodeFixtureLiveSandbox(t *testing.T) {
 	}
 	workloadCA, controllerCA := makeWorkloadCA(t), makeWorkloadCA(t)
 	provision, e := NewProvisioner(f.broker, workloadCA.cert, workloadCA.key, "litellm-personal")
+	if policy.JiraFixture {
+		provision, e = NewJiraFixtureProvisioner(f.broker, workloadCA.cert, workloadCA.key, "litellm-personal")
+	}
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -220,10 +231,20 @@ func TestOpenCodeFixtureLiveSandbox(t *testing.T) {
 	if pod.Status.Phase != core.PodSucceeded || !strings.Contains(string(logs), "Synthetic OpenCode fixture completed:") {
 		t.Fatalf("actual OpenCode fixture did not complete (phase %s, approved stage markers %t/%t/%t)", pod.Status.Phase, strings.Contains(string(logs), "models ready"), strings.Contains(string(logs), "network canaries passed"), strings.Contains(string(logs), "provider denial passed"))
 	}
-	for _, secret := range []string{issued.Ticket, renewed, local, aliceKey, bobKey} {
+	for _, secret := range []string{issued.Ticket, renewed, local, aliceKey, bobKey, jiraAliceFixturePAT, jiraBobFixturePAT} {
 		if strings.Contains(string(logs), secret) {
 			t.Fatal("credential appeared in agent output")
 		}
+	}
+	if policy.JiraFixture {
+		if !strings.Contains(string(logs), "Synthetic Jira catalog ready.") || !strings.Contains(string(logs), "Synthetic Jira fixture passed.") || jira.calls.Load() != 1 || jira.unexpected.Load() != 0 {
+			t.Fatal("actual isolated OpenCode Jira MCP request did not complete exactly once")
+		}
+		var budget model.MCPBudget
+		if e = f.f.db.Take(&budget, "execution_id = ?", ref.ExecutionID).Error; e != nil || budget.Calls != 1 || budget.ActiveID != nil {
+			t.Fatal("missing bounded Jira tool receipt", e)
+		}
+		t.Log("Actual pinned OpenCode Jira MCP catalog readiness and one approved native TLS Jira call verified inside isolated gVisor workload; no real user credential.")
 	}
 	var receipts []model.InferenceAttempt
 	if e = f.f.db.Where("execution_id = ? AND state = ?", ref.ExecutionID, "completed").Find(&receipts).Error; e != nil || len(receipts) < 2 {

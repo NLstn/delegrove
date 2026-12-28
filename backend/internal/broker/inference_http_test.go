@@ -155,7 +155,7 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 				_, _ = w.Write([]byte(`{"error":{"type":"budget_exceeded","message":"` + key + `"}}`))
 				return
 			}
-			if x.mode.Load() == 5 {
+			if x.mode.Load() == 5 || x.mode.Load() == 6 {
 				w.Header().Set("x-litellm-call-id", uuid.NewString())
 				w.Header().Set("Content-Type", "text/event-stream")
 				var msgs []struct {
@@ -175,11 +175,20 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 					return
 				}
 				_ = json.Unmarshal(doc["tools"], &tools)
-				toolResult, marker := false, false
+				toolResult, marker, wantJira := false, false, false
+				for _, msg := range msgs {
+					if msg.Role == "user" && strings.Contains(string(msg.Content), "synthetic Jira issue ALPHA-42") {
+						wantJira = true
+					}
+				}
+				expectedMarker := "DELEGROVE_SYNTHETIC_MARKER"
+				if wantJira {
+					expectedMarker = "DELEGROVE_JIRA_SYNTHETIC"
+				}
 				for _, msg := range msgs {
 					if msg.Role == "tool" {
 						toolResult = true
-						marker = marker || strings.Contains(string(msg.Content), "DELEGROVE_SYNTHETIC_MARKER")
+						marker = marker || strings.Contains(string(msg.Content), expectedMarker)
 					}
 				}
 				if toolResult && !marker {
@@ -191,8 +200,20 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 				delta := chunkDelta{Role: "assistant", Content: &content}
 				if toolResult {
 					content = "Synthetic tool result verified."
+					if wantJira {
+						content = "Synthetic Jira tool result verified."
+					}
 				} else {
 					for _, tool := range tools {
+						if wantJira {
+							if _, ok := tool.Function.Parameters.Properties["key"]; ok && strings.Contains(tool.Function.Name, "jira") {
+								arg := `{"key":"ALPHA-42"}`
+								delta = chunkDelta{Role: "assistant", ToolCalls: []chunkTool{{Index: 0, ID: "call_jira_fixture", Type: "function", Function: &chunkFunction{Name: tool.Function.Name, Arguments: &arg}}}}
+								finish = "tool_calls"
+								break
+							}
+							continue
+						}
 						if tool.Function.Name == "read" {
 							field := "path"
 							if _, ok := tool.Function.Parameters.Properties["filePath"]; ok {

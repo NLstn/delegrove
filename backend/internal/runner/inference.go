@@ -25,11 +25,17 @@ var modelAliasPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 // without writing a credential into the manifest or file. The runtime
 // receives only its per-attempt local capability in its isolated env.
 func RenderOpenCodeInferenceConfig(alias, bridgeOrigin string) ([]byte, error) {
+	return renderOpenCodeConfig(alias, bridgeOrigin, false)
+}
+func RenderOpenCodeJiraFixtureConfig(alias, bridgeOrigin string) ([]byte, error) {
+	return renderOpenCodeConfig(alias, bridgeOrigin, true)
+}
+func renderOpenCodeConfig(alias, bridgeOrigin string, jira bool) ([]byte, error) {
 	u, e := url.Parse(bridgeOrigin)
 	if e != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || !modelAliasPattern.MatchString(alias) {
 		return nil, errors.New("invalid loopback inference configuration")
 	}
-	return json.Marshal(map[string]any{
+	config := map[string]any{
 		"model": "delegrove/" + alias,
 		"providers": map[string]any{"delegrove": map[string]any{
 			"name": "Delegrove", "env": []string{"DELEGROVE_INFERENCE_TOKEN"},
@@ -39,7 +45,12 @@ func RenderOpenCodeInferenceConfig(alias, bridgeOrigin string) ([]byte, error) {
 			"discovery": map[string]string{"format": "openai"},
 		}},
 		"policies": []map[string]string{{"action": "provider.use", "resource": "*", "effect": "deny"}, {"action": "provider.use", "resource": "delegrove", "effect": "allow"}},
-	})
+	}
+	if jira {
+		config["permissions"] = []map[string]string{{"action": "delegrove_jira_jira_get_issue", "resource": "*", "effect": "allow"}}
+		config["mcp"] = map[string]any{"servers": map[string]any{"delegrove_jira": map[string]any{"type": "remote", "url": bridgeOrigin + "/mcp", "oauth": false, "codemode": false, "protocol": "legacy", "pool": false, "headers": map[string]string{"Authorization": "Bearer {env:DELEGROVE_INFERENCE_TOKEN}"}}}}
+	}
+	return json.Marshal(config)
 }
 
 // InferenceBridge is the narrow loopback transport from a workload to the
@@ -53,6 +64,7 @@ func RenderOpenCodeInferenceConfig(alias, bridgeOrigin string) ([]byte, error) {
 // the protected sidecar's ticket file atomically without restarting OpenCode.
 type BridgeCredentials struct {
 	LocalCapability string
+	JiraFixture     bool
 	Ticket          func(context.Context) (string, error)
 }
 
@@ -95,7 +107,11 @@ func InferenceBridge(brokerOrigin string, transport http.RoundTripper, credentia
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(target)
 			r.Out.Header = make(http.Header)
-			for _, name := range []string{"Accept", "Content-Type"} {
+			headers := []string{"Accept", "Content-Type"}
+			if r.In.URL.Path == "/mcp" {
+				headers = append(headers, "MCP-Protocol-Version")
+			}
+			for _, name := range headers {
 				if value := r.In.Header.Get(name); value != "" {
 					r.Out.Header.Set(name, value)
 				}
@@ -108,7 +124,7 @@ func InferenceBridge(brokerOrigin string, transport http.RoundTripper, credentia
 				return errors.New("inference redirect denied")
 			}
 			allowed := make(http.Header)
-			for _, name := range []string{"Content-Type", "Cache-Control", "Retry-After", "X-Accel-Buffering", "X-Content-Type-Options"} {
+			for _, name := range []string{"Content-Type", "Cache-Control", "Retry-After", "Allow", "X-Accel-Buffering", "X-Content-Type-Options"} {
 				if v := r.Header.Get(name); v != "" {
 					allowed.Set(name, v)
 				}
@@ -136,7 +152,15 @@ func InferenceBridge(brokerOrigin string, transport http.RoundTripper, credentia
 			http.Error(w, "Missing execution capability.", 401)
 			return
 		}
-		if !(r.Method == "GET" && r.URL.Path == "/v1/models" || r.Method == "POST" && r.URL.Path == "/v1/chat/completions") {
+		mcp := credentials.JiraFixture && r.URL.Path == "/mcp" && (r.Method == "POST" || r.Method == "GET" || r.Method == "DELETE")
+		if mcp {
+			host, port, e := net.SplitHostPort(r.Host)
+			if e != nil || host != "127.0.0.1" || port == "" || len(r.Header.Values("Origin")) != 0 || len(r.Header.Values("Mcp-Session-Id")) != 0 || len(r.Header.Values("MCP-Protocol-Version")) > 1 {
+				http.Error(w, "Invalid MCP request.", 400)
+				return
+			}
+		}
+		if !(r.Method == "GET" && r.URL.Path == "/v1/models" || r.Method == "POST" && r.URL.Path == "/v1/chat/completions" || mcp) {
 			http.NotFound(w, r)
 			return
 		}
@@ -144,7 +168,15 @@ func InferenceBridge(brokerOrigin string, transport http.RoundTripper, credentia
 			http.Error(w, "Invalid inference request.", 400)
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 1024*1024)
+		var bodyLimit int64 = 1024 * 1024
+		if mcp {
+			bodyLimit = 16 << 10
+		}
+		if r.ContentLength > bodyLimit {
+			http.Error(w, "Request too large.", 400)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, bodyLimit)
 		ticket, e := credentials.Ticket(r.Context())
 		if e != nil || !validCapability(ticket) {
 			http.Error(w, "Inference authorization unavailable.", 503)

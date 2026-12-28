@@ -25,6 +25,12 @@ type InferenceTicket struct {
 	ExecutionBinding   string    `gorm:"not null"`
 	ModelAlias         string    `gorm:"not null"`
 	ExpiresAt          time.Time `gorm:"not null;index"`
+	// Nil on legacy/inference-only tickets. The trusted provisioner explicitly
+	// opts in and binds the exact approved Jira connection generation.
+	JiraConnectionID       *uuid.UUID `gorm:"type:uuid"`
+	JiraGenerationID       *uuid.UUID `gorm:"type:uuid"`
+	JiraConnectionRevision int64
+	JiraPolicyDigest       string `gorm:"size:64"`
 }
 
 // InferenceAttempt is a status-only receipt, not a spend report. Retain the

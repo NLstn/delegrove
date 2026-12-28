@@ -65,9 +65,18 @@ type ticketAuthorization struct {
 
 // IssueInferenceTicket is an in-process trusted-controller operation. The
 // bearer is not a gateway credential; it is only usable on the dedicated
-// mTLS inference handler by this live workload. Nothing is mounted or
-// enabled automatically in the current synthetic runner.
+// mTLS workload handler by this live workload. The ordinary issuance
+// method grants inference only, including for legacy tickets.
 func (b *Broker) IssueInferenceTicket(ctx context.Context, ref ExecutionRef, connection string) (string, error) {
+	return b.issueWorkloadTicket(ctx, ref, connection, false)
+}
+
+// IssueJiraFixtureTicket explicitly opts the trusted synthetic controller
+// into the approved Jira tool. Legacy inference-only tickets remain narrow.
+func (b *Broker) IssueJiraFixtureTicket(ctx context.Context, ref ExecutionRef, connection string) (string, error) {
+	return b.issueWorkloadTicket(ctx, ref, connection, true)
+}
+func (b *Broker) issueWorkloadTicket(ctx context.Context, ref ExecutionRef, connection string, jira bool) (string, error) {
 	if !namePattern.MatchString(connection) {
 		return "", ErrInvalid
 	}
@@ -77,7 +86,7 @@ func (b *Broker) IssueInferenceTicket(ctx context.Context, ref ExecutionRef, con
 		if e != nil {
 			return e
 		}
-		token, e = b.issueInferenceTicket(tx, ref, live, connection, live.lease.Deadline)
+		token, e = b.issueInferenceTicket(tx, ref, live, connection, live.lease.Deadline, jira)
 		return e
 	})
 	if e != nil {
@@ -88,7 +97,7 @@ func (b *Broker) IssueInferenceTicket(ctx context.Context, ref ExecutionRef, con
 
 // issueInferenceTicket shares the locked live execution with the trusted
 // provisioner, so a credential is never returned after a failed transaction.
-func (b *Broker) issueInferenceTicket(tx *gorm.DB, ref ExecutionRef, live liveExecution, connection string, maxExpiry time.Time) (string, error) {
+func (b *Broker) issueInferenceTicket(tx *gorm.DB, ref ExecutionRef, live liveExecution, connection string, maxExpiry time.Time, jira bool) (string, error) {
 	var raw [32]byte
 	if _, e := rand.Read(raw[:]); e != nil {
 		return "", ErrUnavailable
@@ -120,6 +129,23 @@ func (b *Broker) issueInferenceTicket(tx *gorm.DB, ref ExecutionRef, live liveEx
 		return "", ErrDenied
 	}
 	ticket := model.InferenceTicket{Digest: digest, ConnectionID: c.ID, ConnectionRevision: c.Revision, GenerationID: g.ID, PolicyDigest: a.digest, AccessRevision: live.revision, OwnerID: live.scope.Owner, TeamID: live.scope.Team, ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, HolderID: ref.HolderID, Fence: ref.Fence, PodUID: ref.PodUID, ExecutionBinding: ref.Binding, ModelAlias: alias, ExpiresAt: expiry}
+	if jira {
+		if live.lease.Adapter != model.KubernetesOpenCodeAdapter {
+			return "", ErrDenied
+		}
+		selected, e := b.jiraSelectionLocked(tx, ref, live)
+		if e != nil {
+			return "", e
+		}
+		if selected == nil {
+			return "", ErrDenied
+		}
+		c, g := selected.connection.ID, selected.generation.ID
+		ticket.JiraConnectionID = &c
+		ticket.JiraGenerationID = &g
+		ticket.JiraConnectionRevision = selected.connection.Revision
+		ticket.JiraPolicyDigest = selected.approval.digest
+	}
 	if e := tx.Create(&ticket).Error; e != nil {
 		return "", e
 	}

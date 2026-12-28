@@ -246,12 +246,16 @@ func TestLiteLLMLiveGateway(t *testing.T) {
 // mint route, actual worker provisioning or a reusable gateway key.
 func runPinnedCLI(t *testing.T, binary string, client *http.Client, base, ticket string, keys liveKeys) {
 	t.Helper()
+	runPinnedCLIWithJira(t, binary, client, base, ticket, keys, false)
+}
+func runPinnedCLIWithJira(t *testing.T, binary string, client *http.Client, base, ticket string, keys liveKeys, jira bool) {
+	t.Helper()
 	var localRaw [32]byte
 	if _, e := rand.Read(localRaw[:]); e != nil {
 		t.Fatal(e)
 	}
 	local := base64.RawURLEncoding.EncodeToString(localRaw[:])
-	h, e := runner.InferenceBridge(base, client.Transport, runner.BridgeCredentials{LocalCapability: local, Ticket: func(context.Context) (string, error) { return ticket, nil }})
+	h, e := runner.InferenceBridge(base, client.Transport, runner.BridgeCredentials{LocalCapability: local, JiraFixture: jira, Ticket: func(context.Context) (string, error) { return ticket, nil }})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -273,6 +277,9 @@ func runPinnedCLI(t *testing.T, binary string, client *http.Client, base, ticket
 		t.Fatal(e)
 	}
 	raw, e := runner.RenderOpenCodeInferenceConfig("small", bridge.URL)
+	if jira {
+		raw, e = runner.RenderOpenCodeJiraFixtureConfig("small", bridge.URL)
+	}
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -310,6 +317,25 @@ func runPinnedCLI(t *testing.T, binary string, client *http.Client, base, ticket
 			t.Fatal("credential or scoped ticket leaked in CLI output")
 		}
 	}
+	if jira {
+		address, serverEnv, stop, e := runner.StartReadyJiraFixture(ctx, binary, work, env)
+		if e != nil {
+			t.Fatal("pinned OpenCode MCP readiness failed", e)
+		}
+		defer stop()
+		cmd := exec.CommandContext(ctx, binary, "run", "--server", address, "--auto", "--model", "delegrove/small", "--format", "json", "Read synthetic Jira issue ALPHA-42 using the approved tool, then report it.")
+		cmd.Env = serverEnv
+		cmd.Dir = work
+		out, e := cmd.CombinedOutput()
+		if e != nil || !strings.Contains(string(out), "DELEGROVE_JIRA_SYNTHETIC") || !strings.Contains(string(out), "Synthetic Jira tool result verified.") {
+			t.Fatalf("pinned OpenCode Jira round trip failed (error %v, marker %t, verification %t)", e, strings.Contains(string(out), "DELEGROVE_JIRA_SYNTHETIC"), strings.Contains(string(out), "Synthetic Jira tool result verified."))
+		}
+		for _, secret := range []string{keys.Alice, keys.Bob, keys.Throttled, keys.Budget, ticket, local, jiraAliceFixturePAT, jiraBobFixturePAT} {
+			if strings.Contains(string(out), secret) {
+				t.Fatal("credential or scoped ticket leaked in CLI Jira output")
+			}
+		}
+	}
 	// No reusable gateway key in the generated config or isolated CLI files.
 	_ = filepath.WalkDir(work, func(path string, d os.DirEntry, e error) error {
 		if e != nil || d.IsDir() {
@@ -330,7 +356,7 @@ func runPinnedCLI(t *testing.T, binary string, client *http.Client, base, ticket
 			t.Error("could not inspect isolated CLI file")
 			return nil
 		}
-		for _, secret := range []string{keys.Alice, keys.Bob, keys.Throttled, keys.Budget, ticket} {
+		for _, secret := range []string{keys.Alice, keys.Bob, keys.Throttled, keys.Budget, ticket, jiraAliceFixturePAT, jiraBobFixturePAT} {
 			if strings.Contains(string(data), secret) {
 				t.Error("gateway key leaked into OpenCode isolated workspace")
 			}

@@ -300,6 +300,12 @@ func (b *Broker) MintJiraIssue(ctx context.Context, ref ExecutionRef, name strin
 	return b.mintScoped(ctx, ref, name, jiraIssueOperation, args.Key)
 }
 func (b *Broker) UseJiraIssue(ctx context.Context, ref ExecutionRef, token string, args JiraIssueArgs) (JiraIssue, error) {
+	return b.useJiraIssue(ctx, ref, token, args, nil)
+}
+
+type jiraGrantGuard func(*gorm.DB, model.ConnectionGrant, approved) error
+
+func (b *Broker) useJiraIssue(ctx context.Context, ref ExecutionRef, token string, args JiraIssueArgs, guard jiraGrantGuard) (JiraIssue, error) {
 	var empty JiraIssue
 	if !jiraKeyPattern.MatchString(args.Key) {
 		return empty, ErrInvalid
@@ -315,6 +321,9 @@ func (b *Broker) UseJiraIssue(ctx context.Context, ref ExecutionRef, token strin
 	e = b.trustedTx(work, func(tx *gorm.DB) error {
 		var e error
 		grant, a, e = b.checkScopedGrant(tx, ref, digest, jiraIssueOperation, args.Key, false)
+		if e == nil && guard != nil {
+			return guard(tx, grant, a)
+		}
 		return e
 	})
 	if e != nil {
@@ -322,7 +331,10 @@ func (b *Broker) UseJiraIssue(ctx context.Context, ref ExecutionRef, token strin
 	}
 	recheck := func() error {
 		return b.trustedTx(work, func(tx *gorm.DB) error {
-			_, _, e := b.checkScopedGrant(tx, ref, digest, jiraIssueOperation, args.Key, true)
+			g, a, e := b.checkScopedGrant(tx, ref, digest, jiraIssueOperation, args.Key, true)
+			if e == nil && guard != nil {
+				return guard(tx, g, a)
+			}
 			return e
 		})
 	}
