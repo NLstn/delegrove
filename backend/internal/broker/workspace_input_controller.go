@@ -12,8 +12,10 @@ import (
 
 	"github.com/google/uuid"
 	env "github.com/nlstn/delegrove/backend/internal/environment"
+	"github.com/nlstn/delegrove/backend/internal/model"
 	"github.com/nlstn/delegrove/backend/internal/runner"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
+	"gorm.io/gorm"
 )
 
 const workspaceAgentInputPath = "/internal/workspaces/agent-input"
@@ -63,8 +65,17 @@ func (b *Broker) WorkspaceAgentInputControllerHandler(issuer *x509.Certificate) 
 		ctx, cancel := context.WithDeadline(r.Context(), minTime(time.Now().Add(10*time.Second), proof.expiresAt))
 		defer cancel()
 		ref := workspace.Ref{ExecutionID: request.ExecutionID, SessionID: request.SessionID, HolderID: proof.holder, Fence: request.Fence, Binding: proof.binding}
-		input, e := workspace.New(b.db).PrepareAgentInput(ctx, ref, func(frozen env.Resolution, prompt string) ([]byte, string, error) {
-			return runner.EncodeWorkspaceAgentInput(runner.WorkspaceAgentInput{Resolution: frozen, Prompt: prompt})
+		input, e := workspace.New(b.db).PrepareAgentInputWithJira(ctx, ref, func(frozen env.Resolution, prompt string) ([]byte, string, error) {
+			return runner.EncodeWorkspaceAgentInput(runner.WorkspaceAgentInput{Resolution: frozen, Prompt: prompt, JiraEnabled: len(frozen.Manifest.MCP) == 1})
+		}, func(tx *gorm.DB, scope model.Scope, frozen env.Resolution) error {
+			if len(frozen.Manifest.MCP) != 1 {
+				return ErrDenied
+			}
+			selected, e := b.jiraSelectionForSnapshotLocked(tx, scope, frozen)
+			if e != nil || selected == nil {
+				return ErrDenied
+			}
+			return nil
 		})
 		if e != nil {
 			w.WriteHeader(http.StatusForbidden)
