@@ -60,7 +60,7 @@ func run() error {
 	if _, e = runner.ReadInferenceCapabilityFile(ticketFile); e != nil {
 		return e
 	}
-	h, e := runner.InferenceBridge(os.Getenv("INFERENCE_BROKER_ORIGIN"), transport, runner.BridgeCredentials{LocalCapability: local, Ticket: func(context.Context) (string, error) { return runner.ReadInferenceCapabilityFile(ticketFile) }})
+	h, e := runner.InferenceBridge(os.Getenv("INFERENCE_BROKER_ORIGIN"), transport, runner.BridgeCredentials{LocalCapability: local, JiraFixture: os.Getenv("INFERENCE_JIRA_FIXTURE") == "1", Ticket: func(context.Context) (string, error) { return runner.ReadInferenceCapabilityFile(ticketFile) }})
 	if e != nil {
 		return e
 	}

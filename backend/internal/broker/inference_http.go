@@ -20,8 +20,9 @@ const maximumInferenceTime = 2 * time.Minute
 
 // InferenceHandler belongs on a separate, operator-provisioned listener with
 // TLS RequireAndVerifyClientCert and a dedicated workload CA. The public
-// OData/browser server never mounts it, and current synthetic workers do
-// not receive inference tickets. No caller-supplied identity headers.
+// OData/browser server never mounts it. Only explicitly provisioned
+// synthetic workload tickets can opt into MCP; production execution
+// remains disabled. No caller-supplied identity headers.
 func (b *Broker) InferenceHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -47,6 +48,8 @@ func (b *Broker) InferenceHandler() http.Handler {
 			return
 		}
 		switch {
+		case r.URL.Path == "/mcp":
+			b.serveMCP(w, r, digest, proof)
 		case r.Method == "GET" && r.URL.Path == "/v1/models":
 			b.serveModels(w, r, digest, proof)
 		case r.Method == "POST" && r.URL.Path == "/v1/chat/completions":

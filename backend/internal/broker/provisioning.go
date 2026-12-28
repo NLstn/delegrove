@@ -25,17 +25,27 @@ import (
 // from a separate controller CA, bound to the installation and lease holder.
 // This integration primitive does not itself permit real task execution.
 type Provisioner struct {
-	broker     *Broker
-	issuer     *x509.Certificate
-	key        *ecdsa.PrivateKey
-	connection string
+	broker      *Broker
+	issuer      *x509.Certificate
+	key         *ecdsa.PrivateKey
+	connection  string
+	jiraFixture bool
 }
 
 func NewProvisioner(b *Broker, issuer *x509.Certificate, key *ecdsa.PrivateKey, connection string) (*Provisioner, error) {
+	return newProvisioner(b, issuer, key, connection, false)
+}
+
+// NewJiraFixtureProvisioner is the disposable fixture's explicit opt-in.
+// The ordinary configured server still issues inference-only tickets.
+func NewJiraFixtureProvisioner(b *Broker, issuer *x509.Certificate, key *ecdsa.PrivateKey, connection string) (*Provisioner, error) {
+	return newProvisioner(b, issuer, key, connection, true)
+}
+func newProvisioner(b *Broker, issuer *x509.Certificate, key *ecdsa.PrivateKey, connection string, jira bool) (*Provisioner, error) {
 	if b == nil || issuer == nil || key == nil || !issuer.IsCA || issuer.KeyUsage&x509.KeyUsageCertSign == 0 || !key.PublicKey.Equal(issuer.PublicKey) || key.Curve != elliptic.P256() || !namePattern.MatchString(connection) {
 		return nil, ErrInvalid
 	}
-	return &Provisioner{broker: b, issuer: issuer, key: key, connection: connection}, nil
+	return &Provisioner{broker: b, issuer: issuer, key: key, connection: connection, jiraFixture: jira}, nil
 }
 
 type controllerProof struct {
@@ -175,7 +185,7 @@ func (p *Provisioner) Handler() http.Handler {
 				}
 				res.Issuer = p.issuer.Raw
 			}
-			res.Ticket, e = p.broker.issueInferenceTicket(tx, ref, live, p.connection, expiry)
+			res.Ticket, e = p.broker.issueInferenceTicket(tx, ref, live, p.connection, expiry, p.jiraFixture)
 			return e
 		})
 		if e != nil {

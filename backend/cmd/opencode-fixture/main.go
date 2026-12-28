@@ -38,15 +38,16 @@ func (e *endpoints) Set(s string) error {
 func main() {
 	var deny endpoints
 	model := flag.String("model", "", "approved fixture model")
+	jira := flag.Bool("jira-fixture", false, "run the fixed synthetic Jira tool fixture")
 	flag.Var(&deny, "deny", "private denied fixture endpoint")
 	flag.Parse()
-	if flag.NArg() != 0 || len(deny) < 2 || run(*model, deny) != nil {
+	if flag.NArg() != 0 || len(deny) < 2 || run(*model, deny, *jira) != nil {
 		fmt.Fprintln(os.Stderr, "Synthetic OpenCode fixture failed.")
 		os.Exit(1)
 	}
 	fmt.Println("Synthetic OpenCode fixture completed: real read tool, provider denial and network canaries passed.")
 }
-func run(model string, deny []string) error {
+func run(model string, deny []string, jira bool) error {
 	for _, path := range []string{"/run/bridge/workload-key.pem", "/run/bridge/broker-ticket", "/run/local/local-capability", "/var/run/secrets/kubernetes.io/serviceaccount/token"} {
 		if _, e := os.Stat(path); !os.IsNotExist(e) {
 			return errors.New("unexpected credential mount")
@@ -100,6 +101,9 @@ func run(model string, deny []string) error {
 		return e
 	}
 	raw, e := runner.RenderOpenCodeInferenceConfig(model, "http://127.0.0.1:8081")
+	if jira {
+		raw, e = runner.RenderOpenCodeJiraFixtureConfig(model, "http://127.0.0.1:8081")
+	}
 	if e != nil {
 		return e
 	}
@@ -133,6 +137,20 @@ func run(model string, deny []string) error {
 	out, e = command("run", "--standalone", "--auto", "--model", "delegrove/"+model, "--format", "json", "Read synthetic marker.txt using the read tool, then report it.")
 	if e != nil || !bytes.Contains(out, []byte(marker)) || !bytes.Contains(out, []byte("Synthetic tool result verified.")) || bytes.Contains(out, []byte(local)) {
 		return errors.New("synthetic tool round trip failed")
+	}
+	if jira {
+		address, readyEnv, stop, e := runner.StartReadyJiraFixture(ctx, binary, work, env)
+		if e != nil {
+			return errors.New("synthetic Jira catalog readiness failed")
+		}
+		defer stop()
+		fmt.Println("Synthetic Jira catalog ready.")
+		env = readyEnv
+		out, e = command("run", "--server", address, "--auto", "--model", "delegrove/"+model, "--format", "json", "Read synthetic Jira issue ALPHA-42 using the approved tool, then report it.")
+		if e != nil || !bytes.Contains(out, []byte("DELEGROVE_JIRA_SYNTHETIC")) || !bytes.Contains(out, []byte("Synthetic Jira tool result verified.")) || bytes.Contains(out, []byte(local)) {
+			return errors.New("synthetic Jira tool round trip failed")
+		}
+		fmt.Println("Synthetic Jira fixture passed.")
 	}
 	return nil
 }

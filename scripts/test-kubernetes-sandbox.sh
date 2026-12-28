@@ -450,7 +450,7 @@ export DELEGROVE_TEST_OPENCODE_POLICY="$tmp/opencode-policy.json"
 jq -n --slurpfile sandbox "$tmp/opencode-sandbox-policy.json" \
   --arg runner "$runner_digest" --arg bridge "$bridge_digest" --arg origin "https://$relay_ip:8443" \
   --arg wronglabel "$(podip delegrove-inference-fixtures wrong-label):8443" --arg wrongns "$(podip delegrove-other wrong-namespace):8443" --arg database "$pgip:5432" \
-  '{sandbox:$sandbox[0],runnerImage:$runner,bridgeImage:$bridge,brokerOrigin:$origin,modelAlias:"small",deniedCanaries:[$wronglabel,$wrongns,$database]}' > "$DELEGROVE_TEST_OPENCODE_POLICY"
+  '{sandbox:$sandbox[0],runnerImage:$runner,bridgeImage:$bridge,brokerOrigin:$origin,modelAlias:"small",jiraFixture:true,deniedCanaries:[$wronglabel,$wrongns,$database]}' > "$DELEGROVE_TEST_OPENCODE_POLICY"
 (
   for _ in $(seq 1 800); do
     if docker exec "$worker" ctr -n k8s.io containers list | awk '/delegrove-opencode-runner/ && /io.containerd.runsc.v1/ {found=1} END{exit !found}'; then

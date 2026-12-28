@@ -239,14 +239,68 @@ is not advertised. The catalog does not read the vault or expose connection
 routing, credentials, numeric project IDs or upstream identity. The initial
 implementation permits one active Jira binding per execution, denying ambiguity.
 A trusted invocation selects this catalog entry, validates the exact tool name
-and argument object, and mints/consumes the bound grant internally. A future
-authenticated MCP transport will expose that catalog to a specific runner;
-there is no public mint endpoint.
+and argument object, and mints/consumes the bound grant internally. The
+synthetic authenticated bridge described below exposes that catalog to its
+specific runner; there is no public mint endpoint.
 
 The tests use disposable PostgreSQL/SQLite rows, real TLS loopback requests
 emulating the documented Jira Data Center response forms, two independent
 user/project mappings, strict argument/replay checks and simulated mid-request
 revocation, moved keys, secret echo and malformed/oversized responses. No actual
-Jira server or user PAT is accessed. The authenticated MCP transport and real isolated runner integration remain
-to be implemented; these internal
-mint/use operations are not registered as public browser or sandbox endpoints.
+Jira server or user PAT is accessed. Production MCP transport and real user
+runner integration are still disabled. The internal mint/use operations are
+not registered as public browser or sandbox endpoints.
+
+## Workload MCP bridge (synthetic integration only)
+
+The disposable OpenCode fixture can explicitly opt into the legacy MCP
+Streamable HTTP subset. The normal provisioner still issues **inference-only**
+tickets, and production shared execution is not enabled. The fixture
+provisioner sets the exact currently approved Jira connection, credential
+generation, revision and policy digest on the existing private workload
+ticket. Old or inference-only tickets have no MCP capability. The separate
+workload certificate, installation, pod and execution fence are independently
+checked on every request. Ticket renewal preserves the execution scope but
+rechecks the current approved connection; old-generation Jira tickets stop
+working. Neither the PAT nor the broker bearer/certificate/private key reaches
+OpenCode. The protected native sidecar receives the renewable workload
+ticket and exposes a fixed loopback endpoint authenticated by the separate
+per-attempt local capability. No new external egress route is needed.
+
+The narrow endpoint uses the
+[MCP legacy Streamable HTTP protocol](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports).
+It accepts only bounded single JSON-RPC requests for initialization,
+initialized notification, ping, tools/list and tools/call. It returns JSON
+directly and declines GET/SSE with 405. There are no protocol session IDs,
+general resource/prompt or grant endpoints, arbitrary tools, redirects,
+batch requests, browser origins or OAuth discovery. The pinned OpenCode
+configuration explicitly selects the legacy protocol (not 2026-07-28),
+disables OAuth and Code Mode for this tool, and points only to the loopback
+bridge. See the [OpenCode MCP configuration](https://opencode.ai/docs/mcp-servers/).
+Every tool invocation revalidates the ticket, certificate, reservation,
+current local authorization and exact argument-bound grant immediately
+before/after provider operations and before returning any result. An
+execution can reserve at most 64 tool calls across renewed tickets, one
+in flight at a time; failed or interrupted attempts consume the reservation,
+and a crashed handler's 15-second lease expires. These are private bounded
+execution records, not provider spend estimates or raw issue data.
+
+The pinned CLI exposed an important practical distinction during actual
+fixture testing: a newly started isolated OpenCode process may begin a
+model request before its MCP catalog has connected, even when the server
+itself responds correctly. For this fixture we start one private password-
+protected loopback OpenCode server and poll that same process's
+`opencode mcp list` until the configured server reports connected; the
+fixed Jira task then runs against that same server instead of starting
+another standalone instance. It is torn down with the fixture. The local
+OpenCode server password is per-attempt and distinct from any upstream
+credential. A production runner needs the same readiness gate and must
+not start a task relying on a required tool that is unavailable.
+
+The pinned OpenCode v2.2.0 loopback test exercises the real model-directed
+read and Jira MCP round trips with a deterministic synthetic gateway and
+native-protocol TLS Jira fixture. The hosted gVisor test exercises the same
+fixed flow with separate controller and workload mTLS, native sidecar,
+restricted network policies, per-attempt Secret projection, renewal, and
+cleanup. No actual user Jira installation, PAT, model provider, repository,
+or production shared execution is involved.

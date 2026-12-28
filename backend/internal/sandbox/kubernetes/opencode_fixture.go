@@ -24,6 +24,7 @@ type OpenCodeFixturePolicy struct {
 	BridgeImage    string   `json:"bridgeImage"`
 	BrokerOrigin   string   `json:"brokerOrigin"`
 	ModelAlias     string   `json:"modelAlias"`
+	JiraFixture    bool     `json:"jiraFixture,omitempty"`
 	DeniedCanaries []string `json:"deniedCanaries"`
 }
 
@@ -107,6 +108,9 @@ func BuildOpenCodeFixturePod(p OpenCodeFixturePolicy, a Attempt) (*core.Pod, err
 	agent.Image = p.RunnerImage
 	agent.Command = []string{"/opencode-fixture"}
 	agent.Args = []string{"--model", p.ModelAlias}
+	if p.JiraFixture {
+		agent.Args = append(agent.Args, "--jira-fixture")
+	}
 	for _, canary := range p.DeniedCanaries {
 		agent.Args = append(agent.Args, "--deny", canary)
 	}
@@ -125,6 +129,9 @@ func BuildOpenCodeFixturePod(p OpenCodeFixturePolicy, a Attempt) (*core.Pod, err
 	bridge.SecurityContext.RunAsUser = ptr(int64(10002))
 	bridge.SecurityContext.RunAsGroup = ptr(int64(10002))
 	bridge.Env = []core.EnvVar{{Name: "INFERENCE_BRIDGE_ADDR", Value: "127.0.0.1:8081"}, {Name: "INFERENCE_BROKER_ORIGIN", Value: p.BrokerOrigin}, {Name: "INFERENCE_BROKER_CA_FILE", Value: "/run/bridge/broker-ca.pem"}, {Name: "INFERENCE_WORKLOAD_CERT_FILE", Value: "/run/bridge/workload-cert.pem"}, {Name: "INFERENCE_WORKLOAD_KEY_FILE", Value: "/run/bridge/workload-key.pem"}, {Name: "INFERENCE_LOCAL_TOKEN_FILE", Value: "/run/local/local-capability"}, {Name: "INFERENCE_TICKET_FILE", Value: "/run/bridge/broker-ticket"}}
+	if p.JiraFixture {
+		bridge.Env = append(bridge.Env, core.EnvVar{Name: "INFERENCE_JIRA_FIXTURE", Value: "1"})
+	}
 	bridge.VolumeMounts = []core.VolumeMount{{Name: "bridge-credentials", MountPath: "/run/bridge", ReadOnly: true}, {Name: "local-capability", MountPath: "/run/local", ReadOnly: true}}
 	pod.Spec.InitContainers = []core.Container{*bridge}
 	pod.Spec.Volumes = append(pod.Spec.Volumes, core.Volume{Name: "bridge-credentials", VolumeSource: core.VolumeSource{Secret: &core.SecretVolumeSource{SecretName: bridgeSecretName(pod.Name), DefaultMode: ptr(int32(0440))}}}, core.Volume{Name: "local-capability", VolumeSource: core.VolumeSource{Secret: &core.SecretVolumeSource{SecretName: localSecretName(pod.Name), DefaultMode: ptr(int32(0440))}}})
