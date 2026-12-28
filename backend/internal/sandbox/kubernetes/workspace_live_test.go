@@ -1,0 +1,406 @@
+package kubernetes
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	authorization "k8s.io/api/authorization/v1"
+	core "k8s.io/api/core/v1"
+	rbac "k8s.io/api/rbac/v1"
+	storage "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	authclient "k8s.io/client-go/kubernetes/typed/authorization/v1"
+	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
+	rbacclient "k8s.io/client-go/kubernetes/typed/rbac/v1"
+	storageclient "k8s.io/client-go/kubernetes/typed/storage/v1"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+)
+
+const workspaceFixtureImage = "registry.k8s.io/e2e-test-images/busybox:1.36.1-1@sha256:a9155b13325b2abef48e71de77bb8ac015412a566829f621d06bfae5c699b1b9"
+
+// The non-production upstream hostpath CSI driver runs only inside this
+// disposable one-node kind cluster. This is a real API/CSI/scheduler/mount
+// test, not a production storage or encryption attestation, nor gVisor test.
+// Never point it at a personal/default/production cluster.
+func TestWorkspaceLiveCSI(t *testing.T) {
+	path := os.Getenv("DELEGROVE_WORKSPACE_FIXTURE_KUBECONFIG")
+	if path == "" {
+		t.Skip("no disposable CSI fixture cluster")
+	}
+	run := os.Getenv("GITHUB_RUN_ID") + "-" + os.Getenv("GITHUB_RUN_ATTEMPT")
+	expectedContext := "kind-delegrove-workspace-ci-" + run
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" ||
+		os.Getenv("GITHUB_RUN_ID") == "" || os.Getenv("GITHUB_RUN_ATTEMPT") == "" {
+		t.Fatal("only disposable GitHub-hosted CI is permitted")
+	}
+	cfg, e := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(&clientcmd.ClientConfigLoadingRules{ExplicitPath: path}, &clientcmd.ConfigOverrides{CurrentContext: expectedContext}).ClientConfig()
+	if e != nil {
+		t.Fatal(e)
+	}
+	u, e := url.Parse(cfg.Host)
+	if e != nil || u.Scheme != "https" || net.ParseIP(u.Hostname()) == nil || !net.ParseIP(u.Hostname()).IsLoopback() || cfg.TLSClientConfig.Insecure {
+		t.Fatal("only pinned disposable TLS loopback API is permitted")
+	}
+	cfg.Timeout = 10 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	defer cancel()
+	admin, e := coreclient.NewForConfig(cfg)
+	if e != nil {
+		t.Fatal(e)
+	}
+	drivers, e := storageclient.NewForConfig(cfg)
+	if e != nil {
+		t.Fatal(e)
+	}
+	rb, e := rbacclient.NewForConfig(cfg)
+	if e != nil {
+		t.Fatal(e)
+	}
+	nodes, e := admin.Nodes().List(ctx, meta.ListOptions{})
+	if e != nil || len(nodes.Items) != 1 || nodes.Items[0].Name != "delegrove-workspace-ci-"+run+"-control-plane" ||
+		nodes.Items[0].Labels["delegrove.io/workspace-ci"] != "true" {
+		t.Fatal("unexpected disposable node identity", e)
+	}
+	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	policy := Policy{Namespace: "delegrove-sandbox-workspace-" + suffix}
+	ns, e := admin.Namespaces().Create(ctx, policy.NamespaceObject(), meta.CreateOptions{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = admin.ServiceAccounts(ns.Name).Create(ctx, policy.WorkloadAccount(), meta.CreateOptions{}); e != nil {
+		t.Fatal(e)
+	}
+	controllerNS := "delegrove-workspace-control-" + suffix
+	if _, e = admin.Namespaces().Create(ctx, &core.Namespace{ObjectMeta: meta.ObjectMeta{Name: controllerNS}}, meta.CreateOptions{}); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = admin.ServiceAccounts(controllerNS).Create(ctx, &core.ServiceAccount{ObjectMeta: meta.ObjectMeta{Name: "provisioner"}}, meta.CreateOptions{}); e != nil {
+		t.Fatal(e)
+	}
+	sc, e := drivers.StorageClasses().Create(ctx, &storage.StorageClass{ObjectMeta: meta.ObjectMeta{Name: "delegrove-workspace-" + suffix}, Provisioner: "hostpath.csi.k8s.io",
+		Parameters: map[string]string{"csi.storage.k8s.io/fstype": "ext4"}, ReclaimPolicy: ptr(core.PersistentVolumeReclaimDelete), VolumeBindingMode: ptr(storage.VolumeBindingImmediate), AllowVolumeExpansion: ptr(false)}, meta.CreateOptions{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	driver, e := drivers.CSIDrivers().Get(ctx, sc.Provisioner, meta.GetOptions{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	pin, e := InspectWorkspaceStorage(sc, driver, "ext4", 1024)
+	if e != nil {
+		t.Fatal("CSI configuration cannot be pinned", e)
+	}
+	plan := WorkspacePlan{Namespace: ns.Name, NamespaceUID: ns.UID, ExecutionID: uuid.New(), LaunchFence: 3, SizeMiB: 64, Storage: pin}
+	objects, e := WorkspaceAccessObjects(plan, controllerNS, "provisioner")
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, o := range objects {
+		switch v := o.(type) {
+		case *rbac.Role:
+			_, e = rb.Roles(ns.Name).Create(ctx, v, meta.CreateOptions{})
+		case *rbac.RoleBinding:
+			_, e = rb.RoleBindings(ns.Name).Create(ctx, v, meta.CreateOptions{})
+		case *rbac.ClusterRole:
+			_, e = rb.ClusterRoles().Create(ctx, v, meta.CreateOptions{})
+		case *rbac.ClusterRoleBinding:
+			_, e = rb.ClusterRoleBindings().Create(ctx, v, meta.CreateOptions{})
+		default:
+			t.Fatal("unreviewed role object")
+		}
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	as := func(n, a string) *rest.Config {
+		x := rest.CopyConfig(cfg)
+		x.Impersonate = rest.ImpersonationConfig{UserName: "system:serviceaccount:" + n + ":" + a, Groups: []string{"system:serviceaccounts", "system:serviceaccounts:" + n, "system:authenticated"}}
+		return x
+	}
+	controlCfg := as(controllerNS, "provisioner")
+	controller, e := coreclient.NewForConfig(controlCfg)
+	if e != nil {
+		t.Fatal(e)
+	}
+	csi, e := storageclient.NewForConfig(controlCfg)
+	if e != nil {
+		t.Fatal(e)
+	}
+	checkAuth := func(c *rest.Config, verb, group, resource, namespace, name string, want bool) {
+		t.Helper()
+		a, e := authclient.NewForConfig(c)
+		if e != nil {
+			t.Fatal(e)
+		}
+		got, e := a.SelfSubjectAccessReviews().Create(ctx, &authorization.SelfSubjectAccessReview{Spec: authorization.SelfSubjectAccessReviewSpec{ResourceAttributes: &authorization.ResourceAttributes{Verb: verb, Group: group, Resource: resource, Namespace: namespace, Name: name}}}, meta.CreateOptions{})
+		if e != nil || got.Status.Allowed != want {
+			t.Fatal("unexpected RBAC for", verb, resource, namespace, name, e)
+		}
+	}
+	checkAuth(controlCfg, "create", "", "persistentvolumeclaims", ns.Name, "", true)
+	checkAuth(controlCfg, "get", "", "persistentvolumes", "", "synthetic-name", true)
+	checkAuth(controlCfg, "delete", "", "persistentvolumeclaims", ns.Name, "synthetic-name", false)
+	checkAuth(controlCfg, "get", "", "secrets", ns.Name, "", false)
+	checkAuth(controlCfg, "list", "", "persistentvolumes", "", "", false)
+	checkAuth(controlCfg, "patch", "", "persistentvolumes", "", "synthetic-name", false)
+	checkAuth(controlCfg, "create", "", "pods", ns.Name, "", false)
+	checkAuth(controlCfg, "get", "", "persistentvolumeclaims", controllerNS, "synthetic-name", false)
+	checkAuth(controlCfg, "get", "storage.k8s.io", "storageclasses", "", "unapproved", false)
+	agentCfg := as(ns.Name, ServiceAccount)
+	checkAuth(agentCfg, "create", "", "persistentvolumeclaims", ns.Name, "", false)
+	checkAuth(agentCfg, "get", "", "persistentvolumes", "", "synthetic-name", false)
+	checkAuth(agentCfg, "get", "", "persistentvolumeclaims", ns.Name, "synthetic-name", false)
+	checkAuth(agentCfg, "get", "", "secrets", ns.Name, "", false)
+	api := WorkspaceAPI{Namespaces: controller.Namespaces(), Claims: controller.PersistentVolumeClaims(ns.Name), Volumes: controller.PersistentVolumes(), Classes: csi.StorageClasses(), Drivers: csi.CSIDrivers()}
+	waitFor := func(timeout time.Duration, condition func() (bool, error)) {
+		t.Helper()
+		deadline := time.Now().Add(timeout)
+		for {
+			ok, e := condition()
+			if e != nil {
+				t.Fatal(e)
+			}
+			if ok {
+				return
+			}
+			if time.Now().After(deadline) || ctx.Err() != nil {
+				t.Fatal("timed out waiting for fixture state")
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
+	create := func(p WorkspacePlan) BoundWorkspace {
+		t.Helper()
+		r, e := api.CreateClaim(ctx, p)
+		if e != nil {
+			t.Fatal("claim create/identity", e)
+		}
+		if again, e := api.RecoverClaim(ctx, p); e != nil || again != r {
+			t.Fatal("read-only recovery mismatched", e)
+		}
+		var b BoundWorkspace
+		// Controllers may publish Bound on the claim and PV in separate API
+		// writes. Wait for both before demanding the exact attestation.
+		waitFor(90*time.Second, func() (bool, error) {
+			c, e := admin.PersistentVolumeClaims(ns.Name).Get(ctx, r.Name, meta.GetOptions{})
+			if e != nil {
+				return false, e
+			}
+			if c.UID != r.UID {
+				return false, ErrUncertain
+			}
+			if c.Status.Phase != core.ClaimBound || c.Spec.VolumeName == "" {
+				return false, nil
+			}
+			v, e := admin.PersistentVolumes().Get(ctx, c.Spec.VolumeName, meta.GetOptions{})
+			if apierrors.IsNotFound(e) {
+				return false, nil
+			}
+			if e != nil {
+				return false, e
+			}
+			return v.Status.Phase == core.VolumeBound, nil
+		})
+		waitFor(20*time.Second, func() (bool, error) {
+			out, e := api.ObserveBound(ctx, p, r)
+			if errors.Is(e, ErrWorkspacePending) {
+				return false, nil
+			}
+			if e != nil {
+				return false, fmt.Errorf("bound workspace attestation: %w", e)
+			}
+			b = out
+			return true, nil
+		})
+		if e = api.RecheckBound(ctx, p, b); e != nil {
+			t.Fatal(e)
+		}
+		return b
+	}
+	bound := create(plan)
+	second := plan
+	second.ExecutionID = uuid.New()
+	fresh := create(second)
+	if fresh.Claim.UID == bound.Claim.UID || fresh.PVUID == bound.PVUID || fresh.VolumeDigest == bound.VolumeDigest {
+		t.Fatal("separate executions share storage")
+	}
+	pods := admin.Pods(ns.Name)
+	start := func(p WorkspacePlan, b BoundWorkspace, phase, name, script string, ready bool) *core.Pod {
+		t.Helper()
+		if e := api.RecheckBound(ctx, p, b); e != nil {
+			t.Fatal(e)
+		}
+		volume, mount, e := WorkspaceMount(p, b, phase)
+		if e != nil {
+			t.Fatal(e)
+		}
+		res := core.ResourceList{core.ResourceCPU: resource.MustParse("50m"), core.ResourceMemory: resource.MustParse("32Mi")}
+		c := core.Container{Name: "probe", Image: workspaceFixtureImage, ImagePullPolicy: core.PullAlways,
+			Command: []string{"/bin/sh", "-ec"}, Args: []string{script}, VolumeMounts: []core.VolumeMount{mount}, WorkingDir: "/workspace",
+			Resources:       core.ResourceRequirements{Requests: res, Limits: res},
+			SecurityContext: &core.SecurityContext{AllowPrivilegeEscalation: ptr(false), ReadOnlyRootFilesystem: ptr(true), Capabilities: &core.Capabilities{Drop: []core.Capability{"ALL"}}}}
+		if ready {
+			c.ReadinessProbe = &core.Probe{ProbeHandler: core.ProbeHandler{Exec: &core.ExecAction{Command: []string{"/bin/sh", "-c", "test -f /workspace/staged"}}}, PeriodSeconds: 1}
+		}
+		pod, e := pods.Create(ctx, &core.Pod{ObjectMeta: meta.ObjectMeta{Name: name, Namespace: ns.Name}, Spec: core.PodSpec{
+			ServiceAccountName: ServiceAccount, AutomountServiceAccountToken: ptr(false), EnableServiceLinks: ptr(false), RestartPolicy: core.RestartPolicyNever,
+			ActiveDeadlineSeconds: ptr(int64(120)), TerminationGracePeriodSeconds: ptr(int64(5)),
+			SecurityContext: &core.PodSecurityContext{RunAsNonRoot: ptr(true), RunAsUser: ptr(int64(10001)), RunAsGroup: ptr(int64(10001)), FSGroup: ptr(int64(10001)), SeccompProfile: &core.SeccompProfile{Type: core.SeccompProfileTypeRuntimeDefault}},
+			Containers:      []core.Container{c}, Volumes: []core.Volume{volume},
+		}}, meta.CreateOptions{})
+		if e != nil {
+			t.Fatal(e)
+		}
+		if pod.UID == "" || len(pod.Spec.Volumes) != 1 || pod.Spec.Volumes[0].PersistentVolumeClaim == nil ||
+			pod.Spec.Volumes[0].PersistentVolumeClaim.ClaimName != b.Claim.Name || pod.Spec.Volumes[0].PersistentVolumeClaim.ReadOnly != volume.PersistentVolumeClaim.ReadOnly ||
+			len(pod.Spec.Containers) != 1 || len(pod.Spec.Containers[0].VolumeMounts) != 1 || pod.Spec.Containers[0].VolumeMounts[0].ReadOnly != mount.ReadOnly {
+			t.Fatal("fixture Pod mount mutated")
+		}
+		return pod
+	}
+	observe := func(p *core.Pod) (*core.Pod, error) {
+		o, e := pods.Get(ctx, p.Name, meta.GetOptions{})
+		if e != nil {
+			return nil, e
+		}
+		if o.UID != p.UID {
+			return nil, ErrUncertain
+		}
+		return o, nil
+	}
+	remove := func(p *core.Pod) {
+		t.Helper()
+		if e := pods.Delete(ctx, p.Name, meta.DeleteOptions{Preconditions: &meta.Preconditions{UID: &p.UID}}); e != nil {
+			t.Fatal(e)
+		}
+		waitFor(30*time.Second, func() (bool, error) {
+			o, e := pods.Get(ctx, p.Name, meta.GetOptions{})
+			if apierrors.IsNotFound(e) {
+				return true, nil
+			}
+			if e != nil {
+				return false, e
+			}
+			if o.UID != p.UID {
+				return false, ErrUncertain
+			}
+			return false, nil
+		})
+	}
+	terminal := func(p *core.Pod) {
+		t.Helper()
+		waitFor(130*time.Second, func() (bool, error) {
+			o, e := observe(p)
+			if e != nil {
+				return false, e
+			}
+			if o.Status.Phase == core.PodFailed {
+				raw, _ := pods.GetLogs(p.Name, &core.PodLogOptions{}).DoRaw(ctx)
+				return false, fmt.Errorf("synthetic phase %s failed: %s %s", p.Name, o.Status.Reason, string(raw))
+			}
+			if o.Status.Phase != core.PodSucceeded {
+				return false, nil
+			}
+			if !Terminated(o) || o.Status.ContainerStatuses[0].State.Terminated.ExitCode != 0 {
+				return false, ErrUncertain
+			}
+			return true, nil
+		})
+		remove(p)
+	}
+	stage := start(plan, bound, "stage", "stage", "printf '%s' fixture-base > /workspace/staged; sleep 40", true)
+	waitFor(90*time.Second, func() (bool, error) {
+		o, e := observe(stage)
+		if e != nil {
+			return false, e
+		}
+		if o.Status.Phase == core.PodFailed {
+			return false, fmt.Errorf("stage failed")
+		}
+		for _, c := range o.Status.Conditions {
+			if c.Type == core.PodReady && c.Status == core.ConditionTrue {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+	// A second Pod on this very same node must not mount a RWOP claim
+	// while the earlier writer is alive, not merely fail a scheduling quota.
+	contender := start(plan, bound, "agent", "contender", "echo unexpected-concurrent-writer; exit 99", false)
+	waitFor(20*time.Second, func() (bool, error) {
+		o, e := observe(contender)
+		if e != nil {
+			return false, e
+		}
+		if o.Spec.NodeName != "" || len(o.Status.ContainerStatuses) != 0 {
+			return false, fmt.Errorf("concurrent RWOP consumer was scheduled")
+		}
+		for _, c := range o.Status.Conditions {
+			if c.Type == core.PodScheduled && c.Status == core.ConditionFalse && c.Reason == "Unschedulable" && strings.Contains(c.Message, "ReadWriteOncePod") {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+	remove(contender)
+	terminal(stage)
+	terminal(start(plan, bound, "agent", "agent", "test \"$(cat /workspace/staged)\" = fixture-base; printf '%s' fixture-result > /workspace/result", false))
+	terminal(start(plan, bound, "collector", "collector", "test \"$(cat /workspace/result)\" = fixture-result; if printf x > /workspace/unwanted; then exit 90; fi; if printf x > /workspace/result; then exit 91; fi; test \"$(cat /workspace/result)\" = fixture-result", false))
+	terminal(start(second, fresh, "collector", "fresh", "test ! -e /workspace/staged; test ! -e /workspace/result", false))
+	// Fixture administrator only: all exact Pods except the never-scheduled
+	// contender provided positive terminal evidence and are absent. No
+	// production deletion API exists yet; reclaim is checked here.
+	for _, v := range []BoundWorkspace{bound, fresh} {
+		l, e := pods.List(ctx, meta.ListOptions{})
+		if e != nil || len(l.Items) != 0 {
+			t.Fatal("fixture still has Pods", e)
+		}
+		current, e := admin.PersistentVolumeClaims(ns.Name).Get(ctx, v.Claim.Name, meta.GetOptions{})
+		if e != nil || current.UID != v.Claim.UID {
+			t.Fatal("claim changed", e)
+		}
+		index := -1
+		for i, f := range current.Finalizers {
+			if f == WorkspaceFinalizer {
+				index = i
+				break
+			}
+		}
+		if index < 0 {
+			t.Fatal("missing custom finalizer")
+		}
+		raw := fmt.Sprintf(`[{"op":"test","path":"/metadata/uid","value":%q},{"op":"test","path":"/metadata/resourceVersion","value":%q},{"op":"test","path":"/metadata/finalizers/%d","value":%q},{"op":"remove","path":"/metadata/finalizers/%d"}]`, current.UID, current.ResourceVersion, index, WorkspaceFinalizer, index)
+		if _, e = admin.PersistentVolumeClaims(ns.Name).Patch(ctx, current.Name, types.JSONPatchType, []byte(raw), meta.PatchOptions{}); e != nil {
+			t.Fatal(e)
+		}
+		if e = admin.PersistentVolumeClaims(ns.Name).Delete(ctx, current.Name, meta.DeleteOptions{Preconditions: &meta.Preconditions{UID: &current.UID}}); e != nil {
+			t.Fatal(e)
+		}
+		waitFor(90*time.Second, func() (bool, error) {
+			p, e := admin.PersistentVolumes().Get(ctx, v.PVName, meta.GetOptions{})
+			if apierrors.IsNotFound(e) {
+				return true, nil
+			}
+			if e != nil {
+				return false, e
+			}
+			if p.UID != v.PVUID {
+				return false, ErrUncertain
+			}
+			return false, nil
+		})
+	}
+	t.Log("Actual CSI RWOP rejection of simultaneous mount, sequential writer/reader, read-only collection, separate fresh volume and PV reclamation verified in disposable single-node fixture")
+}
