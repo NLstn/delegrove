@@ -20,6 +20,7 @@ import (
 
 const workspaceAcquireCapabilityPath = "/internal/workspaces/acquire-capability"
 const workspaceRetireCapabilityPath = "/internal/workspaces/retire-capability"
+const workspaceActiveCapabilityPath = "/internal/workspaces/active-capabilities"
 
 // A single guarded management step may verify many exact API objects
 // and authorization rules against the Kubernetes API's rate limiter.
@@ -49,7 +50,12 @@ type workspaceCapabilityResponse struct {
 func (workspaceCapabilityResponse) String() string     { return "[redacted capability response]" }
 func (r workspaceCapabilityResponse) GoString() string { return r.String() }
 
+type workspaceActiveCapabilityResponse struct {
+	Grants []workspace.ActiveCapability `json:"grants"`
+}
+
 type workspaceCapabilityAuthority interface {
+	Active(context.Context, workspace.Ref) ([]workspace.ActiveCapability, error)
 	AcquireStep(context.Context, workspace.Ref, string, string) (workspace.CapabilityControllerResult, error)
 	RetireStep(context.Context, workspace.Ref, string, string) (bool, error)
 }
@@ -97,7 +103,8 @@ func workspaceCapabilityHandler(issuer *x509.Certificate, authority workspaceCap
 			return
 		}
 		retire := r.URL.Path == workspaceRetireCapabilityPath
-		if r.Method != http.MethodPost || !retire && r.URL.Path != workspaceAcquireCapabilityPath {
+		list := r.URL.Path == workspaceActiveCapabilityPath
+		if r.Method != http.MethodPost || !retire && !list && r.URL.Path != workspaceAcquireCapabilityPath {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
@@ -109,8 +116,10 @@ func workspaceCapabilityHandler(issuer *x509.Certificate, authority workspaceCap
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
 		dec.DisallowUnknownFields()
 		var request workspaceCapabilityRequest
-		if dec.Decode(&request) != nil || dec.Decode(new(any)) != io.EOF || request.ExecutionID == uuid.Nil || request.SessionID == uuid.Nil || request.Fence < 1 || !capabilityActor(request.Actor) ||
-			retire && (request.Mode != "" || !capabilityDigest(request.RetireDigest)) || !retire && (request.RetireDigest != "" || !capabilityMode(request.Actor, request.Mode)) {
+		if dec.Decode(&request) != nil || dec.Decode(new(any)) != io.EOF || request.ExecutionID == uuid.Nil || request.SessionID == uuid.Nil || request.Fence < 1 ||
+			list && (request.Actor != "" || request.Mode != "" || request.RetireDigest != "") ||
+			!list && !capabilityActor(request.Actor) ||
+			retire && (request.Mode != "" || !capabilityDigest(request.RetireDigest)) || !retire && !list && (request.RetireDigest != "" || !capabilityMode(request.Actor, request.Mode)) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -127,6 +136,20 @@ func workspaceCapabilityHandler(issuer *x509.Certificate, authority workspaceCap
 				return
 			}
 			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		if list {
+			grants, e := authority.Active(ctx, ref)
+			if e != nil {
+				reject(e)
+				return
+			}
+			if ctx.Err() != nil || !validActiveCapabilities(ref, grants) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(workspaceActiveCapabilityResponse{Grants: grants})
+			return
 		}
 		if retire {
 			done, e := authority.RetireStep(ctx, ref, request.Actor, request.RetireDigest)
@@ -225,6 +248,7 @@ type WorkspaceCapabilityAcquisition struct {
 	Plan         kube.WorkspaceCapabilityPlan
 	Client       *kube.WorkspaceCapabilityClient
 	RetireDigest string
+	ExpiresAt    time.Time
 }
 
 func (c *WorkspaceCapabilityControllerClient) request(ctx context.Context, path string, ref workspace.Ref, actor, mode, retireDigest string) (*http.Response, error) {
@@ -313,6 +337,7 @@ func (c *WorkspaceCapabilityControllerClient) Acquire(ctx context.Context, ref w
 		return WorkspaceCapabilityAcquisition{}, ErrDenied
 	}
 	out.Client = client
+	out.ExpiresAt = token.ExpiresAt
 	return out, nil
 }
 
@@ -334,4 +359,44 @@ func (c *WorkspaceCapabilityControllerClient) Retire(ctx context.Context, ref wo
 		return false, ErrUnavailable
 	}
 	return res.StatusCode == http.StatusNoContent, nil
+}
+
+func validActiveCapabilities(ref workspace.Ref, grants []workspace.ActiveCapability) bool {
+	if grants == nil || len(grants) > 3 {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, g := range grants {
+		if !capabilityMode(g.Actor, g.Mode) || !capabilityDigest(g.Digest) || seen[g.Actor] || g.HolderID == uuid.Nil || g.Fence < 1 || g.Fence > ref.Fence || g.Fence == ref.Fence && g.HolderID != ref.HolderID || g.Generation < 1 || g.Generation > 1024 {
+			return false
+		}
+		seen[g.Actor] = true
+	}
+	return true
+}
+
+// Active exposes only per-execution revocation pointers, not the private
+// grant table or the bearer. A stale snapshot never authorizes a provider
+// mutation; acquire and retire independently validate the current fence
+// and exact digest.
+func (c *WorkspaceCapabilityControllerClient) Active(ctx context.Context, ref workspace.Ref) ([]workspace.ActiveCapability, error) {
+	res, e := c.request(ctx, workspaceActiveCapabilityPath, ref, "", "", "")
+	if e != nil {
+		return nil, e
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK || len(res.Header.Values("Content-Type")) != 1 || res.Header.Get("Content-Type") != "application/json" || res.Header.Get("Content-Encoding") != "" || res.Header.Get("Cache-Control") != "no-store" {
+		return nil, ErrUnavailable
+	}
+	raw, e := io.ReadAll(io.LimitReader(res.Body, 4097))
+	if e != nil || len(raw) > 4096 {
+		return nil, ErrUnavailable
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var response workspaceActiveCapabilityResponse
+	if dec.Decode(&response) != nil || dec.Decode(new(any)) != io.EOF || !validActiveCapabilities(ref, response.Grants) {
+		return nil, ErrDenied
+	}
+	return response.Grants, nil
 }
