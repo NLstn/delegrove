@@ -110,25 +110,21 @@ with isolated home/data/config, no ambient provider credentials, and no
 direct provider network route. The configuration is not by itself a network
 security boundary.
 
-The current Kubernetes worker still launches **synthetic probes only**.
-A separate controller-only provisioning handler authenticates the
-controller installation and lease holder using its own mTLS CA. It derives
-the workload identity from the persisted live fence/Pod, signs a P-256 CSR
-with a trusted workload CA, and issues or renews a ticket transactionally.
-The controller handler is not wired to production; issuance, delivery of
-only the local capability to the agent and the ticket/certificate to the
-bridge, the real runner image/workspace, and egress enforcement must be
-validated together before enabling real shared OpenCode sessions. The
-separate `kubernetes-opencode` partition is reserved for a fixed synthetic
-fixture; production server/worker configuration refuses it. The hosted
-sandbox smoke test provisions a gated Pod with a bounded native sidecar,
-installs Pod-bound credentials only after exact activation, exercises the
-pinned CLI using a synthetic marker and a local deterministic gateway, and
-requires terminal evidence from both containers before deleting the
-Pod-owned credentials. The normal probe identity cannot read the Secrets,
-and the agent receives no sidecar volume or Kubernetes API token. This
-fixture does not materialize user repositories or execute arbitrary tasks;
-real LiteLLM behavior is independently validated by its dedicated fixture.
+The ordinary shared demo/probe worker still launches **synthetic probes
+only**. The private disposable `workspace-worker` is separate: it uses the
+verified installation, restricted storage identity and its own PostgreSQL
+role, then authenticates to a dedicated controller-only mTLS listener.
+The controller derives the workload identity from the persisted live
+fence/Pod, signs a P-256 CSR with the trusted workload CA, and issues a
+ticket transactionally. The workspace agent receives only the per-attempt
+local capability; the native bridge receives the ticket/certificate/private
+key. The hosted workspace fixture exercises actual staged synthetic source,
+the pinned CLI, private inference, and exact revoke/cleanup. It must pass
+the isolated subprocess smoke before a pilot can be qualified. Public real
+shared workspace assignment and production deployment remain disabled.
+The earlier `kubernetes-opencode` fixture remains a separate fixed
+synthetic probe partition. Real LiteLLM behavior is independently validated
+by the dedicated fixture described below.
 
 ## Data boundary
 
@@ -149,10 +145,9 @@ A real v1.115.1 fixture demonstrates the gateway can use a provider response
 ID as `request_id`; join by the actual `metadata.litellm_call_id` where
 needed, not by assuming those IDs are identical. Its
 `spend_logs_metadata.delegrove_execution`, user and team are verified in
-the gateway spend log. Reconciliation, usage freshness and retry accounting
-are tracked separately in #24. Rate limits and known gateway budget errors
-are returned as safe, distinct statuses; no automatic retry/fallback occurs
-in the broker.
+the gateway spend log. Reconciliation, usage freshness and retry accounting are described below.
+Rate limits and known gateway budget errors are returned as safe, distinct
+statuses; no automatic inference retry/fallback occurs in the broker.
 
 ## Test fixture
 
@@ -224,5 +219,48 @@ filter is personal only. Summaries cover up to the latest 20,000 matching
 attempts in the 30-day window, explicitly flagging truncation, and show up
 to 50 recent entries. Spend and aggregate token totals are exact strings.
 
-No real shared agent execution is enabled by this feature alone. Optional
-virtual-key issuance and Enterprise JWT modes remain separate, untested paths.
+No real shared agent execution is enabled by this feature alone.
+
+## Authentication compatibility and operator actions
+
+The compatibility boundary is explicit; a gateway's support for a feature
+does not automatically make it a supported Delegrove authentication mode.
+
+| Mode | Delegrove status and validation | Required gateway authority |
+| --- | --- | --- |
+| Existing user-owned virtual key, LiteLLM 1.115.1 | Supported adapter; real TLS fixture verifies two independent users, identity/model discovery, streamed calls, scoped spend-log lookup, budget/throttle, and cancellation | User key permitted to read its own key identity/model list, invoke the approved model, and optionally read its own spend logs |
+| Existing user-owned virtual key, other LiteLLM releases | Not yet qualified; run the same disposable compatibility fixture and verify the exact identity, model, attribution and usage contracts | Same least-privilege rights; no master key |
+| Delegated/scoped key issuance | Not implemented or qualified; do not configure a gateway master key as a personal connection | Future design requires separately reviewed, narrow issuance and revocation authority; no implicit privilege escalation |
+| LiteLLM Enterprise JWT | Not implemented or qualified; no JWT fallback | Future design must specify trusted issuer, audience, team/user claims, token exchange, expiration and revocation without gateway admin rights |
+
+An operator configures and verifies the exact user/team mapping. The
+adapter refuses blocked or expired keys and unknown/mismatched model
+aliases; current membership, policy, key generation and lease fence are
+rechecked for each request and while streaming. Connection rotation or
+revocation invalidates the old generation, and mapping drift fails
+closed. Spend lookup also rechecks the exact generation and mapping
+before and after its bounded upstream reads. Gateway administration stays
+external to Delegrove.
+
+On the Usage dashboard, the **request outcome** is distinct from the
+**usage observation**. A request may be completed while the gateway's
+spend record is still missing, or rejected by the gateway without a
+charge. Missing observations remain unknown. The following outcomes
+are actionable without exposing a gateway response body:
+
+- **Gateway rate limited:** wait for the gateway retry window. The
+  inference endpoint forwards bounded numeric `Retry-After` guidance (up
+  to 300 seconds); it does not automatically retry a model call or
+  switch providers.
+- **Gateway budget exhausted:** check the upstream key/team budget with
+  the gateway administrator. Repeating the request does not override it.
+- **Model or connection denied:** inspect the selected approved model,
+  current team membership and personal connection. Do not retry under a
+  different user's key.
+- **Gateway unavailable / invalid response:** verify the gateway health
+  and supported protocol; use gateway logs to investigate.
+- **Cancelled:** the broker stops the in-flight call when the authority
+  is lost; it cannot undo an operation already dispatched upstream.
+
+The separate usage reconciler's durable five-attempt, per-key cooldown
+is for reading spend observations only, not for retrying model calls.
