@@ -157,3 +157,96 @@ OpenBao instance on loopback with a test-only token and policy; it exercises
 real CAS, read and generation deletion, restricted service-token access and
 the signed-in connection HTTP endpoints. It never uses an existing vault,
 real credentials, production infrastructure or live agent execution.
+
+## Native Jira Data Center read adapter (trusted controller only)
+
+A separately selected provider, `jira-dc`, implements the native Jira Data
+Center user/PAT API rather than the generic verifier contract. Atlassian
+documents [PAT bearer authentication](https://confluence.atlassian.com/enterprise/using-personal-access-tokens-1026032365.html),
+[Get current user](https://developer.atlassian.com/server/jira/platform/rest/v11003/api-group-myself/)
+and [Get issue](https://developer.atlassian.com/server/jira/platform/rest/v11003/api-group-issue/).
+A PAT can have the user's normal write privileges; Delegrove's adapter never
+issues a write and keeps the PAT in its trusted broker. Jira Cloud OAuth and
+Cloud API tokens use different identity/endpoint contracts and are **not**
+implemented by this provider.
+
+An operator-approved configuration can use an optional context path such
+as `/jira` (omit when Jira is served at the origin root):
+
+```json
+{
+  "bindings": [
+    {
+      "provider": "jira-dc",
+      "name": "jira-personal",
+      "label": "Jira Data Center",
+      "mcpBinding": "jira-broker",
+      "audience": "https://jira.example.internal",
+      "jiraContextPath": "/jira",
+      "mappings": [
+        {
+          "ownerId": "11111111-1111-4111-8111-111111111111",
+          "teamId": "22222222-2222-4222-8222-222222222222",
+          "subject": "approved-jira-user-key",
+          "jiraProjects": {"OPS": "10001"}
+        }
+      ]
+    }
+  ]
+}
+```
+
+The mapping is local policy for this exact Delegrove owner/team. Native Jira
+Data Center does not report a Delegrove team identity: omit `upstreamTeam`
+for this provider. The operator binds the immutable upstream Jira user key
+and the exact approved project keys and numeric project IDs, not user-supplied
+values or display names. At connection verification, `GET /rest/api/2/myself`
+must return the exact active upstream user. Changing a project mapping,
+identity or destination invalidates the existing connection/grant policy
+digest. No generic identity path, arbitrary operation path or model aliases
+are permitted on this provider.
+
+The initial typed tool reads one issue (`jira.get_issue`; internal grant
+operation `jira-get-issue`). Only the strict
+argument object `{"key":"OPS-123"}` is accepted, with a canonical uppercase
+project key and positive issue number, no URLs, JQL, query fragments, field
+selection, additional arguments or writes. The initial limits are project keys
+up to 16 characters, issue numbers up to 12 digits and 32 approved projects
+per mapping. The grant's durable argument digest binds the canonical key in
+addition to the execution, worker fence, activated pod, environment approval,
+owner/team, credential generation, audience and policy revision. A grant
+issued for one issue cannot be used for another, and a legacy argument-free
+probe grant cannot invoke this tool. No grant is minted for a disallowed
+project, and no rejected argument is sent to the vault or Jira.
+
+After consuming a valid one-use grant, the broker rechecks live authority
+around the vault read, native identity and each request. It sends a fixed GET
+for the exact issue key with a fixed set of fields; the response's exact key,
+project key and numeric project ID must match the approved request, including
+when Jira silently resolves old or moved keys. Only bounded inert text (key,
+project, summary, status, type and optional plain description) is returned as
+untrusted data, never provider metadata, links, comments, attachments, raw
+headers or the bearer token. Duplicate/case-variant JSON keys, excessive or
+invalid response fields, redirects, expired/inactive identity, rate limits and
+revoked policy fail closed. Known bearer material and common encodings are
+rejected if they appear in returned text. This is not a universal secret
+detector; issue content itself is untrusted and must not convey tool authority.
+
+The trusted execution-scoped catalog advertises only the active authorized
+Jira binding from the frozen MCP manifest. Its JSON schema limits the canonical
+key to the calling scope's approved project prefixes; a disconnected credential
+is not advertised. The catalog does not read the vault or expose connection
+routing, credentials, numeric project IDs or upstream identity. The initial
+implementation permits one active Jira binding per execution, denying ambiguity.
+A trusted invocation selects this catalog entry, validates the exact tool name
+and argument object, and mints/consumes the bound grant internally. A future
+authenticated MCP transport will expose that catalog to a specific runner;
+there is no public mint endpoint.
+
+The tests use disposable PostgreSQL/SQLite rows, real TLS loopback requests
+emulating the documented Jira Data Center response forms, two independent
+user/project mappings, strict argument/replay checks and simulated mid-request
+revocation, moved keys, secret echo and malformed/oversized responses. No actual
+Jira server or user PAT is accessed. The authenticated MCP transport and real isolated runner integration remain
+to be implemented; these internal
+mint/use operations are not registered as public browser or sandbox endpoints.

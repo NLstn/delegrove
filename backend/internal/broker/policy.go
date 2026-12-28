@@ -40,17 +40,19 @@ var pathPattern = regexp.MustCompile(`^(/[A-Za-z0-9_-]+)+$`)
 // a verified subject, team, and audience; provider-specific adapters (e.g.
 // LiteLLM) may be added without trusting user-supplied identity assertions.
 type Mapping struct {
-	OwnerID uuid.UUID `json:"ownerId"`
-	TeamID  uuid.UUID `json:"teamId"`
-	Subject string    `json:"subject"`
-	Team    string    `json:"upstreamTeam"`
+	OwnerID      uuid.UUID         `json:"ownerId"`
+	TeamID       uuid.UUID         `json:"teamId"`
+	Subject      string            `json:"subject"`
+	Team         string            `json:"upstreamTeam,omitempty"`
+	JiraProjects map[string]string `json:"jiraProjects,omitempty"`
 }
 type Binding struct {
-	Provider     string            `json:"provider,omitempty"`
-	ModelAliases map[string]string `json:"modelAliases,omitempty"`
-	MCPBinding   string            `json:"mcpBinding,omitempty"`
-	Name         string            `json:"name"`
-	Label        string            `json:"label"`
+	Provider        string            `json:"provider,omitempty"`
+	JiraContextPath string            `json:"jiraContextPath,omitempty"`
+	ModelAliases    map[string]string `json:"modelAliases,omitempty"`
+	MCPBinding      string            `json:"mcpBinding,omitempty"`
+	Name            string            `json:"name"`
+	Label           string            `json:"label"`
 	// Audience is the exact origin to which this bearer may be sent.
 	Audience     string            `json:"audience"`
 	IdentityPath string            `json:"identityPath,omitempty"`
@@ -66,9 +68,10 @@ type Identity struct {
 	Audience string `json:"audience"`
 }
 type approved struct {
-	binding  Binding
-	identity Identity
-	digest   string
+	binding      Binding
+	identity     Identity
+	digest       string
+	jiraProjects map[string]string
 }
 
 func validText(s string, max int) bool {
@@ -109,6 +112,9 @@ func (p Policy) validate() error {
 		seen[b.Name] = true
 		switch b.Provider {
 		case "":
+			if b.JiraContextPath != "" {
+				return ErrInvalid
+			}
 			if !namePattern.MatchString(b.MCPBinding) || !pathPattern.MatchString(b.IdentityPath) || len(b.Operations) == 0 || len(b.Operations) > 32 || len(b.ModelAliases) != 0 {
 				return ErrInvalid
 			}
@@ -118,6 +124,9 @@ func (p Policy) validate() error {
 				}
 			}
 		case "litellm":
+			if b.JiraContextPath != "" {
+				return ErrInvalid
+			}
 			// Fixed adapter routes, not operator- or user-supplied arbitrary
 			// operation paths. Each local alias is mapped to an exact model ID.
 			if b.MCPBinding != "" || b.IdentityPath != "" || len(b.Operations) != 0 || len(b.ModelAliases) == 0 || len(b.ModelAliases) > 128 {
@@ -128,13 +137,28 @@ func (p Policy) validate() error {
 					return ErrInvalid
 				}
 			}
+		case "jira-dc":
+			// Native Data Center PAT adapter. Only the fixed read-only tool,
+			// explicitly approved project mapping and optional context prefix.
+			if !namePattern.MatchString(b.MCPBinding) || b.IdentityPath != "" || len(b.Operations) != 0 || len(b.ModelAliases) != 0 || (b.JiraContextPath != "" && !pathPattern.MatchString(b.JiraContextPath)) || len(b.JiraContextPath) > 100 {
+				return ErrInvalid
+			}
 		default:
 			return ErrInvalid
 		}
 		scopes := map[model.Scope]bool{}
 		for _, m := range b.Mappings {
 			scope := model.Scope{Owner: m.OwnerID, Team: m.TeamID}
-			if scope.Local() || !scope.Valid() || scopes[scope] || !validText(m.Subject, 256) || !validText(m.Team, 256) {
+			if scope.Local() || !scope.Valid() || scopes[scope] || !validText(m.Subject, 256) {
+				return ErrInvalid
+			}
+			if b.Provider == "jira-dc" {
+				// Jira Data Center identifies a user key, not an upstream team.
+				// The Delegrove scope has an explicit per-user/team project list.
+				if m.Team != "" || !validJiraProjects(m.JiraProjects) {
+					return ErrInvalid
+				}
+			} else if !validText(m.Team, 256) || len(m.JiraProjects) != 0 {
 				return ErrInvalid
 			}
 			scopes[scope] = true
@@ -161,7 +185,7 @@ func (p Policy) approval(scope model.Scope, name string) (approved, error) {
 				return approved{}, ErrUnavailable
 			}
 			sum := sha256.Sum256(raw)
-			return approved{binding: b, identity: identity, digest: hex.EncodeToString(sum[:])}, nil
+			return approved{binding: b, identity: identity, digest: hex.EncodeToString(sum[:]), jiraProjects: m.JiraProjects}, nil
 		}
 	}
 	return approved{}, ErrDenied
@@ -205,6 +229,9 @@ func upstream(ctx context.Context, h *http.Client, a approved, path, secret stri
 func verifyIdentity(ctx context.Context, h *http.Client, a approved, secret string) error {
 	if a.binding.Provider == "litellm" {
 		return verifyLiteLLMConnection(ctx, h, a, secret)
+	}
+	if a.binding.Provider == "jira-dc" {
+		return verifyJiraDCIdentity(ctx, h, a, secret)
 	}
 	res, e := upstream(ctx, h, a, a.binding.IdentityPath, secret)
 	if e != nil {
