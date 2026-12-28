@@ -119,9 +119,10 @@ fence/Pod, signs a P-256 CSR with the trusted workload CA, and issues a
 ticket transactionally. The workspace agent receives only the per-attempt
 local capability; the native bridge receives the ticket/certificate/private
 key. The hosted workspace fixture exercises actual staged synthetic source,
-the pinned CLI, private inference, and exact revoke/cleanup. It must pass
-the isolated subprocess smoke before a pilot can be qualified. Public real
-shared workspace assignment and production deployment remain disabled.
+the pinned CLI, private inference, and exact revoke/cleanup. The isolated
+subprocess smoke passed in #93, including actual owner-only patch delivery
+and exact grant/storage cleanup. Public real shared workspace assignment
+and production deployment remain disabled.
 The earlier `kubernetes-opencode` fixture remains a separate fixed
 synthetic probe partition. Real LiteLLM behavior is independently validated
 by the dedicated fixture described below.
