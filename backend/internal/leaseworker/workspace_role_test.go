@@ -163,6 +163,7 @@ func TestWorkspaceRoleRejectsAccidentalBroadGrant(t *testing.T) {
 	for _, grant := range []string{
 		"SELECT (prompt) ON sessions",
 		"SELECT ON workspace_capability_grants",
+		"SELECT ON mcp_invocations",
 		"UPDATE (artifact_digest) ON execution_workspaces",
 		"UPDATE (agent_jira_enabled) ON execution_workspaces",
 		"SELECT (message) ON session_events",
