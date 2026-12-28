@@ -196,3 +196,44 @@ sample does not block actual cleanup. The first matching durable sample is
 never replaced by later polling or recovery; the status/cleanup proof remains
 independent of optional telemetry. No observer or database credentials enter
 the workload.
+
+### Dedicated disposable workspace coordinator database role
+
+The private workspace coordinator (stage, agent, collector and exact reclaim)
+has a different trust boundary from the synthetic probe. It does not use a
+database owner or the demo/probe worker login. After API schema migration,
+create a fresh login with no inherited application or administrative roles:
+
+```sql
+CREATE ROLE delegrove_workspace_worker LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+GRANT USAGE ON SCHEMA public TO delegrove_workspace_worker;
+```
+
+Set its password via your secure provisioning mechanism. For a dedicated
+disposable database with the application in the `public` schema, run
+[`scripts/workspace-worker-grants.sql`](../scripts/workspace-worker-grants.sql)
+as its schema owner, with the intended schema explicitly selected in the
+connection search path. Adapt schema and role identifiers if necessary. Do
+not inherit existing broad/default grants (including PUBLIC grants); verify
+the effective privileges of the login before starting. The role needs a
+direct or session-pooled PostgreSQL connection for advisory locking.
+
+Unlike the fixed probe, this trusted coordinator revalidates the frozen
+session's repository/commit, profile and approved environment metadata,
+including the non-secret environment revision/receipt payloads. These are
+private configuration records accessible across teams to the trusted
+coordinator, not workload-visible data. It writes allocation and phase
+lifecycle evidence, and can append scheduler events/usage on pre-claim
+rejection. It cannot directly read task titles/prompts, browser tokens,
+provider credentials, transferable source/patch contents, artifact rows or
+the private capability grant journal. The separately authenticated trusted
+controller records credential, transfer and artifact evidence and finalizes
+the execution. The worker's lifecycle journal privileges are not a security
+boundary against a compromised trusted coordinator: never give the login,
+controller certificate, or private control endpoint to an agent container.
+
+The real PostgreSQL CI exercises these exact column grants with separate
+worker and trusted controller connections, including denied operations,
+phase rotation, cancellation and recovery. Public real-workspace assignment
+and production deployment are still disabled. This is not a production
+installation recipe.
