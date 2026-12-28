@@ -180,3 +180,37 @@ rotation and tamper denial, expiry and purge, concurrent immutable saves,
 cross-team storage quota and known token redaction. Tests run on SQLite and
 PostgreSQL 17 in CI; no production credential, private repository, real
 user data, push or PR operation is exercised.
+
+## Bounded snapshot handoff between trusted services
+
+Source staging and stopped-workspace capture run in different trusted
+components from the agent. The initial transfer codec is a deterministic,
+uncompressed, versioned stream of sorted canonical file paths, executable
+bits, lengths and file bytes. It has no archive extraction, symlink,
+ownership, timestamp, Git configuration, working directory or command
+metadata. It permits at most the approved file and byte limits, including a
+4 MiB total path inventory cap, and denies unsafe/duplicate/non-canonical
+paths, unknown modes, excessive lengths, trailing data and known credential
+canaries/common encodings before filesystem materialization. Context and
+transport deadlines must bound the caller's reader/writer.
+
+The trusted producer independently verifies the Git tree and computes a
+SHA-256 digest of the *entire* exact wire stream plus counts and total
+content bytes. The coordinator must authenticate that proof and bind it
+to the exact authorized owner/team/session, execution lease and workspace;
+a proof supplied by an untrusted process is not an authorization or fenced
+termination receipt. The receiver checks the full digest and independently
+recomputes the Git tree, then writes only to a new confined private directory
+and recaptures/re-encodes the actual files and modes before returning it.
+Failure never returns a workspace path; the coordinator remains responsible
+for durable cleanup. Git object SHA-1 is not a substitute for an authenticated
+integrity receipt. No arbitrary compression or untrusted extraction is used.
+
+The disposable tests transfer a real pinned Git tree over loopback HTTP,
+including nested files, Unicode paths, binary data and executable bits;
+modify the fresh workspace, transfer the result and apply a generated patch
+to the original commit to prove its exact resulting tree. Malformed paths,
+frames, wrong sizes and digests, encoded canaries and cancellation are
+rejected. This codec is not itself a transport endpoint or scheduler: the
+authenticated workload transfer, source-token resolver, stopped-writer proof
+and workspace volume lifecycle must be wired by the trusted coordinator.
