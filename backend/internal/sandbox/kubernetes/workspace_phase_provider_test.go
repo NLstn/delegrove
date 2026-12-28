@@ -397,6 +397,19 @@ func TestWorkspacePhaseActiveCalicoMetadataIsNarrow(t *testing.T) {
 	if _, e = c.ObserveStop(ctx, h, WorkspacePhaseTerminated, guard); e != nil {
 		t.Fatal("legitimate CNI metadata rejected", e)
 	}
+	// CNI DEL and kubelet status are separate writes. A cleared known
+	// annotation on an assigned Running Pod is not terminal evidence.
+	pods.p.Status.Phase = core.PodRunning
+	pods.p.Annotations["cni.projectcalico.org/containerID"] = ""
+	pods.p.Annotations["cni.projectcalico.org/podIP"] = ""
+	pods.p.Annotations["cni.projectcalico.org/podIPs"] = ""
+	if _, e = c.ObserveStop(ctx, h, WorkspacePhaseTerminated, guard); !errors.Is(e, ErrNotTerminated) {
+		t.Fatal("CNI teardown incorrectly proved terminal or identity changed", e)
+	}
+	pods.p.Status.Phase = core.PodSucceeded
+	if _, e = c.ObserveStop(ctx, h, WorkspacePhaseTerminated, guard); e != nil {
+		t.Fatal("cleared known metadata after actual terminal status rejected", e)
+	}
 	pods.p.Annotations["cni.projectcalico.org/podIP"] = "192.168.10.3/32"
 	if _, e = c.ObserveStop(ctx, h, WorkspacePhaseTerminated, guard); e == nil {
 		t.Fatal("mismatched IP accepted")

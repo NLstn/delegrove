@@ -323,8 +323,11 @@ func (p *WorkspacePhaseProvider) ObserveActivated(ctx context.Context, h Handle,
 // Calico writes three informational CNI annotations after a Pod is assigned.
 // These are not trusted inputs to routing or authorization. Accept only the
 // exact known metadata shape on an assigned Pod, checking any reported IPs
-// against the kubelet status. No arbitrary annotation or spec mutation is
-// permitted; creation/gated admission still compares all annotations exactly.
+// against the kubelet status. CNI DEL can clear these informational
+// values before the kubelet updates the Pod phase; an empty known value
+// therefore conveys no routing or stop proof, even while status is Running.
+// No arbitrary annotation or spec mutation is permitted; creation/gated
+// admission still compares all annotations exactly.
 func normalizeWorkspaceCNI(o *core.Pod) error {
 	const prefix = "cni.projectcalico.org/"
 	for k, v := range o.Annotations {
@@ -334,17 +337,16 @@ func normalizeWorkspaceCNI(o *core.Pod) error {
 		if o.Spec.NodeName == "" {
 			return ErrUncertain
 		}
-		terminal := o.Status.Phase == core.PodSucceeded || o.Status.Phase == core.PodFailed || o.DeletionTimestamp != nil
 		switch k {
 		case prefix + "containerID":
-			if v == "" && terminal {
+			if v == "" {
 				break
 			}
 			if !exactSHA256(v) {
 				return ErrUncertain
 			}
 		case prefix + "podIP", prefix + "podIPs":
-			if v == "" && terminal {
+			if v == "" {
 				break
 			}
 			parts := strings.Split(v, ",")
@@ -387,7 +389,7 @@ func (p *WorkspacePhaseProvider) validateActive(o *core.Pod, h Handle, cleanup b
 	expected.Spec.SchedulingGates = nil
 	got := o.DeepCopy()
 	if e := normalizeWorkspaceCNI(got); e != nil {
-		return e
+		return fmt.Errorf("%w: assigned CNI metadata", e)
 	}
 	got.Spec.NodeName = ""
 	if cleanup {
@@ -396,8 +398,8 @@ func (p *WorkspacePhaseProvider) validateActive(o *core.Pod, h Handle, cleanup b
 			got.Finalizers = append([]string(nil), expected.Finalizers...)
 		}
 	}
-	if ValidateAdmission(expected, got, p.rc) != nil {
-		return ErrUncertain
+	if e := ValidateAdmission(expected, got, p.rc); e != nil {
+		return fmt.Errorf("%w: active admission: %s", ErrUncertain, e.Error())
 	}
 	return nil
 }

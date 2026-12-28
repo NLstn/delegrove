@@ -369,6 +369,11 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 		}
 		sort.Strings(keys)
 		t.Logf("fixture phase=%s status=%s reason=%s annotation keys=%v", id.Phase, p.Status.Phase, p.Status.Reason, keys)
+		t.Logf("fixture CNI field presence: containerID=%t podIP=%t podIPs=%t statusIP=%t", p.Annotations["cni.projectcalico.org/containerID"] != "", p.Annotations["cni.projectcalico.org/podIP"] != "", p.Annotations["cni.projectcalico.org/podIPs"] != "", p.Status.PodIP != "")
+		for _, status := range append(append([]core.ContainerStatus{}, p.Status.InitContainerStatuses...), p.Status.ContainerStatuses...) {
+			t.Logf("fixture container %s: running=%t waiting=%t terminated=%t restart=%d", status.Name, status.State.Running != nil, status.State.Waiting != nil, status.State.Terminated != nil, status.RestartCount)
+		}
+
 		if id.Phase != workspace.Agent {
 			stream, err := admin.CoreV1().Pods(ns.Name).GetLogs(h.Name, &core.PodLogOptions{Container: "workspace-" + id.Phase, LimitBytes: combinedPtr(int64(4096))}).Stream(ctx)
 			if err == nil {
