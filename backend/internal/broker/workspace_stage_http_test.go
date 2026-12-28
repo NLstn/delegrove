@@ -142,6 +142,10 @@ func TestBrokerGitHubWorkspaceStageMTLSHandoff(t *testing.T) {
 	if e = j.ConfirmActivation(t.Context(), r, id); e != nil {
 		t.Fatal(e)
 	}
+	do(client, "GET", workspaceStagePath, "", 403)
+	if e = j.RequestPhaseSecret(t.Context(), r, id); e != nil {
+		t.Fatal(e)
+	}
 	inference := inferenceClient(t, s, ca.credential(t, ExecutionRef{ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, HolderID: ref.HolderID, Fence: ref.Fence, PodUID: id.PodUID, Binding: ref.Binding}))
 	do(inference, "GET", workspaceStagePath, "", 401)
 	do(client, "POST", workspaceStageAckPath, "bad", 400)

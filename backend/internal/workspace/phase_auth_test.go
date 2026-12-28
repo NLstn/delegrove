@@ -175,6 +175,7 @@ func TestWorkspaceJournalPhaseMTLSAuthority(t *testing.T) {
 		ok(t, f.j.RequestActivate(f.ctx, f.ref, stage))
 		request(stageTLS, "/check", 403)
 		ok(t, f.j.ConfirmActivation(f.ctx, f.ref, stage))
+		f.secret(stage)
 		request(stageTLS, "/check", 204)
 		request(sameURI, "/check", 403)
 		request(otherIssuer, "/check", 401)
@@ -198,6 +199,7 @@ func TestWorkspaceJournalPhaseMTLSAuthority(t *testing.T) {
 		ok(t, e)
 		ok(t, f.j.RequestActivate(f.ctx, f.ref, collector))
 		ok(t, f.j.ConfirmActivation(f.ctx, f.ref, collector))
+		f.secret(collector)
 		collectorTLS := tls.Certificate{Certificate: [][]byte{colCert.DER}, PrivateKey: ckey}
 		result := proof(collector)
 		// Exercise the real certificate handshake for a collector, then
@@ -256,6 +258,7 @@ func TestWorkspaceJournalPhaseCredentialVerifierAndExpiry(t *testing.T) {
 		ok(t, e)
 		ok(t, f.j.RequestActivate(f.ctx, f.ref, stage))
 		ok(t, f.j.ConfirmActivation(f.ctx, f.ref, stage))
+		f.secret(stage)
 		p := proof(stage)
 		denied(t, f.j.RecordAuthenticatedTransfer(f.ctx, c, ReceiverProof, p, nil))
 		denied(t, f.j.RecordAuthenticatedTransfer(f.ctx, c, ReceiverProof, p, func(*gorm.DB, model.Scope, uuid.UUID, string, TransferEvidence) error { return ErrUncertain }))

@@ -2,6 +2,8 @@ package kubernetes
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 
 	rbac "k8s.io/api/rbac/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -65,4 +67,30 @@ func WorkspaceReclaimAccessObjects(p WorkspacePlan, b BoundWorkspace, controller
 	}}
 	readerBinding := &rbac.ClusterRoleBinding{ObjectMeta: meta.ObjectMeta{Name: readerName}, RoleRef: rbac.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: readerName}, Subjects: subjects}
 	return []runtime.Object{role, binding, reader, readerBinding}, nil
+}
+
+// WorkspacePhaseAccessObjects gives a separate trusted controller only Pod
+// and immutable phase Secret operations within the dedicated namespace. The
+// named get/patch/delete permissions are restricted to the exact two phase
+// names. Kubernetes RBAC cannot restrict top-level create by resourceNames;
+// use a dedicated installation/namespace and admission policy as well.
+// No list/watch, exec, attach, logs, Secret update or workload service-account
+// API privileges are granted.
+func WorkspacePhaseAccessObjects(p WorkspacePlan, controllerNamespace, controllerAccount string) ([]runtime.Object, error) {
+	if !p.valid() || !nameOK(controllerNamespace) || !nameOK(controllerAccount) || controllerNamespace == p.Namespace {
+		return nil, fmt.Errorf("valid pinned workspace and separate phase identity required")
+	}
+	base := "dg-" + strings.ReplaceAll(p.ExecutionID.String(), "-", "") + "-" + strconv.FormatInt(p.LaunchFence, 10)
+	names := []string{base + "-s", base + "-c"}
+	secretNames := []string{names[0] + "-transfer", names[1] + "-transfer"}
+	name := "delegrove-phase-" + p.ClaimName()
+	subject := rbac.Subject{Kind: "ServiceAccount", Namespace: controllerNamespace, Name: controllerAccount}
+	role := &rbac.Role{ObjectMeta: meta.ObjectMeta{Name: name, Namespace: p.Namespace}, Rules: []rbac.PolicyRule{
+		{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"create"}},
+		{APIGroups: []string{""}, Resources: []string{"pods"}, ResourceNames: names, Verbs: []string{"get", "patch", "delete"}},
+		{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"create"}},
+		{APIGroups: []string{""}, Resources: []string{"secrets"}, ResourceNames: secretNames, Verbs: []string{"get", "delete"}},
+	}}
+	binding := &rbac.RoleBinding{ObjectMeta: meta.ObjectMeta{Name: name, Namespace: p.Namespace}, RoleRef: rbac.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: name}, Subjects: []rbac.Subject{subject}}
+	return []runtime.Object{role, binding}, nil
 }

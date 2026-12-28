@@ -107,6 +107,7 @@ type fixture struct {
 	bound       kube.BoundWorkspace
 	ctx         context.Context
 	credentials map[string]PhaseCredential
+	secrets     map[string]kube.WorkspacePhaseSecretReceipt
 }
 
 func makeFixture(t *testing.T, db *gorm.DB) *fixture {
@@ -260,6 +261,45 @@ func (f *fixture) recordTransfer(ctx context.Context, r Ref, kind string, eviden
 	return f.j.RecordAuthenticatedTransfer(ctx, f.credentials[evidence.Identity.Phase], kind, evidence, verify)
 }
 
+func (f *fixture) secret(id PhaseIdentity) {
+	f.t.Helper()
+	if !transferPhase(id.Phase) {
+		return
+	}
+	ok(f.t, f.j.RequestPhaseSecret(f.ctx, f.ref, id))
+	_, rows, e := f.j.Inspect(f.ctx, f.ref)
+	ok(f.t, e)
+	var fp string
+	for _, p := range rows {
+		if p.Phase == id.Phase {
+			fp = p.CredentialDigest
+		}
+	}
+	r := kube.WorkspacePhaseSecretReceipt{Name: id.Name + "-transfer", UID: types.UID(uuid.NewString()), CertificateDigest: fp, DataDigest: strings.Repeat("a", 64)}
+	ok(f.t, f.j.ObservePhaseSecret(f.ctx, f.ref, id, r))
+	if f.secrets == nil {
+		f.secrets = map[string]kube.WorkspacePhaseSecretReceipt{}
+	}
+	f.secrets[id.Phase] = r
+}
+func providerStopFixture(id PhaseIdentity, success bool) kube.WorkspacePhaseStopReceipt {
+	e := terminalEvidence(id, success)
+	stop := kube.WorkspacePhaseStopReceipt{Handle: kube.Handle{Name: id.Name, UID: types.UID(id.PodUID)}, PlanDigest: id.PlanDigest, Kind: kube.WorkspacePhaseTerminated, NodeName: e.NodeName, ContainerID: e.ContainerID, StartedAt: e.StartedAt, FinishedAt: e.FinishedAt, Phase: e.Phase, Reason: e.Reason, ExitCode: e.ExitCode}
+	stop.Digest, _ = digest(stop)
+	return stop
+}
+func (f *fixture) releaseSecret(r Ref, id PhaseIdentity, stop kube.WorkspacePhaseStopReceipt) {
+	f.t.Helper()
+	secret, okSecret := f.secrets[id.Phase]
+	if !okSecret {
+		return
+	}
+	ok(f.t, f.j.RequestPhaseSecretRemoval(f.ctx, r, id, stop, secret))
+	ok(f.t, f.j.CheckPhaseSecretRemoval(f.ctx, r, id, stop, secret))
+	ok(f.t, f.j.ObservePhaseSecretRemoved(f.ctx, r, id, stop, secret))
+	ok(f.t, f.j.CheckPhaseRelease(f.ctx, r, id, stop))
+}
+
 func (f *fixture) start(phase string) PhaseIdentity {
 	t := f.t
 	p, id := f.phase(phase)
@@ -269,6 +309,7 @@ func (f *fixture) start(phase string) PhaseIdentity {
 	f.issue(id)
 	ok(t, f.j.RequestActivate(f.ctx, f.ref, id))
 	ok(t, f.j.ConfirmActivation(f.ctx, f.ref, id))
+	f.secret(id)
 	return id
 }
 func proof(id PhaseIdentity) TransferEvidence {
@@ -286,8 +327,17 @@ func terminalEvidence(id PhaseIdentity, success bool) TerminalEvidence {
 }
 func (f *fixture) stop(id PhaseIdentity, success bool) string {
 	t := f.t
-	d, e := f.j.ObserveTerminal(f.ctx, f.ref, terminalEvidence(id, success))
-	ok(t, e)
+	var d string
+	var e error
+	if transferPhase(id.Phase) {
+		stop := providerStopFixture(id, success)
+		d, e = f.j.ObserveProviderStop(f.ctx, f.ref, id, stop)
+		ok(t, e)
+		f.releaseSecret(f.ref, id, stop)
+	} else {
+		d, e = f.j.ObserveTerminal(f.ctx, f.ref, terminalEvidence(id, success))
+		ok(t, e)
+	}
 	ok(t, f.j.ObserveAbsent(f.ctx, f.ref, id, d))
 	return d
 }
@@ -410,6 +460,7 @@ func TestWorkspaceJournalSuccessfulSequence(t *testing.T) {
 		denied(t, f.recordTransfer(ctx, r, SenderProof, proof(stage), f.verifyTransfer))
 		ok(t, j.ConfirmActivation(ctx, r, stage))
 		ok(t, j.ConfirmActivation(ctx, r, stage))
+		f.secret(stage)
 		// ACK may arrive before the sender transaction commits.
 		p := proof(stage)
 		denied(t, f.recordTransfer(ctx, r, ReceiverProof, p, nil))
@@ -425,7 +476,8 @@ func TestWorkspaceJournalSuccessfulSequence(t *testing.T) {
 		denied(t, f.recordTransfer(ctx, r, SenderProof, tooMuch, f.verifyTransfer))
 		denied(t, j.PlanPhase(ctx, r, pAgent))
 		denied(t, j.ObserveAbsent(ctx, r, stage, strings.Repeat("a", 64)))
-		te := terminalEvidence(stage, true)
+		stop := providerStopFixture(stage, true)
+		te := terminalFromStop(stage, stop)
 		d, e := j.ObserveTerminal(ctx, r, te)
 		ok(t, e)
 		if d2, e := j.ObserveTerminal(ctx, r, te); e != nil || d2 != d {
@@ -436,6 +488,13 @@ func TestWorkspaceJournalSuccessfulSequence(t *testing.T) {
 		denied(t, e)
 		denied(t, j.PlanPhase(ctx, r, pAgent))
 		denied(t, j.ObserveAbsent(ctx, r, stage, strings.Repeat("0", 64)))
+		denied(t, j.ObserveAbsent(ctx, r, stage, d))
+		actual, e := j.ObserveProviderStop(ctx, r, stage, stop)
+		ok(t, e)
+		if actual != d {
+			t.Fatal("provider evidence changed")
+		}
+		f.releaseSecret(r, stage, stop)
 		ok(t, j.ObserveAbsent(ctx, r, stage, d))
 		agent := f.start(Agent)
 		if l := f.leaseNow(); l.Phase != Executing || l.WorkStartedAt == nil {
@@ -582,8 +641,10 @@ func TestWorkspaceJournalTakeoverAndRevocation(t *testing.T) {
 		bad.LaunchFence = newRef.Fence
 		_, e := j.ObserveTerminal(ctx, newRef, terminalEvidence(bad, true))
 		denied(t, e)
-		d, e := j.ObserveTerminal(ctx, newRef, terminalEvidence(stage, true))
+		stop := providerStopFixture(stage, true)
+		d, e := j.ObserveProviderStop(ctx, newRef, stage, stop)
 		ok(t, e)
+		f.releaseSecret(newRef, stage, stop)
 		denied(t, j.RequestReclaim(ctx, newRef, f.reclaimProof(f.bound)))
 		ok(t, j.ObserveAbsent(ctx, newRef, stage, d))
 		p, _ := f.phase(Agent)

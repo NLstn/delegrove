@@ -19,7 +19,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	authclient "k8s.io/client-go/kubernetes/typed/authorization/v1"
 	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
 	nodeclient "k8s.io/client-go/kubernetes/typed/node/v1"
@@ -147,7 +146,8 @@ func TestWorkspaceLiveCSI(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		got, e := a.SelfSubjectAccessReviews().Create(ctx, &authorization.SelfSubjectAccessReview{Spec: authorization.SelfSubjectAccessReviewSpec{ResourceAttributes: &authorization.ResourceAttributes{Verb: verb, Group: group, Resource: resource, Namespace: namespace, Name: name}}}, meta.CreateOptions{})
+		resourceName, subresource, _ := strings.Cut(resource, "/")
+		got, e := a.SelfSubjectAccessReviews().Create(ctx, &authorization.SelfSubjectAccessReview{Spec: authorization.SelfSubjectAccessReviewSpec{ResourceAttributes: &authorization.ResourceAttributes{Verb: verb, Group: group, Resource: resourceName, Subresource: subresource, Namespace: namespace, Name: name}}}, meta.CreateOptions{})
 		if e != nil || got.Status.Allowed != want {
 			t.Fatal("unexpected RBAC for", verb, resource, namespace, name, e)
 		}
@@ -350,63 +350,75 @@ func TestWorkspaceLiveCSI(t *testing.T) {
 	transferPolicy := WorkspaceTransferPolicy{Sandbox: gatedPolicy,
 		HelperImage:  "registry.example.invalid/workspace-transfer@sha256:" + strings.Repeat("b", 64),
 		BrokerOrigin: "https://10.42.0.4:9443"}
-	expected, e := BuildWorkspaceTransferPod(transferPolicy, Attempt{ExecutionID: plan.ExecutionID, Fence: plan.LaunchFence, CPUMilli: 100, MemoryMiB: 128, ScratchMiB: 128, Processes: 64, Seconds: 60}, plan, bound, "stage")
+	// Use a separately provisioned restricted phase controller, not the
+	// fixture administrator, for all Pod and Secret operations.
+	if _, e = admin.ServiceAccounts(controllerNS).Create(ctx, &core.ServiceAccount{ObjectMeta: meta.ObjectMeta{Name: "phase-controller"}}, meta.CreateOptions{}); e != nil {
+		t.Fatal(e)
+	}
+	roles, e := WorkspacePhaseAccessObjects(plan, controllerNS, "phase-controller")
 	if e != nil {
 		t.Fatal(e)
 	}
-	gated, e := pods.Create(ctx, expected.DeepCopy(), meta.CreateOptions{})
+	for _, obj := range roles {
+		switch v := obj.(type) {
+		case *rbac.Role:
+			_, e = rb.Roles(ns.Name).Create(ctx, v, meta.CreateOptions{})
+		case *rbac.RoleBinding:
+			_, e = rb.RoleBindings(ns.Name).Create(ctx, v, meta.CreateOptions{})
+		default:
+			t.Fatal("unexpected phase role")
+		}
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	phaseCfg := as(controllerNS, "phase-controller")
+	phaseClient, e := coreclient.NewForConfig(phaseCfg)
 	if e != nil {
 		t.Fatal(e)
 	}
-	if proof, e := GatedNeverScheduled(expected, gated, rc); e != nil || !exactSHA256(proof) {
+	provider, e := NewWorkspacePhaseProvider(phaseClient.Pods(ns.Name), phaseClient.Secrets(ns.Name), api, transferPolicy, Attempt{ExecutionID: plan.ExecutionID, Fence: plan.LaunchFence, CPUMilli: 100, MemoryMiB: 128, ScratchMiB: 128, Processes: 64, Seconds: 60}, plan, bound, "stage", rc)
+	if e != nil {
+		t.Fatal(e)
+	}
+	phaseName, _ := provider.PlanIdentity()
+	checkAuth(phaseCfg, "create", "", "pods", ns.Name, "", true)
+	checkAuth(phaseCfg, "patch", "", "pods", ns.Name, phaseName, true)
+	checkAuth(phaseCfg, "patch", "", "pods", ns.Name, "foreign", false)
+	checkAuth(phaseCfg, "create", "", "secrets", ns.Name, "", true)
+	checkAuth(phaseCfg, "get", "", "secrets", ns.Name, phaseName+"-transfer", true)
+	checkAuth(phaseCfg, "get", "", "secrets", ns.Name, "foreign", false)
+	checkAuth(phaseCfg, "list", "", "secrets", ns.Name, "", false)
+	checkAuth(phaseCfg, "update", "", "secrets", ns.Name, phaseName+"-transfer", false)
+	checkAuth(phaseCfg, "create", "", "pods/exec", ns.Name, phaseName, false)
+	checkAuth(agentCfg, "get", "", "secrets", ns.Name, phaseName+"-transfer", false)
+	// Fixture-only guarded callbacks. The actual coordinator must commit
+	// phase create, certificate intent, never-activation and cleanup receipts
+	// durably; the provider never activates this nonexistent fixture image.
+	guard := func(context.Context) error { return nil }
+	gated, e := provider.Prepare(ctx, guard)
+	if e != nil {
+		t.Fatal("actual gated Pod admission", e)
+	}
+	if recovered, e := provider.RecoverPrepared(ctx, guard); e != nil || recovered != gated {
+		t.Fatal("gated recovery", e)
+	}
+	creds, fingerprint := syntheticPhaseCredential(t)
+	if _, e = provider.InstallCredential(ctx, gated, creds, fingerprint, guard); e == nil {
+		t.Fatal("installed cert before durable activation")
+	}
+	stop, e := provider.ObserveStop(ctx, gated, WorkspacePhaseNeverActivated, guard)
+	if e != nil || !exactSHA256(stop.Digest) {
 		t.Fatal("actual gated no-launch evidence invalid", e)
 	}
-	if e = pods.Delete(ctx, gated.Name, meta.DeleteOptions{Preconditions: &meta.Preconditions{UID: &gated.UID}}); e != nil {
-		t.Fatal(e)
+	waitFor(30*time.Second, func() (bool, error) { return provider.ReleasePod(ctx, stop, guard) })
+	if _, e = pods.Get(ctx, gated.Name, meta.GetOptions{}); !apierrors.IsNotFound(e) {
+		t.Fatal("actual Pod absence not confirmed", e)
 	}
-	var deleting *core.Pod
-	waitFor(15*time.Second, func() (bool, error) {
-		o, e := observe(gated)
-		if e != nil {
-			return false, e
-		}
-		if o.Spec.NodeName != "" || len(o.Spec.SchedulingGates) != 1 || o.Spec.SchedulingGates[0].Name != ScheduleGate || len(o.Status.ContainerStatuses) != 0 {
-			return false, ErrUncertain
-		}
-		if o.DeletionTimestamp == nil {
-			return false, nil
-		}
-		deleting = o
-		return true, nil
-	})
-	index := -1
-	for i, x := range deleting.Finalizers {
-		if x == Finalizer {
-			index = i
-			break
-		}
+	if _, e = admin.Secrets(ns.Name).Get(ctx, phaseName+"-transfer", meta.GetOptions{}); !apierrors.IsNotFound(e) {
+		t.Fatal("actual Secret absence not confirmed", e)
 	}
-	if index < 0 {
-		t.Fatal("gated workload lost finalizer")
-	}
-	raw := guardedPatch(deleting, patchOperation{Op: "test", Path: fmt.Sprintf("/metadata/finalizers/%d", index), Value: Finalizer}, patchOperation{Op: "remove", Path: fmt.Sprintf("/metadata/finalizers/%d", index)})
-	if _, e = pods.Patch(ctx, gated.Name, types.JSONPatchType, raw, meta.PatchOptions{}); e != nil {
-		t.Fatal(e)
-	}
-	waitFor(30*time.Second, func() (bool, error) {
-		o, e := pods.Get(ctx, gated.Name, meta.GetOptions{})
-		if apierrors.IsNotFound(e) {
-			return true, nil
-		}
-		if e != nil {
-			return false, e
-		}
-		if o.UID != gated.UID {
-			return false, ErrUncertain
-		}
-		return false, nil
-	})
-	t.Log("Actual gated unassigned Pod verified, gracefully removed without activation, exact absence observed")
+	t.Log("Actual gated unassigned Pod verified, Secret creation denied before activation, released by restricted controller")
 	stage := start(plan, bound, "stage", "stage", "printf '%s' fixture-base > /workspace/staged; sleep 40", true)
 	waitFor(90*time.Second, func() (bool, error) {
 		o, e := observe(stage)

@@ -229,7 +229,7 @@ func (l *locked) authenticatedPhase(c PhaseCredential, kind string) (*model.Work
 	}
 	p := all[c.phase]
 	if p == nil || p.PodUID != c.podUID || p.BoundAt == nil || p.ActivatedAt == nil || p.ActivationRequestedAt == nil ||
-		p.TerminalObservedAt != nil || p.NeverActivatedAt != nil || p.AbsentAt != nil || p.CredentialIssuedAt == nil ||
+		p.TerminalObservedAt != nil || p.NeverActivatedAt != nil || p.AbsentAt != nil || p.CredentialIssuedAt == nil || p.SecretCreateRequestedAt == nil ||
 		p.CredentialExpiresAt == nil || !p.CredentialExpiresAt.Equal(c.expiresAt) || p.CredentialDigest != c.fingerprint {
 		return nil, zero, ErrStale
 	}

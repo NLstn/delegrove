@@ -353,11 +353,29 @@ func (a WorkspaceAPI) check(ctx context.Context, p WorkspacePlan) error {
 // It does not retry or adopt AlreadyExists: an indeterminate call is held
 // for durable recovery. Never retry by changing the deterministic name.
 func (a WorkspaceAPI) CreateClaim(ctx context.Context, p WorkspacePlan) (ClaimReceipt, error) {
+	return a.createClaim(ctx, p, func(context.Context) error { return nil })
+}
+
+// CreateClaimGuarded is used by the durable coordinator. Check current
+// fenced authority immediately before the actual Kubernetes create.
+func (a WorkspaceAPI) CreateClaimGuarded(ctx context.Context, p WorkspacePlan, g PhaseGuard) (ClaimReceipt, error) {
+	if g == nil {
+		return ClaimReceipt{}, ErrUncertain
+	}
+	return a.createClaim(ctx, p, g)
+}
+func (a WorkspaceAPI) createClaim(ctx context.Context, p WorkspacePlan, g PhaseGuard) (ClaimReceipt, error) {
+	if e := g(ctx); e != nil {
+		return ClaimReceipt{}, e
+	}
 	if e := a.check(ctx, p); e != nil {
 		return ClaimReceipt{}, e
 	}
 	want, e := p.BuildClaim()
 	if e != nil {
+		return ClaimReceipt{}, e
+	}
+	if e = g(ctx); e != nil {
 		return ClaimReceipt{}, e
 	}
 	got, e := a.Claims.Create(ctx, want, meta.CreateOptions{})
@@ -369,6 +387,9 @@ func (a WorkspaceAPI) CreateClaim(ctx context.Context, p WorkspacePlan) (ClaimRe
 		return ClaimReceipt{}, e
 	}
 	if e = a.check(ctx, p); e != nil {
+		return ClaimReceipt{}, e
+	}
+	if e = g(ctx); e != nil {
 		return ClaimReceipt{}, e
 	}
 	return r, nil
