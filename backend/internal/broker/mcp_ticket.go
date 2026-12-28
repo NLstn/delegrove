@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/capacity"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
 	"gorm.io/gorm"
@@ -87,35 +88,129 @@ func (b *Broker) reserveMCP(ctx context.Context, digest string, proof WorkloadPr
 		if budget.Calls < 0 || budget.Calls >= maximumMCPCalls {
 			return ErrDenied
 		}
-		if budget.ActiveUntil != nil && auth.now.Before(*budget.ActiveUntil) {
-			return ErrConflict
+		if (budget.ActiveID == nil) != (budget.ActiveUntil == nil) {
+			return ErrDenied
+		}
+		if budget.ActiveUntil != nil {
+			if auth.now.Before(*budget.ActiveUntil) {
+				return ErrConflict
+			}
+			// Legacy reservations may predate the audit table. Never invent
+			// a historical receipt, but retire an exact expired existing one.
+			var prior model.MCPInvocation
+			e := tx.Take(&prior, "id = ? AND execution_id = ?", *budget.ActiveID, auth.ref.ExecutionID).Error
+			if e != nil && !errors.Is(e, gorm.ErrRecordNotFound) {
+				return e
+			}
+			if e == nil {
+				if prior.SessionID != auth.ref.SessionID || prior.OwnerID != auth.ticket.OwnerID || prior.TeamID != auth.ticket.TeamID || prior.Tool != JiraGetIssueTool || prior.Outcome != "started" || prior.FinishedAt != nil || !prior.ExpiresAt.Equal(*budget.ActiveUntil) {
+					return ErrDenied
+				}
+				result := tx.Model(&model.MCPInvocation{}).Where("id = ? AND execution_id = ? AND outcome = ?", prior.ID, prior.ExecutionID, "started").Updates(map[string]any{"outcome": "interrupted", "finished_at": auth.now})
+				if result.Error != nil || result.RowsAffected != 1 {
+					return ErrUnavailable
+				}
+			}
 		}
 		claim = uuid.New()
 		until := auth.now.Add(15 * time.Second)
 		budget.ActiveID = &claim
 		budget.ActiveUntil = &until
 		budget.Calls++
-		return tx.Save(&budget).Error
+		if e := tx.Save(&budget).Error; e != nil {
+			return e
+		}
+		return tx.Create(&model.MCPInvocation{ID: claim, ExecutionID: auth.ref.ExecutionID, SessionID: auth.ref.SessionID, OwnerID: auth.ticket.OwnerID, TeamID: auth.ticket.TeamID, Fence: auth.ref.Fence, Tool: JiraGetIssueTool, Outcome: "started", StartedAt: auth.now, ExpiresAt: until}).Error
 	})
 	return auth, claim, e
 }
-func (b *Broker) releaseMCP(execution, claim uuid.UUID) {
-	if execution == uuid.Nil || claim == uuid.Nil {
-		return
+
+// finishMCP updates only the exact active reservation and its private
+// audit receipt in one transaction. Success requires another current
+// credential/lease/Pod check at the result-delivery boundary. A late old
+// handler cannot clear a successor budget or replace its audit outcome.
+func (b *Broker) finishMCP(ctx context.Context, ref ExecutionRef, claim uuid.UUID, outcome string, authorize func(*gorm.DB, model.MCPInvocation) error) error {
+	if ref.ExecutionID == uuid.Nil || claim == uuid.Nil {
+		return ErrDenied
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	_ = b.trustedTx(ctx, func(tx *gorm.DB) error {
-		return tx.Model(&model.MCPBudget{}).Where("execution_id = ? AND active_id = ?", execution, claim).Updates(map[string]any{"active_id": nil, "active_until": nil}).Error
+	switch outcome {
+	case "succeeded":
+		if authorize == nil {
+			return ErrDenied
+		}
+	case "denied", "unavailable", "rate_limited", "conflict", "interrupted":
+		if authorize != nil {
+			return ErrDenied
+		}
+	default:
+		return ErrDenied
+	}
+	return b.trustedTx(ctx, func(tx *gorm.DB) error {
+		var budget model.MCPBudget
+		if e := tx.Take(&budget, "execution_id = ?", ref.ExecutionID).Error; e != nil || budget.ActiveID == nil || *budget.ActiveID != claim || budget.ActiveUntil == nil {
+			return ErrDenied
+		}
+		var row model.MCPInvocation
+		if e := tx.Take(&row, "id = ? AND execution_id = ?", claim, ref.ExecutionID).Error; e != nil || row.SessionID != ref.SessionID || row.Fence != ref.Fence || row.Tool != JiraGetIssueTool || row.Outcome != "started" || row.FinishedAt != nil || !row.ExpiresAt.Equal(*budget.ActiveUntil) {
+			return ErrDenied
+		}
+		now, e := capacity.Now(tx)
+		if e != nil {
+			return e
+		}
+		if now.Before(row.StartedAt) {
+			return ErrDenied
+		}
+		if outcome == "succeeded" {
+			if !now.Before(row.ExpiresAt) {
+				return ErrDenied
+			}
+			if e = authorize(tx, row); e != nil {
+				return e
+			}
+		} else if !now.Before(row.ExpiresAt) {
+			outcome = "interrupted"
+		}
+		result := tx.Model(&model.MCPInvocation{}).Where("id = ? AND execution_id = ? AND outcome = ?", claim, ref.ExecutionID, "started").Updates(map[string]any{"outcome": outcome, "finished_at": now})
+		if result.Error != nil || result.RowsAffected != 1 {
+			return ErrUnavailable
+		}
+		result = tx.Model(&model.MCPBudget{}).Where("execution_id = ? AND active_id = ?", ref.ExecutionID, claim).Updates(map[string]any{"active_id": nil, "active_until": nil})
+		if result.Error != nil || result.RowsAffected != 1 {
+			return ErrUnavailable
+		}
+		return nil
 	})
 }
-func (b *Broker) invokeMCPJira(ctx context.Context, digest string, proof WorkloadProof, args JiraIssueArgs) (JiraIssue, error) {
+func mcpOutcome(e error) string {
+	switch {
+	case errors.Is(e, ErrDenied), errors.Is(e, ErrInvalid), errors.Is(e, ErrIdentity):
+		return "denied"
+	case errors.Is(e, ErrJiraRateLimited):
+		return "rate_limited"
+	case errors.Is(e, ErrConflict):
+		return "conflict"
+	case errors.Is(e, context.Canceled), errors.Is(e, context.DeadlineExceeded):
+		return "interrupted"
+	default:
+		return "unavailable"
+	}
+}
+
+func (b *Broker) invokeMCPJira(ctx context.Context, digest string, proof WorkloadProof, args JiraIssueArgs) (result JiraIssue, retErr error) {
 	var empty JiraIssue
 	auth, claim, e := b.reserveMCP(ctx, digest, proof, args.Key)
 	if e != nil {
 		return empty, e
 	}
-	defer b.releaseMCP(auth.ref.ExecutionID, claim)
+	finished := false
+	defer func() {
+		if !finished {
+			audit, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = b.finishMCP(audit, auth.ref, claim, mcpOutcome(retErr), nil)
+		}
+	}()
 	end := auth.now.Add(10 * time.Second)
 	for _, limit := range []time.Time{auth.ticket.ExpiresAt, proof.CertificateExpiresAt} {
 		if limit.Before(end) {
@@ -152,8 +247,18 @@ func (b *Broker) invokeMCPJira(ctx context.Context, digest string, proof Workloa
 	if e != nil {
 		return empty, e
 	}
-	if _, e = b.mcpCheck(work, digest, proof); e != nil || work.Err() != nil {
-		return empty, ErrDenied
+	if e = b.finishMCP(work, auth.ref, claim, "succeeded", func(tx *gorm.DB, row model.MCPInvocation) error {
+		final, e := b.authorizeMCP(tx, digest, proof)
+		if e != nil {
+			return e
+		}
+		if final.ref != auth.ref || final.ticket.OwnerID != row.OwnerID || final.ticket.TeamID != row.TeamID || !final.now.Before(row.ExpiresAt) || work.Err() != nil {
+			return ErrDenied
+		}
+		return nil
+	}); e != nil {
+		return empty, e
 	}
+	finished = true
 	return out, nil
 }
