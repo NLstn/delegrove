@@ -2,6 +2,7 @@ package leaseworker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/nlstn/delegrove/backend/internal/workspace"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // newWorkspaceStore is private to the trusted coordinator. No public API,
@@ -137,4 +139,68 @@ func (s *Store) recoverWorkspace(ctx context.Context) (*Claim, *Guard, error) {
 		return nil, nil, e
 	}
 	return nil, nil, ErrIdle
+}
+
+// reclaimWorkspace uses the actual provider capability only after the
+// journal proves all phase Pods are positively stopped and absent. The
+// current advisory guard is checked before every operation. This method is
+// not exposed through a production command yet.
+func (s *Store) reclaimWorkspace(ctx context.Context, c *Claim, g *Guard, provider kube.WorkspaceReclaimAPI) (bool, error) {
+	binding, e := s.bindingFor(model.WorkspaceAdapter)
+	if e != nil || c == nil || g == nil || g.conn == nil || g.executionID != c.Execution.ID ||
+		c.Lease.HolderID != s.holder || c.Lease.Binding != binding || c.Lease.Adapter != model.WorkspaceAdapter {
+		return false, ErrStale
+	}
+	if e = g.alive(ctx); e != nil {
+		return false, e
+	}
+	j := workspace.New(s.db)
+	r := workspaceRef(c)
+	w, _, e := j.Inspect(ctx, r)
+	if e != nil {
+		return false, e
+	}
+	var p kube.WorkspacePlan
+	if e = json.Unmarshal([]byte(w.PlanJSON), &p); e != nil {
+		return false, e
+	}
+	b := kube.BoundWorkspace{Claim: kube.ClaimReceipt{Name: w.ClaimName, UID: types.UID(w.ClaimUID), PlanDigest: w.PlanDigest}, PVName: w.PVName, PVUID: types.UID(w.PVUID), VolumeDigest: w.VolumeDigest}
+	if !p.MatchesBound(b) {
+		return false, workspace.ErrUncertain
+	}
+	proof := kube.ReclaimProof{Bound: b, Digest: w.ReclaimProofDigest}
+	if w.ReclaimRequestedAt == nil {
+		proof, e = provider.Prepare(ctx, p, b, func(ctx context.Context) error {
+			if e := g.alive(ctx); e != nil {
+				return e
+			}
+			return j.CanReclaim(ctx, r, b)
+		})
+		if e != nil {
+			return false, e
+		}
+		if e = j.RequestReclaim(ctx, r, proof); e != nil {
+			return false, e
+		}
+	}
+	check := func(ctx context.Context) error {
+		if e := g.alive(ctx); e != nil {
+			return e
+		}
+		return j.CheckReclaim(ctx, r, proof)
+	}
+	if w.ReclaimedAt != nil {
+		return true, check(ctx)
+	}
+	complete, e := provider.Reconcile(ctx, p, proof, check)
+	if e != nil || !complete {
+		return false, e
+	}
+	if e = check(ctx); e != nil {
+		return false, e
+	}
+	if e = j.ObserveReclaimed(ctx, r, proof); e != nil {
+		return false, e
+	}
+	return true, nil
 }

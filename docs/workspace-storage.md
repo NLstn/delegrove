@@ -113,8 +113,8 @@ guard and increments the fence atomically with the journal transition;
 missing or ambiguous evidence holds the allocation. It cannot start a
 second attempt or create a new provider resource.
 
-No production caller, phase Pod dispatch, transfer authentication or volume
-deletion controller is connected yet. The future trusted coordinator must
+No production caller, phase Pod dispatch or transfer authentication is
+connected yet. The future trusted coordinator must
 recheck live storage and Kubernetes admission before activating, verify
 all expected container statuses (including sidecars) for positive
 termination and recheck the exact namespace incarnation and graceful
@@ -129,11 +129,22 @@ receiver/collector, not the synthetic verifier from unit tests. Use
 PVC descriptor after stopping all writers; do not follow agent root paths.
 Integrate verified encrypted artifact persistence before release.
 
-The finalizer can only be removed by an exact-UID, fenced cleanup flow
-after every possible writer is positively stopped (or proven never
-activated), and the storage allocation retained until claim and PV
-reclamation. Provider-level secure erasure is also a separate operator
-requirement. Never mount this workspace in the control-plane API process
+The private guarded reclaimer records a durable witness of the exact bound
+PV's CSI external-provisioner deletion finalizer before requesting normal
+PVC deletion with UID and resourceVersion preconditions. During recovery
+it rechecks the installation pin, stopped-phase journal, advisory guard,
+current fence, exact PVC/PV identities and a supplementary namespace Pod
+list. It removes only Delegrove's named PVC finalizer using a tested JSON
+patch after deletion is observed. No force deletion, PV mutation or
+removal of Kubernetes/CSI protection is allowed. Reclamation is confirmed
+only after both the exact PVC and PV are absent, relying on the observed
+provider finalizer and trusted functioning CSI controller. A missing
+witness, replacement or uncertain operation retains capacity. A separate
+per-execution RBAC identity may get/delete/patch only the named claim,
+get only the named PV and list Pods in the designated namespace; it cannot
+provision, read secrets or mutate Pods/PVs. Provider-level secure erasure,
+driver trust and installation isolation remain separate operator
+requirements. Never mount this workspace in the control-plane API process
 or give the runner vault, database, or storage-controller credentials.
 
 ## Disposable verification

@@ -169,6 +169,8 @@ func (j *Journal) transaction(ctx context.Context, r Ref, requireRow bool, fn fu
 				(w.ClaimUID != "" && !exactID(w.ClaimUID)) ||
 				(w.BoundAt == nil && (w.PVUID != "" || w.PVName != "" || w.VolumeDigest != "")) ||
 				(w.ReclaimRequestedAt != nil && w.BoundAt == nil) || (w.ReclaimedAt != nil && w.ReclaimRequestedAt == nil) ||
+				(w.ReclaimRequestedAt == nil) != (w.ReclaimProofDigest == "") ||
+				(w.ReclaimProofDigest != "" && !hashValid(w.ReclaimProofDigest, 32)) ||
 				(w.ArtifactID == nil) != (w.ArtifactDigest == "") ||
 				(w.ArtifactDigest != "" && (!hashValid(w.ArtifactDigest, 32) || w.ArtifactID == nil || *w.ArtifactID == uuid.Nil)) ||
 				(w.StageSenderDigest != "" && !hashValid(w.StageSenderDigest, 32)) ||
@@ -178,8 +180,12 @@ func (j *Journal) transaction(ctx context.Context, r Ref, requireRow bool, fn fu
 				return ErrUncertain
 			}
 			if w.BoundAt != nil {
-				if _, e = lk.bound(); e != nil {
-					return e
+				b, be := lk.bound()
+				if be != nil {
+					return be
+				}
+				if w.ReclaimRequestedAt != nil && !(kube.ReclaimProof{Bound: b, Digest: w.ReclaimProofDigest}).Matches(lk.plan, b) {
+					return ErrUncertain
 				}
 			}
 		} else if !errors.Is(e, gorm.ErrRecordNotFound) {
@@ -958,10 +964,26 @@ func (l *locked) readyForReclaim(all map[string]*model.WorkspacePhase) error {
 // UID/resourceVersion preconditions and positively confirm both the claim
 // and provider volume are reclaimed. A missing object before this intent or
 // a missing/unknown writer can never release scheduler capacity.
-func (j *Journal) RequestReclaim(ctx context.Context, r Ref, b kube.BoundWorkspace) error {
+// CanReclaim verifies the same stopped evidence before the read-only
+// provider witness is collected. It does not grant permission to mutate.
+func (j *Journal) CanReclaim(ctx context.Context, r Ref, b kube.BoundWorkspace) error {
 	return j.transaction(ctx, r, true, func(l *locked) error {
-		p, e := l.bound()
-		if e != nil || p != b {
+		actual, e := l.bound()
+		if e != nil || actual != b || l.row.ReclaimRequestedAt != nil {
+			return ErrUncertain
+		}
+		all, e := l.phases()
+		if e != nil {
+			return e
+		}
+		return l.readyForReclaim(all)
+	})
+}
+
+func (j *Journal) RequestReclaim(ctx context.Context, r Ref, proof kube.ReclaimProof) error {
+	return j.transaction(ctx, r, true, func(l *locked) error {
+		b, e := l.bound()
+		if e != nil || !proof.Matches(l.plan, b) {
 			return ErrUncertain
 		}
 		all, e := l.phases()
@@ -974,13 +996,32 @@ func (j *Journal) RequestReclaim(ctx context.Context, r Ref, b kube.BoundWorkspa
 		if l.row.ReclaimRequestedAt != nil || l.row.ReclaimedAt != nil {
 			return ErrUncertain
 		}
-		return l.update(map[string]any{"reclaim_requested_at": l.now})
+		return l.update(map[string]any{"reclaim_requested_at": l.now, "reclaim_proof_digest": proof.Digest})
 	})
 }
-func (j *Journal) ObserveReclaimed(ctx context.Context, r Ref, b kube.BoundWorkspace) error {
+
+// CheckReclaim is called before and after each exact provider operation. The
+// caller also has to hold the current execution's advisory guard.
+func (j *Journal) CheckReclaim(ctx context.Context, r Ref, proof kube.ReclaimProof) error {
 	return j.transaction(ctx, r, true, func(l *locked) error {
-		p, e := l.bound()
-		if e != nil || p != b || l.row.ReclaimRequestedAt == nil {
+		b, e := l.bound()
+		if e != nil || !proof.Matches(l.plan, b) || l.row.ReclaimRequestedAt == nil || l.row.ReclaimProofDigest != proof.Digest {
+			return ErrUncertain
+		}
+		all, e := l.phases()
+		if e != nil {
+			return e
+		}
+		return l.readyForReclaim(all)
+	})
+}
+
+// ObserveReclaimed is a trusted coordinator receipt, only after the actual
+// provider has observed both exact identities absent.
+func (j *Journal) ObserveReclaimed(ctx context.Context, r Ref, proof kube.ReclaimProof) error {
+	return j.transaction(ctx, r, true, func(l *locked) error {
+		b, e := l.bound()
+		if e != nil || !proof.Matches(l.plan, b) || l.row.ReclaimRequestedAt == nil || l.row.ReclaimProofDigest != proof.Digest {
 			return ErrUncertain
 		}
 		all, e := l.phases()
