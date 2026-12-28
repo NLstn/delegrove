@@ -61,7 +61,7 @@ func runControl(ctx context.Context, db *gorm.DB, c config, s startup) error {
 	// installation pins or a successful previous deployment cannot authorize a
 	// launch. Probe, inspection and management accounts are separately checked.
 	startup, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	mgr, storage, e := preflightClients(startup, c, s)
+	mgr, storage, checkAdmission, e := preflightClients(startup, c, s)
 	cancel()
 	if e != nil {
 		return e
@@ -92,6 +92,9 @@ func runControl(ctx context.Context, db *gorm.DB, c config, s startup) error {
 			return e
 		}
 		if e := storage.CheckWorkspaceInstallation(ctx, c.StorageTemplate); e != nil {
+			return e
+		}
+		if e := checkAdmission(ctx); e != nil {
 			return e
 		}
 		return checkControlNamespace(ctx, mgr, c)
