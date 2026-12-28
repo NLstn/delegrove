@@ -19,8 +19,10 @@ import (
 )
 
 // EnvironmentRevision is a private append-only configuration record. The
-// latest version in a scope is current; no OData entity or worker grant
-// exposes the payload. Every write is serialized with session admission.
+// latest version in a scope is current; no OData entity or demo/probe
+// worker grant exposes the payload. The trusted workspace coordinator
+// reads it to revalidate the frozen environment. Every write is serialized
+// with session admission.
 type EnvironmentRevision struct {
 	Scope     string `gorm:"primaryKey;size:16"`
 	SourceID  string `gorm:"primaryKey;size:64"`
