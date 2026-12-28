@@ -473,3 +473,11 @@ func WorkspaceMount(p WorkspacePlan, proof BoundWorkspace, phase string) (core.V
 	return core.Volume{Name: workspaceVolume, VolumeSource: core.VolumeSource{PersistentVolumeClaim: &core.PersistentVolumeClaimVolumeSource{ClaimName: proof.Claim.Name, ReadOnly: readOnly}}},
 		core.VolumeMount{Name: workspaceVolume, MountPath: workspaceMount, ReadOnly: readOnly}, nil
 }
+
+// Digest verifies and hashes the frozen operator-approved allocation plan.
+func (p WorkspacePlan) Digest() (string, error) { return p.digest() }
+
+// MatchesClaim and MatchesBound verify receipt structure against the plan.
+// They do not replace the live API recheck or trusted coordinator authority.
+func (p WorkspacePlan) MatchesClaim(r ClaimReceipt) bool   { return p.matchesClaim(r) }
+func (p WorkspacePlan) MatchesBound(r BoundWorkspace) bool { return p.matchesBound(r) }

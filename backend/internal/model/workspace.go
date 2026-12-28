@@ -1,0 +1,75 @@
+package model
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// WorkspaceAdapter is reserved for the future trusted workspace coordinator.
+// It is deliberately NOT accepted by ValidSharedAssignment or any existing
+// worker claim path. The probe/demo adapters cannot launch workspace tasks.
+const WorkspaceAdapter = "kubernetes-workspace"
+
+// ExecutionWorkspace and WorkspacePhase are private coordinator records.
+// They contain only allocation, immutable identities and evidence digests,
+// never repository contents, prompts, provider handles, tokens, or paths.
+type ExecutionWorkspace struct {
+	ExecutionID            uuid.UUID `gorm:"type:uuid;primaryKey"`
+	SessionID              uuid.UUID `gorm:"type:uuid;not null;index"`
+	OwnerID                uuid.UUID `gorm:"type:uuid;not null"`
+	TeamID                 uuid.UUID `gorm:"type:uuid;not null"`
+	LaunchHolderID         uuid.UUID `gorm:"type:uuid;not null"`
+	LaunchFence            int64     `gorm:"not null"`
+	Binding                string    `gorm:"not null;size:71;uniqueIndex:idx_workspace_pv_uid,priority:1,where:pv_uid <> ''"`
+	AccessRevision         uint64    `gorm:"not null"`
+	RepositoryCommit       string    `gorm:"not null;size:40"`
+	EnvironmentDigest      string    `gorm:"not null;size:71"`
+	ResolutionDigest       string    `gorm:"not null;size:71"`
+	PlanJSON               string    `gorm:"not null;size:4096"`
+	PlanDigest             string    `gorm:"not null;size:64"`
+	NamespaceUID           string    `gorm:"not null;uniqueIndex:idx_workspace_claim_name,priority:1;uniqueIndex:idx_workspace_claim_uid,priority:1,where:claim_uid <> ''"`
+	ClaimName              string    `gorm:"not null;uniqueIndex:idx_workspace_claim_name,priority:2"`
+	ClaimUID               string    `gorm:"not null;default:'';uniqueIndex:idx_workspace_claim_uid,priority:2,where:claim_uid <> ''"`
+	ClaimCreateRequestedAt *time.Time
+	ClaimObservedAt        *time.Time
+	PVName                 string `gorm:"not null;default:''"`
+	PVUID                  string `gorm:"not null;default:'';uniqueIndex:idx_workspace_pv_uid,priority:2,where:pv_uid <> ''"`
+	VolumeDigest           string `gorm:"not null;default:'';size:64"`
+	BoundAt                *time.Time
+	AbortedAt              *time.Time
+	StageSenderDigest      string     `gorm:"not null;default:'';size:64"`
+	StageReceiverDigest    string     `gorm:"not null;default:'';size:64"`
+	CollectorDigest        string     `gorm:"not null;default:'';size:64"`
+	ArtifactID             *uuid.UUID `gorm:"type:uuid"`
+	ArtifactDigest         string     `gorm:"not null;default:'';size:64"`
+	ReclaimRequestedAt     *time.Time
+	ReclaimedAt            *time.Time
+	FinalizedAt            *time.Time
+	CreatedAt              time.Time
+	UpdatedAt              time.Time
+}
+
+type WorkspacePhase struct {
+	ExecutionID           uuid.UUID `gorm:"type:uuid;primaryKey"`
+	Phase                 string    `gorm:"primaryKey;size:16"`
+	LaunchFence           int64     `gorm:"not null"`
+	NamespaceUID          string    `gorm:"not null;uniqueIndex:idx_workspace_pod_name,priority:1;uniqueIndex:idx_workspace_pod_uid,priority:1,where:pod_uid <> ''"`
+	PodName               string    `gorm:"not null;uniqueIndex:idx_workspace_pod_name,priority:2"`
+	PlanDigest            string    `gorm:"not null;size:64"`
+	RunSeconds            int64     `gorm:"not null"`
+	PodUID                string    `gorm:"not null;default:'';uniqueIndex:idx_workspace_pod_uid,priority:2,where:pod_uid <> ''"`
+	CreateRequestedAt     *time.Time
+	BoundAt               *time.Time
+	ActivationRequestedAt *time.Time
+	ActivatedAt           *time.Time
+	NeverActivatedAt      *time.Time
+	NeverActivatedDigest  string `gorm:"not null;default:'';size:64"`
+	TerminalObservedAt    *time.Time
+	TerminalDigest        string `gorm:"not null;default:'';size:64"`
+	TerminalSuccess       bool   `gorm:"not null;default:false"`
+	TerminalFinishedAt    *time.Time
+	AbsentAt              *time.Time
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
+}

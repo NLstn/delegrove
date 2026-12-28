@@ -50,22 +50,80 @@ initial exact-size contract refuses the bound volume.
   admitted Pod and gate activation, enforce the frozen lease and storage
   receipts, and exclude other writers. Agents have no Kubernetes API access.
 
-## Remaining production work
+## Durable workspace journal
 
-No dispatch or production storage allocation path is connected to this
-primitive. The durable coordinator still needs to record the original
-intent and allocation, verified receiver acknowledgment of the source tree,
-and exact UID, positive kubelet terminal evidence and graceful absence for
-each sequential stage/agent/collector. A missing or force-deleted Pod is not
-proof that a writer stopped; unknown node state requires fencing. A read-only
-collector must only start after the previous writer stops and is absent.
-Persist the authenticated result and encrypt it before releasing capacity.
-The finalizer can only be removed by a future, exact-UID, fenced cleanup
-flow after every writer is positively stopped; wait for claim and PV
-reclamation, and hold resources on ambiguous cleanup. Provider-level
-secure erasure is also a separate operator requirement. Never mount this
-workspace in the control-plane API process or give the runner vault,
-database, or storage-controller credentials.
+The internal `workspace.Journal` is the next coordinator prerequisite.
+It is intentionally **not connected to public dispatch**. A separate
+reserved `kubernetes-workspace` adapter cannot be selected by the current
+API or claimed by the demo/probe worker. Both `execution_workspaces` and
+`workspace_phases` are private records denied to existing worker roles.
+The journal locks access policy, session, current lease, execution, allocation
+and phases in that order. It retains the original launch holder and fence
+through recovery, checks the current holder and DB-clock lease expiry,
+and revalidates the frozen environment and current access before every
+new create/activation or authorized transfer.
+
+Storage create and each phase create/activate request are one-shot durable
+intents, never retried after ambiguous responses; observe the original
+admitted UID or hold the allocation. Each phase has a separate exact
+immutable plan/name and UID, bound to the workspace claim/PV proof, with
+positive terminal evidence and graceful absence before the next phase.
+A stage sender's completed transfer alone cannot authorize the agent:
+the independently authenticated receiver must confirm the same transfer ID,
+Git tree, wire digest, file count and byte count. Both receipts can arrive
+in either order; mismatched proofs, stale holders and unverified receipts
+cannot advance. Collector starts only after successful agent termination
+and absence; it must send a separate verified result proof and the
+trusted encrypted artifact store must verify the persisted result in the
+same transaction as the journal acknowledgement. Mandatory trusted
+verifier callbacks are deliberate integration points, not authentication
+implementations.
+
+Cancellation, revoked access, deadline or worker takeover prevent new
+activation/transfer but allow observation and cleanup of the original
+identities. A missing or force-deleted Pod is not proof that a writer
+stopped; unknown node state requires fencing. One safe exception is an
+aborted Pod positively observed still admission-gated, unassigned and
+with no container evidence, **with no durable activation intent ever
+issued**. Persist that exact-UID proof, request graceful deletion without
+removing the gate, then confirm absence. An indeterminate activation
+request makes the exception unavailable.
+
+Reclaim intent requires positive stopped/absent evidence for all possible
+writers (or a durable never-requested phase). Confirm exact claim/PV
+reclamation before committing terminal session/execution status, usage,
+event and reservation release atomically. An aborted allocation with no
+external create intent may finish without storage; an ambiguous claim
+create or a pending binding cannot be assumed absent. Tests cover usage
+rollback, concurrent one-shot create and exactly-once finalization,
+cancellation and recovery, revoked access, mismatched proofs and namespace/
+claim/volume/Pod identity.
+
+## Remaining production integration
+
+No production scheduler claim path, phase Pod dispatch, transfer
+authentication or volume deletion controller is connected yet. The future
+trusted coordinator must use the existing advisory guard/lease recovery,
+recheck live storage and Kubernetes admission before activating, verify
+all expected container statuses (including sidecars) for positive
+termination and recheck the exact namespace incarnation and graceful
+absence. The agent's existing external workload record consumed by the
+credential broker must be kept atomically consistent with this journal;
+no second independent agent execution may be launched. Stage/collector
+have separate fixed helper images and distinct short-lived per-phase
+authentication, never reusable Git/provider credentials. Use the actual
+source broker receipts for the sender and a genuinely authenticated
+receiver/collector, not the synthetic verifier from unit tests. Use
+`CaptureWorkspace` from the artifact stack only on the trusted mounted
+PVC descriptor after stopping all writers; do not follow agent root paths.
+Integrate verified encrypted artifact persistence before release.
+
+The finalizer can only be removed by an exact-UID, fenced cleanup flow
+after every possible writer is positively stopped (or proven never
+activated), and the storage allocation retained until claim and PV
+reclamation. Provider-level secure erasure is also a separate operator
+requirement. Never mount this workspace in the control-plane API process
+or give the runner vault, database, or storage-controller credentials.
 
 ## Disposable verification
 
@@ -77,7 +135,8 @@ The fixture uses the pinned gVisor runtime for the workload Pods (CSI
 infrastructure itself uses its standard runtime) and verifies actual runsc
 through trusted node containerd observations.
 The live test provisions through the restricted service account, checks
-access denial, attempts a second mount on the same node while the first
+access denial, observes and gracefully removes a never-activated exact
+gated Pod without removing its scheduling gate, attempts a second mount on the same node while the first
 writer lives, then exercises separate staging, agent and read-only collection
 Pods and a fresh independent claim. It observes positive termination before
 deletion and checks PV reclamation. It never uses an actual repository or

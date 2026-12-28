@@ -98,7 +98,7 @@ type Credential struct {
 
 func Migrate(db *gorm.DB) error {
 	return db.AutoMigrate(&Profile{}, &Session{}, &Execution{}, &SessionEvent{}, &Credential{}, &User{},
-		&BrowserSession{}, &LoginAttempt{}, &Team{}, &Membership{}, &AccessPolicy{}, &AccessEvent{}, &WorkerLease{}, &ExternalWorkload{}, &PlatformQuota{}, &TeamQuota{}, &UserQuota{}, &MemberQuota{}, &SchedulingCursor{}, &EnvironmentRevision{}, &SessionEnvironment{}, &ExecutionUsage{}, &ExecutionArtifact{}, &SourceStageReceipt{}, &Connection{}, &VaultGeneration{}, &ConnectionGrant{}, &InferenceTicket{}, &InferenceAttempt{}, &InferenceUsage{}, &MCPBudget{})
+		&BrowserSession{}, &LoginAttempt{}, &Team{}, &Membership{}, &AccessPolicy{}, &AccessEvent{}, &WorkerLease{}, &ExternalWorkload{}, &ExecutionWorkspace{}, &WorkspacePhase{}, &PlatformQuota{}, &TeamQuota{}, &UserQuota{}, &MemberQuota{}, &SchedulingCursor{}, &EnvironmentRevision{}, &SessionEnvironment{}, &ExecutionUsage{}, &ExecutionArtifact{}, &SourceStageReceipt{}, &Connection{}, &VaultGeneration{}, &ConnectionGrant{}, &InferenceTicket{}, &InferenceAttempt{}, &InferenceUsage{}, &MCPBudget{})
 }
 
 func Seed(db *gorm.DB, name, model string) error {

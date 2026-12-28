@@ -22,7 +22,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	authclient "k8s.io/client-go/kubernetes/typed/authorization/v1"
 	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
+	nodeclient "k8s.io/client-go/kubernetes/typed/node/v1"
 	rbacclient "k8s.io/client-go/kubernetes/typed/rbac/v1"
+	schedulingclient "k8s.io/client-go/kubernetes/typed/scheduling/v1"
 	storageclient "k8s.io/client-go/kubernetes/typed/storage/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -321,6 +323,90 @@ func TestWorkspaceLiveCSI(t *testing.T) {
 		})
 		remove(p)
 	}
+	// Positively observe and reclaim a gated, never-activated synthetic Pod.
+	// Its expected spec is fully validated against actual API admission.
+	// The production journal also requires NO activation intent before such
+	// evidence can permit cleanup; never remove this Pod's scheduling gate.
+	gatedPolicy := Policy{Namespace: ns.Name, RuntimeClass: "delegrove-workspace-gvisor", Handler: "runsc", Pool: "workspace-ci",
+		ProbeImage: "registry.k8s.io/e2e-test-images/busybox@sha256:a9155b13325b2abef48e71de77bb8ac015412a566829f621d06bfae5c699b1b9", PIDLimit: 64}
+	priority, e := schedulingclient.NewForConfig(cfg)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = priority.PriorityClasses().Create(ctx, gatedPolicy.PriorityClass(), meta.CreateOptions{}); e != nil {
+		t.Fatal(e)
+	}
+	nc, e := nodeclient.NewForConfig(cfg)
+	if e != nil {
+		t.Fatal(e)
+	}
+	rc, e := nc.RuntimeClasses().Get(ctx, gatedPolicy.RuntimeClass, meta.GetOptions{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	expected, e := BuildProbePod(gatedPolicy, Attempt{ExecutionID: plan.ExecutionID, Fence: plan.LaunchFence, CPUMilli: 50, MemoryMiB: 64, ScratchMiB: 64, Processes: 64, Seconds: 60}, Probe{Mode: "hold"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	v, m, e := WorkspaceMount(plan, bound, "stage")
+	if e != nil {
+		t.Fatal(e)
+	}
+	expected.Spec.Volumes = append(expected.Spec.Volumes, v)
+	expected.Spec.Containers[0].VolumeMounts = []core.VolumeMount{m, {Name: "scratch", MountPath: "/tmp"}}
+	gated, e := pods.Create(ctx, expected.DeepCopy(), meta.CreateOptions{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if proof, e := GatedNeverScheduled(expected, gated, rc); e != nil || !exactSHA256(proof) {
+		t.Fatal("actual gated no-launch evidence invalid", e)
+	}
+	if e = pods.Delete(ctx, gated.Name, meta.DeleteOptions{Preconditions: &meta.Preconditions{UID: &gated.UID}}); e != nil {
+		t.Fatal(e)
+	}
+	var deleting *core.Pod
+	waitFor(15*time.Second, func() (bool, error) {
+		o, e := observe(gated)
+		if e != nil {
+			return false, e
+		}
+		if o.Spec.NodeName != "" || len(o.Spec.SchedulingGates) != 1 || o.Spec.SchedulingGates[0].Name != ScheduleGate || len(o.Status.ContainerStatuses) != 0 {
+			return false, ErrUncertain
+		}
+		if o.DeletionTimestamp == nil {
+			return false, nil
+		}
+		deleting = o
+		return true, nil
+	})
+	index := -1
+	for i, x := range deleting.Finalizers {
+		if x == Finalizer {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		t.Fatal("gated workload lost finalizer")
+	}
+	raw := guardedPatch(deleting, patchOperation{Op: "test", Path: fmt.Sprintf("/metadata/finalizers/%d", index), Value: Finalizer}, patchOperation{Op: "remove", Path: fmt.Sprintf("/metadata/finalizers/%d", index)})
+	if _, e = pods.Patch(ctx, gated.Name, types.JSONPatchType, raw, meta.PatchOptions{}); e != nil {
+		t.Fatal(e)
+	}
+	waitFor(30*time.Second, func() (bool, error) {
+		o, e := pods.Get(ctx, gated.Name, meta.GetOptions{})
+		if apierrors.IsNotFound(e) {
+			return true, nil
+		}
+		if e != nil {
+			return false, e
+		}
+		if o.UID != gated.UID {
+			return false, ErrUncertain
+		}
+		return false, nil
+	})
+	t.Log("Actual gated unassigned Pod verified, gracefully removed without activation, exact absence observed")
 	stage := start(plan, bound, "stage", "stage", "printf '%s' fixture-base > /workspace/staged; sleep 40", true)
 	waitFor(90*time.Second, func() (bool, error) {
 		o, e := observe(stage)
