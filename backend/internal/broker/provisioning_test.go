@@ -104,6 +104,15 @@ func TestControllerProvisioningAndRenewal(t *testing.T) {
 		return ProvisionRequest{ExecutionID: r.ExecutionID, SessionID: r.SessionID, Fence: r.Fence, PodUID: r.PodUID, CSR: csr}
 	}
 	const path = "/internal/workloads/provision"
+	// The same valid controller identity and CSR that can provision the
+	// OpenCode adapter must not be accepted by the workspace-only route.
+	workspaceOnly := httptest.NewUnstartedServer(p.workspaceHandler())
+	workspaceOnly.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: controllerCA.pool}
+	workspaceOnly.StartTLS()
+	t.Cleanup(workspaceOnly.Close)
+	workspaceClient := provisionFixtureClient(t, workspaceOnly, controllerCredential(t, controllerCA, ref.Binding, ref.HolderID))
+	sendProvision(t, workspaceClient, workspaceOnly.URL, path, request(ref), 403)
+	sendProvision(t, workspaceClient, workspaceOnly.URL, "/internal/workloads/renew", ProvisionRequest{ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, Fence: ref.Fence, PodUID: ref.PodUID}, 404)
 	// Even if an operator configured the wrong client CA, a controller leaf
 	// signed by the workload issuer may never provision workload credentials.
 	misconfigured := httptest.NewUnstartedServer(p.Handler())
