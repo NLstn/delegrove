@@ -12,18 +12,20 @@ import (
 	"github.com/nlstn/delegrove/backend/internal/artifact"
 	"github.com/nlstn/delegrove/backend/internal/capacity"
 	"github.com/nlstn/delegrove/backend/internal/model"
+	"github.com/nlstn/delegrove/backend/internal/workspace"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
 // SourceStageRef is a trusted coordinator's pre-launch fenced claim, not a
-// browser or workload input. Unlike an activated ExecutionRef, it has no
-// Pod UID and can only be used while the execution has not started running
-// external user code.
+// browser input. For the private workspace adapter it additionally carries
+// the opaque, authenticated stage Pod credential; only the trusted stage
+// listener can supply that. External agent execution must not have started.
 type SourceStageRef struct {
 	ExecutionID, SessionID, HolderID uuid.UUID
 	Fence                            int64
 	Binding                          string
+	phaseCredential                  workspace.PhaseCredential
 }
 type sourceAuthorization struct {
 	ref                                      SourceStageRef
@@ -81,7 +83,7 @@ func (b *Broker) sourceLocked(tx *gorm.DB, ref SourceStageRef) (sourceAuthorizat
 	if e := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "owner_id", "team_id", "status", "runner_mode", "execution_adapter", "execution_binding", "repository", "repository_commit", "environment_digest", "scratch_mib").Take(&session, "id = ?", ref.SessionID).Error; e != nil {
 		return empty, ErrDenied
 	}
-	if session.OwnerID == nil || session.TeamID == nil || session.RunnerMode != "shared" || session.Status != model.Running || session.ExecutionAdapter == model.DemoAdapter || !model.ValidSharedAssignment(session.ExecutionAdapter, session.ExecutionBinding) || session.ExecutionBinding != ref.Binding || session.ScratchMiB <= 0 || session.ScratchMiB > 1<<20 {
+	if session.OwnerID == nil || session.TeamID == nil || session.RunnerMode != "shared" || session.Status != model.Running || session.ExecutionAdapter == model.DemoAdapter || session.ExecutionBinding != ref.Binding || session.ScratchMiB <= 0 || session.ScratchMiB > 1<<20 {
 		return empty, ErrDenied
 	}
 	scope := model.Scope{Owner: *session.OwnerID, Team: *session.TeamID}
@@ -116,6 +118,18 @@ func (b *Broker) sourceLocked(tx *gorm.DB, ref SourceStageRef) (sourceAuthorizat
 	} else if !errors.Is(e, gorm.ErrRecordNotFound) {
 		return empty, ErrUnavailable
 	}
+	// Only the opaque, positively admitted stage certificate opens this
+	// reserved adapter. Never extend the public shared assignment predicate.
+	contentMiB := session.ScratchMiB
+	if session.ExecutionAdapter == model.WorkspaceAdapter {
+		grant, e := workspace.New(tx).AuthorizePhase(tx.Statement.Context, ref.phaseCredential, workspace.SenderProof)
+		if e != nil || grant.Ref != (workspace.Ref{ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, HolderID: ref.HolderID, Fence: ref.Fence, Binding: ref.Binding}) || grant.Identity.Phase != workspace.Stage {
+			return empty, ErrDenied
+		}
+		contentMiB = grant.ContentMiB
+	} else if !model.ValidSharedAssignment(session.ExecutionAdapter, session.ExecutionBinding) || ref.phaseCredential != (workspace.PhaseCredential{}) {
+		return empty, ErrDenied
+	}
 	// Current policy and immutable environment/session repository commitment.
 	resolved, e := model.CheckSessionEnvironment(tx, ref.SessionID, scope)
 	if e != nil || resolved.ManifestDigest != session.EnvironmentDigest {
@@ -129,7 +143,7 @@ func (b *Broker) sourceLocked(tx *gorm.DB, ref SourceStageRef) (sourceAuthorizat
 	if e != nil {
 		return empty, e
 	}
-	return sourceAuthorization{ref: ref, scope: scope, github: selected, repository: session.Repository, commit: session.RepositoryCommit, manifest: resolved.ManifestDigest, resolution: resolved.ResolutionDigest, scratchMiB: session.ScratchMiB, revision: access.Revision, deadline: lease.Deadline.UTC()}, nil
+	return sourceAuthorization{ref: ref, scope: scope, github: selected, repository: session.Repository, commit: session.RepositoryCommit, manifest: resolved.ManifestDigest, resolution: resolved.ResolutionDigest, scratchMiB: contentMiB, revision: access.Revision, deadline: lease.Deadline.UTC()}, nil
 }
 func (b *Broker) sourceCheck(ctx context.Context, ref SourceStageRef) (sourceAuthorization, error) {
 	var auth sourceAuthorization

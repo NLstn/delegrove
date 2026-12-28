@@ -62,6 +62,9 @@ type WorkspacePhase struct {
 	PodUID                string    `gorm:"not null;default:'';uniqueIndex:idx_workspace_pod_uid,priority:2,where:pod_uid <> ''"`
 	CreateRequestedAt     *time.Time
 	BoundAt               *time.Time
+	CredentialIssuedAt    *time.Time
+	CredentialExpiresAt   *time.Time
+	CredentialDigest      string `gorm:"not null;default:'';size:64"`
 	ActivationRequestedAt *time.Time
 	ActivatedAt           *time.Time
 	NeverActivatedAt      *time.Time

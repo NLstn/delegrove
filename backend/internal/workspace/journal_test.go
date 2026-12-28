@@ -2,6 +2,8 @@ package workspace
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -96,14 +98,15 @@ func testDatabases(t *testing.T, run func(*testing.T, *gorm.DB)) {
 }
 
 type fixture struct {
-	t     *testing.T
-	db    *gorm.DB
-	j     *Journal
-	scope model.Scope
-	ref   Ref
-	plan  kube.WorkspacePlan
-	bound kube.BoundWorkspace
-	ctx   context.Context
+	t           *testing.T
+	db          *gorm.DB
+	j           *Journal
+	scope       model.Scope
+	ref         Ref
+	plan        kube.WorkspacePlan
+	bound       kube.BoundWorkspace
+	ctx         context.Context
+	credentials map[string]PhaseCredential
 }
 
 func makeFixture(t *testing.T, db *gorm.DB) *fixture {
@@ -227,12 +230,43 @@ func (f *fixture) phase(phase string) (PhasePlan, PhaseIdentity) {
 		PVUID: string(f.bound.PVUID), VolumeDigest: f.bound.VolumeDigest, Phase: phase, Name: p.Name, PlanDigest: p.Digest, PodUID: uuid.NewString()}
 	return p, id
 }
+func (f *fixture) issue(id PhaseIdentity) {
+	f.t.Helper()
+	if !transferPhase(id.Phase) {
+		return
+	}
+	a, ca, _ := testPhaseAuthority(f.t, "journal-fixture")
+	csr, _ := phaseCSR(f.t, "")
+	cert, e := a.Issue(f.ctx, f.j, f.ref, id, csr, time.Now().Add(time.Minute))
+	ok(f.t, e)
+	leaf, e := x509.ParseCertificate(cert.DER)
+	ok(f.t, e)
+	req := httptest.NewRequest("GET", "https://fixture/workspace", nil)
+	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf, ca}}}
+	credential, e := a.Verifier().Authenticate(req)
+	ok(f.t, e)
+	if f.credentials == nil {
+		f.credentials = map[string]PhaseCredential{}
+	}
+	f.credentials[id.Phase] = credential
+}
+func (f *fixture) recordTransfer(ctx context.Context, r Ref, kind string, evidence TransferEvidence, verify TransferVerifier) error {
+	if kind == SenderProof {
+		return f.j.RecordTransfer(ctx, r, kind, evidence, verify)
+	}
+	if r != f.ref {
+		return ErrStale
+	}
+	return f.j.RecordAuthenticatedTransfer(ctx, f.credentials[evidence.Identity.Phase], kind, evidence, verify)
+}
+
 func (f *fixture) start(phase string) PhaseIdentity {
 	t := f.t
 	p, id := f.phase(phase)
 	ok(t, f.j.PlanPhase(f.ctx, f.ref, p))
 	ok(t, f.j.RequestPhaseCreate(f.ctx, f.ref, p))
 	ok(t, f.j.ObservePod(f.ctx, f.ref, id))
+	f.issue(id)
 	ok(t, f.j.RequestActivate(f.ctx, f.ref, id))
 	ok(t, f.j.ConfirmActivation(f.ctx, f.ref, id))
 	return id
@@ -274,8 +308,8 @@ func (f *fixture) stageDone() PhaseIdentity {
 	t := f.t
 	id := f.start(Stage)
 	p := proof(id)
-	ok(t, f.j.RecordTransfer(f.ctx, f.ref, SenderProof, p, f.verifyTransfer))
-	ok(t, f.j.RecordTransfer(f.ctx, f.ref, ReceiverProof, p, f.verifyTransfer))
+	ok(t, f.recordTransfer(f.ctx, f.ref, SenderProof, p, f.verifyTransfer))
+	ok(t, f.recordTransfer(f.ctx, f.ref, ReceiverProof, p, f.verifyTransfer))
 	f.stop(id, true)
 	return id
 }
@@ -369,24 +403,26 @@ func TestWorkspaceJournalSuccessfulSequence(t *testing.T) {
 		bad.VolumeDigest = strings.Repeat("0", 64)
 		denied(t, j.RequestActivate(ctx, r, bad))
 		denied(t, j.ConfirmActivation(ctx, r, stage))
+		denied(t, j.RequestActivate(ctx, r, stage))
+		f.issue(stage)
 		ok(t, j.RequestActivate(ctx, r, stage))
 		denied(t, j.RequestActivate(ctx, r, stage))
-		denied(t, j.RecordTransfer(ctx, r, SenderProof, proof(stage), f.verifyTransfer))
+		denied(t, f.recordTransfer(ctx, r, SenderProof, proof(stage), f.verifyTransfer))
 		ok(t, j.ConfirmActivation(ctx, r, stage))
 		ok(t, j.ConfirmActivation(ctx, r, stage))
 		// ACK may arrive before the sender transaction commits.
 		p := proof(stage)
-		denied(t, j.RecordTransfer(ctx, r, ReceiverProof, p, nil))
-		denied(t, j.RecordTransfer(ctx, r, ReceiverProof, p, func(*gorm.DB, model.Scope, uuid.UUID, string, TransferEvidence) error { return ErrUncertain }))
-		ok(t, j.RecordTransfer(ctx, r, ReceiverProof, p, f.verifyTransfer))
+		denied(t, f.recordTransfer(ctx, r, ReceiverProof, p, nil))
+		denied(t, f.recordTransfer(ctx, r, ReceiverProof, p, func(*gorm.DB, model.Scope, uuid.UUID, string, TransferEvidence) error { return ErrUncertain }))
+		ok(t, f.recordTransfer(ctx, r, ReceiverProof, p, f.verifyTransfer))
 		mismatch := p
 		mismatch.WireSHA256 = strings.Repeat("0", 64)
-		denied(t, j.RecordTransfer(ctx, r, SenderProof, mismatch, f.verifyTransfer))
-		ok(t, j.RecordTransfer(ctx, r, SenderProof, p, f.verifyTransfer))
-		ok(t, j.RecordTransfer(ctx, r, SenderProof, p, f.verifyTransfer))
+		denied(t, f.recordTransfer(ctx, r, SenderProof, mismatch, f.verifyTransfer))
+		ok(t, f.recordTransfer(ctx, r, SenderProof, p, f.verifyTransfer))
+		ok(t, f.recordTransfer(ctx, r, SenderProof, p, f.verifyTransfer))
 		tooMuch := p
 		tooMuch.ContentBytes = 65 << 20
-		denied(t, j.RecordTransfer(ctx, r, SenderProof, tooMuch, f.verifyTransfer))
+		denied(t, f.recordTransfer(ctx, r, SenderProof, tooMuch, f.verifyTransfer))
 		denied(t, j.PlanPhase(ctx, r, pAgent))
 		denied(t, j.ObserveAbsent(ctx, r, stage, strings.Repeat("a", 64)))
 		te := terminalEvidence(stage, true)
@@ -412,7 +448,7 @@ func TestWorkspaceJournalSuccessfulSequence(t *testing.T) {
 		}
 		collector := f.start(Collector)
 		resultProof := proof(collector)
-		ok(t, j.RecordTransfer(ctx, r, CollectorProof, resultProof, f.verifyTransfer))
+		ok(t, f.recordTransfer(ctx, r, CollectorProof, resultProof, f.verifyTransfer))
 		d, e = resultProof.digest(f.plan.SizeMiB)
 		ok(t, e)
 		result := ResultEvidence{Collector: collector, CollectorDigest: d, ArtifactID: uuid.New(), ArtifactDigest: strings.Repeat("3", 64)}
@@ -537,8 +573,8 @@ func TestWorkspaceJournalTakeoverAndRevocation(t *testing.T) {
 		newRef.HolderID = uuid.New()
 		newRef.Fence++
 		ok(t, db.Model(&model.WorkerLease{}).Where("execution_id = ?", r.ExecutionID).Updates(map[string]any{"holder_id": newRef.HolderID, "fence": newRef.Fence, "phase": Cleaning, "result": model.Failed, "expires_at": time.Now().Add(time.Minute)}).Error)
-		denied(t, j.RecordTransfer(ctx, r, SenderProof, proof(stage), f.verifyTransfer))
-		denied(t, j.RecordTransfer(ctx, newRef, ReceiverProof, proof(stage), f.verifyTransfer))
+		denied(t, f.recordTransfer(ctx, r, SenderProof, proof(stage), f.verifyTransfer))
+		denied(t, f.recordTransfer(ctx, newRef, ReceiverProof, proof(stage), f.verifyTransfer))
 		denied(t, j.ConfirmActivation(ctx, newRef, stage))
 		denied(t, j.RequestReclaim(ctx, newRef, f.reclaimProof(f.bound)))
 		denied(t, j.FinalizationReady(ctx, newRef))
@@ -567,10 +603,10 @@ func TestWorkspaceJournalTakeoverAndRevocation(t *testing.T) {
 		f.allocate()
 		stage := f.start(Stage)
 		p := proof(stage)
-		ok(t, j.RecordTransfer(ctx, r, SenderProof, p, f.verifyTransfer))
+		ok(t, f.recordTransfer(ctx, r, SenderProof, p, f.verifyTransfer))
 		ok(t, db.Model(&model.User{}).Where("id = ?", f.scope.Owner).Update("suspended", true).Error)
 		ok(t, db.Model(&model.AccessPolicy{}).Where("id = 1").UpdateColumn("revision", gorm.Expr("revision+1")).Error)
-		denied(t, j.RecordTransfer(ctx, r, ReceiverProof, p, f.verifyTransfer))
+		denied(t, f.recordTransfer(ctx, r, ReceiverProof, p, f.verifyTransfer))
 		f.stop(stage, true)
 		pAgent, _ := f.phase(Agent)
 		denied(t, j.PlanPhase(ctx, r, pAgent))
@@ -689,7 +725,7 @@ func TestWorkspaceJournalRevokedDuringReclaim(t *testing.T) {
 		f.stop(f.start(Agent), true)
 		collector := f.start(Collector)
 		resultProof := proof(collector)
-		ok(t, j.RecordTransfer(ctx, r, CollectorProof, resultProof, f.verifyTransfer))
+		ok(t, f.recordTransfer(ctx, r, CollectorProof, resultProof, f.verifyTransfer))
 		d, e := resultProof.digest(f.plan.SizeMiB)
 		ok(t, e)
 		f.stop(collector, true)
@@ -715,6 +751,7 @@ func TestWorkspaceJournalLostActivationDoesNotProveNoLaunch(t *testing.T) {
 		ok(t, j.PlanPhase(ctx, r, p))
 		ok(t, j.RequestPhaseCreate(ctx, r, p))
 		ok(t, j.ObservePod(ctx, r, id))
+		f.issue(id)
 		// Provider activation response was lost. Even a fresh still-gated
 		// GET cannot disambiguate a delayed request. No gated-no-launch path.
 		ok(t, j.RequestActivate(ctx, r, id))
