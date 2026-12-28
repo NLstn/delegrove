@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -28,8 +29,9 @@ var errWorkspaceAgent = errors.New("workspace agent could not complete its appro
 // resolution and exact session prompt, then mounted as an immutable private
 // per-execution Secret. No provider credential or caller-selected command.
 type WorkspaceAgentInput struct {
-	Resolution environment.Resolution `json:"resolution"`
-	Prompt     string                 `json:"prompt"`
+	Resolution  environment.Resolution `json:"resolution"`
+	Prompt      string                 `json:"prompt"`
+	JiraEnabled bool                   `json:"jiraEnabled,omitempty"`
 }
 
 func agentInputDigest(raw []byte) string { d := sha256.Sum256(raw); return hex.EncodeToString(d[:]) }
@@ -38,10 +40,16 @@ func (in WorkspaceAgentInput) validate() error {
 		return errWorkspaceAgent
 	}
 	m := in.Resolution.Manifest
-	// Fail closed until approved executable/asset materialization and the
-	// actual MCP grant are wired. Never silently omit selected assets.
-	if len(m.Instructions)+len(m.Skills)+len(m.Plugins)+len(m.MCP) != 0 {
+	// Only the broker-validated, explicitly selected native Jira tool
+	// can be enabled. Never silently omit executable or selected assets.
+	if len(m.Instructions)+len(m.Skills)+len(m.Plugins) != 0 || len(m.MCP) > 1 || in.JiraEnabled != (len(m.MCP) == 1) {
 		return errWorkspaceAgent
+	}
+	if in.JiraEnabled {
+		a := m.MCP[0]
+		if a.Ref.Kind != environment.MCP || a.Revoked || a.Binding == "" || a.CredentialName == "" {
+			return errWorkspaceAgent
+		}
 	}
 	if _, e := environment.Preview(in.Resolution); e != nil {
 		return errWorkspaceAgent
@@ -93,7 +101,7 @@ func RenderWorkspaceAgentConfig(in WorkspaceAgentInput, origin string) ([]byte, 
 	if e != nil {
 		return nil, errWorkspaceAgent
 	}
-	inference, e := RenderOpenCodeInferenceConfig(in.Resolution.Manifest.ModelAlias, origin)
+	inference, e := renderOpenCodeConfig(in.Resolution.Manifest.ModelAlias, origin, in.JiraEnabled)
 	if e != nil {
 		return nil, errWorkspaceAgent
 	}
@@ -104,6 +112,11 @@ func RenderWorkspaceAgentConfig(in WorkspaceAgentInput, origin string) ([]byte, 
 	config["providers"] = provider["providers"]
 	config["model"] = provider["model"]
 	config["policies"] = json.RawMessage(`[{"action":"provider.use","resource":"*","effect":"deny"},{"action":"provider.use","resource":"delegrove","effect":"allow"},{"action":"integration.use","resource":"*","effect":"deny"}]`)
+	if in.JiraEnabled {
+		config["mcp"] = provider["mcp"]
+		config["permissions"] = provider["permissions"]
+		config["policies"] = json.RawMessage(`[{"action":"provider.use","resource":"*","effect":"deny"},{"action":"provider.use","resource":"delegrove","effect":"allow"},{"action":"integration.use","resource":"*","effect":"deny"},{"action":"integration.use","resource":"mcp:delegrove_jira","effect":"allow"}]`)
+	}
 	return json.Marshal(config)
 }
 
@@ -208,7 +221,26 @@ func runWorkspaceAgent(ctx context.Context, in WorkspaceAgentInput, root, scratc
 	if e = fixedSource(root); e != nil {
 		return e
 	}
-	cmd := command("run", "--standalone", "--auto", "--model", "delegrove/"+in.Resolution.Manifest.ModelAlias, "--format", "json", "--", in.Prompt)
+	args := []string{"run", "--standalone"}
+	redactions := []string{capability}
+	if in.JiraEnabled {
+		// Use the same private server whose catalog has been observed
+		// connected, not another standalone process with a startup race.
+		address, readyEnv, stop, e := StartReadyJiraFixture(ctx, binary, filepath.Join(root, "source"), env)
+		if e != nil {
+			return errWorkspaceAgent
+		}
+		defer stop()
+		env = readyEnv
+		for _, v := range readyEnv {
+			if password, ok := strings.CutPrefix(v, "OPENCODE_SERVER_PASSWORD="); ok {
+				redactions = append(redactions, password, base64.StdEncoding.EncodeToString([]byte("opencode:"+password)), base64.RawStdEncoding.EncodeToString([]byte("opencode:"+password)))
+			}
+		}
+		args = []string{"run", "--server", address}
+	}
+	args = append(args, "--auto", "--model", "delegrove/"+in.Resolution.Manifest.ModelAlias, "--format", "json", "--", in.Prompt)
+	cmd := command(args...)
 	stdout, e := cmd.StdoutPipe()
 	if e != nil {
 		return errWorkspaceAgent
@@ -225,7 +257,11 @@ func runWorkspaceAgent(ctx context.Context, in WorkspaceAgentInput, root, scratc
 	truncated := false
 	const truncatedMarker = "[Delegrove: output truncated]\n"
 	for scanner.Scan() {
-		line := strings.ReplaceAll(scanner.Text(), capability, "[REDACTED]") + "\n"
+		line := scanner.Text()
+		for _, secret := range redactions {
+			line = strings.ReplaceAll(line, secret, "[REDACTED]")
+		}
+		line += "\n"
 		if count < 8192 && used+len(line) <= (1<<20)-len(truncatedMarker) {
 			if _, e = io.WriteString(output, line); e != nil {
 				_ = cmd.Process.Kill()
