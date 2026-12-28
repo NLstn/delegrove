@@ -20,20 +20,29 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 	rbac "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 )
 
 func main() {
 	path := flag.String("config", "", "absolute path to reviewed disposable control configuration")
 	confirm := flag.Bool("confirm-disposable", false, "confirm dedicated disposable installation")
 	render := flag.Bool("render-roles", false, "render non-secret reviewed static Kubernetes RBAC, never apply it")
+	renderAdmission := flag.Bool("render-admission", false, "render non-secret dedicated runner admission policies, never apply them")
 	check := flag.Bool("check-config", false, "validate explicit files and configuration without external I/O")
 	flag.Parse()
-	if !*confirm || flag.NArg() != 0 || *render && *check {
+	if !*confirm || flag.NArg() != 0 || (*render && *check || *renderAdmission && (*render || *check)) {
 		log.Fatal("explicit --config and --confirm-disposable required")
 	}
 	c, e := readConfig(*path)
 	if e != nil {
 		log.Fatal(e)
+	}
+	if *renderAdmission {
+		items, e := kube.WorkspaceManagementAdmissionObjects(c.StorageTemplate, c.ControlNamespace, c.ControlNamespaceUID, c.ManagementAccount.Namespace, c.ManagementAccount.Name)
+		if e != nil || renderObjectList(items) != nil {
+			log.Fatal(invalid)
+		}
+		return
 	}
 	if *render {
 		if e = renderRoles(c); e != nil {
@@ -99,6 +108,10 @@ func renderRoles(c config) error {
 			items = append(items, object)
 		}
 	}
+	return renderObjectList(items)
+}
+
+func renderObjectList(items []runtime.Object) error {
 	if len(items) == 0 {
 		return errors.New("no reviewed role objects")
 	}
