@@ -39,6 +39,18 @@ type phaseState struct {
 	row      *model.WorkspacePhase
 }
 
+// A phase's immutable Pod timeout must fit the remaining admitted lease
+// even after creating the gated Pod and committing activation. Leave bounded
+// setup room rather than assigning the entire remainder at plan time. The
+// journal still independently refuses late activation; no lease is extended.
+func workspacePhaseSeconds(remaining time.Duration, capSeconds int64) int64 {
+	if remaining < time.Second {
+		return 0
+	}
+	setup := min(30*time.Second, remaining/2)
+	return min(capSeconds, max(int64(1), int64((remaining-setup)/time.Second)))
+}
+
 func (s *Store) transferPhaseState(ctx context.Context, c *Claim, g *Guard, phase string, config phaseProviderConfig) (phaseState, error) {
 	var out phaseState
 	if phase != workspace.Stage && phase != workspace.Collector {
@@ -65,7 +77,7 @@ func (s *Store) transferPhaseState(ctx context.Context, c *Claim, g *Guard, phas
 		if e != nil {
 			return out, e
 		}
-		seconds = min(int64(300), int64(c.Lease.Deadline.Sub(now)/time.Second))
+		seconds = workspacePhaseSeconds(c.Lease.Deadline.Sub(now), 300)
 	}
 	a := kube.Attempt{ExecutionID: c.Execution.ID, Fence: w.LaunchFence, CPUMilli: c.Session.CPUMilli, MemoryMiB: c.Session.MemoryMiB, ScratchMiB: c.Session.ScratchMiB, Processes: c.Session.Processes, Seconds: seconds}
 	provider, e := kube.NewWorkspacePhaseProvider(config.Pods, config.Secrets, config.Storage, config.Policy, a, p, b, phase, config.Runtime)
