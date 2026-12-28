@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/url"
 	"strings"
@@ -57,6 +58,7 @@ type strictPhasePods struct {
 	*fakePods
 	loseCreate, losePatch, loseDelete bool
 	conflictDelete, conflictPatch     bool
+	conflictSameRV                    bool
 }
 
 func (p *strictPhasePods) Create(ctx context.Context, o *core.Pod, opt meta.CreateOptions) (*core.Pod, error) {
@@ -69,7 +71,9 @@ func (p *strictPhasePods) Create(ctx context.Context, o *core.Pod, opt meta.Crea
 func (p *strictPhasePods) Patch(ctx context.Context, n string, pt types.PatchType, raw []byte, o meta.PatchOptions, sub ...string) (*core.Pod, error) {
 	if p.conflictPatch {
 		p.conflictPatch = false
-		p.p.ResourceVersion = "101"
+		if !p.conflictSameRV {
+			p.p.ResourceVersion = "101"
+		}
 		return nil, apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, n, errors.New("resourceVersion advanced"))
 	}
 	got, e := p.fakePods.Patch(ctx, n, pt, raw, o, sub...)
@@ -84,8 +88,10 @@ func (p *strictPhasePods) Delete(ctx context.Context, n string, o meta.DeleteOpt
 	}
 	if p.conflictDelete {
 		p.conflictDelete = false
-		p.p.ResourceVersion = "100"
-		p.p.Status.Conditions = append(p.p.Status.Conditions, core.PodCondition{Type: core.PodScheduled, Status: core.ConditionFalse, Reason: "SchedulingGated"})
+		if !p.conflictSameRV {
+			p.p.ResourceVersion = "100"
+			p.p.Status.Conditions = append(p.p.Status.Conditions, core.PodCondition{Type: core.PodScheduled, Status: core.ConditionFalse, Reason: "SchedulingGated"})
+		}
 		return apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, n, errors.New("resourceVersion advanced"))
 	}
 	e := p.fakePods.Delete(ctx, n, o)
@@ -327,6 +333,14 @@ func TestWorkspacePhaseProviderLostActivationAndReplacement(t *testing.T) {
 }
 
 func TestWorkspacePhaseCleanupRechecksRejectedResourceVersion(t *testing.T) {
+	for _, same := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sameRV=%t", same), func(t *testing.T) {
+			testWorkspacePhaseCleanupRechecksRejectedResourceVersion(t, same)
+		})
+	}
+}
+
+func testWorkspacePhaseCleanupRechecksRejectedResourceVersion(t *testing.T, same bool) {
 	c, pods, secrets, _ := phaseProviderFixture(t, "stage")
 	ctx := t.Context()
 	guard := func(context.Context) error { return nil }
@@ -338,6 +352,7 @@ func TestWorkspacePhaseCleanupRechecksRejectedResourceVersion(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	pods.conflictSameRV = same
 	pods.conflictDelete = true
 	if done, e := c.ReleasePod(ctx, stop, guard); done || e != nil || pods.deletes != 0 || pods.patches != 0 || pods.p.DeletionTimestamp != nil {
 		t.Fatal("RV rejection did not hold exact Pod", e)
