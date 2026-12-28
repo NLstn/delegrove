@@ -187,20 +187,43 @@ func (b *Broker) beginAttempt(ctx context.Context, digest string, proof Workload
 			return e
 		}
 		t := auth.ticket
-		attempt = model.InferenceAttempt{ID: uuid.New(), OwnerID: t.OwnerID, TeamID: t.TeamID, SessionID: t.SessionID, ExecutionID: t.ExecutionID, ModelAlias: t.ModelAlias, State: "authorized", StartedAt: auth.now}
+		connection, generation := t.ConnectionID, t.GenerationID
+		attempt = model.InferenceAttempt{ID: uuid.New(), OwnerID: t.OwnerID, TeamID: t.TeamID, SessionID: t.SessionID, ExecutionID: t.ExecutionID, ModelAlias: t.ModelAlias, State: "authorized", StartedAt: auth.now, ConnectionID: &connection, ConnectionRevision: t.ConnectionRevision, GenerationID: &generation, PolicyDigest: t.PolicyDigest, GatewayAudienceDigest: digestKey(auth.approved.binding.Audience), GatewayUser: auth.approved.identity.Subject, GatewayTeam: auth.approved.identity.Team, GatewayTarget: auth.target}
 		return tx.Create(&attempt).Error
 	})
 	return auth, attempt, e
 }
-func (b *Broker) recordGatewayCall(ctx context.Context, id, call uuid.UUID) error {
-	if id == uuid.Nil || call == uuid.Nil {
+func (b *Broker) recordGatewayCall(ctx context.Context, id, call uuid.UUID, keyDigest string) error {
+	if id == uuid.Nil || call == uuid.Nil || !digestPattern.MatchString(keyDigest) {
 		return ErrInvalid
 	}
-	result := b.db.WithContext(ctx).Model(&model.InferenceAttempt{}).Where("id = ? AND state = ? AND gateway_call_id IS NULL", id, "authorized").Update("gateway_call_id", call)
-	if result.Error != nil || result.RowsAffected != 1 {
-		return ErrUnavailable
-	}
-	return nil
+	// Serialize attribution changes with reconciliation under the same policy
+	// lock. A reused call ID on the same gateway and key is ambiguous for both
+	// attempts, not a second charge. Retain the receipts, invalidate metrics.
+	return b.trustedTx(ctx, func(tx *gorm.DB) error {
+		var attempt model.InferenceAttempt
+		if e := tx.Take(&attempt, "id = ? AND state = ? AND gateway_call_id IS NULL", id, "authorized").Error; e != nil {
+			return ErrUnavailable
+		}
+		if !digestPattern.MatchString(attempt.GatewayAudienceDigest) || attempt.GatewayKeyDigest != "" || attempt.ConnectionID == nil || attempt.GenerationID == nil {
+			return ErrUnavailable
+		}
+		result := tx.Model(&model.InferenceAttempt{}).Where("id = ? AND state = ? AND gateway_call_id IS NULL", id, "authorized").Updates(map[string]any{"gateway_call_id": call, "gateway_key_digest": keyDigest})
+		if result.Error != nil || result.RowsAffected != 1 {
+			return ErrUnavailable
+		}
+		matches := func() *gorm.DB {
+			return tx.Session(&gorm.Session{NewDB: true}).Model(&model.InferenceAttempt{}).Where("gateway_audience_digest = ? AND gateway_key_digest = ? AND gateway_call_id = ?", attempt.GatewayAudienceDigest, keyDigest, call)
+		}
+		var count int64
+		if e := matches().Count(&count).Error; e != nil {
+			return e
+		}
+		if count > 1 {
+			return tx.Model(&model.InferenceUsage{}).Where("attempt_id IN (?)", matches().Select("id")).Updates(map[string]any{"spend_usd": nil, "prompt_tokens": nil, "completion_tokens": nil, "total_tokens": nil, "observed_at": nil, "check_status": model.ModelUsageAmbiguous, "next_check_at": nil, "check_lease_id": nil, "check_lease_until": nil, "last_checked_at": time.Now().UTC()}).Error
+		}
+		return nil
+	})
 }
 func (b *Broker) finishAttempt(id uuid.UUID, state string) {
 	if id == uuid.Nil {

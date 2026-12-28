@@ -154,6 +154,13 @@ func TestLiteLLMLiveGateway(t *testing.T) {
 				if observed.ModelAlias != receipt.ModelAlias || observed.ObservedAt.IsZero() || observed.SpendUSD == "" {
 					t.Fatal("actual usage observation incomplete")
 				}
+				if receipt.GatewayKeyDigest != x.KeyDigest || receipt.ConnectionID == nil || receipt.GenerationID == nil {
+					t.Fatal("dispatch receipt missing private attribution")
+				}
+				stored, e := engine.ReconcileInferenceUsage(t.Context(), item.scope, receipt.ID)
+				if e != nil || stored.CheckStatus != model.ModelUsageObserved || stored.SpendUSD == nil || *stored.SpendUSD != observed.SpendUSD || stored.PromptTokens == nil || *stored.PromptTokens != observed.PromptTokens || stored.ObservedAt == nil {
+					t.Fatalf("actual gateway reconciliation did not persist exact typed usage: %v", e)
+				}
 				break
 			}
 			if time.Now().After(deadline) {
@@ -177,7 +184,7 @@ func TestLiteLLMLiveGateway(t *testing.T) {
 	if foreignRes.StatusCode != http.StatusForbidden {
 		t.Fatalf("gateway did not explicitly deny foreign spend read: HTTP %d", foreignRes.StatusCode)
 	}
-	t.Log("Actual LiteLLM v1.115.1 own virtual keys returned exact typed usage for two separate teams; foreign key query denied. No admin credential.")
+	t.Log("Actual LiteLLM v1.115.1 own virtual keys returned and durably reconciled exact typed usage for two separate teams; foreign key query denied. No admin credential.")
 	// Cancel a live model stream via native OData. The broker must stop
 	// delivering output and refuse the same ticket after cancellation.
 	cancelRef := f.execution(t, f.bob)

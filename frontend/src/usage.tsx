@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { usage, type UsageSummary, type UsageView } from "./api";
+import { ModelUsageDashboard } from "./model-usage";
 
 const n = (value: number | null, unit: string, digits = 2) =>
   value == null
@@ -78,21 +79,22 @@ function Summary({ title, value }: { title: string; value: UsageSummary }) {
   );
 }
 export function UsageDashboard({ team }: { team: string }) {
-  const [view, setView] = useState<UsageView>(),
+  const [snapshot, setSnapshot] = useState<{ team: string; view: UsageView }>(),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
   const [refresh, setRefresh] = useState(0);
+  const view = snapshot?.team === team ? snapshot.view : undefined;
   useEffect(() => {
     let active = true;
     setBusy(true);
     setError("");
     usage(team)
       .then((v) => {
-        if (active) setView(v);
+        if (active) setSnapshot({team, view:v});
       })
       .catch((e) => {
         if (active) {
-          setView(undefined);
+          setSnapshot(undefined);
           setError(e.message);
         }
       })
@@ -215,6 +217,7 @@ export function UsageDashboard({ team }: { team: string }) {
           </section>
         </>
       )}
+      <ModelUsageDashboard key={team} team={team} refresh={refresh} />
     </main>
   );
 }

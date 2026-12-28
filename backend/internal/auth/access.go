@@ -17,6 +17,7 @@ func (s *Service) AccessHandler() http.Handler {
 	mux := http.NewServeMux()
 	s.registerQuotas(mux)
 	mux.HandleFunc("GET /access/usage", s.accessRead(s.usage))
+	mux.HandleFunc("GET /access/model-usage", s.accessRead(s.modelUsage))
 	mux.HandleFunc("GET /access/teams", s.accessRead(s.listTeams))
 	mux.HandleFunc("GET /access/users", s.accessRead(s.listUsers))
 	mux.HandleFunc("GET /access/teams/{team}/members", s.accessRead(s.listMembers))
@@ -231,4 +232,22 @@ func (s *Service) usage(w http.ResponseWriter, r *http.Request, actor uuid.UUID)
 	}
 	v, err := s.access.Usage(r.Context(), actor, team)
 	directoryResponse(w, v, err)
+}
+
+func (s *Service) modelUsage(w http.ResponseWriter, r *http.Request, actor uuid.UUID) {
+	team, ok := quotaID(w, r.URL.Query().Get("team"))
+	if !ok {
+		return
+	}
+	var session uuid.UUID
+	if raw := r.URL.Query().Get("session"); raw != "" {
+		var e error
+		session, e = uuid.Parse(raw)
+		if e != nil || session == uuid.Nil {
+			writeAccessError(w, access.ErrInvalid)
+			return
+		}
+	}
+	v, e := s.access.ModelUsage(r.Context(), actor, team, session)
+	directoryResponse(w, v, e)
 }

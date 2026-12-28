@@ -428,3 +428,47 @@ export const connections = {
       team,
     ),
 };
+
+export type ModelUsageSummary = {
+  truncated: boolean;
+  attempts: number;
+  gatewayReceipts: number;
+  known: number;
+  unknown: number;
+  staleKnown: number;
+  spendUsd: string | null;
+  promptTokens: string | null;
+  completionTokens: string | null;
+  totalTokens: string | null;
+  oldestObservedAt: string | null;
+  latestObservedAt: string | null;
+};
+export type ModelUsageEntry = {
+  attemptId: string;
+  sessionId: string;
+  executionId: string;
+  modelAlias: string;
+  attemptState: string;
+  finishedAt: string;
+  checkStatus: string;
+  spendUsd: string | null;
+  promptTokens: number | null;
+  completionTokens: number | null;
+  totalTokens: number | null;
+  observedAt: string | null;
+  lastCheckedAt: string | null;
+  nextCheckAt: string | null;
+};
+export type ModelUsageView = {
+  from: string;
+  through: string;
+  sessionId?: string;
+  personal: ModelUsageSummary;
+  team?: ModelUsageSummary;
+  recent: ModelUsageEntry[];
+};
+export const modelUsage = (team: string, session?: string) => {
+  const query = new URLSearchParams({ team });
+  if (session) query.set("session", session);
+  return request<ModelUsageView>("/access/model-usage?" + query);
+};

@@ -99,6 +99,7 @@ type inferenceFixture struct {
 	callID         uuid.UUID
 	cancelObserved chan struct{}
 	fixturePath    atomic.Value
+	usageHandler   atomic.Value
 }
 
 func makeInferenceFixture(t *testing.T) *inferenceFixture {
@@ -118,6 +119,12 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 			return
 		}
 		switch r.URL.Path {
+		case "/spend/logs/v2":
+			if handler := x.usageHandler.Load(); handler != nil {
+				handler.(func(http.ResponseWriter, *http.Request, string))(w, r, key)
+				return
+			}
+			w.WriteHeader(404)
 		case "/key/info":
 			sum := sha256.Sum256([]byte(key))
 			_ = json.NewEncoder(w).Encode(map[string]any{"key": hex.EncodeToString(sum[:]), "info": map[string]any{"user_id": user, "team_id": team, "status": "active", "blocked": false}})
