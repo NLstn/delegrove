@@ -66,6 +66,14 @@ func verifiedController(r *http.Request) (controllerProof, error) {
 	if len(r.TLS.VerifiedChains[0]) < 2 || !bytes.Equal(leaf.Raw, r.TLS.VerifiedChains[0][0].Raw) || len(leaf.URIs) != 1 {
 		return proof, ErrDenied
 	}
+	return controllerLeafIdentity(leaf)
+}
+
+func controllerLeafIdentity(leaf *x509.Certificate) (controllerProof, error) {
+	var proof controllerProof
+	if leaf == nil || len(leaf.URIs) != 1 || leaf.URIs[0] == nil {
+		return proof, ErrDenied
+	}
 	u := leaf.URIs[0]
 	if u.Scheme != "spiffe" || u.Host != "delegrove" || u.User != nil || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return proof, ErrDenied
