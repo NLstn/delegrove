@@ -137,8 +137,22 @@ func (b *Broker) issueInferenceTicket(tx *gorm.DB, ref ExecutionRef, live liveEx
 		return "", ErrDenied
 	}
 	ticket := model.InferenceTicket{Digest: digest, ConnectionID: c.ID, ConnectionRevision: c.Revision, GenerationID: g.ID, PolicyDigest: a.digest, AccessRevision: live.revision, OwnerID: live.scope.Owner, TeamID: live.scope.Team, ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, HolderID: ref.HolderID, Fence: ref.Fence, PodUID: ref.PodUID, ExecutionBinding: ref.Binding, ModelAlias: alias, ExpiresAt: expiry}
+	if live.lease.Adapter == model.WorkspaceAdapter {
+		// Only the private workspace provisioner reaches this adapter.
+		// Derive the capability from the durable preactivation pin and
+		// current frozen approval, never from a caller-selected flag.
+		var row model.ExecutionWorkspace
+		if jira || tx.Take(&row, "execution_id = ?", ref.ExecutionID).Error != nil {
+			return "", ErrDenied
+		}
+		pin, e := workspace.PinnedAgentInput(row)
+		if e != nil || len(r.Manifest.MCP) > 1 || pin.JiraEnabled != (len(r.Manifest.MCP) == 1) {
+			return "", ErrDenied
+		}
+		jira = pin.JiraEnabled
+	}
 	if jira {
-		if live.lease.Adapter != model.KubernetesOpenCodeAdapter {
+		if live.lease.Adapter != model.KubernetesOpenCodeAdapter && live.lease.Adapter != model.WorkspaceAdapter {
 			return "", ErrDenied
 		}
 		selected, e := b.jiraSelectionLocked(tx, ref, live)
