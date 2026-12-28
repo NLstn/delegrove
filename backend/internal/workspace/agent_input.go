@@ -9,6 +9,7 @@ import (
 
 	env "github.com/nlstn/delegrove/backend/internal/environment"
 	"github.com/nlstn/delegrove/backend/internal/model"
+	"gorm.io/gorm"
 )
 
 const AgentInputLimit = 1 << 20
@@ -20,16 +21,17 @@ var inputAlias = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 // revoked phase cleanup reconstruct the same Pod plan without rereading
 // the prompt or raw frozen environment. The actual input is never logged.
 type AgentInputPin struct {
-	Digest     string
-	Image      string
-	ModelAlias string
+	Digest      string
+	Image       string
+	ModelAlias  string
+	JiraEnabled bool
 }
 
 func (p AgentInputPin) Valid() bool {
 	return hashValid(p.Digest, 32) && len(p.Image) <= 512 && inputImage.MatchString(p.Image) && strings.ContainsAny(strings.Split(p.Image, "/")[0], ".:") && inputAlias.MatchString(p.ModelAlias)
 }
 func PinnedAgentInput(w model.ExecutionWorkspace) (AgentInputPin, error) {
-	p := AgentInputPin{Digest: w.AgentInputDigest, Image: w.AgentImage, ModelAlias: w.AgentModelAlias}
+	p := AgentInputPin{Digest: w.AgentInputDigest, Image: w.AgentImage, ModelAlias: w.AgentModelAlias, JiraEnabled: w.AgentJiraEnabled}
 	if !p.Valid() {
 		return AgentInputPin{}, ErrUncertain
 	}
@@ -37,7 +39,7 @@ func PinnedAgentInput(w model.ExecutionWorkspace) (AgentInputPin, error) {
 }
 func validAgentInputPin(w model.ExecutionWorkspace) bool {
 	if w.AgentInputDigest == "" && w.AgentImage == "" && w.AgentModelAlias == "" {
-		return true
+		return !w.AgentJiraEnabled
 	}
 	_, e := PinnedAgentInput(w)
 	return e == nil
@@ -48,6 +50,10 @@ func validAgentInputPin(w model.ExecutionWorkspace) bool {
 // parameter. The journal derives the resolution and prompt itself after
 // authorization, verifies the exact encoded digest and records only pins.
 type AgentInputEncoder func(env.Resolution, string) ([]byte, string, error)
+
+// AgentJiraAuthorizer is a trusted controller-only policy check within the
+// same scoped journal transaction, before the prompt is ever read.
+type AgentJiraAuthorizer func(*gorm.DB, model.Scope, env.Resolution) error
 type PreparedAgentInput struct {
 	Pin  AgentInputPin
 	Data []byte `json:"-"`
@@ -60,6 +66,19 @@ type PreparedAgentInput struct {
 // preactivation boundary; changed bytes, activation or takeover fail closed.
 // This operation is reserved for the trusted private controller listener.
 func (j *Journal) PrepareAgentInput(ctx context.Context, r Ref, encode AgentInputEncoder) (PreparedAgentInput, error) {
+	return j.prepareAgentInput(ctx, r, encode, nil)
+}
+
+// PrepareAgentInputWithJira accepts only an explicit trusted authorizer for
+// the single approved selected native Jira connection. Unselected sessions
+// stay inference-only. Never pass an authorizer supplied by an HTTP client.
+func (j *Journal) PrepareAgentInputWithJira(ctx context.Context, r Ref, encode AgentInputEncoder, authorize AgentJiraAuthorizer) (PreparedAgentInput, error) {
+	if authorize == nil {
+		return PreparedAgentInput{}, ErrUncertain
+	}
+	return j.prepareAgentInput(ctx, r, encode, authorize)
+}
+func (j *Journal) prepareAgentInput(ctx context.Context, r Ref, encode AgentInputEncoder, authorize AgentJiraAuthorizer) (PreparedAgentInput, error) {
 	var out PreparedAgentInput
 	if encode == nil {
 		return out, ErrUncertain
@@ -79,12 +98,16 @@ func (j *Journal) PrepareAgentInput(ctx context.Context, r Ref, encode AgentInpu
 		if e != nil || frozen.ManifestDigest != l.row.EnvironmentDigest || frozen.ResolutionDigest != l.row.ResolutionDigest {
 			return ErrStale
 		}
+		jira := len(frozen.Manifest.MCP) == 1
+		if len(frozen.Manifest.Instructions)+len(frozen.Manifest.Skills)+len(frozen.Manifest.Plugins) != 0 || len(frozen.Manifest.MCP) > 1 || jira && (authorize == nil || authorize(l.tx, l.scope, frozen) != nil) {
+			return ErrStale
+		}
 		var s model.Session
 		if e = l.scope.Rows(l.tx).Select("id", "owner_id", "team_id", "prompt", "model", "environment_digest").Take(&s, "id = ?", l.session.ID).Error; e != nil || s.EnvironmentDigest != frozen.ManifestDigest || s.Model != frozen.Manifest.ModelAlias {
 			return ErrStale
 		}
 		raw, digest, e := encode(frozen, s.Prompt)
-		pin := AgentInputPin{Digest: digest, Image: frozen.Manifest.Image, ModelAlias: frozen.Manifest.ModelAlias}
+		pin := AgentInputPin{Digest: digest, Image: frozen.Manifest.Image, ModelAlias: frozen.Manifest.ModelAlias, JiraEnabled: jira}
 		sum := sha256.Sum256(raw)
 		if e != nil || len(raw) == 0 || len(raw) > AgentInputLimit || !pin.Valid() || hex.EncodeToString(sum[:]) != digest {
 			clear(raw)
@@ -96,7 +119,7 @@ func (j *Journal) PrepareAgentInput(ctx context.Context, r Ref, encode AgentInpu
 				clear(raw)
 				return ErrStale
 			}
-		} else if e = l.update(map[string]any{"agent_input_digest": pin.Digest, "agent_image": pin.Image, "agent_model_alias": pin.ModelAlias}); e != nil {
+		} else if e = l.update(map[string]any{"agent_input_digest": pin.Digest, "agent_image": pin.Image, "agent_model_alias": pin.ModelAlias, "agent_jira_enabled": pin.JiraEnabled}); e != nil {
 			clear(raw)
 			return e
 		}
