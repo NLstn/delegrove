@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"reflect"
@@ -139,19 +140,27 @@ func Verify(ctx context.Context, o Options, out io.Writer) (*Verified, error) {
 		return nil, fmt.Errorf("explicit Kubernetes CA bundle required")
 	}
 	cfg.Timeout = 10 * time.Second
-	c, err := coreclient.NewForConfig(cfg)
+	// A verified runner API is reached directly, without ambient proxy
+	// settings or redirects that could change the authenticated origin.
+	cfg.Proxy = func(*http.Request) (*url.URL, error) { return nil, nil }
+	httpClient, err := rest.HTTPClientFor(cfg)
 	if err != nil {
 		return nil, err
 	}
-	n, err := netclient.NewForConfig(cfg)
+	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	c, err := coreclient.NewForConfigAndClient(cfg, httpClient)
 	if err != nil {
 		return nil, err
 	}
-	r, err := nodeclient.NewForConfig(cfg)
+	n, err := netclient.NewForConfigAndClient(cfg, httpClient)
 	if err != nil {
 		return nil, err
 	}
-	priority, err := schedulingclient.NewForConfig(cfg)
+	r, err := nodeclient.NewForConfigAndClient(cfg, httpClient)
+	if err != nil {
+		return nil, err
+	}
+	priority, err := schedulingclient.NewForConfigAndClient(cfg, httpClient)
 	if err != nil {
 		return nil, err
 	}
