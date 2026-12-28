@@ -103,8 +103,18 @@ func testBrokerWorkspaceAgentBoundary(t *testing.T, mode string) {
 		}
 		return nil
 	}
-	must(j.RecordTransfer(ctx, r, workspace.SenderProof, ev, verify))
-	must(j.RecordAuthenticatedTransfer(ctx, cred, workspace.ReceiverProof, ev, verify))
+	adminBroker := x.broker
+	controlJournal := j
+	if os.Getenv("DELEGROVE_TEST_POSTGRES") != "" {
+		controlDB, _ := processControlDB(t, x.f.db)
+		private, e := newBroker(controlDB, x.broker.vault, x.broker.policy, x.broker.http.Transport)
+		must(e)
+		private.github = x.broker.github
+		x.broker = private
+		controlJournal = workspace.New(controlDB)
+	}
+	must(controlJournal.RecordTransfer(ctx, r, workspace.SenderProof, ev, verify))
+	must(controlJournal.RecordAuthenticatedTransfer(ctx, cred, workspace.ReceiverProof, ev, verify))
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	stop := kube.WorkspacePhaseStopReceipt{Handle: kube.Handle{Name: stage.Name, UID: types.UID(stage.PodUID)}, PlanDigest: stage.PlanDigest, Kind: kube.WorkspacePhaseTerminated, NodeName: "fixture-node", ContainerID: "synthetic-stage", StartedAt: now.Add(-time.Second), FinishedAt: now, Phase: "Succeeded", Reason: "Completed"}
 	raw, _ := json.Marshal(stop)
@@ -285,7 +295,7 @@ func testBrokerWorkspaceAgentBoundary(t *testing.T, mode string) {
 			}
 		}
 
-		_, e = x.broker.Put(ctx, scope, "jira-personal", 1, credential)
+		_, e = adminBroker.Put(ctx, scope, "jira-personal", 1, credential)
 		must(e)
 		reads = x.f.v.readCount()
 		mcpRPC(t, agentClient, server.URL, res.Ticket, rpcBody(2, "tools/list", "{}"), 403)
