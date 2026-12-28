@@ -334,6 +334,7 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 	controlMux.Handle(workspacePhaseIssuePath, phaseIssuer)
 	controlMux.Handle(workspaceAcquireCapabilityPath, capHandler)
 	controlMux.Handle(workspaceRetireCapabilityPath, capHandler)
+	controlMux.Handle(workspaceActiveCapabilityPath, capHandler)
 	controlMux.Handle(workspaceAgentInputPath, inputController)
 	controlMux.Handle("/internal/workloads/", provisioner.Handler())
 	controlMux.Handle("/internal/workspaces/", resultController)
@@ -366,6 +367,16 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 			}
 			if advance.Client != nil {
 				t.Cleanup(advance.Client.Close)
+				if !advance.ExpiresAt.After(time.Now()) {
+					t.Fatal("missing transient expiry")
+				}
+				active, e := capabilityClient.Active(ctx, r)
+				combinedMust(t, e)
+				d, e := advance.Plan.Digest()
+				combinedMust(t, e)
+				if len(active) != 1 || active[0].Actor != actor || active[0].Digest != d || active[0].HolderID != r.HolderID || active[0].Fence != r.Fence {
+					t.Fatal("active capability pointer did not match exact issued grant")
+				}
 				return advance.Plan, advance.Client
 			}
 		}
@@ -386,6 +397,11 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 			}
 			return done, e
 		})
+		active, e := capabilityClient.Active(ctx, r)
+		combinedMust(t, e)
+		if len(active) != 0 {
+			t.Fatal("retired capability remained active")
+		}
 		t.Logf("Private mTLS controller retired durable %s generation %d with exact Kubernetes denial witness", p.Actor, p.Generation)
 	}
 	phaseClients := func(p kube.WorkspaceCapabilityPlan, client *kube.WorkspaceCapabilityClient, phase string) (kube.PodAPI, kube.PhaseSecretAPI) {
