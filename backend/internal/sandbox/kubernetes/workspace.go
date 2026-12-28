@@ -74,6 +74,7 @@ func InspectWorkspaceStorage(sc *storage.StorageClass, driver *storage.CSIDriver
 	var out WorkspaceStorage
 	if sc == nil || driver == nil || sc.DeletionTimestamp != nil || driver.DeletionTimestamp != nil ||
 		sc.UID == "" || driver.UID == "" || sc.Provisioner != driver.Name ||
+		len(driver.Spec.TokenRequests) != 0 || (driver.Spec.RequiresRepublish != nil && *driver.Spec.RequiresRepublish) ||
 		sc.ReclaimPolicy == nil || *sc.ReclaimPolicy != core.PersistentVolumeReclaimDelete ||
 		sc.VolumeBindingMode == nil || *sc.VolumeBindingMode != storage.VolumeBindingImmediate ||
 		(sc.AllowVolumeExpansion != nil && *sc.AllowVolumeExpansion) ||
@@ -262,7 +263,8 @@ func validateBoundWorkspace(p WorkspacePlan, r ClaimReceipt, claim *core.Persist
 	if claim.Status.Phase != core.ClaimBound || claim.Spec.VolumeName == "" ||
 		!apiequality.Semantic.DeepEqual(claim.Status.AccessModes, []core.PersistentVolumeAccessMode{core.ReadWriteOncePod}) ||
 		claim.Status.Capacity.Storage().Cmp(q) != 0 || len(claim.Status.Conditions) != 0 ||
-		len(claim.Status.AllocatedResources) > 1 || (len(claim.Status.AllocatedResources) == 1 && claim.Status.AllocatedResources.Storage().Cmp(q) != 0) || len(claim.Status.AllocatedResourceStatuses) != 0 {
+		len(claim.Status.AllocatedResources) > 1 || (len(claim.Status.AllocatedResources) == 1 && claim.Status.AllocatedResources.Storage().Cmp(q) != 0) || len(claim.Status.AllocatedResourceStatuses) != 0 ||
+		claim.Status.CurrentVolumeAttributesClassName != nil || claim.Status.ModifyVolumeStatus != nil {
 		return zero, ErrUncertain
 	}
 	if pv == nil || pv.Name != claim.Spec.VolumeName || pv.UID == "" || pv.ResourceVersion == "" || pv.DeletionTimestamp != nil ||
