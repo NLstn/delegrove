@@ -292,3 +292,16 @@ checks help catch misconfiguration; they do not prove all RBAC rules, node
 isolation or future changes are safe. The next integration step is a
 clean disposable installation exercising this actual command with the
 private controller and synthetic queued sessions, not production dispatch.
+
+The hosted workspace CSI workflow also starts the compiled disposable
+`workspace-worker` inside the trusted kind node with an isolated PostgreSQL
+schema and separately provisioned login. The fixture queues a synthetic
+session through the authenticated API and marks only its reserved private
+adapter (the public API still rejects workspace assignments). The process
+must pass its actual network and host resource verification, claim the
+queued session itself, run the pinned OpenCode tool round trips, finalize
+an owner-only encrypted patch, and revoke all scoped capabilities before
+releasing the exact Pod, Secret and CSI storage identities. The trusted
+host separately observes actual runsc container IDs. This fixture uses
+only synthetic provider data; it is not an installation attestation for
+another cluster or a production rollout.
