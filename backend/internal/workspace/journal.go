@@ -392,12 +392,26 @@ func (l *locked) phases() (map[string]*model.WorkspacePhase, error) {
 				(p.Phase != Stage && p.Phase != Collector) || !p.CredentialExpiresAt.After(*p.CredentialIssuedAt) ||
 				p.CredentialIssuedAt.Before(*p.BoundAt) || (p.ActivationRequestedAt != nil && p.CredentialIssuedAt.After(*p.ActivationRequestedAt)))) ||
 			(p.ActivatedAt != nil && p.ActivationRequestedAt == nil) ||
+			(p.SecretCreateRequestedAt != nil && (!transferPhase(p.Phase) || p.ActivatedAt == nil || p.CredentialIssuedAt == nil)) ||
+			(p.SecretObservedAt == nil) != (p.SecretUID == "") ||
+			(p.SecretObservedAt == nil) != (p.SecretDataDigest == "") ||
+			(p.SecretObservedAt != nil && (p.SecretCreateRequestedAt == nil || !exactID(p.SecretUID) || !hashValid(p.SecretDataDigest, 32))) ||
+			(p.SecretDeleteRequestedAt != nil && (p.SecretObservedAt == nil || p.TerminalObservedAt == nil && p.NeverActivatedAt == nil)) ||
+			(p.SecretRemovedAt != nil && p.SecretDeleteRequestedAt == nil) ||
+			(p.AbsentAt != nil && p.SecretCreateRequestedAt != nil && p.SecretRemovedAt == nil) ||
 			(p.TerminalObservedAt != nil && (p.ActivationRequestedAt == nil || p.TerminalFinishedAt == nil || !hashValid(p.TerminalDigest, 32))) ||
 			(p.TerminalObservedAt == nil && (p.TerminalFinishedAt != nil || p.TerminalDigest != "" || p.TerminalSuccess)) ||
 			(p.NeverActivatedAt != nil && (p.BoundAt == nil || p.ActivationRequestedAt != nil || p.TerminalObservedAt != nil || !hashValid(p.NeverActivatedDigest, 32))) ||
 			(p.NeverActivatedAt == nil && p.NeverActivatedDigest != "") ||
 			(p.AbsentAt != nil && p.TerminalObservedAt == nil && p.NeverActivatedAt == nil) {
 			return nil, ErrUncertain
+		}
+
+		if p.ProviderStopJSON != "" {
+			stop, e := loadProviderStop(p, l.identity(p))
+			if e != nil || checkProviderStop(l, p, l.identity(p), stop) != nil {
+				return nil, ErrUncertain
+			}
 		}
 
 		out[p.Phase] = p
@@ -863,7 +877,7 @@ func (j *Journal) ObserveAbsent(ctx context.Context, r Ref, id PhaseIdentity, ev
 		if e != nil {
 			return e
 		}
-		if !hashValid(evidenceDigest, 32) {
+		if !hashValid(evidenceDigest, 32) || (p.SecretCreateRequestedAt != nil && p.SecretRemovedAt == nil) {
 			return ErrUncertain
 		}
 		switch {
