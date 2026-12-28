@@ -113,6 +113,13 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 		t.Fatal("unexpected fixture database identity")
 	}
 	cfg.Timeout = 10 * time.Second
+	// Benchmark an explicit bounded shared process budget on the same
+	// disposable cluster and identical lifecycle/authorization checks.
+	budget, e := kube.NewWorkspaceAPIBudget(20, 40)
+	combinedMust(t, e)
+	cfg, e = budget.Apply(cfg)
+	combinedMust(t, e)
+	t.Log("Shared trusted Kubernetes API budget: 20 QPS, burst 40; management concurrency 4")
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
 	defer cancel()
 	admin, e := kubernetes.NewForConfig(cfg)
@@ -326,7 +333,7 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 	launchGuard := func(ctx context.Context) error {
 		return storeAPI.RecheckBound(ctx, allocation, bound)
 	}
-	capAuthority, e := workspace.NewCapabilityController(manager, r.Binding, controllerNS, controlNS.UID, launchGuard)
+	capAuthority, e := workspace.NewCapabilityControllerWithConcurrency(manager, r.Binding, controllerNS, controlNS.UID, launchGuard, 4)
 	combinedMust(t, e)
 	capHandler, e := WorkspaceCapabilityControllerHandler(controllerCA.cert, capAuthority)
 	combinedMust(t, e)
@@ -350,7 +357,7 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 	phaseClient, e := NewWorkspacePhaseClient(controller, phaseCA.cert)
 	combinedMust(t, e)
 
-	capabilityClient, e := NewWorkspaceCapabilityControllerClient(controller, cfg.Host, cfg.CAData, controllerNS, controlNS.UID)
+	capabilityClient, e := NewWorkspaceCapabilityControllerClientWithBudget(controller, cfg.Host, cfg.CAData, controllerNS, controlNS.UID, budget)
 	combinedMust(t, e)
 	defer capabilityClient.Close()
 	acquire := func(actor, mode string, generation int64) (kube.WorkspaceCapabilityPlan, *kube.WorkspaceCapabilityClient) {
