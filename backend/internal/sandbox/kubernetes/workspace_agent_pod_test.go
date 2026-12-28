@@ -53,6 +53,36 @@ func TestWorkspaceAgentProviderIsolation(t *testing.T) {
 			t.Fatal("agent could see bridge credential")
 		}
 	}
+	for _, env := range bridge.Env {
+		if env.Name == "INFERENCE_JIRA_FIXTURE" {
+			t.Fatal("unselected agent gained MCP bridge")
+		}
+	}
+	jiraPolicy := p
+	jiraPolicy.JiraEnabled = true
+	jiraPod, e := BuildWorkspaceAgentPod(jiraPolicy, a, allocation, b)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var bridgeEnabled bool
+	for _, env := range jiraPod.Spec.InitContainers[0].Env {
+		if env.Name == "INFERENCE_JIRA_FIXTURE" && env.Value == "1" {
+			bridgeEnabled = true
+		}
+	}
+	for _, env := range jiraPod.Spec.Containers[0].Env {
+		if env.Name == "INFERENCE_JIRA_FIXTURE" {
+			t.Fatal("agent gained sidecar switch")
+		}
+	}
+	_, plainDigest, e := WorkspaceAgentPlanIdentity(p, a, allocation, b, rc)
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, jiraDigest, e := WorkspaceAgentPlanIdentity(jiraPolicy, a, allocation, b, rc)
+	if e != nil || !bridgeEnabled || plainDigest == jiraDigest {
+		t.Fatal("MCP selection was not pinned in exact plan", e)
+	}
 	raw, _ := json.Marshal(pod)
 	if bytes.Contains(raw, input) {
 		t.Fatal("prompt in Pod metadata")
