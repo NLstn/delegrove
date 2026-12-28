@@ -99,6 +99,17 @@ type ProvisionResponse struct {
 }
 
 func (p *Provisioner) Handler() http.Handler {
+	return p.handler(false)
+}
+
+// The dedicated workspace control listener may issue only for this
+// adapter. It must not turn a trusted workspace controller certificate
+// into an entry point for unrelated execution adapters.
+func (p *Provisioner) workspaceHandler() http.Handler {
+	return p.handler(true)
+}
+
+func (p *Provisioner) handler(workspaceOnly bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -123,7 +134,7 @@ func (p *Provisioner) Handler() http.Handler {
 			return
 		}
 		renew := r.URL.Path == "/internal/workloads/renew"
-		if r.Method != "POST" || (!renew && r.URL.Path != "/internal/workloads/provision") {
+		if r.Method != "POST" || (!renew && r.URL.Path != "/internal/workloads/provision") || workspaceOnly && renew {
 			proxyError(w, 404, "unsupported_route", 0)
 			return
 		}
@@ -161,6 +172,9 @@ func (p *Provisioner) Handler() http.Handler {
 				return e
 			}
 			if (live.lease.Adapter != model.KubernetesOpenCodeAdapter && !(live.lease.Adapter == model.WorkspaceAdapter && !p.jiraFixture)) || !live.now.Before(proof.expiresAt) || live.now.Before(p.issuer.NotBefore) || !live.now.Before(p.issuer.NotAfter) {
+				return ErrDenied
+			}
+			if workspaceOnly && live.lease.Adapter != model.WorkspaceAdapter {
 				return ErrDenied
 			}
 			if live.lease.Adapter == model.WorkspaceAdapter && renew {
