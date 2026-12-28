@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -162,8 +163,8 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 	rc, e := admin.NodeV1().RuntimeClasses().Get(ctx, policy.RuntimeClass, meta.GetOptions{})
 	combinedMust(t, e)
 	combinedMust(t, policy.ValidateRuntimeClass(rc))
-	controllerNS := "delegrove-combined-control-" + suffix
-	_, e = admin.CoreV1().Namespaces().Create(ctx, &core.Namespace{ObjectMeta: meta.ObjectMeta{Name: controllerNS}}, meta.CreateOptions{})
+	controllerNS := "delegrove-workspace-control-" + suffix
+	controlNS, e := admin.CoreV1().Namespaces().Create(ctx, &core.Namespace{ObjectMeta: meta.ObjectMeta{Name: controllerNS, Labels: map[string]string{"delegrove.io/workspace-control": "true"}}}, meta.CreateOptions{})
 	combinedMust(t, e)
 	as := func(account string) *kubernetes.Clientset {
 		t.Helper()
@@ -319,26 +320,101 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 	phaseClient, e := NewWorkspacePhaseClient(controller, phaseCA.cert)
 	combinedMust(t, e)
 
-	phaseActor := as("phase-controller")
-	pr, e := kube.WorkspacePhaseAccessObjects(allocation, controllerNS, "phase-controller")
+	// The static provisioning reader above is separate. All actual phase
+	// and reclaim operations now use the durable manager and per-execution
+	// short-lived tokens, not the fixture's admin impersonation client.
+	const apiAudience = "https://kubernetes.default.svc.cluster.local"
+	apiPod, e := admin.CoreV1().Pods("kube-system").Get(ctx, "kube-apiserver-"+nodes.Items[0].Name, meta.GetOptions{})
 	combinedMust(t, e)
-	for _, o := range pr {
-		createRole(o)
+	audienceOK := false
+	for _, c := range apiPod.Spec.Containers {
+		for _, arg := range append(append([]string{}, c.Command...), c.Args...) {
+			if arg == "--service-account-issuer="+apiAudience {
+				audienceOK = true
+			}
+		}
 	}
-	agentActor := as("agent-controller")
-	ar, e := kube.WorkspaceAgentAccessObjects(allocation, controllerNS, "agent-controller")
-	combinedMust(t, e)
-	for _, o := range ar {
-		createRole(o)
+	if !audienceOK {
+		t.Fatal("unexpected disposable API token audience")
+	}
+	manager := workspace.CapabilityManager{Journal: j, Provider: kube.WorkspaceCapabilityProvider{Core: admin.CoreV1(), RBAC: admin.RbacV1(), Authorization: admin.AuthorizationV1()}, Audience: apiAudience}
+	// The fixture is a single trusted coordinator with no competing worker.
+	// Each manager operation also rechecks the current fenced journal;
+	// production must additionally hold its dedicated advisory guard.
+	fenceGuard := func(ctx context.Context) error {
+		_, _, e := j.Inspect(ctx, r)
+		return e
+	}
+	launchGuard := func(ctx context.Context) error {
+		if e := fenceGuard(ctx); e != nil {
+			return e
+		}
+		return storeAPI.RecheckBound(ctx, allocation, bound)
+	}
+	acquire := func(actor, mode string, generation int64) (kube.WorkspaceCapabilityPlan, *kube.WorkspaceCapabilityClient) {
+		t.Helper()
+		p := kube.WorkspaceCapabilityPlan{Workspace: allocation, Bound: bound, ControlNamespace: controllerNS, ControlNamespaceUID: controlNS.UID, HolderID: r.HolderID, Fence: r.Fence, Generation: generation, Actor: actor, Mode: mode}
+		guard := launchGuard
+		if actor == kube.WorkspaceReclaimActor {
+			guard = fenceGuard
+		}
+		for i := 0; i < 12; i++ {
+			advance, e := manager.ProvisionStep(ctx, r, p, guard)
+			combinedMust(t, e)
+			if advance.Ready {
+				client, e := kube.NewWorkspaceCapabilityClient(cfg.Host, cfg.CAData, p, advance.Token)
+				combinedMust(t, e)
+				t.Cleanup(client.Close)
+				return p, client
+			}
+		}
+		t.Fatal("capability manager did not issue within bounded steps")
+		return p, nil
+	}
+	retire := func(p kube.WorkspaceCapabilityPlan, client *kube.WorkspaceCapabilityClient) {
+		t.Helper()
+		client.Close()
+		d, e := p.Digest()
+		combinedMust(t, e)
+		wait(30*time.Second, func() (bool, error) {
+			done, e := manager.RevokeStep(ctx, r, d, fenceGuard)
+			if errors.Is(e, kube.ErrUncertain) {
+				return false, nil
+			}
+			return done, e
+		})
+		t.Logf("Durable %s generation %d revoked with exact Kubernetes denial witness", p.Actor, p.Generation)
+	}
+	phaseClients := func(p kube.WorkspaceCapabilityPlan, client *kube.WorkspaceCapabilityClient, phase string) (kube.PodAPI, kube.PhaseSecretAPI) {
+		t.Helper()
+		pods, secrets, e := client.Phase(p)
+		combinedMust(t, e)
+		name := "dg-" + strings.ReplaceAll(r.ExecutionID.String(), "-", "") + "-" + fmt.Sprint(r.Fence)
+		switch phase {
+		case workspace.Stage:
+			name += "-s"
+		case workspace.Collector:
+			name += "-c"
+		case workspace.Agent:
+		default:
+			t.Fatal("unknown phase")
+		}
+		// Fresh RBAC bindings may require cache convergence. Read only the
+		// exact intended name before the durable external create intent.
+		wait(20*time.Second, func() (bool, error) {
+			_, e := pods.Get(ctx, name, meta.GetOptions{})
+			if apierrors.IsNotFound(e) {
+				return true, nil
+			}
+			if apierrors.IsForbidden(e) {
+				return false, nil
+			}
+			return false, kube.ErrUncertain
+		})
+		return pods, secrets
 	}
 	attempt := kube.Attempt{ExecutionID: r.ExecutionID, Fence: r.Fence, CPUMilli: session.CPUMilli, MemoryMiB: session.MemoryMiB, ScratchMiB: session.ScratchMiB, Processes: session.Processes, Seconds: 150}
 	transferPolicy := kube.WorkspaceTransferPolicy{Sandbox: policy, HelperImage: transferImage, BrokerOrigin: "https://" + net.JoinHostPort(phaseIP.String(), "8443")}
-	phaseProvider := func(phase string) *kube.WorkspacePhaseProvider {
-		t.Helper()
-		p, e := kube.NewWorkspacePhaseProvider(phaseActor.CoreV1().Pods(ns.Name), phaseActor.CoreV1().Secrets(ns.Name), storeAPI, transferPolicy, attempt, allocation, bound, phase, rc)
-		combinedMust(t, e)
-		return p
-	}
 	agentAttempt := attempt
 	agentAttempt.Seconds = 240
 	start := func(p *kube.WorkspacePhaseProvider, phase string, seconds int64) (workspace.PhaseIdentity, kube.Handle) {
@@ -440,7 +516,14 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 	}
 	transfer := func(phase string) {
 		t.Helper()
-		p := phaseProvider(phase)
+		generation := int64(1)
+		if phase == workspace.Collector {
+			generation = 2
+		}
+		cap, client := acquire(kube.WorkspaceTransferActor, kube.WorkspaceLaunchCapability, generation)
+		pods, secrets := phaseClients(cap, client, phase)
+		p, e := kube.NewWorkspacePhaseProvider(pods, secrets, storeAPI, transferPolicy, attempt, allocation, bound, phase, rc)
+		combinedMust(t, e)
 		id, h := start(p, phase, attempt.Seconds)
 		key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		combinedMust(t, e)
@@ -458,6 +541,7 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 		combinedMust(t, e)
 		combinedMust(t, j.ObservePhaseSecret(ctx, r, id, secret))
 		finish(p, id, h, secret)
+		retire(cap, client)
 	}
 	if _, e = controller.WorkspaceAgentInput(ctx, r); e == nil {
 		t.Fatal("input available before positive stage stop")
@@ -471,7 +555,9 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 	inputPin, e := workspace.PinnedAgentInput(w)
 	combinedMust(t, e)
 	inputDigest := inputPin.Digest
-	agentProvider, e := kube.NewWorkspaceAgentProvider(agentActor.CoreV1().Pods(ns.Name), agentActor.CoreV1().Secrets(ns.Name), storeAPI, kube.WorkspaceAgentPolicy{Sandbox: policy, AgentImage: agentImage, BridgeImage: bridgeImage, BrokerOrigin: "https://" + net.JoinHostPort(inferenceIP.String(), "8443"), ModelAlias: frozen.Manifest.ModelAlias, ManifestDigest: frozen.ManifestDigest, InputDigest: inputDigest}, agentAttempt, allocation, bound, rc)
+	agentCap, agentClient := acquire(kube.WorkspaceAgentActor, kube.WorkspaceLaunchCapability, 1)
+	agentPods, agentSecrets := phaseClients(agentCap, agentClient, workspace.Agent)
+	agentProvider, e := kube.NewWorkspaceAgentProvider(agentPods, agentSecrets, storeAPI, kube.WorkspaceAgentPolicy{Sandbox: policy, AgentImage: agentImage, BridgeImage: bridgeImage, BrokerOrigin: "https://" + net.JoinHostPort(inferenceIP.String(), "8443"), ModelAlias: frozen.Manifest.ModelAlias, ManifestDigest: frozen.ManifestDigest, InputDigest: inputDigest}, agentAttempt, allocation, bound, rc)
 	combinedMust(t, e)
 	agentID, agentHandle := start(agentProvider, workspace.Agent, agentAttempt.Seconds)
 	activate(agentProvider, agentID, agentHandle)
@@ -496,6 +582,7 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 	combinedMust(t, e)
 	combinedMust(t, j.ObservePhaseSecret(ctx, r, agentID, agentSecret))
 	finish(agentProvider, agentID, agentHandle, agentSecret)
+	retire(agentCap, agentClient)
 	if !x.workspaceWrite.Load() || !x.workspaceEdited.Load() || x.chatCalls.Load() < 3 {
 		t.Fatal("actual pinned CLI did not perform both tool round trips")
 	}
@@ -518,13 +605,19 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 		t.Fatal("unfinalized candidate visible")
 	}
 	combinedMust(t, controller.ObserveWorkspaceResult(ctx, r))
-	reclaimerActor := as("reclaimer")
-	reclaimRoles, e := kube.WorkspaceReclaimAccessObjects(allocation, bound, controllerNS, "reclaimer")
+	reclaimCap, reclaimClient := acquire(kube.WorkspaceReclaimActor, kube.WorkspaceCleanupCapability, 1)
+	reclaimer, e := reclaimClient.Reclaimer(reclaimCap)
 	combinedMust(t, e)
-	for _, o := range reclaimRoles {
-		createRole(o)
-	}
-	reclaimer := kube.WorkspaceReclaimAPI{Reader: workspaceAPI(reclaimerActor), Claims: reclaimerActor.CoreV1().PersistentVolumeClaims(ns.Name), Pods: reclaimerActor.CoreV1().Pods(ns.Name)}
+	wait(20*time.Second, func() (bool, error) {
+		c, e := reclaimer.Reader.Claims.Get(ctx, bound.Claim.Name, meta.GetOptions{})
+		if apierrors.IsForbidden(e) {
+			return false, nil
+		}
+		if e != nil || c == nil || c.UID != bound.Claim.UID {
+			return false, kube.ErrUncertain
+		}
+		return true, nil
+	})
 	proof, e := reclaimer.Prepare(ctx, allocation, bound, func(ctx context.Context) error { return j.CanReclaim(ctx, r, bound) })
 	combinedMust(t, e)
 	combinedMust(t, j.RequestReclaim(ctx, r, proof))
@@ -532,6 +625,20 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 		return reclaimer.Reconcile(ctx, allocation, proof, func(ctx context.Context) error { return j.CheckReclaim(ctx, r, proof) })
 	})
 	combinedMust(t, j.ObserveReclaimed(ctx, r, proof))
+	if e = controller.FinishWorkspace(ctx, r); e == nil {
+		t.Fatal("terminal result accepted before reclaim capability revoked")
+	}
+	retire(reclaimCap, reclaimClient)
+	capabilities, e := j.InspectControllerCapabilities(ctx, r)
+	combinedMust(t, e)
+	if len(capabilities) != 4 {
+		t.Fatal("expected four durable actor grants")
+	}
+	for _, cap := range capabilities {
+		if cap.Grant.RevokedAt == nil || cap.Grant.TokenExpiresAt == nil {
+			t.Fatal("missing durable capability revocation or expiry receipt")
+		}
+	}
 	combinedMust(t, controller.FinishWorkspace(ctx, r))
 	got, e := resultStore.Get(ctx, f.f.alice, r.ExecutionID)
 	combinedMust(t, e)

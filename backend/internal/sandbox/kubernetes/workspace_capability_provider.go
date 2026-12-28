@@ -167,8 +167,9 @@ func (a WorkspaceCapabilityProvider) verifyCapabilityReceipt(ctx context.Context
 // serialization of the bearer value. Never log or store it; only its
 // expiry is recorded by the trusted factory's journal.
 type WorkspaceCapabilityToken struct {
-	bearer    string
-	ExpiresAt time.Time
+	bearer     string
+	planDigest string
+	ExpiresAt  time.Time
 }
 
 // BearerToken is only for constructing the trusted, scoped API client.
@@ -192,13 +193,17 @@ func (a WorkspaceCapabilityProvider) IssueCapabilityToken(ctx context.Context, p
 		return zero, e
 	}
 	token, e := a.Core.ServiceAccounts(p.ControlNamespace).CreateToken(ctx, name, &authentication.TokenRequest{Spec: authentication.TokenRequestSpec{Audiences: []string{audience}, ExpirationSeconds: ptr(int64(600))}}, meta.CreateOptions{})
-	if e != nil || token == nil || token.Status.Token == "" || len(token.Status.Token) > 16384 || !token.Status.ExpirationTimestamp.After(time.Now()) || token.Status.ExpirationTimestamp.After(time.Now().Add(11*time.Minute)) {
+	if e != nil || token == nil || !validCapabilityBearer(token.Status.Token) || !token.Status.ExpirationTimestamp.After(time.Now()) || token.Status.ExpirationTimestamp.After(time.Now().Add(11*time.Minute)) {
 		return zero, ErrUncertain
 	}
 	if e = a.verifyCapabilityReceipt(ctx, p, receipt, guard); e != nil {
 		return zero, e
 	}
-	return WorkspaceCapabilityToken{bearer: token.Status.Token, ExpiresAt: token.Status.ExpirationTimestamp.Time.UTC()}, nil
+	d, e := p.Digest()
+	if e != nil {
+		return zero, e
+	}
+	return WorkspaceCapabilityToken{bearer: token.Status.Token, planDigest: d, ExpiresAt: token.Status.ExpirationTimestamp.Time.UTC()}, nil
 }
 
 // ReconcileCapabilityRemoval is called after durable exact-UID delete

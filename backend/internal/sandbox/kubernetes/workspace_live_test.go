@@ -487,6 +487,34 @@ func TestWorkspaceLiveCSI(t *testing.T) {
 	checkAuth(tokenCfg, "get", "", "secrets", ns.Name, tokenAgentName+"-agent", true)
 	checkAuth(tokenCfg, "get", "", "secrets", ns.Name, tokenAgentName+"-s-transfer", false)
 	checkAuth(tokenCfg, "create", "", "pods", ns.Name, "", false)
+	// Exercise the actual production-shaped client transport using only the
+	// independently pinned API CA and this issued plan-bound capability.
+	// No admin kubeconfig credentials or impersonation can be inherited.
+	apiCA := cfg.CAData
+	if len(apiCA) == 0 && cfg.CAFile != "" {
+		apiCA, e = os.ReadFile(cfg.CAFile)
+		if e != nil {
+			t.Fatal("read disposable API CA", e)
+		}
+	}
+	scoped, e := NewWorkspaceCapabilityClient(cfg.Host, apiCA, cap, token)
+	if e != nil {
+		t.Fatal("construct scoped capability client", e)
+	}
+	defer scoped.Close()
+	scopedPods, scopedSecrets, e := scoped.Phase(cap)
+	if e != nil {
+		t.Fatal("derive exact agent phase clients", e)
+	}
+	if _, e = scopedSecrets.Get(ctx, tokenAgentName+"-agent", meta.GetOptions{}); !apierrors.IsNotFound(e) {
+		t.Fatal("scoped exact secret read should be authorized but absent", e)
+	}
+	if _, e = scopedSecrets.Get(ctx, tokenAgentName+"-s-transfer", meta.GetOptions{}); !apierrors.IsForbidden(e) {
+		t.Fatal("foreign transfer secret was not forbidden", e)
+	}
+	if _, e = scopedPods.Get(ctx, tokenAgentName, meta.GetOptions{}); !apierrors.IsNotFound(e) {
+		t.Fatal("scoped exact pod read should be authorized but absent", e)
+	}
 	for i := len(grant.Objects) - 1; i >= 0; i-- {
 		waitFor(15*time.Second, func() (bool, error) {
 			return capProvider.ReconcileCapabilityRemoval(ctx, cap, i, grant.Objects[i], capGuard)
@@ -506,7 +534,18 @@ func TestWorkspaceLiveCSI(t *testing.T) {
 		}
 		return true, nil
 	})
-	t.Log("Management provider issued exact explicit-audience token and verified all retired capability rules denied after exact object removal")
+	waitFor(20*time.Second, func() (bool, error) {
+		_, e := scopedSecrets.Get(ctx, tokenAgentName+"-agent", meta.GetOptions{})
+		if apierrors.IsForbidden(e) || apierrors.IsUnauthorized(e) {
+			return true, nil
+		}
+		if apierrors.IsNotFound(e) { // RBAC/SA cache has not converged.
+			return false, nil
+		}
+		return false, ErrUncertain
+	})
+	scoped.Close()
+	t.Log("Scoped API client used exact explicit-audience token, denied foreign access and lost privilege after actual revocation")
 	pods := admin.Pods(ns.Name)
 	start := func(p WorkspacePlan, b BoundWorkspace, phase, name, script string, ready bool) *core.Pod {
 		t.Helper()
