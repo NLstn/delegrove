@@ -59,6 +59,7 @@ type strictPhasePods struct {
 	loseCreate, losePatch, loseDelete bool
 	conflictDelete, conflictPatch     bool
 	conflictSameRV                    bool
+	failGatedDuringDelete             bool
 }
 
 func (p *strictPhasePods) Create(ctx context.Context, o *core.Pod, opt meta.CreateOptions) (*core.Pod, error) {
@@ -95,6 +96,9 @@ func (p *strictPhasePods) Delete(ctx context.Context, n string, o meta.DeleteOpt
 		return apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, n, errors.New("resourceVersion advanced"))
 	}
 	e := p.fakePods.Delete(ctx, n, o)
+	if e == nil && p.p != nil && p.failGatedDuringDelete && p.p.DeletionTimestamp != nil && p.p.Spec.NodeName == "" {
+		p.p.Status.Phase = core.PodFailed
+	}
 	if e == nil && p.loseDelete {
 		return errors.New("lost delete reply")
 	}
@@ -353,6 +357,7 @@ func testWorkspacePhaseCleanupRechecksRejectedResourceVersion(t *testing.T, same
 		t.Fatal(e)
 	}
 	pods.conflictSameRV = same
+	pods.failGatedDuringDelete = true
 	pods.conflictDelete = true
 	if done, e := c.ReleasePod(ctx, stop, guard); done || e != nil || pods.deletes != 0 || pods.patches != 0 || pods.p.DeletionTimestamp != nil {
 		t.Fatal("RV rejection did not hold exact Pod", e)
@@ -361,6 +366,36 @@ func testWorkspacePhaseCleanupRechecksRejectedResourceVersion(t *testing.T, same
 	if done, e := c.ReleasePod(ctx, stop, guard); done || e != nil || pods.deletes != 1 || pods.patches != 0 || pods.p.DeletionTimestamp == nil {
 		t.Fatal("finalizer RV rejection did not hold cleanup", e)
 	}
+	if _, e = c.ObserveStop(ctx, h, WorkspacePhaseNeverActivated, guard); e == nil {
+		t.Fatal("fresh Failed observation accepted as never activated")
+	}
+	exact := pods.p.DeepCopy()
+	pods.p.DeletionTimestamp = nil
+	if done, e := c.ReleasePod(ctx, stop, guard); done || e == nil || pods.patches != 0 {
+		t.Fatal("non-deleting Failed Pod accepted", e)
+	}
+	pods.p = exact.DeepCopy()
+	pods.p.Spec.NodeName = "assigned-node"
+	if done, e := c.ReleasePod(ctx, stop, guard); done || e == nil || pods.patches != 0 {
+		t.Fatal("assigned Failed Pod accepted", e)
+	}
+	pods.p = exact.DeepCopy()
+	now := meta.Now()
+	pods.p.Status.StartTime = &now
+	if done, e := c.ReleasePod(ctx, stop, guard); done || e == nil || pods.patches != 0 {
+		t.Fatal("Failed Pod with start evidence accepted", e)
+	}
+	pods.p = exact.DeepCopy()
+	pods.p.Status.ContainerStatuses = []core.ContainerStatus{{Name: "workspace-stage"}}
+	if done, e := c.ReleasePod(ctx, stop, guard); done || e == nil || pods.patches != 0 {
+		t.Fatal("Failed Pod with container evidence accepted", e)
+	}
+	pods.p = exact.DeepCopy()
+	pods.p.Status.Reason = "NodeLost"
+	if done, e := c.ReleasePod(ctx, stop, guard); done || e == nil || pods.patches != 0 {
+		t.Fatal("NodeLost accepted", e)
+	}
+	pods.p = exact.DeepCopy()
 	replacement := pods.p.DeepCopy()
 	pods.p.UID = "replacement"
 	if done, e := c.ReleasePod(ctx, stop, guard); done || e == nil || pods.patches != 0 {
