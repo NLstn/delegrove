@@ -25,6 +25,7 @@ type mcpFixture struct {
 	jira                          *httptest.Server
 	calls, identities, unexpected atomic.Int64
 	onIssue                       atomic.Pointer[func()]
+	issueStatus                   atomic.Int32
 }
 
 func makeMCPFixture(t *testing.T) *mcpFixture {
@@ -54,6 +55,11 @@ func makeMCPFixture(t *testing.T) *mcpFixture {
 			_ = json.NewEncoder(w).Encode(map[string]any{"key": key, "active": true})
 		case strings.HasPrefix(r.URL.Path, "/rest/api/2/issue/"+project+"-") && len(r.URL.Query()) == 1 && r.URL.Query().Get("fields") == "project,summary,status,issuetype,description":
 			x.calls.Add(1)
+			if status := x.issueStatus.Load(); status != 0 {
+				w.WriteHeader(int(status))
+				_, _ = w.Write([]byte(jiraAliceFixturePAT))
+				return
+			}
 			if hook := x.onIssue.Load(); hook != nil {
 				(*hook)()
 			}
@@ -178,6 +184,34 @@ func TestMCPWorkloadAuthorizationAndProtocol(t *testing.T) {
 	if x.calls.Load() != 2 || x.unexpected.Load() != 0 {
 		t.Fatal("unexpected Jira calls")
 	}
+	var audit []model.MCPInvocation
+	if e := x.f.db.Find(&audit).Error; e != nil || len(audit) != 2 {
+		t.Fatal("wrong audit count", e)
+	}
+	for _, a := range audit {
+		if a.Outcome != "succeeded" || a.Tool != JiraGetIssueTool || a.FinishedAt == nil || a.FinishedAt.Before(a.StartedAt) {
+			t.Fatal("missing completed sanitized audit")
+		}
+		switch a.ExecutionID {
+		case alice.ExecutionID:
+			if a.OwnerID != x.f.alice.Owner || a.TeamID != x.f.alice.Team || a.SessionID != alice.SessionID {
+				t.Fatal("Alice audit scope mismatch")
+			}
+		case bob.ExecutionID:
+			if a.OwnerID != x.f.bob.Owner || a.TeamID != x.f.bob.Team || a.SessionID != bob.SessionID {
+				t.Fatal("Bob audit scope mismatch")
+			}
+		default:
+			t.Fatal("unexpected audit scope")
+		}
+	}
+	raw, _ := json.Marshal(audit)
+	for _, secret := range []string{jiraAliceFixturePAT, jiraBobFixturePAT, "ALPHA-42", "BETA-2", "DELEGROVE_JIRA_SYNTHETIC", ticket, bobTicket} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatal("sensitive data in audit")
+		}
+	}
+
 	// An explicit Jira ticket cannot survive changed generation, even if the
 	// same upstream identity remains approved. Old inference still works.
 	if _, e = x.broker.Put(t.Context(), x.f.alice, "jira-personal", 1, jiraAliceFixturePAT); e != nil {
@@ -260,6 +294,11 @@ func TestMCPRevocationDuringProviderAndHTTPBoundaries(t *testing.T) {
 	if e = x.f.db.Take(&budget, "execution_id = ?", ref.ExecutionID).Error; e != nil || budget.ActiveID != nil {
 		t.Fatal("reservation not released", e)
 	}
+	var denied model.MCPInvocation
+	if e = x.f.db.Take(&denied, "execution_id = ?", ref.ExecutionID).Error; e != nil || denied.Outcome != "denied" || denied.FinishedAt == nil {
+		t.Fatal("revoked invocation not audited", e)
+	}
+
 	// Direct invocation with the validated proof, concurrent reservation denial.
 	renewed, e := x.broker.IssueJiraFixtureTicket(t.Context(), ref, "litellm-personal")
 	if e != nil {
@@ -274,7 +313,72 @@ func TestMCPRevocationDuringProviderAndHTTPBoundaries(t *testing.T) {
 	if _, _, e = x.broker.reserveMCP(t.Context(), digest, proof, "ALPHA-42"); e != ErrConflict {
 		t.Fatal("concurrent MCP reservation accepted", e)
 	}
-	x.broker.releaseMCP(ref.ExecutionID, claim)
+	// Expire a synthetic crashed reservation, then claim a successor. Old
+	// completion must never overwrite interrupted evidence or clear successor.
+	expired := time.Now().UTC().Add(-time.Second)
+	if e = x.f.db.Model(&model.MCPBudget{}).Where("execution_id = ?", ref.ExecutionID).Update("active_until", expired).Error; e != nil {
+		t.Fatal(e)
+	}
+	if e = x.f.db.Model(&model.MCPInvocation{}).Where("id = ?", claim).Updates(map[string]any{"started_at": expired.Add(-time.Second), "expires_at": expired}).Error; e != nil {
+		t.Fatal(e)
+	}
+	_, next, e := x.broker.reserveMCP(t.Context(), digest, proof, "ALPHA-42")
+	if e != nil || next == claim {
+		t.Fatal("successor reservation failed", e)
+	}
+	if e = x.broker.finishMCP(t.Context(), ref, claim, "interrupted", nil); e == nil {
+		t.Fatal("late old completion accepted")
+	}
+	var prior model.MCPInvocation
+	if e = x.f.db.Take(&prior, "id = ?", claim).Error; e != nil || prior.Outcome != "interrupted" || prior.FinishedAt == nil {
+		t.Fatal("crashed invocation not retired", e)
+	}
+	if e = x.f.db.Take(&budget, "execution_id = ?", ref.ExecutionID).Error; e != nil || budget.ActiveID == nil || *budget.ActiveID != next {
+		t.Fatal("late old completion disturbed successor", e)
+	}
+	if e = x.broker.finishMCP(t.Context(), ref, next, "interrupted", nil); e != nil {
+		t.Fatal(e)
+	}
+}
+func TestMCPAuditProviderFailureAndWriteFailure(t *testing.T) {
+	x := makeMCPFixture(t)
+	ref := x.f.executionAdapter(t, x.f.alice, model.KubernetesOpenCodeAdapter)
+	ca := makeWorkloadCA(t)
+	server := inferenceServer(t, x.broker, ca)
+	client := inferenceClient(t, server, ca.credential(t, ref))
+	ticket, e := x.broker.IssueJiraFixtureTicket(t.Context(), ref, "litellm-personal")
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, test := range []struct {
+		status  int32
+		outcome string
+	}{{429, "rate_limited"}, {500, "unavailable"}} {
+		x.issueStatus.Store(test.status)
+		out := mcpRPC(t, client, server.URL, ticket, issueBody("ALPHA-42"), 200)
+		if !strings.Contains(out, `"isError":true`) {
+			t.Fatal("failed tool succeeded")
+		}
+		var count int64
+		if e = x.f.db.Model(&model.MCPInvocation{}).Where("execution_id = ? AND outcome = ? AND finished_at IS NOT NULL", ref.ExecutionID, test.outcome).Count(&count).Error; e != nil || count != 1 {
+			t.Fatalf("missing %s audit: %v", test.outcome, e)
+		}
+	}
+	x.issueStatus.Store(0)
+	reads := x.f.v.readCount()
+	calls := x.calls.Load()
+	// Simulate unavailable durable audit storage in this disposable database.
+	if e = x.f.db.Migrator().DropTable(&model.MCPInvocation{}); e != nil {
+		t.Fatal(e)
+	}
+	out := mcpRPC(t, client, server.URL, ticket, issueBody("ALPHA-42"), 200)
+	if !strings.Contains(out, `"isError":true`) || x.calls.Load() != calls || x.f.v.readCount() != reads {
+		t.Fatal("missing audit storage did not fail before upstream")
+	}
+	var budget model.MCPBudget
+	if e = x.f.db.Take(&budget, "execution_id = ?", ref.ExecutionID).Error; e != nil || budget.Calls != 2 || budget.ActiveID != nil {
+		t.Fatal("failed reservation not rolled back", e)
+	}
 }
 func TestOpenCodeJiraFixtureCLI(t *testing.T) {
 	binary := os.Getenv("DELEGROVE_TEST_OPENCODE_BINARY")
