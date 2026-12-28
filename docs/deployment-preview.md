@@ -192,6 +192,8 @@ and print the proposed Kubernetes roles for inspection:
 delegrove-workspace-control --config /etc/delegrove/workspace-control/config.json \
   --confirm-disposable --check-config
 delegrove-workspace-control --config /etc/delegrove/workspace-control/config.json \
+  --confirm-disposable --render-admission > reviewed-admission.json
+delegrove-workspace-control --config /etc/delegrove/workspace-control/config.json \
   --confirm-disposable --render-roles > reviewed-roles.json
 ```
 
@@ -199,10 +201,18 @@ These commands do not configure a cluster or attest an installation. The sandbox
 rendered static manager permissions cover creation and binding of narrower
 short-lived execution roles without wildcard, bind, escalate or impersonate
 privileges. Kubernetes RBAC cannot constrain dynamic ClusterRole creation
-and deletion to a name prefix. Use only a dedicated disposable runner
-cluster here; production requires independent admission constraints and
-validation. Inspection is read-only and separately scoped. Inspect and
-provision the roles and identities explicitly. Run the managed migration,
+and deletion to a name prefix. The separately rendered fail-closed Kubernetes
+admission policies constrain cluster-level creates and deletes to the exact
+installation-owned reclaim-reader role and binding shape. They limit the
+manager rather than granting authority. Inspect and install the two policies
+and denying bindings before the management roles; the private controller
+requires completed warning-free type checking and rechecks the exact specs
+with the independent read-only inspector at startup and capability allocation.
+The guard does not replace the dedicated runner cluster, per-execution journal,
+or remaining namespaced Pod admission qualification. Drain and positively
+revoke existing capabilities before upgrading from older objects without
+installation labels; never hand-label an existing grant to bypass
+reconciliation. Inspect and provision the roles and identities explicitly. Run the managed migration,
 then as database owner grant schema USAGE to the separate
 `delegrove_workspace_control` login and apply
 `scripts/workspace-control-grants.sql` using the intended schema's search
@@ -210,9 +220,11 @@ path. Do not assign these grants to the API, queue worker or workloads.
 The control process refuses broad administrative credentials and writes to
 browser identity, membership, stored connections, worker fences and stop
 evidence. With `WORKSPACE_CONTROL_DATABASE_URL` mounted independently,
-starting the executable without either dry-run flag performs live runner
+starting the executable without a dry-run flag performs live runner
 verification and checks the exact role and storage pins before opening any
 listener. The hosted lifecycle test uses restricted control DB/manager/
-inspection identities, but a full separately launched controller process
-and two-team preview deployment remain qualification gates. Do not expose
+inspection identities; the hosted standalone startup test also requires
+rejected stale pins and missing admission guard, live isolation/resource
+probes, distinct TLS route boundaries and clean shutdown. The complete
+two-team preview deployment remains a qualification gate. Do not expose
 these listeners publicly or use real provider credentials before that review.
