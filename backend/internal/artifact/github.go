@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 var (
@@ -65,13 +66,28 @@ func validGithubBranch(branch string) bool {
 // Never populate it from arbitrary task input. Only the exact checked repo
 // and commit may be staged; renamed/transferred installations fail closed.
 type GitHubBinding struct {
-	UserID, AppID, InstallationID, OwnerID, RepositoryID int64
-	Owner, Repository, Branch                            string
+	UserID         int64  `json:"userId"`
+	AppID          int64  `json:"appId"`
+	InstallationID int64  `json:"installationId"`
+	OwnerID        int64  `json:"ownerId"`
+	RepositoryID   int64  `json:"repositoryId"`
+	Owner          string `json:"owner"`
+	Repository     string `json:"repository"`
+	Branch         string `json:"branch"`
 }
 
+func (b GitHubBinding) Valid() bool { return b.valid() }
 func (b GitHubBinding) valid() bool {
 	return b.UserID > 0 && b.AppID > 0 && b.InstallationID > 0 && b.OwnerID > 0 && b.RepositoryID > 0 && githubOwnerPattern.MatchString(b.Owner) && githubRepoPattern.MatchString(b.Repository) && b.Repository != "." && b.Repository != ".." && validGithubBranch(b.Branch)
 }
+func (b GitHubBinding) MatchesRepositoryURL(raw string) bool {
+	if !b.valid() {
+		return false
+	}
+	canonical := "https://github.com/" + b.Owner + "/" + b.Repository
+	return strings.EqualFold(raw, canonical) || strings.EqualFold(raw, canonical+".git")
+}
+func ValidGitHubUserToken(token string) bool   { return validGithubToken(token) }
 func (b GitHubBinding) repositoryPath() string { return "/repos/" + b.Owner + "/" + b.Repository }
 
 type GitHubAuthorization struct {
@@ -86,14 +102,58 @@ func (a GitHubAuthorization) Tree() string   { return a.tree }
 // issues the narrowly constructed GET requests below. It stores no user
 // credentials, does not support caller-controlled URLs, redirects or writes,
 // and does not consult the user's Git configuration or ambient proxies.
-// The production auth/vault binding and task dispatcher are deliberately not
-// wired yet; the package is tested using only disposable local TLS fixtures.
+// The trusted connection resolver can use this native verifier; production
+// task dispatch and workload transport remain separate. Tests use disposable TLS fixtures.
 type GitHubMaterializer struct {
 	origin string
 	client *http.Client
+	guard  func(context.Context) error
 }
 
 func NewGitHubMaterializer() *GitHubMaterializer { return newGitHubMaterializer(githubOrigin, nil) }
+
+// NewGitHubFixtureMaterializer allows only literal loopback HTTPS and an
+// explicit fixture CA for trusted tests of the native provider protocol.
+// It is not a production policy option or an Enterprise-host configurator.
+func NewGitHubFixtureMaterializer(origin string, roots *x509.CertPool) *GitHubMaterializer {
+	u, e := url.Parse(origin)
+	if e != nil || roots == nil || net.ParseIP(u.Hostname()) == nil || !net.ParseIP(u.Hostname()).IsLoopback() {
+		return nil
+	}
+	return newGitHubMaterializer(origin, roots)
+}
+func (m *GitHubMaterializer) withGuard(recheck func(context.Context) error) *GitHubMaterializer {
+	if m == nil {
+		return nil
+	}
+	copy := *m
+	// Preserve an existing guard (e.g. stage -> authorize), and compose any
+	// additional trusted check, never silently widen a previously bound read.
+	previous := m.guard
+	if previous == nil {
+		copy.guard = recheck
+	} else if recheck != nil {
+		copy.guard = func(ctx context.Context) error {
+			if e := previous(ctx); e != nil {
+				return e
+			}
+			return recheck(ctx)
+		}
+	}
+	return &copy
+}
+func (m *GitHubMaterializer) check(ctx context.Context) error {
+	if e := ctx.Err(); e != nil {
+		return e
+	}
+	if m == nil {
+		return ErrGitHubUnavailable
+	}
+	if m.guard != nil {
+		return m.guard(ctx)
+	}
+	return nil
+}
 func newGitHubMaterializer(origin string, roots *x509.CertPool) *GitHubMaterializer {
 	// A nonofficial origin is only used by package-private loopback tests.
 	u, e := url.Parse(origin)
@@ -116,6 +176,9 @@ func (m *GitHubMaterializer) Close() {
 func (m *GitHubMaterializer) get(ctx context.Context, token, path string, limit int64, out any) error {
 	if m == nil || !validGithubToken(token) || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || limit <= 0 {
 		return ErrRepositoryAccess
+	}
+	if e := m.check(ctx); e != nil {
+		return e
 	}
 	req, e := http.NewRequestWithContext(ctx, "GET", m.origin+path, nil)
 	if e != nil {
@@ -162,9 +225,71 @@ func (m *GitHubMaterializer) get(ctx context.Context, token, path string, limit 
 	if int64(len(data)) > limit {
 		return ErrLimit
 	}
+	if e = m.check(ctx); e != nil {
+		return e
+	}
+	if !utf8.Valid(data) {
+		return ErrGitHubUnavailable
+	}
+	scan := json.NewDecoder(bytes.NewReader(data))
+	if e = scanGitHubJSON(scan, 0); e != nil {
+		return ErrGitHubUnavailable
+	}
+	if _, e = scan.Token(); e != io.EOF {
+		return ErrGitHubUnavailable
+	}
 	d := json.NewDecoder(bytes.NewReader(data))
 	if d.Decode(out) != nil || d.Decode(new(any)) != io.EOF {
 		return ErrGitHubUnavailable
+	}
+	return m.check(ctx)
+}
+
+// GitHub includes unknown fields in native JSON responses. Reject duplicate
+// or case-alias object keys and deeply nested/trailing malformed responses
+// before decoding security-relevant typed fields; unknown values are never
+// treated as an authority or followed as a URL.
+func scanGitHubJSON(d *json.Decoder, depth int) error {
+	if depth > 64 {
+		return ErrGitHubUnavailable
+	}
+	token, e := d.Token()
+	if e != nil {
+		return e
+	}
+	switch token {
+	case json.Delim('{'):
+		seen := map[string]bool{}
+		for d.More() {
+			k, e := d.Token()
+			name, ok := k.(string)
+			if e != nil || !ok || seen[strings.ToLower(name)] {
+				return ErrGitHubUnavailable
+			}
+			for _, r := range name {
+				if r > 127 {
+					return ErrGitHubUnavailable
+				}
+			}
+			seen[strings.ToLower(name)] = true
+			if e = scanGitHubJSON(d, depth+1); e != nil {
+				return e
+			}
+		}
+		end, e := d.Token()
+		if e != nil || end != json.Delim('}') {
+			return ErrGitHubUnavailable
+		}
+	case json.Delim('['):
+		for d.More() {
+			if e = scanGitHubJSON(d, depth+1); e != nil {
+				return e
+			}
+		}
+		end, e := d.Token()
+		if e != nil || end != json.Delim(']') {
+			return ErrGitHubUnavailable
+		}
 	}
 	return nil
 }
@@ -197,37 +322,36 @@ func pageQuery(page int) string { return "?per_page=100&page=" + strconv.Itoa(pa
 func (m *GitHubMaterializer) Authorize(ctx context.Context, b GitHubBinding, commit, token string) (GitHubAuthorization, error) {
 	return m.authorizeChecked(ctx, b, commit, token, nil)
 }
+func (m *GitHubMaterializer) AuthorizeChecked(ctx context.Context, b GitHubBinding, commit, token string, recheck func(context.Context) error) (GitHubAuthorization, error) {
+	return m.authorizeChecked(ctx, b, commit, token, recheck)
+}
 
 // recheck is supplied only by trusted service code. Revalidate local
 // authority immediately before and after each read, not only around the
 // complete multi-request repository authorization sequence.
-func (m *GitHubMaterializer) authorizeChecked(ctx context.Context, b GitHubBinding, commit, token string, recheck func(context.Context) error) (GitHubAuthorization, error) {
+// VerifyRepository checks native user/app/installation/repository identity
+// and read-only access without assuming a task's commit. Used for credential
+// enrollment and test; each task must still separately Authorize its pin.
+func (m *GitHubMaterializer) VerifyRepository(ctx context.Context, b GitHubBinding, token string, recheck func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	var out GitHubAuthorization
-	if !b.valid() || !hashPattern.MatchString(commit) || !validGithubToken(token) {
-		return out, ErrRepositoryAccess
+	m = m.withGuard(recheck)
+	if e := m.verifyRepository(ctx, b, token); e != nil {
+		return e
 	}
-	get := func(path string, limit int64, out any) error {
-		if recheck != nil {
-			if e := recheck(ctx); e != nil {
-				return e
-			}
-		}
-		if e := m.get(ctx, token, path, limit, out); e != nil {
-			return e
-		}
-		if recheck != nil {
-			return recheck(ctx)
-		}
-		return nil
+	_, e := m.branchHead(ctx, b, token)
+	return e
+}
+func (m *GitHubMaterializer) verifyRepository(ctx context.Context, b GitHubBinding, token string) error {
+	if m == nil || !b.valid() || !validGithubToken(token) {
+		return ErrRepositoryAccess
 	}
 	var user githubIdentity
-	if e := get("/user", 1<<20, &user); e != nil {
-		return out, e
+	if e := m.get(ctx, token, "/user", 1<<20, &user); e != nil {
+		return e
 	}
 	if user.ID != b.UserID {
-		return out, ErrRepositoryAccess
+		return ErrRepositoryAccess
 	}
 	installed := false
 	for page := 1; page <= githubMaxPages; page++ {
@@ -235,16 +359,23 @@ func (m *GitHubMaterializer) authorizeChecked(ctx context.Context, b GitHubBindi
 			Total int                  `json:"total_count"`
 			Items []githubInstallation `json:"installations"`
 		}
-		if e := get("/user/installations"+pageQuery(page), 4<<20, &list); e != nil {
-			return out, e
+		if e := m.get(ctx, token, "/user/installations"+pageQuery(page), 4<<20, &list); e != nil {
+			return e
 		}
 		if list.Total < 0 || len(list.Items) > 100 || len(list.Items) > list.Total {
-			return out, ErrGitHubUnavailable
+			return ErrGitHubUnavailable
 		}
 		for _, i := range list.Items {
 			if i.ID == b.InstallationID {
 				if installed || i.AppID != b.AppID || i.Account.ID != b.OwnerID || i.TargetID != b.OwnerID || !bytes.Equal(bytes.TrimSpace(i.Suspended), []byte("null")) || i.Permissions["contents"] != "read" || i.Permissions["metadata"] != "read" {
-					return out, ErrRepositoryAccess
+					return ErrRepositoryAccess
+				}
+				// Source App should not have a write-capable permission;
+				// a later publication App is a separate trusted boundary.
+				for _, permission := range i.Permissions {
+					if permission != "read" && permission != "none" {
+						return ErrRepositoryAccess
+					}
 				}
 				installed = true
 			}
@@ -254,7 +385,7 @@ func (m *GitHubMaterializer) authorizeChecked(ctx context.Context, b GitHubBindi
 		}
 	}
 	if !installed {
-		return out, ErrRepositoryAccess
+		return ErrRepositoryAccess
 	}
 	allowed := false
 	for page := 1; page <= githubMaxPages; page++ {
@@ -263,16 +394,16 @@ func (m *GitHubMaterializer) authorizeChecked(ctx context.Context, b GitHubBindi
 			Items []githubRepository `json:"repositories"`
 		}
 		path := "/user/installations/" + strconv.FormatInt(b.InstallationID, 10) + "/repositories" + pageQuery(page)
-		if e := get(path, 4<<20, &list); e != nil {
-			return out, e
+		if e := m.get(ctx, token, path, 4<<20, &list); e != nil {
+			return e
 		}
 		if list.Total < 0 || len(list.Items) > 100 || len(list.Items) > list.Total {
-			return out, ErrGitHubUnavailable
+			return ErrGitHubUnavailable
 		}
 		for _, repo := range list.Items {
 			if repo.ID == b.RepositoryID {
 				if allowed || !repositoryMatches(b, repo) || !repo.Permissions["pull"] {
-					return out, ErrRepositoryAccess
+					return ErrRepositoryAccess
 				}
 				allowed = true
 			}
@@ -282,34 +413,41 @@ func (m *GitHubMaterializer) authorizeChecked(ctx context.Context, b GitHubBindi
 		}
 	}
 	if !allowed {
-		return out, ErrRepositoryAccess
+		return ErrRepositoryAccess
 	}
 	// Revalidate the canonical name immediately before using the name-based Git
 	// data API. This catches rename/transfer/recreation under the old path.
 	var repo githubRepository
-	if e := get(b.repositoryPath(), 2<<20, &repo); e != nil {
-		return out, e
+	if e := m.get(ctx, token, b.repositoryPath(), 2<<20, &repo); e != nil {
+		return e
 	}
 	if !repositoryMatches(b, repo) || !repo.Permissions["pull"] {
+		return ErrRepositoryAccess
+	}
+	return nil
+}
+
+func (m *GitHubMaterializer) authorizeChecked(ctx context.Context, b GitHubBinding, commit, token string, recheck func(context.Context) error) (GitHubAuthorization, error) {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	var out GitHubAuthorization
+	if !hashPattern.MatchString(commit) {
 		return out, ErrRepositoryAccess
 	}
+	m = m.withGuard(recheck)
+	if e := m.verifyRepository(ctx, b, token); e != nil {
+		return out, e
+	}
+	get := func(path string, limit int64, out any) error { return m.get(ctx, token, path, limit, out) }
 	// GitHub can retain objects from related forks. Access to a repository
 	// name plus a known SHA is not enough: prove the pinned commit is the tip
 	// or an ancestor of an explicitly operator-approved branch in this repo.
-	var ref struct {
-		Ref    string `json:"ref"`
-		Object struct {
-			Type string `json:"type"`
-			SHA  string `json:"sha"`
-		} `json:"object"`
-	}
-	if e := get(b.repositoryPath()+"/git/ref/heads/"+b.Branch, 1<<20, &ref); e != nil {
+	head, e := m.branchHead(ctx, b, token)
+	if e != nil {
 		return out, e
 	}
-	if ref.Ref != "refs/heads/"+b.Branch || ref.Object.Type != "commit" || !hashPattern.MatchString(ref.Object.SHA) {
-		return out, ErrRepositoryAccess
-	}
-	if ref.Object.SHA != commit {
+
+	if head != commit {
 		var comparison struct {
 			Status string `json:"status"`
 			Behind int    `json:"behind_by"`
@@ -321,7 +459,7 @@ func (m *GitHubMaterializer) authorizeChecked(ctx context.Context, b GitHubBindi
 				SHA string `json:"sha"`
 			} `json:"merge_base_commit"`
 		}
-		if e := get(b.repositoryPath()+"/compare/"+commit+"..."+ref.Object.SHA+"?per_page=1", 4<<20, &comparison); e != nil {
+		if e := get(b.repositoryPath()+"/compare/"+commit+"..."+head+"?per_page=1", 4<<20, &comparison); e != nil {
 			return out, e
 		}
 		if comparison.Status != "ahead" || comparison.Behind != 0 || comparison.Ahead <= 0 || comparison.Base.SHA != commit || comparison.MergeBase.SHA != commit {
@@ -342,6 +480,23 @@ func (m *GitHubMaterializer) authorizeChecked(ctx context.Context, b GitHubBindi
 	}
 	return GitHubAuthorization{binding: b, commit: commit, tree: c.Tree.SHA}, nil
 }
+func (m *GitHubMaterializer) branchHead(ctx context.Context, b GitHubBinding, token string) (string, error) {
+	var ref struct {
+		Ref    string `json:"ref"`
+		Object struct {
+			Type string `json:"type"`
+			SHA  string `json:"sha"`
+		} `json:"object"`
+	}
+	if e := m.get(ctx, token, b.repositoryPath()+"/git/ref/heads/"+b.Branch, 1<<20, &ref); e != nil {
+		return "", e
+	}
+	if ref.Ref != "refs/heads/"+b.Branch || ref.Object.Type != "commit" || !hashPattern.MatchString(ref.Object.SHA) {
+		return "", ErrRepositoryAccess
+	}
+	return ref.Object.SHA, nil
+}
+
 func repositoryMatches(binding GitHubBinding, r githubRepository) bool {
 	return r.ID == binding.RepositoryID && r.Owner.ID == binding.OwnerID && strings.EqualFold(r.FullName, binding.Owner+"/"+binding.Repository) && !r.Disabled
 }
@@ -551,6 +706,17 @@ func (s *GitHubSource) Close() error {
 // concurrent requests, and approved snapshot limits. A shallow pack transport
 // can be added later for large repositories without changing this contract.
 func (m *GitHubMaterializer) Stage(ctx context.Context, parent string, b GitHubBinding, commit, token string, limits Limits, canaries [][]byte) (*GitHubSource, error) {
+	return m.StageChecked(ctx, parent, b, commit, token, limits, canaries, nil)
+}
+
+// StageChecked rechecks the supplied trusted local lease/connection proof
+// before and after each GitHub request, including concurrent blob reads,
+// and immediately before exposing a verified directory.
+func (m *GitHubMaterializer) StageChecked(ctx context.Context, parent string, b GitHubBinding, commit, token string, limits Limits, canaries [][]byte, recheck func(context.Context) error) (*GitHubSource, error) {
+	m = m.withGuard(recheck)
+	if e := m.check(ctx); e != nil {
+		return nil, e
+	}
 	if runtime.GOOS != "linux" {
 		return nil, ErrUnsafe
 	}
@@ -577,7 +743,7 @@ func (m *GitHubMaterializer) Stage(ctx context.Context, parent string, b GitHubB
 	if e != nil {
 		return nil, e
 	}
-	if e = validateSnapshot(snap, limits, checked); e != nil {
+	if e = validateTransferSnapshot(ctx, snap, a.tree, limits, checked); e != nil {
 		return nil, e
 	}
 	trees, e := snapshotTreeIDs(snap)
@@ -617,6 +783,9 @@ func (m *GitHubMaterializer) Stage(ctx context.Context, parent string, b GitHubB
 	}
 	if final != a {
 		return nil, ErrRepositoryAccess
+	}
+	if e = m.check(ctx); e != nil {
+		return nil, e
 	}
 	success = true
 	return source, nil

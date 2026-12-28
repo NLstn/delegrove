@@ -40,6 +40,7 @@ type Limits struct {
 func DefaultLimits() Limits {
 	return Limits{Files: 4096, FileBytes: 8 << 20, TotalBytes: 64 << 20, PatchBytes: 8 << 20}
 }
+func (l Limits) Valid() bool { return l.valid() }
 func (l Limits) valid() bool {
 	return l.Files > 0 && l.Files <= 16384 && l.FileBytes > 0 && l.FileBytes <= 64<<20 && l.TotalBytes >= l.FileBytes && l.TotalBytes <= 256<<20 && l.PatchBytes > 0 && l.PatchBytes <= 32<<20
 }
