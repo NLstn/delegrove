@@ -1,0 +1,89 @@
+package broker
+
+import (
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/model"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+// The actual hosted combined process and local role checks use precisely the
+// operator grant script on an independently generated disposable schema.
+func processControlDB(t *testing.T, admin *gorm.DB) (*gorm.DB, string) {
+	t.Helper()
+	var schema string
+	combinedMust(t, admin.Raw("SELECT current_schema()").Scan(&schema).Error)
+	if !regexp.MustCompile(`^broker_[a-f0-9]{32}$`).MatchString(schema) {
+		t.Fatal("not a disposable broker schema")
+	}
+	combinedMust(t, model.MigrateManaged(admin))
+	role := "workspace_control_fixture_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	pw := strings.ReplaceAll(uuid.NewString(), "-", "")
+	combinedMust(t, admin.Exec("CREATE ROLE "+role+" LOGIN PASSWORD '"+pw+"'").Error)
+	t.Cleanup(func() {
+		if e := admin.Exec("DROP OWNED BY " + role).Error; e != nil {
+			t.Error("cannot drop fixture role grants")
+		}
+		if e := admin.Exec("DROP ROLE " + role).Error; e != nil {
+			t.Error("cannot drop fixture role")
+		}
+	})
+	combinedMust(t, admin.Exec("GRANT USAGE ON SCHEMA "+schema+" TO "+role).Error)
+	raw, e := os.ReadFile("../../../scripts/workspace-control-grants.sql")
+	combinedMust(t, e)
+	combinedMust(t, admin.Transaction(func(tx *gorm.DB) error {
+		for _, stmt := range strings.Split(strings.Join(stripGrantComments(string(raw)), "\n"), ";") {
+			stmt = strings.TrimSpace(stmt)
+			if stmt == "" || stmt == "BEGIN" || stmt == "COMMIT" {
+				continue
+			}
+			if e := tx.Exec(strings.ReplaceAll(stmt, "delegrove_workspace_control", role)).Error; e != nil {
+				return e
+			}
+		}
+		return nil
+	}))
+	dsn, e := url.Parse(os.Getenv("DELEGROVE_TEST_POSTGRES"))
+	combinedMust(t, e)
+	q := dsn.Query()
+	q.Set("search_path", schema)
+	dsn.RawQuery = q.Encode()
+	dsn.User = url.UserPassword(role, pw)
+	control, e := gorm.Open(postgres.Open(dsn.String()), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if e != nil {
+		t.Fatal("could not connect restricted control role")
+	}
+	pool, e := control.DB()
+	combinedMust(t, e)
+	pool.SetMaxOpenConns(16)
+	pool.SetMaxIdleConns(6)
+	t.Cleanup(func() { _ = pool.Close() })
+	combinedMust(t, CheckWorkspaceControlRole(control, role))
+	return control, role
+}
+
+func TestBrokerWorkspaceControlRole(t *testing.T) {
+	if os.Getenv("DELEGROVE_TEST_POSTGRES") == "" {
+		t.Skip("requires disposable PostgreSQL")
+	}
+	admin := brokerDB(t)
+	control, role := processControlDB(t, admin)
+	if CheckWorkspaceControlRole(admin, role) == nil || CheckWorkspaceControlRole(control, "another_role") == nil {
+		t.Fatal("wrong control role accepted")
+	}
+	for _, grant := range []string{"SELECT ON browser_sessions", "UPDATE (execution_adapter) ON sessions", "UPDATE (holder_id) ON worker_leases", "UPDATE (pod_uid) ON external_workloads", "UPDATE (reclaimed_at) ON execution_workspaces", "UPDATE (terminal_digest) ON workspace_phases", "UPDATE (revision) ON connections"} {
+		combinedMust(t, admin.Exec("GRANT "+grant+" TO "+role).Error)
+		if CheckWorkspaceControlRole(control, role) == nil {
+			t.Fatal("broader control grant accepted", grant)
+		}
+		combinedMust(t, admin.Exec("REVOKE "+grant+" FROM "+role).Error)
+		combinedMust(t, CheckWorkspaceControlRole(control, role))
+	}
+}
