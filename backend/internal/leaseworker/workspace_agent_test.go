@@ -82,7 +82,7 @@ func TestWorkspaceSchedulerAgentController(t *testing.T) {
 	f, template := workspaceFixture(t, db)
 	binding := "sha256:" + strings.Repeat("a", 64)
 	a := wsStore(t, db, binding, template)
-	_, x := queueWorkspace(t, f, binding)
+	session, x := queueWorkspace(t, f, binding)
 	ctx := t.Context()
 	c, g, e := a.claimWorkspace(ctx)
 	if e != nil {
@@ -101,7 +101,7 @@ func TestWorkspaceSchedulerAgentController(t *testing.T) {
 	must(e)
 	var plan kube.WorkspacePlan
 	must(json.Unmarshal([]byte(w.PlanJSON), &plan))
-	api, _, claims, _ := workspaceProviderFixture(t, plan)
+	api, reclaimer, claims, pv := workspaceProviderFixture(t, plan)
 	claims.loseCreate = false
 	_, e = a.provisionWorkspace(ctx, c, g, api)
 	must(e)
@@ -109,10 +109,16 @@ func TestWorkspaceSchedulerAgentController(t *testing.T) {
 	rc := &node.RuntimeClass{ObjectMeta: meta.ObjectMeta{Name: policy.RuntimeClass, UID: types.UID(uuid.NewString())}, Handler: policy.Handler, Scheduling: &node.Scheduling{NodeSelector: map[string]string{kube.PoolLabel: policy.Pool}}}
 	pods := &transferFixturePods{}
 	secrets := &transferFixtureSecrets{}
-	stageCfg := phaseProviderConfig{Pods: pods, Secrets: secrets, Storage: api, Policy: kube.WorkspaceTransferPolicy{Sandbox: policy, HelperImage: "registry.example.test/delegrove/helper@sha256:" + strings.Repeat("b", 64), BrokerOrigin: "https://10.42.0.4:9443"}, Runtime: rc}
+	stageCfg := phaseProviderConfig{Pods: pods, Secrets: secrets, Storage: api, Policy: kube.WorkspaceTransferPolicy{Sandbox: policy, HelperImage: "registry.example.test/delegrove/helper@sha256:" + strings.Repeat("b", 64), BrokerOrigin: "https://10.42.0.4:9443"}, Runtime: rc, LaunchGuard: syntheticLaunchGuard}
 	authority, ca, brokerCA := workspacePhaseCA(t)
-	stage, e := a.startWorkspaceTransfer(ctx, c, g, workspace.Stage, stageCfg, authority, brokerCA)
+	result := &resultControllerFixture{journal: j}
+	driver := workspaceDriver{store: a, storage: api, stage: stageCfg, collector: stageCfg, issuer: testPhaseIssuer{authority, j}, transferCA: brokerCA, reclaimer: reclaimer, result: result}
+	if done, e := driver.step(ctx, c, g); done || e != nil {
+		t.Fatal("stage launch", e)
+	}
+	stageState, e := a.transferPhaseState(ctx, c, g, workspace.Stage, stageCfg)
 	must(e)
+	stage := stageState.id
 	block, _ := pem.Decode(secrets.secret.Data["workload-cert.pem"])
 	leaf, e := x509.ParseCertificate(block.Bytes)
 	must(e)
@@ -135,21 +141,28 @@ func TestWorkspaceSchedulerAgentController(t *testing.T) {
 	pods.pod.Spec.NodeName = "fixture-node"
 	pods.pod.Status.Phase = core.PodSucceeded
 	pods.pod.Status.ContainerStatuses = []core.ContainerStatus{terminated("workspace-stage")}
-	done, e := a.finishWorkspaceTransfer(ctx, c, g, workspace.Stage, stageCfg)
-	if e != nil || !done {
+	done, e := driver.step(ctx, c, g)
+	if e != nil || done || pods.pod != nil || secrets.secret != nil {
 		t.Fatal("stage cleanup", e)
 	}
 	provisioner := &syntheticAgentProvisioner{j: j}
 	inputSource := &syntheticAgentInput{journal: j}
-	cfg := agentProviderConfig{Pods: pods, Secrets: secrets, Storage: api, Sandbox: policy, Runtime: rc, BridgeImage: "registry.example.test/delegrove/bridge@sha256:" + strings.Repeat("d", 64), BrokerOrigin: "https://10.42.0.4:8443", BrokerCA: brokerCA, Provisioner: provisioner, InputSource: inputSource}
+	cfg := agentProviderConfig{Pods: pods, Secrets: secrets, Storage: api, Sandbox: policy, Runtime: rc, LaunchGuard: syntheticLaunchGuard, BridgeImage: "registry.example.test/delegrove/bridge@sha256:" + strings.Repeat("d", 64), BrokerOrigin: "https://10.42.0.4:8443", BrokerCA: brokerCA, Provisioner: provisioner, InputSource: inputSource}
+	driver.agent = cfg
 	secrets.loseCreate = true
-	agent, e := a.startWorkspaceAgent(ctx, c, g, cfg)
-	if e == nil || provisioner.calls != 1 || pods.creates != 2 || secrets.creates != 2 {
+	if done, e = driver.step(ctx, c, g); done || e == nil || provisioner.calls != 1 || pods.creates != 2 || secrets.creates != 2 {
 		t.Fatal("lost agent Secret reply not held", e)
 	}
-	again, e := a.startWorkspaceAgent(ctx, c, g, cfg)
-	if e != nil || again != agent || inputSource.calls != 1 || provisioner.calls != 1 || pods.creates != 2 || secrets.creates != 2 {
+	agentState, _, e := a.agentPhaseState(ctx, c, g, cfg, false)
+	must(e)
+	agent := agentState.id
+	if done, e = driver.step(ctx, c, g); done || e != nil || inputSource.calls != 1 || provisioner.calls != 1 || pods.creates != 2 || secrets.creates != 2 {
 		t.Fatal("agent recovery duplicated issuance", e)
+	}
+	again, _, e := a.agentPhaseState(ctx, c, g, cfg, false)
+	must(e)
+	if again.id != agent {
+		t.Fatal("different recovered agent")
 	}
 	raw, _ := json.Marshal(pods.pod)
 	if bytes.Contains(raw, []byte("Synthetic only")) || !bytes.Contains(secrets.secret.Data["input.json"], []byte("Synthetic only")) || len(secrets.secret.Data) != 6 {
@@ -161,12 +174,12 @@ func TestWorkspaceSchedulerAgentController(t *testing.T) {
 	pods.pod.Spec.NodeName = "fixture-node"
 	pods.pod.Status.Phase = core.PodSucceeded
 	pods.pod.Status.ContainerStatuses = []core.ContainerStatus{terminated("opencode")}
-	if done, e = a.finishWorkspaceAgent(ctx, c, g, cfg); done || e != nil {
+	if done, e = driver.step(ctx, c, g); done || e != nil || pods.pod == nil {
 		t.Fatal("running bridge must hold cleanup", e)
 	}
 	pods.pod.Status.InitContainerStatuses = []core.ContainerStatus{terminated("inference-bridge")}
-	done, e = a.finishWorkspaceAgent(ctx, c, g, cfg)
-	if !done || e != nil || inputSource.calls != 1 {
+	done, e = driver.step(ctx, c, g)
+	if done || e != nil || inputSource.calls != 1 || pods.pod != nil || secrets.secret != nil {
 		t.Fatal("agent cleanup read prompt or failed", e)
 	}
 	var ext model.ExternalWorkload
@@ -179,6 +192,36 @@ func TestWorkspaceSchedulerAgentController(t *testing.T) {
 	if len(phases) != 2 || phases[1].TerminalDigest != ext.TerminalDigest || phases[1].SecretRemovedAt == nil || phases[1].ProviderStopJSON == "" {
 		t.Fatal("phase receipt incomplete")
 	}
-	cp := workspace.PhasePlan{Phase: workspace.Collector, Name: workspace.ExpectedPhaseName(r.ExecutionID, r.Fence, workspace.Collector), Digest: strings.Repeat("b", 64), RunSeconds: 60}
-	must(j.PlanPhase(ctx, r, cp))
+	// A normal step starts the actual guarded collector only after the
+	// agent and its native bridge are positively stopped and absent.
+	secrets.loseCreate = false
+	if done, e = driver.step(ctx, c, g); done || e != nil || pods.creates != 3 || secrets.creates != 3 {
+		t.Fatal("collector launch", e)
+	}
+	pods.pod.Spec.NodeName = "fixture-node"
+	pods.pod.Status.Phase = core.PodRunning
+	f.request(t, "POST", "/odata/Sessions("+session.ID.String()+")/Delegrove.Cancel", `{}`, 204)
+	if done, e = driver.step(ctx, c, g); done || e != nil || pods.pod == nil || pods.pod.DeletionTimestamp == nil || result.finishes != 0 {
+		t.Fatal("collector cancellation did not request guarded delete", e)
+	}
+	pods.pod.Status.Phase = core.PodFailed
+	status := terminated("workspace-collector")
+	status.State.Terminated.ExitCode = 137
+	status.State.Terminated.Reason = "Error"
+	pods.pod.Status.ContainerStatuses = []core.ContainerStatus{status}
+	if done, e = driver.step(ctx, c, g); done || e != nil || pods.pod != nil || secrets.secret != nil || result.finishes != 0 {
+		t.Fatal("collector cleanup", e)
+	}
+	if done, e = driver.step(ctx, c, g); done || e == nil || claims.deletes != 1 || result.finishes != 0 {
+		t.Fatal("lost PV cleanup", e)
+	}
+	if done, e = driver.step(ctx, c, g); done || e != nil || claims.patches != 1 {
+		t.Fatal("PVC finalizer reconciliation", e)
+	}
+	claims.obj = nil
+	*pv = nil
+	if done, e = driver.step(ctx, c, g); !done || e != nil || result.finishes != 1 || result.observes != 0 || inputSource.calls != 1 {
+		t.Fatal("cancelled session finalization", e)
+	}
+	assertStatus(t, db, session.ID, x.ID, model.Cancelled)
 }

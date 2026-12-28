@@ -66,6 +66,51 @@ type PhaseCertificate struct {
 	ExpiresAt time.Time
 }
 
+// IsIssuer compares the direct dedicated public CA, not a subject name.
+func (a *PhaseVerifier) IsIssuer(issuer *x509.Certificate) bool {
+	return a != nil && a.issuer != nil && issuer != nil && bytes.Equal(a.issuer.Raw, issuer.Raw)
+}
+
+// VerifyIssued validates a returned phase leaf independently of the issuing
+// controller. It does not perform authorization; the journal separately
+// pins the exact fingerprint and expiry before permitting activation.
+func (a *PhaseVerifier) VerifyIssued(r Ref, id PhaseIdentity, csrDER, raw []byte, deadline time.Time) (PhaseCertificate, error) {
+	var zero PhaseCertificate
+	if a == nil || a.issuer == nil || len(raw) == 0 || len(raw) > 8192 || len(csrDER) == 0 || len(csrDER) > 4096 {
+		return zero, ErrUncertain
+	}
+	uri, e := phaseURI(r, id)
+	if e != nil {
+		return zero, e
+	}
+	csr, e := x509.ParseCertificateRequest(csrDER)
+	if e != nil || csr.CheckSignature() != nil || len(csr.Subject.Names) != 0 || len(csr.Extensions) != 0 || len(csr.Attributes) != 0 {
+		return zero, ErrUncertain
+	}
+	key, ok := csr.PublicKey.(*ecdsa.PublicKey)
+	if !ok || key.Curve != elliptic.P256() {
+		return zero, ErrUncertain
+	}
+	leaf, e := x509.ParseCertificate(raw)
+	if e != nil || leaf.IsCA || !leaf.BasicConstraintsValid || len(leaf.Subject.Names) != 0 || len(leaf.URIs) != 1 || leaf.URIs[0].String() != uri.String() || len(leaf.DNSNames) != 0 || len(leaf.EmailAddresses) != 0 || len(leaf.IPAddresses) != 0 ||
+		len(leaf.ExtKeyUsage) != 1 || leaf.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth || leaf.KeyUsage != x509.KeyUsageDigitalSignature ||
+		!key.Equal(leaf.PublicKey) || leaf.CheckSignatureFrom(a.issuer) != nil || leaf.NotAfter.After(deadline) {
+		return zero, ErrStale
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(a.issuer)
+	chains, e := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})
+	if e != nil {
+		return zero, ErrStale
+	}
+	for _, chain := range chains {
+		if len(chain) == 2 && bytes.Equal(chain[1].Raw, a.issuer.Raw) {
+			return PhaseCertificate{DER: bytes.Clone(raw), ExpiresAt: leaf.NotAfter.UTC()}, nil
+		}
+	}
+	return zero, ErrStale
+}
+
 // PhaseCredential is opaque proof obtained only from a successfully verified
 // TLS client on the transfer listener. Request bodies/headers cannot make
 // one. The journal separately verifies its exact committed fingerprint,
