@@ -20,6 +20,7 @@ import (
 	"gorm.io/driver/postgres"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 func env(name, fallback string) string {
@@ -30,14 +31,24 @@ func env(name, fallback string) string {
 }
 func main() {
 	local := os.Getenv("ALLOW_LOCAL_DEV") == "1"
+	if len(os.Args) == 2 && os.Args[1] == "migrate" {
+		if err := migrateCommand(os.Getenv); err != nil {
+			log.Fatal(err)
+		}
+		log.Print("Managed schema migration committed")
+		return
+	}
 	addr := env("LISTEN_ADDR", "127.0.0.1:8080")
+	if err := validateManagedSchemaMode(local, os.Getenv); err != nil {
+		log.Fatal(err)
+	}
 	if err := validateMode(local, addr); err != nil {
 		log.Fatal(err)
 	}
 	var db *gorm.DB
 	var err error
 	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
-		db, err = gorm.Open(postgres.Open(dsn), &gorm.Config{})
+		db, err = gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	} else {
 		db, err = gorm.Open(sqlite.Open(env("SQLITE_PATH", "delegrove.db")), &gorm.Config{})
 		if err == nil {
@@ -45,10 +56,15 @@ func main() {
 		}
 	}
 	if err != nil {
-		log.Fatal(err)
+		log.Fatal("database open failed")
 	}
-	if err = model.Migrate(db); err != nil {
-		log.Fatal(err)
+	if os.Getenv("SCHEMA_MANAGED_EXTERNALLY") == "1" {
+		err = model.CheckManagedRuntimeRole(db)
+	} else {
+		err = model.Migrate(db)
+	}
+	if err != nil {
+		log.Fatal("database schema setup failed; check the configured migration mode and database")
 	}
 	if len(os.Args) > 1 {
 		if local {
