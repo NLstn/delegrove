@@ -475,7 +475,7 @@ func (r WorkspacePhaseStopReceipt) ValidFor(name string, uid types.UID, plan str
 func (p *WorkspacePhaseProvider) matchStop(r WorkspacePhaseStopReceipt) bool {
 	return r.ValidFor(p.expected.Name, r.Handle.UID, p.digest) && (r.Kind != WorkspacePhaseTerminated || (p.phase == "agent") == (r.SidecarDigest != ""))
 }
-func (p *WorkspacePhaseProvider) stopFromPod(o *core.Pod, h Handle, kind string, cleanup bool) (WorkspacePhaseStopReceipt, error) {
+func (p *WorkspacePhaseProvider) stopFromPod(o *core.Pod, h Handle, kind string, cleanup, rechecking bool) (WorkspacePhaseStopReceipt, error) {
 	var zero WorkspacePhaseStopReceipt
 	if o == nil || o.UID != h.UID || o.Name != h.Name {
 		return zero, ErrUncertain
@@ -485,6 +485,15 @@ func (p *WorkspacePhaseProvider) stopFromPod(o *core.Pod, h Handle, kind string,
 	case WorkspacePhaseNeverActivated:
 		copy := o.DeepCopy()
 		if cleanup {
+			// Kubernetes may mark an unassigned gated Pod Failed during
+			// deletion. This does not constitute a new stop proof. Only
+			// revalidation of a previously captured never-activated receipt
+			// may ignore this phase transition, and only while deleting.
+			// Every gate, UID, spec, node and container/start condition is
+			// still checked below; a fresh Failed Pod is never evidence.
+			if rechecking && o.DeletionTimestamp != nil && o.Status.Phase == core.PodFailed && o.Status.Reason != "NodeLost" {
+				copy.Status.Phase = core.PodPending
+			}
 			copy.DeletionTimestamp = nil
 			if o.DeletionTimestamp != nil && len(o.Finalizers) == 0 {
 				copy.Finalizers = append([]string(nil), p.expected.Finalizers...)
@@ -547,7 +556,7 @@ func (p *WorkspacePhaseProvider) ObserveStop(ctx context.Context, h Handle, kind
 	if len(o.Finalizers) != 1 || o.Finalizers[0] != Finalizer {
 		return WorkspacePhaseStopReceipt{}, ErrUncertain
 	}
-	return p.stopFromPod(o, h, kind, true)
+	return p.stopFromPod(o, h, kind, true, false)
 }
 func (p *WorkspacePhaseProvider) confirmStop(ctx context.Context, r WorkspacePhaseStopReceipt, g PhaseGuard) (*core.Pod, error) {
 	if !p.matchStop(r) {
@@ -565,7 +574,7 @@ func (p *WorkspacePhaseProvider) confirmStop(ctx context.Context, r WorkspacePha
 	if e != nil {
 		return nil, e
 	}
-	got, e := p.stopFromPod(o, r.Handle, r.Kind, true)
+	got, e := p.stopFromPod(o, r.Handle, r.Kind, true, true)
 	if e != nil || got != r {
 		return nil, ErrUncertain
 	}
