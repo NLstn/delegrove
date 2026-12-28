@@ -332,12 +332,12 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 	if !strings.Contains(logText(), "Synthetic verification passed") || !strings.Contains(logText(), "Disposable private workspace worker started") {
 		t.Fatal("actual startup verification not observed")
 	}
-	if !x.workspaceWrite.Load() || !x.workspaceEdited.Load() || x.chatCalls.Load() < 3 {
+	if !x.workspaceWrite.Load() || !x.workspaceEdited.Load() || x.chatCalls.Load() < 4 {
 		t.Fatal("actual agent tool round trips not observed")
 	}
 	var row model.ExecutionWorkspace
 	combinedMust(t, f.f.db.Take(&row, "execution_id = ?", ref.ExecutionID).Error)
-	if row.FinalizedAt == nil || row.ReclaimedAt == nil || row.ArtifactID == nil || row.ClaimUID == "" || row.PVUID == "" || row.OwnerID != f.f.alice.Owner || row.TeamID != f.f.alice.Team {
+	if !row.AgentJiraEnabled || row.FinalizedAt == nil || row.ReclaimedAt == nil || row.ArtifactID == nil || row.ClaimUID == "" || row.PVUID == "" || row.OwnerID != f.f.alice.Owner || row.TeamID != f.f.alice.Team {
 		t.Fatal("worker did not produce final durable allocation and artifact")
 	}
 	var phases []model.WorkspacePhase
@@ -371,7 +371,7 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 	}
 	got, e := results.Get(ctx, f.f.alice, ref.ExecutionID)
 	combinedMust(t, e)
-	if got.BaseCommit != f.a.commit || got.BaseTree != f.a.tree || got.ResultTree == f.a.tree || !bytes.Contains(got.Patch, []byte("DELEGROVE_WORKSPACE_UPDATED")) || len(got.Changes) != 1 || got.Changes[0].Path != "nested/source.txt" || !strings.Contains(got.TestOutput, "Synthetic tool result verified") {
+	if got.BaseCommit != f.a.commit || got.BaseTree != f.a.tree || got.ResultTree == f.a.tree || !bytes.Contains(got.Patch, []byte("DELEGROVE_WORKSPACE_UPDATED")) || len(got.Changes) != 1 || got.Changes[0].Path != "nested/source.txt" || !strings.Contains(got.TestOutput, "Synthetic tool result verified") || !strings.Contains(got.TestOutput, "Synthetic Jira tool result verified") || !strings.Contains(got.TestOutput, "DELEGROVE_JIRA_SYNTHETIC") || strings.Contains(got.TestOutput, jiraAliceFixturePAT) || strings.Contains(got.TestOutput, jiraBobFixturePAT) {
 		t.Fatal("worker produced wrong candidate")
 	}
 	if _, e = results.Get(ctx, f.f.bob, ref.ExecutionID); e == nil {
@@ -410,7 +410,7 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 			completed++
 		}
 	}
-	if completed < 3 {
+	if completed < 4 {
 		t.Fatal("missing durable inferred round trips")
 	}
 	if _, e = admin.CoreV1().PersistentVolumeClaims(policy.Namespace).Get(ctx, row.ClaimName, meta.GetOptions{}); !apierrors.IsNotFound(e) {
@@ -426,13 +426,18 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 	if len(pods.Items) != 0 || len(secrets.Items) != 0 {
 		t.Fatal("worker retained pods or secrets")
 	}
+	var mcp model.MCPBudget
+	combinedMust(t, f.f.db.Take(&mcp, "execution_id = ?", ref.ExecutionID).Error)
+	if mcp.Calls != 1 || mcp.ActiveID != nil {
+		t.Fatal("expected one completed scoped Jira operation")
+	}
 	var count int64
 	combinedMust(t, f.f.db.Model(&model.ExecutionUsage{}).Where("execution_id = ?", ref.ExecutionID).Count(&count).Error)
 	if count != 1 {
 		t.Fatal("worker did not commit exactly one usage receipt")
 	}
 	combinedMust(t, os.WriteFile(receiptsPath, []byte(strings.Join(ids, "\n")+"\n"), 0600))
-	t.Log("Actual private worker startup, queued claim, synthetic OpenCode edit, owner-only artifact and exact grant/storage cleanup passed")
+	t.Log("Actual private worker startup, queued claim, synthetic OpenCode Jira read and edit, owner-only artifact and exact grant/storage cleanup passed")
 }
 
 func TestWorkspaceProcessRoleFixture(t *testing.T) {
