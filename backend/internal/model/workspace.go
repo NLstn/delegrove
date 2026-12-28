@@ -8,7 +8,7 @@ import (
 
 // WorkspaceAdapter is reserved for the future trusted workspace coordinator.
 // It is deliberately NOT accepted by ValidSharedAssignment or any existing
-// worker claim path. The probe/demo adapters cannot launch workspace tasks.
+// public assignment or probe/demo claim path. The private coordinator owns it.
 const WorkspaceAdapter = "kubernetes-workspace"
 
 // ExecutionWorkspace and WorkspacePhase are private coordinator records.

@@ -101,9 +101,20 @@ claim/volume/Pod identity.
 
 ## Remaining production integration
 
-No production scheduler claim path, phase Pod dispatch, transfer
-authentication or volume deletion controller is connected yet. The future
-trusted coordinator must use the existing advisory guard/lease recovery,
+A private PostgreSQL workspace scheduler now uses the shared fair-capacity
+reservation transaction and the per-execution advisory guard. Claim and
+frozen allocation commit together; an invalid frozen environment is not
+claimed. The PVC allocation uses at most half the reserved scratch, leaving
+the rest for ephemeral runner data. Only a trusted, installation-bound
+coordinator can select this partition; the public assignment and existing
+demo/probe workers still cannot select it. Heartbeat moves revoked or
+cancelled attempts into cleanup. Recovery takes the original advisory
+guard and increments the fence atomically with the journal transition;
+missing or ambiguous evidence holds the allocation. It cannot start a
+second attempt or create a new provider resource.
+
+No production caller, phase Pod dispatch, transfer authentication or volume
+deletion controller is connected yet. The future trusted coordinator must
 recheck live storage and Kubernetes admission before activating, verify
 all expected container statuses (including sidecars) for positive
 termination and recheck the exact namespace incarnation and graceful
