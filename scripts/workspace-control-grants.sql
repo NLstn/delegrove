@@ -1,0 +1,26 @@
+-- Dedicated trusted control LOGIN (not API, queue worker or migration role).
+-- Run after the managed migration, with search_path set to the chosen schema,
+-- as its owner. Grant schema USAGE separately. Never give these rights to a Pod
+-- workload or queue worker. The private control does not admit new tasks,
+-- modify membership or rotate stored connection credentials.
+BEGIN;
+GRANT SELECT ON schema_revisions, users, memberships, teams, profiles, environment_revisions, session_environments,
+ connections, vault_generations, platform_quota, team_quota, user_quota, member_quota TO delegrove_workspace_control;
+GRANT SELECT (id, revision), UPDATE (revision) ON access_policies TO delegrove_workspace_control;
+GRANT SELECT, UPDATE (status, queue_reason, updated_at) ON sessions TO delegrove_workspace_control;
+GRANT SELECT, UPDATE (status, finished_at, updated_at) ON executions TO delegrove_workspace_control;
+GRANT SELECT, UPDATE (phase, result, work_started_at, end_reason) ON worker_leases TO delegrove_workspace_control;
+-- PostgreSQL row locking requires UPDATE privilege on at least one column.
+-- planned_at is never used as authorization or terminal evidence; no launch,
+-- Pod, stop or cleanup proof column is writable by the control process.
+GRANT SELECT, UPDATE (planned_at) ON external_workloads TO delegrove_workspace_control;
+GRANT SELECT, UPDATE (agent_input_digest, agent_image, agent_model_alias, agent_jira_enabled,
+ stage_sender_digest, stage_receiver_digest, collector_digest, artifact_id, artifact_digest, aborted_at, finalized_at, updated_at)
+ ON execution_workspaces TO delegrove_workspace_control;
+GRANT SELECT, UPDATE (credential_issued_at, credential_expires_at, credential_digest, updated_at) ON workspace_phases TO delegrove_workspace_control;
+GRANT SELECT, INSERT, UPDATE ON workspace_capability_grants, source_stage_receipts, connection_grants,
+ inference_tickets, inference_attempts, mcp_budgets, mcp_invocations TO delegrove_workspace_control;
+GRANT SELECT, INSERT, DELETE ON execution_artifacts TO delegrove_workspace_control;
+GRANT INSERT, SELECT (id) ON session_events TO delegrove_workspace_control;
+GRANT INSERT, SELECT (execution_id) ON execution_usage TO delegrove_workspace_control;
+COMMIT;
