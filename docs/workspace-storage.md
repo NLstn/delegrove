@@ -121,7 +121,14 @@ the inference broker is atomically mirrored with its phase journal, and
 its pinned OpenCode process runs without reusable provider credentials.
 Stage and collector use separate authenticated phase-mTLS routes, fixed
 helper images and short-lived certificates scoped to the exact original
-lease and Pod. The stage sender and receiver commit matching source proof.
+lease and Pod. The stage sender and receiver commit matching source proof. The helper
+decodes the complete bounded snapshot, exclusively reserves the fixed
+source directory, creates all files with no replacement, syncs and
+recaptures the exact final bytes. An interrupted reservation remains
+poisoned and is reclaimed, not reused. This avoids relying on
+renameat2(RENAME_NOREPLACE), which the hosted gVisor/CSI combination
+rejects. The durable matching receipt and confirmed stage stop/absence
+are the publication boundary; an agent cannot observe a partial source.
 The collector accepts only bounded framed snapshots from an authorized
 collector after the stage and agent stopped and their Pods and Secrets
 were removed. It independently reloads the authorized pinned GitHub base,

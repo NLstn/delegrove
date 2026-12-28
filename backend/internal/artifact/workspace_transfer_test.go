@@ -109,7 +109,7 @@ func (r *barrierReader) Read(p []byte) (int, error) {
 }
 
 // Defense in depth: even if two requests arrive before the first publish,
-// the atomic no-replace operation admits only one exact source. The actual
+// the exclusive source reservation admits only one exact source. The actual
 // coordinator must still enforce one isolated stage writer at a time.
 func TestReceiveWorkspaceConcurrentNoReplacement(t *testing.T) {
 	limits := DefaultLimits()
@@ -152,5 +152,52 @@ func TestReceiveWorkspaceConcurrentNoReplacement(t *testing.T) {
 	entries, e := os.ReadDir(root.Name())
 	if e != nil || len(entries) != 1 || entries[0].Name() != "source" {
 		t.Fatal("losing stage remained", e)
+	}
+}
+
+// Simulate a cancellation after exclusive reservation but before the first
+// file write. A subsequent valid transfer must not adopt a partial source.
+type stageCancellation struct {
+	context.Context
+	checks int
+}
+
+func (c *stageCancellation) Err() error {
+	c.checks++
+	if c.checks > 1 {
+		return context.Canceled
+	}
+	return nil
+}
+func TestReceiveWorkspacePartialReservationIsNotReusable(t *testing.T) {
+	limits := DefaultLimits()
+	s := Snapshot{files: map[string]file{"marker": {mode: "100644", data: []byte("synthetic")}}}
+	tree, e := snapshotTreeIDs(s)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var wire bytes.Buffer
+	proof, e := EncodeSnapshotTransfer(t.Context(), &wire, s, tree[""], limits, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	root, e := os.OpenRoot(t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer root.Close()
+	ctx := &stageCancellation{Context: t.Context()}
+	if e = materializeReceivedWorkspace(ctx, root, s, proof, limits, nil); e == nil {
+		t.Fatal("cancelled stage acknowledged")
+	}
+	info, e := root.Lstat("source")
+	if e != nil || !info.IsDir() {
+		t.Fatal("failed reservation lost its poison marker", e)
+	}
+	if e = ReceiveWorkspace(t.Context(), root, bytes.NewReader(wire.Bytes()), proof, limits, nil); e == nil {
+		t.Fatal("partial workspace reused")
+	}
+	if _, e = root.Lstat("source/marker"); !os.IsNotExist(e) {
+		t.Fatal("retry wrote into poisoned source", e)
 	}
 }
