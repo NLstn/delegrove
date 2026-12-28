@@ -17,6 +17,8 @@ import (
 	"github.com/nlstn/delegrove/backend/internal/access"
 	"github.com/nlstn/delegrove/backend/internal/capacity"
 	"github.com/nlstn/delegrove/backend/internal/model"
+	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
+	"github.com/nlstn/delegrove/backend/internal/workspace"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -44,10 +46,12 @@ type candidate struct {
 	CreatedAt              time.Time
 }
 type Store struct {
-	db           *gorm.DB
-	holder       uuid.UUID
-	ttl, timeout time.Duration
-	probeBinding string
+	db               *gorm.DB
+	holder           uuid.UUID
+	ttl, timeout     time.Duration
+	probeBinding     string
+	workspaceBinding string
+	workspacePlan    kube.WorkspacePlan
 }
 
 func NewStore(db *gorm.DB, holder uuid.UUID, ttl, timeout time.Duration) (*Store, error) {
@@ -74,6 +78,9 @@ func NewProbeStore(db *gorm.DB, holder uuid.UUID, ttl, timeout time.Duration, bi
 func (s *Store) bindingFor(adapter string) (string, error) {
 	if adapter == model.DemoAdapter {
 		return "", nil
+	}
+	if adapter == model.WorkspaceAdapter && model.ValidExecutionBinding(s.workspaceBinding) {
+		return s.workspaceBinding, nil
 	}
 	if adapter == KubernetesProbeAdapter && model.ValidExecutionBinding(s.probeBinding) {
 		return s.probeBinding, nil
@@ -118,8 +125,9 @@ func (s *Store) candidates(ctx context.Context, expired bool) ([]candidate, erro
 // The UUID hash can only cause conservative contention (not an incorrect claim).
 // Never treat this lock alone as proof that an external container or VM stopped.
 type Guard struct {
-	conn *sql.Conn
-	key  int64
+	conn        *sql.Conn
+	key         int64
+	executionID uuid.UUID
 }
 
 func (s *Store) tryGuard(ctx context.Context, id uuid.UUID) (*Guard, error) {
@@ -143,7 +151,7 @@ func (s *Store) tryGuard(ctx context.Context, id uuid.UUID) (*Guard, error) {
 		_ = conn.Close()
 		return nil, ErrIdle
 	}
-	return &Guard{conn: conn, key: key}, nil
+	return &Guard{conn: conn, key: key, executionID: id}, nil
 }
 func (g *Guard) Close() {
 	if g == nil || g.conn == nil {
@@ -350,6 +358,14 @@ func (s *Store) claimCandidate(tx *gorm.DB, c candidate, now time.Time, holds []
 	} else if !capacity.Matches(session, size) {
 		return nil, false, nil, scope, setReason(tx, session, capacity.SizeChanged)
 	}
+	if adapter == model.WorkspaceAdapter {
+		if _, err := model.CheckSessionEnvironment(tx.Session(&gorm.Session{NewDB: true}), session.ID, scope); err != nil {
+			return nil, false, nil, scope, setReason(tx, session, "Frozen workspace environment unavailable")
+		}
+		if size.ScratchMiB < 2 {
+			return nil, false, nil, scope, setReason(tx, session, "Insufficient workspace and ephemeral scratch capacity")
+		}
+	}
 	for _, h := range holds {
 		if conflicts(h, scope) {
 			return nil, false, nil, scope, setReason(tx, session, "Waiting for capacity to drain for an older task")
@@ -383,7 +399,22 @@ func (s *Store) claimCandidate(tx *gorm.DB, c candidate, now time.Time, holds []
 		}
 	}
 	message := "Demo worker claimed execution and reserved capacity"
-	if adapter == KubernetesProbeAdapter {
+	if adapter == model.WorkspaceAdapter {
+		// Freeze the authorized allocation in the same transaction as the
+		// reservation. No lease can be committed without its journal row.
+		plan := s.workspacePlan
+		plan.ExecutionID, plan.LaunchFence = execution.ID, lease.Fence
+		// Keep at least half the reserved scratch for ephemeral runner data.
+		plan.SizeMiB = size.ScratchMiB / 2
+		if plan.SizeMiB > plan.Storage.MaxMiB {
+			plan.SizeMiB = plan.Storage.MaxMiB
+		}
+		ref := workspace.Ref{ExecutionID: execution.ID, SessionID: session.ID, HolderID: s.holder, Fence: lease.Fence, Binding: binding}
+		if err = workspace.New(tx.Session(&gorm.Session{NewDB: true})).PlanAllocation(tx.Statement.Context, ref, plan); err != nil {
+			return nil, false, nil, scope, err
+		}
+		message = "Workspace attempt claimed; capacity and allocation reserved"
+	} else if adapter == KubernetesProbeAdapter {
 		message = "External probe attempt claimed; capacity reserved"
 	}
 	if err = model.Event(tx, session.ID, execution.ID, "status", message); err != nil {

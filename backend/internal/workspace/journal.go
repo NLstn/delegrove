@@ -1129,3 +1129,69 @@ func (j *Journal) Inspect(ctx context.Context, r Ref) (model.ExecutionWorkspace,
 	}
 	return w, rows, nil
 }
+
+// Heartbeat renews only the current fenced allocation. A normal stop or an
+// invalidated authorization enters cleanup atomically with the renewal. A
+// successful attempt already in cleanup may continue only toward reclaim;
+// Finish independently rechecks authorization.
+func (j *Journal) Heartbeat(ctx context.Context, r Ref, ttl time.Duration) (bool, error) {
+	if ttl < time.Second {
+		return false, ErrStale
+	}
+	var cleaning bool
+	err := j.transaction(ctx, r, true, func(l *locked) error {
+		if _, e := l.phases(); e != nil {
+			return e
+		}
+		cleaning = l.lease.Phase == Cleaning
+		if !cleaning && l.authorize() != nil {
+			result := model.Failed
+			if l.session.Status == model.CancelRequested || l.scope.CheckMembership(l.tx, false) != nil ||
+				l.row.AccessRevision != l.revision {
+				result = model.Cancelled
+			}
+			if e := l.abort(result); e != nil {
+				return e
+			}
+			// A changed policy invalidates the frozen approval; retain its
+			// actual usage reason unless cancellation or deadline wins.
+			if l.row.AccessRevision != l.revision && l.session.Status != model.CancelRequested && l.now.Before(l.lease.Deadline) {
+				if e := l.leaseUpdate(map[string]any{"result": model.Cancelled, "end_reason": model.UsageAccessRevoked}); e != nil {
+					return e
+				}
+			}
+			cleaning = true
+		}
+		return l.leaseUpdate(map[string]any{"expires_at": l.now.Add(ttl)})
+	})
+	return cleaning, err
+}
+
+// Recover may only be called by the new current holder after a guarded,
+// transactional fence increment. It cannot authorize a fresh allocation;
+// original launch evidence and all reservations remain intact.
+func (j *Journal) Recover(ctx context.Context, r Ref) error {
+	return j.transaction(ctx, r, true, func(l *locked) error {
+		if l.original() || l.lease.Fence <= l.row.LaunchFence {
+			return ErrStale
+		}
+		all, e := l.phases()
+		if e != nil {
+			return e
+		}
+		// Preserve a previously completed result only when no writer
+		// remains, and let Finish reauthorize it after exact reclamation.
+		if l.lease.Phase == Cleaning && l.row.AbortedAt == nil && l.lease.Result == model.Succeeded &&
+			l.completedAll(all) && stopped(all) {
+			return nil
+		}
+		if e = l.abort(model.Failed); e != nil {
+			return e
+		}
+		if l.session.Status != model.CancelRequested && l.now.Before(l.lease.Deadline) &&
+			l.scope.CheckMembership(l.tx, false) == nil && l.lease.Result != model.Cancelled {
+			return l.leaseUpdate(map[string]any{"end_reason": model.UsageWorkerLost})
+		}
+		return nil
+	})
+}
