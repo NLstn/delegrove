@@ -16,8 +16,8 @@ import (
 // possesses the underlying runner-namespace permissions so it can create
 // and bind narrower phase/reclaim roles without RBAC escalate or bind grants.
 // Dynamic-name cluster-role creation/removal cannot be name constrained by
-// RBAC; use only a dedicated disposable runner cluster, never a shared one.
-// Production requires separately reviewed admission constraints.
+// RBAC; independently install and verify the corresponding admission guard.
+// Use only a dedicated disposable runner cluster, never a shared one.
 func WorkspaceManagementAccessObjects(template WorkspacePlan, controlNamespace string, controlUID types.UID, managerNamespace, managerAccount string) ([]runtime.Object, error) {
 	if template.ExecutionID != uuid.Nil || template.LaunchFence != 0 || template.SizeMiB != 0 {
 		return nil, ErrUncertain
@@ -80,6 +80,8 @@ func WorkspaceInspectionAccessObjects(template WorkspacePlan, trustedNamespace, 
 		{APIGroups: []string{""}, Resources: []string{"namespaces"}, ResourceNames: []string{p.Namespace}, Verbs: []string{"get"}},
 		{APIGroups: []string{"storage.k8s.io"}, Resources: []string{"storageclasses"}, ResourceNames: []string{p.Storage.ClassName}, Verbs: []string{"get"}},
 		{APIGroups: []string{"storage.k8s.io"}, Resources: []string{"csidrivers"}, ResourceNames: []string{p.Storage.DriverName}, Verbs: []string{"get"}},
+		{APIGroups: []string{"admissionregistration.k8s.io"}, Resources: []string{"validatingadmissionpolicies", "validatingadmissionpolicybindings"}, ResourceNames: []string{p.Namespace + "-cap-reader"}, Verbs: []string{"get"}},
+		{APIGroups: []string{"admissionregistration.k8s.io"}, Resources: []string{"validatingadmissionpolicies", "validatingadmissionpolicybindings"}, ResourceNames: []string{p.Namespace + "-cap-binding"}, Verbs: []string{"get"}},
 	}}
 	binding := &rbac.ClusterRoleBinding{TypeMeta: meta.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "ClusterRoleBinding"}, ObjectMeta: meta.ObjectMeta{Name: name}, RoleRef: rbac.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: name}, Subjects: []rbac.Subject{{Kind: "ServiceAccount", Namespace: trustedNamespace, Name: account}}}
 	return []runtime.Object{role, binding}, nil
