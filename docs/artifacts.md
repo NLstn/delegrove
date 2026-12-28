@@ -214,3 +214,75 @@ frames, wrong sizes and digests, encoded canaries and cancellation are
 rejected. This codec is not itself a transport endpoint or scheduler: the
 authenticated workload transfer, source-token resolver, stopped-writer proof
 and workspace volume lifecycle must be wired by the trusted coordinator.
+
+## Trusted pre-launch staging and source handoff receipt
+
+The connection broker now implements the artifact service's
+`RepositoryCredentials` contract using the native, operator-approved
+GitHub App source connection described in [connections.md](connections.md).
+The source-only credential is separate from the task environment's MCP or
+model credentials; never pass it to the agent. The trusted staging method
+derives the repo URL, pinned commit and owner/team from the current session,
+not from caller-provided source arguments. It requires the exact current
+starting worker lease, holder, fence and installation binding, current
+team membership and approved frozen environment, running session/execution
+with no external workload create/activation intent, and bounded size within
+the session scratch limit. It chooses the unique approved repository
+mapping and rechecks the same local authorization before/after vault access,
+each native GitHub GET (including concurrent bounded blob reads), and before
+returning the verified source. A local policy or credential change, source
+access denial, lease loss or cancellation aborts the operation.
+
+A private `SourceStageReceipt` records only owner/team/session/execution,
+launch fence/holder, connection generation/revision/policy, source
+repository IDs, frozen environment digests, pinned commit and authenticated
+wire/tree/count proof. No source bytes, local path, PAT, provider metadata
+or credential are persisted in the receipt. Each execution has at most four
+stage reservations across worker takeovers; the current stage has a bounded
+two-minute reservation, constrained by the execution deadline. Duplicate
+live reservations and duplicate completed same-fence handoffs are denied;
+a failed or expired reservation can be recovered without restoring its spent
+attempt. An old stage ID cannot invalidate a newer fence/reservation.
+The worker DB role cannot read or modify these private receipts.
+
+The trusted handoff takes the same live pre-launch claim and staged object,
+not a repository selector or raw token. It separately verifies current
+GitHub access, exact tree and branch ancestry, recaptures the actual staged
+directory to reproduce the original SHA-256 wire proof, and rechecks local
+authorization around actual streaming writes and again at completion. Small frames are
+coalesced into bounded (64 KiB) writes before the guarded transport, avoiding
+three redundant policy-lock round trips per tiny file. The 131-unique-file
+disposable PostgreSQL/TLS fixture checks the bounded stage/handoff and
+deduplicated blob retrieval; these local timings are not a benchmark of
+production GitHub latency. It transitions
+the exact receipt to handed-off only after the stream and final local/upstream
+checks succeed. In-flight bytes cannot be recalled after revocation, so
+the trusted receiver must discard failed transfers and must not mount/use
+the workspace until it has the authenticated matching final proof and
+independently verified actual materialized bytes. A sender's handoff
+receipt alone is not proof of receiver materialization. Discard the private
+staging directory after handoff or abort; crash recovery must durably clean
+unreferenced staging directories and reauthorize before restaging. This
+receipt is not a storage-lifecycle or workload-launch receipt.
+
+The trusted result boundary accepts only a staged object with a matching
+durable handed-off source receipt and the same original external workload
+launch fence. A recovery holder may advance the worker fence after launch,
+but cannot relabel a different source. It then delegates to the encrypted
+result store, which independently validates terminal and cleanup evidence,
+current membership/credential/repository access and stopped snapshot bounds.
+The production coordinator must capture a genuinely immutable stopped
+workspace; the source receipt is not a writer-stop proof.
+
+The tests exercise actual OData session admission, scoped fixture vault
+connections, native TLS GitHub user/installation/repository/branch reads,
+bounded source staging and transfer, fenced terminal receipt, exact Git
+patch and encrypted historical artifact retrieval. They reject wrong
+identity/app/repository, active write permissions, stale claims, cross-team
+credential/result access, unsupported pins, policy revocation during tree
+reads, credential rotation before transfer, duplicate handoff, old
+reservation cleanup and modified proof/launch fence. All external evidence
+and terminal workspaces are disposable synthetic fixtures; the real
+GitHub OAuth exchange, authenticated cross-cluster transfer/receiver
+acknowledgment, stopped-workspace/PVC lifecycle and production workload
+dispatch are not yet wired.

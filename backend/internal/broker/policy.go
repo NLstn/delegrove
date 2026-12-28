@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/artifact"
 	env "github.com/nlstn/delegrove/backend/internal/environment"
 	"github.com/nlstn/delegrove/backend/internal/model"
 )
@@ -40,11 +41,12 @@ var pathPattern = regexp.MustCompile(`^(/[A-Za-z0-9_-]+)+$`)
 // a verified subject, team, and audience; provider-specific adapters (e.g.
 // LiteLLM) may be added without trusting user-supplied identity assertions.
 type Mapping struct {
-	OwnerID      uuid.UUID         `json:"ownerId"`
-	TeamID       uuid.UUID         `json:"teamId"`
-	Subject      string            `json:"subject"`
-	Team         string            `json:"upstreamTeam,omitempty"`
-	JiraProjects map[string]string `json:"jiraProjects,omitempty"`
+	OwnerID            uuid.UUID                `json:"ownerId"`
+	TeamID             uuid.UUID                `json:"teamId"`
+	Subject            string                   `json:"subject"`
+	Team               string                   `json:"upstreamTeam,omitempty"`
+	JiraProjects       map[string]string        `json:"jiraProjects,omitempty"`
+	GitHubRepositories []artifact.GitHubBinding `json:"githubRepositories,omitempty"`
 }
 type Binding struct {
 	Provider        string            `json:"provider,omitempty"`
@@ -68,10 +70,11 @@ type Identity struct {
 	Audience string `json:"audience"`
 }
 type approved struct {
-	binding      Binding
-	identity     Identity
-	digest       string
-	jiraProjects map[string]string
+	binding            Binding
+	identity           Identity
+	digest             string
+	jiraProjects       map[string]string
+	githubRepositories []artifact.GitHubBinding
 }
 
 func validText(s string, max int) bool {
@@ -105,6 +108,7 @@ func (p Policy) validate() error {
 		return ErrInvalid
 	}
 	seen := map[string]bool{}
+	githubScopes := map[model.Scope]map[string]bool{}
 	for _, b := range p.Bindings {
 		if !namePattern.MatchString(b.Name) || seen[b.Name] || !validText(b.Label, 100) || !origin(b.Audience) || len(b.Mappings) > 500 {
 			return ErrInvalid
@@ -143,6 +147,12 @@ func (p Policy) validate() error {
 			if !namePattern.MatchString(b.MCPBinding) || b.IdentityPath != "" || len(b.Operations) != 0 || len(b.ModelAliases) != 0 || (b.JiraContextPath != "" && !pathPattern.MatchString(b.JiraContextPath)) || len(b.JiraContextPath) > 100 {
 				return ErrInvalid
 			}
+		case "github-app":
+			// Fixed official API and a source-only credential connection.
+			// Never advertise this as an arbitrary MCP operation.
+			if b.Audience != "https://api.github.com" || b.MCPBinding != "" || b.IdentityPath != "" || len(b.Operations) != 0 || len(b.Mappings) == 0 || len(b.ModelAliases) != 0 || b.JiraContextPath != "" {
+				return ErrInvalid
+			}
 		default:
 			return ErrInvalid
 		}
@@ -155,10 +165,26 @@ func (p Policy) validate() error {
 			if b.Provider == "jira-dc" {
 				// Jira Data Center identifies a user key, not an upstream team.
 				// The Delegrove scope has an explicit per-user/team project list.
-				if m.Team != "" || !validJiraProjects(m.JiraProjects) {
+				if m.Team != "" || !validJiraProjects(m.JiraProjects) || len(m.GitHubRepositories) != 0 {
 					return ErrInvalid
 				}
-			} else if !validText(m.Team, 256) || len(m.JiraProjects) != 0 {
+			} else if b.Provider == "github-app" {
+				if m.Team != "" || len(m.JiraProjects) != 0 || !validGitHubMappings(m.Subject, m.GitHubRepositories) {
+					return ErrInvalid
+				}
+				repos := githubScopes[scope]
+				if repos == nil {
+					repos = map[string]bool{}
+					githubScopes[scope] = repos
+				}
+				for _, repo := range m.GitHubRepositories {
+					name := strings.TrimSuffix(strings.ToLower(repo.Owner+"/"+repo.Repository), ".git")
+					if repos[name] {
+						return ErrInvalid
+					}
+					repos[name] = true
+				}
+			} else if !validText(m.Team, 256) || len(m.GitHubRepositories) != 0 || len(m.JiraProjects) != 0 {
 				return ErrInvalid
 			}
 			scopes[scope] = true
@@ -185,7 +211,7 @@ func (p Policy) approval(scope model.Scope, name string) (approved, error) {
 				return approved{}, ErrUnavailable
 			}
 			sum := sha256.Sum256(raw)
-			return approved{binding: b, identity: identity, digest: hex.EncodeToString(sum[:]), jiraProjects: m.JiraProjects}, nil
+			return approved{binding: b, identity: identity, digest: hex.EncodeToString(sum[:]), jiraProjects: m.JiraProjects, githubRepositories: m.GitHubRepositories}, nil
 		}
 	}
 	return approved{}, ErrDenied

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/artifact"
 	"github.com/nlstn/delegrove/backend/internal/capacity"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	"gorm.io/gorm"
@@ -24,6 +25,7 @@ type Broker struct {
 	vault  Store
 	policy Policy
 	http   *http.Client
+	github *artifact.GitHubMaterializer
 }
 
 func New(db *gorm.DB, vault Store, policy Policy) (*Broker, error) {
@@ -47,7 +49,7 @@ func newBroker(db *gorm.DB, vault Store, policy Policy, transport http.RoundTrip
 	if json.Unmarshal(raw, &p) != nil {
 		return nil, ErrInvalid
 	}
-	return &Broker{db: db.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}), vault: vault, policy: p, http: client(transport)}, nil
+	return &Broker{db: db.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}), vault: vault, policy: p, http: client(transport), github: artifact.NewGitHubMaterializer()}, nil
 }
 
 type ConnectionView struct {
@@ -232,10 +234,41 @@ func (b *Broker) Put(ctx context.Context, scope model.Scope, name string, expect
 			_ = b.db.WithContext(cleanupCtx).Model(&model.VaultGeneration{}).Where("id = ? AND state = ?", gen.ID, pending).Updates(updates).Error
 		}
 	}()
-	work, cancel := context.WithTimeout(ctx, 10*time.Second)
+	work, cancel := context.WithTimeout(ctx, b.connectionTimeout(a, 10*time.Second))
 	defer cancel()
-	if e = verifyIdentity(work, b.http, a, secret); e != nil {
+	var guard func(context.Context) error
+	if a.binding.Provider == "github-app" {
+		guard = func(checkCtx context.Context) error {
+			return b.tx(checkCtx, scope, func(tx *gorm.DB) error {
+				current, e := loadConnection(tx, scope, name)
+				if e != nil {
+					return e
+				}
+				if current.Revision != expected {
+					return ErrConflict
+				}
+				now, e := capacity.Now(tx)
+				if e != nil {
+					return e
+				}
+				var pendingGen model.VaultGeneration
+				if e = tx.Take(&pendingGen, "id = ? AND state = ? AND owner_id = ? AND team_id = ? AND connection_name = ? AND pending_until > ?", gen.ID, pending, scope.Owner, scope.Team, name, now).Error; e != nil {
+					return ErrDenied
+				}
+				if pendingGen.StoreBinding != b.vault.Binding() {
+					return ErrDenied
+				}
+				return nil
+			})
+		}
+	}
+	if e = b.verifyConnectionIdentity(work, a, secret, guard); e != nil {
 		return ConnectionView{}, e
+	}
+	if guard != nil {
+		if e = guard(work); e != nil {
+			return ConnectionView{}, e
+		}
 	}
 	writeAttempted = true
 	if e = b.vault.Put(work, gen.ID, secret); e != nil {
@@ -305,8 +338,23 @@ func (b *Broker) Test(ctx context.Context, scope model.Scope, name string, expec
 	if e != nil {
 		return ConnectionView{}, e
 	}
-	work, cancel := context.WithTimeout(ctx, 8*time.Second)
+	work, cancel := context.WithTimeout(ctx, b.connectionTimeout(a, 8*time.Second))
 	defer cancel()
+	guard := func(checkCtx context.Context) error {
+		return b.tx(checkCtx, scope, func(tx *gorm.DB) error {
+			current, gg, aa, e := b.loadActive(tx, scope, name)
+			if e != nil {
+				return e
+			}
+			if current.ID != c.ID || current.Revision != expected || gg.ID != g.ID || aa.digest != a.digest {
+				return ErrConflict
+			}
+			return nil
+		})
+	}
+	if e = guard(work); e != nil {
+		return ConnectionView{}, e
+	}
 	secret, e := b.vault.Read(work, g.ID)
 	if e != nil {
 		return ConnectionView{}, ErrUnavailable
@@ -323,7 +371,7 @@ func (b *Broker) Test(ctx context.Context, scope model.Scope, name string, expec
 	}); e != nil {
 		return ConnectionView{}, e
 	}
-	if e = verifyIdentity(work, b.http, a, secret); e != nil {
+	if e = b.verifyConnectionIdentity(work, a, secret, guard); e != nil {
 		return ConnectionView{}, e
 	}
 	e = b.tx(work, scope, func(tx *gorm.DB) error {

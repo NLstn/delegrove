@@ -15,7 +15,7 @@ import (
 
 // RepositoryCredentialRef is a non-secret, immutable credential generation
 // and operator-approved policy identity. The resolver is a trusted service
-// dependency, not an HTTP/client-supplied argument. A future vault resolver
+// dependency, not an HTTP/client-supplied argument. The vault resolver
 // must read this reference under the existing access-policy transaction,
 // validate the exact account/installation/repository mapping, and return a
 // token only from the referenced currently active generation.
@@ -71,9 +71,8 @@ type ResultStore struct {
 	config      ResultConfig
 }
 
-// The production server deliberately does not configure this store until a
-// real GitHub user-credential resolver and stopped-workspace coordinator
-// exist. There is no demo bypass, raw token route, arbitrary bucket or
+// The production server deliberately does not configure this store until
+// the authenticated source/stop-workspace coordinator and deployment exist. There is no demo bypass, raw token route, arbitrary bucket or
 // caller-controlled encryption key. The trusted service owns its database.
 func NewResultStore(db *gorm.DB, keys ResultKeyring, github *GitHubMaterializer, credentials RepositoryCredentials, cfg ResultConfig) (*ResultStore, error) {
 	if db == nil || github == nil || credentials == nil || !cfg.valid() {

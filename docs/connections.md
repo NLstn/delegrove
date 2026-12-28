@@ -304,3 +304,80 @@ fixed flow with separate controller and workload mTLS, native sidecar,
 restricted network policies, per-attempt Secret projection, renewal, and
 cleanup. No actual user Jira installation, PAT, model provider, repository,
 or production shared execution is involved.
+
+## Native GitHub App source connection
+
+The source-only `github-app` provider accepts a GitHub App **user access
+token** (not an installation-only token, classic PAT or provider administrator
+credential). GitHub user token permissions are the intersection of the user's
+and the App installation's permissions; see
+[GitHub App user access tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app)
+and [installation repositories](https://docs.github.com/en/rest/apps/installations).
+The provider has no generic MCP operation, user-defined URL, or write route.
+A separately isolated publication App is a future feature.
+
+An operator-approved mapping is bound to the exact Delegrove owner/team,
+immutable numeric GitHub user and App IDs and a bounded list of repository/
+installation/owner IDs, names and approved branches. The current native
+adapter uses only the official HTTPS GitHub API. For example:
+
+```json
+{
+  "bindings": [
+    {
+      "provider": "github-app",
+      "name": "github-source",
+      "label": "GitHub source",
+      "audience": "https://api.github.com",
+      "mappings": [
+        {
+          "ownerId": "11111111-1111-4111-8111-111111111111",
+          "teamId": "22222222-2222-4222-8222-222222222222",
+          "subject": "12345",
+          "githubRepositories": [{
+            "userId": 12345,
+            "appId": 67890,
+            "installationId": 45678,
+            "ownerId": 98765,
+            "repositoryId": 54321,
+            "owner": "example-org",
+            "repository": "example-repo",
+            "branch": "main"
+          }]
+        }
+      ]
+    }
+  ]
+}
+```
+
+Omit an upstream team claim, generic identity/MCP paths and model aliases.
+The subject is the same canonical numeric user ID. One connection permits
+at most four specifically approved repositories for that user and App,
+and an owner/team cannot have ambiguous routes to the same repository
+(including the optional `.git` URL suffix). Operator configuration is
+immutable until policy reload, not writable by users through the API.
+Enrollment and connection test use the native GitHub user, accessible
+installation, repository and approved branch API checks; content and metadata
+permissions must be read-only and no App permission may be write-capable.
+No token or raw upstream response is returned. The user's write-only token
+goes into the existing vault generation lifecycle. The bounded connection
+verification fits within the server's 30-second response deadline; a very
+large/paginated installation may require a smaller approved list or a
+future asynchronous verification flow.
+
+The present connection path requires an already obtained GitHub App user
+token. The user-facing OAuth consent/exchange, refresh and reauthorization
+UX still needs implementation before broad internal rollout. Never request
+users paste reusable tokens into logs, task prompts, or runner configuration.
+The native provider uses the official GitHub host only; GitHub Enterprise
+Server requires a separately approved origin and trust contract.
+
+The trusted source resolver rechecks the exact scope, active vault generation,
+connection revision and operator policy digest before and after each vault
+read. Repository token rotation/disconnection prevents using an older
+generation. Staging and artifact retrieval independently reauthorize actual
+user/installation/repository and branch/pinned commit. No credential is
+stored in an artifact/source receipt, sent to a sandbox, or given to a
+generic broker grant. Tests use disposable synthetic TLS fixtures and an
+in-memory fixture vault; a real user's GitHub App or token is not accessed.
