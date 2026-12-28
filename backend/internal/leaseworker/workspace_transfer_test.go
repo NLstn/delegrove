@@ -37,10 +37,14 @@ func syntheticLaunchGuard(context.Context) error { return nil }
 type transferFixturePods struct {
 	pod                       *core.Pod
 	creates, patches, deletes int
+	createDelay               time.Duration
 }
 
 func (p *transferFixturePods) Create(_ context.Context, want *core.Pod, _ meta.CreateOptions) (*core.Pod, error) {
 	p.creates++
+	if p.createDelay > 0 {
+		time.Sleep(p.createDelay)
+	}
 	if p.pod != nil {
 		return nil, errors.New("duplicate")
 	}
