@@ -274,6 +274,17 @@ func testBrokerWorkspaceAgentBoundary(t *testing.T, mode string) {
 		if budget.Calls != expectedCalls || budget.ActiveID != nil {
 			t.Fatal("workspace MCP call budget mismatch")
 		}
+		var auditRows []model.MCPInvocation
+		must(x.f.db.Where("execution_id = ?", r.ExecutionID).Find(&auditRows).Error)
+		if int64(len(auditRows)) != expectedCalls {
+			t.Fatal("wrong workspace audit count")
+		}
+		for _, a := range auditRows {
+			if a.OwnerID != scope.Owner || a.TeamID != scope.Team || a.SessionID != r.SessionID || a.Fence != r.Fence || a.Tool != JiraGetIssueTool || a.Outcome != "succeeded" || a.FinishedAt == nil {
+				t.Fatal("wrong private workspace audit scope or result")
+			}
+		}
+
 		_, e = x.broker.Put(ctx, scope, "jira-personal", 1, credential)
 		must(e)
 		reads = x.f.v.readCount()
