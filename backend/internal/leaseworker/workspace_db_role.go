@@ -1,0 +1,90 @@
+package leaseworker
+
+import (
+	"context"
+	"errors"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+// CheckWorkspaceWorkerRole fails closed before live startup if the
+// connection has an administrative identity or effective privileges on
+// private data and controller-owned evidence. It is an accidental
+// misconfiguration guard, not a proof against a malicious DB administrator.
+// The operator still provisions the documented narrow role in a dedicated DB.
+func CheckWorkspaceWorkerRole(ctx context.Context, db *gorm.DB) error {
+	denied := errors.New("dedicated restricted workspace PostgreSQL role required")
+	if db == nil || db.Dialector.Name() != "postgres" {
+		return denied
+	}
+	tx := db.WithContext(ctx).Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)})
+	var acceptable bool
+	if e := tx.Raw(`SELECT current_user = session_user AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
+      AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member = pg_roles.oid)
+      AND NOT has_database_privilege(current_user, current_database(), 'CREATE')
+      AND NOT has_schema_privilege(current_user, current_schema(), 'CREATE')
+      FROM pg_roles WHERE rolname = current_user`).Scan(&acceptable).Error; e != nil || !acceptable {
+		return denied
+	}
+	// Require that the new schema actually exists and reject grants even
+	// when the private tables happen to be empty.
+	private := []string{"credentials", "browser_sessions", "login_attempts", "access_events", "connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "execution_artifacts", "source_stage_receipts", "workspace_capability_grants"}
+	for _, table := range private {
+		var broad bool
+		e := tx.Raw(`SELECT has_any_column_privilege(current_user, ?, 'SELECT, INSERT, UPDATE, REFERENCES') OR
+            has_table_privilege(current_user, ?, 'DELETE, TRUNCATE, TRIGGER')`, table, table).Scan(&broad).Error
+		if e != nil || broad {
+			return denied
+		}
+	}
+	// These tables are deliberately partially visible or writable. Check
+	// the protected columns separately rather than reject the needed grant.
+	for _, p := range []struct{ table, column, privileges string }{
+		{"sessions", "prompt", "SELECT, UPDATE, INSERT"}, {"sessions", "title", "SELECT, UPDATE, INSERT"},
+		{"users", "email", "SELECT"}, {"users", "issuer", "SELECT"}, {"users", "subject", "SELECT"},
+		{"sessions", "execution_binding", "UPDATE"}, {"sessions", "execution_adapter", "UPDATE"},
+		{"session_events", "message", "SELECT, UPDATE"}, {"execution_usage", "outcome", "SELECT, UPDATE"},
+		{"environment_revisions", "payload", "UPDATE, INSERT"}, {"session_environments", "payload", "UPDATE, INSERT"},
+		{"access_policies", "group_policy", "SELECT, UPDATE"},
+		{"execution_workspaces", "agent_input_digest", "UPDATE"}, {"execution_workspaces", "stage_sender_digest", "UPDATE"},
+		{"execution_workspaces", "stage_receiver_digest", "UPDATE"}, {"execution_workspaces", "collector_digest", "UPDATE"},
+		{"execution_workspaces", "artifact_id", "UPDATE"}, {"execution_workspaces", "artifact_digest", "UPDATE"},
+		{"execution_workspaces", "finalized_at", "UPDATE"}, {"execution_workspaces", "plan_digest", "UPDATE"},
+		{"workspace_phases", "credential_digest", "UPDATE"}, {"workspace_phases", "credential_issued_at", "UPDATE"},
+		{"workspace_phases", "credential_expires_at", "UPDATE"}, {"workspace_phases", "plan_digest", "UPDATE"},
+		{"external_workloads", "binding", "UPDATE"}, {"worker_leases", "binding", "UPDATE"},
+	} {
+		var broad bool
+		if e := tx.Raw("SELECT has_column_privilege(current_user, ?, ?, ?)", p.table, p.column, p.privileges).Scan(&broad).Error; e != nil || broad {
+			return denied
+		}
+	}
+	for _, table := range []string{"sessions", "executions", "worker_leases", "execution_usage", "external_workloads", "execution_workspaces", "workspace_phases", "environment_revisions", "session_environments", "session_events"} {
+		var broad bool
+		if e := tx.Raw("SELECT has_table_privilege(current_user, ?, 'DELETE, TRUNCATE, TRIGGER')", table).Scan(&broad).Error; e != nil || broad {
+			return denied
+		}
+	}
+	for _, table := range []string{"users", "memberships", "profiles", "environment_revisions", "session_environments", "platform_quota", "team_quota", "user_quota", "member_quota"} {
+		var broad bool
+		if e := tx.Raw(`SELECT has_any_column_privilege(current_user, ?, 'INSERT, UPDATE, REFERENCES') OR
+            has_table_privilege(current_user, ?, 'DELETE, TRUNCATE, TRIGGER')`, table, table).Scan(&broad).Error; e != nil || broad {
+			return denied
+		}
+	}
+	// Catch a login missing the role's distinguishing grants before it
+	// establishes expensive live verification or silently sits idle.
+	for _, p := range []struct{ table, column, privilege string }{
+		{"sessions", "repository_commit", "SELECT"}, {"sessions", "status", "UPDATE"},
+		{"environment_revisions", "payload", "SELECT"}, {"session_environments", "payload", "SELECT"},
+		{"execution_workspaces", "claim_create_requested_at", "UPDATE"}, {"workspace_phases", "pod_uid", "UPDATE"},
+		{"worker_leases", "fence", "UPDATE"}, {"external_workloads", "pod_uid", "UPDATE"},
+	} {
+		var allowed bool
+		if e := tx.Raw("SELECT has_column_privilege(current_user, ?, ?, ?)", p.table, p.column, p.privilege).Scan(&allowed).Error; e != nil || !allowed {
+			return denied
+		}
+	}
+	return nil
+}
