@@ -233,7 +233,7 @@ func NewWorkspaceCapabilityControllerClientWithBudget(controller *ControllerClie
 }
 
 func newWorkspaceCapabilityControllerClient(controller *ControllerClient, origin string, ca []byte, namespace string, uid types.UID, budget *kube.WorkspaceAPIBudget) (*WorkspaceCapabilityControllerClient, error) {
-	if controller == nil || controller.http == nil || origin == "" || len(ca) == 0 || len(ca) > 64<<10 || namespace == "" || uid == "" {
+	if controller == nil || controller.http == nil || namespace == "" || uid == "" || kube.ValidateWorkspaceCapabilityEndpoint(origin, ca) != nil {
 		return nil, ErrInvalid
 	}
 	transport, ok := controller.http.Transport.(*http.Transport)
