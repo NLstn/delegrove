@@ -1,0 +1,47 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "delegrove.name" . }}-migration-{{ .Release.Revision }}
+  labels:
+    {{- include "delegrove.labels" . | nindent 4 }}
+spec:
+  ttlSecondsAfterFinished: 3600
+  backoffLimit: 0
+  activeDeadlineSeconds: 300
+  template:
+    metadata:
+      labels:
+        {{- include "delegrove.labels" . | nindent 8 }}
+        app.kubernetes.io/component: migration
+    spec:
+      serviceAccountName: {{ include "delegrove.name" . }}-migration
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      securityContext:
+        {{- include "delegrove.podSecurity" . | nindent 8 }}
+      nodeSelector:
+        {{- toYaml .Values.nodeSelector | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ .Values.image | quote }}
+          args: [migrate]
+          securityContext:
+            {{- include "delegrove.containerSecurity" . | nindent 12 }}
+          env:
+            {{- include "delegrove.dbEnv" .Values.database.migrationSecretRef | nindent 12 }}
+            {{- if .Values.trustBundleConfigMap }}
+            {{- include "delegrove.trustEnv" . | nindent 12 }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.resources.migration | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            {{- if .Values.trustBundleConfigMap }}
+            {{- include "delegrove.trustMount" . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {sizeLimit: 32Mi}
+        {{- if .Values.trustBundleConfigMap }}
+        {{- include "delegrove.trustVolume" . | nindent 8 }}
+        {{- end }}
