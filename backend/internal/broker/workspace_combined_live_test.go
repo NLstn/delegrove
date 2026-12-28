@@ -304,12 +304,6 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 	_, inferenceServerCA := combinedFixtureServer(t, b.InferenceHandler(), workloadCA, os.Getenv("DELEGROVE_WORKSPACE_LIVE_INFERENCE_TARGET"), inferenceIP)
 	provisioner, e := NewProvisioner(b, workloadCA.cert, workloadCA.key, "litellm-personal")
 	combinedMust(t, e)
-	resultController, e := WorkspaceResultControllerHandler(controllerCA.cert, resultStore)
-	combinedMust(t, e)
-	inputController, e := b.WorkspaceAgentInputControllerHandler(controllerCA.cert)
-	combinedMust(t, e)
-	phaseIssuer, e := WorkspacePhaseIssuerHandler(controllerCA.cert, authority, j)
-	combinedMust(t, e)
 	// The static provisioning reader above is separate. All actual phase
 	// and reclaim operations now use the durable manager and per-execution
 	// short-lived tokens, not the fixture's admin impersonation client.
@@ -335,23 +329,20 @@ func TestWorkspaceLiveCombinedSession(t *testing.T) {
 	}
 	capAuthority, e := workspace.NewCapabilityControllerWithConcurrency(manager, r.Binding, controllerNS, controlNS.UID, launchGuard, 4)
 	combinedMust(t, e)
-	capHandler, e := WorkspaceCapabilityControllerHandler(controllerCA.cert, capAuthority)
+	controlIdentity, roots := workspaceControlTestIdentity(t)
+	controlServer, e := NewWorkspaceControlServer("127.0.0.1:0", controlIdentity, WorkspaceControlServices{Binding: r.Binding, ControllerCA: controllerCA.cert, PhaseAuthority: authority, Journal: j, Broker: b, ResultStore: resultStore, WorkloadProvisioner: provisioner, Capabilities: capAuthority})
 	combinedMust(t, e)
-	controlMux := http.NewServeMux()
-	controlMux.Handle(workspacePhaseIssuePath, phaseIssuer)
-	controlMux.Handle(workspaceAcquireCapabilityPath, capHandler)
-	controlMux.Handle(workspaceRetireCapabilityPath, capHandler)
-	controlMux.Handle(workspaceActiveCapabilityPath, capHandler)
-	controlMux.Handle(workspaceAgentInputPath, inputController)
-	controlMux.Handle("/internal/workloads/", provisioner.Handler())
-	controlMux.Handle("/internal/workspaces/", resultController)
-	cs := httptest.NewUnstartedServer(controlMux)
-	cs.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: controllerCA.pool}
-	cs.StartTLS()
-	defer cs.Close()
-	roots := x509.NewCertPool()
-	roots.AddCert(cs.Certificate())
-	controller, e := NewControllerClient(cs.URL, roots, workloadCA.pool, controllerCredential(t, controllerCA, r.Binding, r.HolderID))
+	listener, e := net.Listen("tcp", controlServer.Addr)
+	combinedMust(t, e)
+	stoppedControl := make(chan error, 1)
+	go func() { stoppedControl <- controlServer.ServeTLS(listener, "", "") }()
+	defer func() {
+		_ = controlServer.Close()
+		if e := <-stoppedControl; e != nil && !errors.Is(e, http.ErrServerClosed) {
+			t.Error("private control listener failed")
+		}
+	}()
+	controller, e := NewControllerClient("https://"+listener.Addr().String(), roots, workloadCA.pool, controllerCredential(t, controllerCA, r.Binding, r.HolderID))
 	combinedMust(t, e)
 	defer controller.Close()
 	phaseClient, e := NewWorkspacePhaseClient(controller, phaseCA.cert)
