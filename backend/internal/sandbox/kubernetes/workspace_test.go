@@ -65,6 +65,10 @@ func TestWorkspaceStoragePin(t *testing.T) {
 		func(_ *storage.StorageClass, d *storage.CSIDriver) {
 			d.Spec.VolumeLifecycleModes = []storage.VolumeLifecycleMode{storage.VolumeLifecycleEphemeral}
 		},
+		func(_ *storage.StorageClass, d *storage.CSIDriver) {
+			d.Spec.TokenRequests = []storage.TokenRequest{{Audience: "external"}}
+		},
+		func(_ *storage.StorageClass, d *storage.CSIDriver) { d.Spec.RequiresRepublish = ptr(true) },
 	} {
 		a, b := sc.DeepCopy(), driver.DeepCopy()
 		mutate(a, b)
@@ -167,6 +171,12 @@ func TestWorkspaceExactBoundVolume(t *testing.T) {
 		},
 		func(c *core.PersistentVolumeClaim, _ *core.PersistentVolume) {
 			c.Status.Conditions = []core.PersistentVolumeClaimCondition{{Type: core.PersistentVolumeClaimResizing}}
+		},
+		func(c *core.PersistentVolumeClaim, _ *core.PersistentVolume) {
+			c.Status.CurrentVolumeAttributesClassName = ptr("foreign")
+		},
+		func(c *core.PersistentVolumeClaim, _ *core.PersistentVolume) {
+			c.Status.ModifyVolumeStatus = &core.ModifyVolumeStatus{TargetVolumeAttributesClassName: "foreign"}
 		},
 		func(_ *core.PersistentVolumeClaim, v *core.PersistentVolume) { v.Spec.ClaimRef.UID = "foreign" },
 		func(_ *core.PersistentVolumeClaim, v *core.PersistentVolume) {

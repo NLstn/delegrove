@@ -16,7 +16,8 @@ is accepted: the controller must verify the PV before a Pod is scheduled.
 Use a dedicated class with suitable topology for the runner node pool.
 `WaitForFirstConsumer` needs a separately reviewed scheduling/provisioning
 phase; it is not silently downgraded. Expansion, alternate volume modes,
-mount options, snapshots/clones, multiple access modes, and generic ephemeral
+mount options, CSI Pod token requests or periodic republish, snapshots/clones,
+mutable volume-attribute classes, multiple access modes, and generic ephemeral
 or in-tree host mounts are not supported. An actual production driver must
 be independently verified to enforce capacity, RWOP, encrypted storage,
 isolation, and deletion. An API object's claims do not prove any of those
