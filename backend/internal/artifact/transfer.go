@@ -266,3 +266,22 @@ func MaterializeSnapshotTransfer(ctx context.Context, parent string, r io.Reader
 	success = true
 	return dir, nil
 }
+
+// CaptureWorkspaceTransfer captures a stopped, read-only workspace once and
+// computes its exact deterministic transfer proof. Subsequent streaming uses
+// the captured immutable snapshot, not another filesystem traversal.
+func CaptureWorkspaceTransfer(ctx context.Context, mount *os.Root, limits Limits, canaries [][]byte) (Snapshot, TransferProof, error) {
+	s, e := CaptureWorkspace(ctx, mount, limits, canaries)
+	if e != nil {
+		return Snapshot{}, TransferProof{}, e
+	}
+	ids, e := snapshotTreeIDs(s)
+	if e != nil {
+		return Snapshot{}, TransferProof{}, e
+	}
+	proof, e := EncodeSnapshotTransfer(ctx, io.Discard, s, ids[""], limits, canaries)
+	if e != nil {
+		return Snapshot{}, TransferProof{}, e
+	}
+	return s, proof, nil
+}

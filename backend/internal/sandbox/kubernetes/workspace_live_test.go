@@ -328,7 +328,7 @@ func TestWorkspaceLiveCSI(t *testing.T) {
 	// The production journal also requires NO activation intent before such
 	// evidence can permit cleanup; never remove this Pod's scheduling gate.
 	gatedPolicy := Policy{Namespace: ns.Name, RuntimeClass: "delegrove-workspace-gvisor", Handler: "runsc", Pool: "workspace-ci",
-		ProbeImage: "registry.k8s.io/e2e-test-images/busybox@sha256:a9155b13325b2abef48e71de77bb8ac015412a566829f621d06bfae5c699b1b9", PIDLimit: 64}
+		ProbeImage: "registry.k8s.io/e2e-test-images/busybox@sha256:a9155b13325b2abef48e71de77bb8ac015412a566829f621d06bfae5c699b1b9", PIDLimit: 64, Routes: []Route{{Name: "artifact", Namespace: controllerNS, Port: 9443}}}
 	priority, e := schedulingclient.NewForConfig(cfg)
 	if e != nil {
 		t.Fatal(e)
@@ -344,16 +344,16 @@ func TestWorkspaceLiveCSI(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	expected, e := BuildProbePod(gatedPolicy, Attempt{ExecutionID: plan.ExecutionID, Fence: plan.LaunchFence, CPUMilli: 50, MemoryMiB: 64, ScratchMiB: 64, Processes: 64, Seconds: 60}, Probe{Mode: "hold"})
+	// The phase image and broker never exist in this no-activation fixture.
+	// Actual admission must nevertheless preserve the exact digest-pinned
+	// helper, private credential mount, split quota and bound workspace.
+	transferPolicy := WorkspaceTransferPolicy{Sandbox: gatedPolicy,
+		HelperImage:  "registry.example.invalid/workspace-transfer@sha256:" + strings.Repeat("b", 64),
+		BrokerOrigin: "https://10.42.0.4:9443"}
+	expected, e := BuildWorkspaceTransferPod(transferPolicy, Attempt{ExecutionID: plan.ExecutionID, Fence: plan.LaunchFence, CPUMilli: 100, MemoryMiB: 128, ScratchMiB: 128, Processes: 64, Seconds: 60}, plan, bound, "stage")
 	if e != nil {
 		t.Fatal(e)
 	}
-	v, m, e := WorkspaceMount(plan, bound, "stage")
-	if e != nil {
-		t.Fatal(e)
-	}
-	expected.Spec.Volumes = append(expected.Spec.Volumes, v)
-	expected.Spec.Containers[0].VolumeMounts = []core.VolumeMount{m, {Name: "scratch", MountPath: "/tmp"}}
 	gated, e := pods.Create(ctx, expected.DeepCopy(), meta.CreateOptions{})
 	if e != nil {
 		t.Fatal(e)
