@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	authentication "k8s.io/api/authentication/v1"
 	authorization "k8s.io/api/authorization/v1"
 	core "k8s.io/api/core/v1"
 	rbac "k8s.io/api/rbac/v1"
@@ -19,6 +20,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	authclient "k8s.io/client-go/kubernetes/typed/authorization/v1"
 	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
 	nodeclient "k8s.io/client-go/kubernetes/typed/node/v1"
@@ -85,7 +87,8 @@ func TestWorkspaceLiveCSI(t *testing.T) {
 		t.Fatal(e)
 	}
 	controllerNS := "delegrove-workspace-control-" + suffix
-	if _, e = admin.Namespaces().Create(ctx, &core.Namespace{ObjectMeta: meta.ObjectMeta{Name: controllerNS}}, meta.CreateOptions{}); e != nil {
+	controlNamespace, e := admin.Namespaces().Create(ctx, &core.Namespace{ObjectMeta: meta.ObjectMeta{Name: controllerNS, Labels: map[string]string{workspaceControlLabel: "true"}}}, meta.CreateOptions{})
+	if e != nil {
 		t.Fatal(e)
 	}
 	if _, e = admin.ServiceAccounts(controllerNS).Create(ctx, &core.ServiceAccount{ObjectMeta: meta.ObjectMeta{Name: "provisioner"}}, meta.CreateOptions{}); e != nil {
@@ -239,6 +242,191 @@ func TestWorkspaceLiveCSI(t *testing.T) {
 	if fresh.Claim.UID == bound.Claim.UID || fresh.PVUID == bound.PVUID || fresh.VolumeDigest == bound.VolumeDigest {
 		t.Fatal("separate executions share storage")
 	}
+	// Actual short-lived API tokens, not impersonation, exercise the
+	// per-holder grant manifest. This is a disposable operator fixture;
+	// production issuance still needs durable create/revoke intent.
+	proveCapability := func(cap WorkspaceCapabilityPlan) {
+		t.Helper()
+		current, e := admin.Namespaces().Get(ctx, controllerNS, meta.GetOptions{})
+		if e != nil || cap.ValidateControlNamespace(current) != nil {
+			t.Fatal("control namespace changed")
+		}
+		objects, e := cap.Objects()
+		if e != nil {
+			t.Fatal(e)
+		}
+		var observed []runtime.Object
+		for _, obj := range objects {
+			var got runtime.Object
+			switch v := obj.(type) {
+			case *core.ServiceAccount:
+				got, e = admin.ServiceAccounts(controllerNS).Create(ctx, v, meta.CreateOptions{})
+			case *rbac.Role:
+				got, e = rb.Roles(ns.Name).Create(ctx, v, meta.CreateOptions{})
+			case *rbac.RoleBinding:
+				got, e = rb.RoleBindings(ns.Name).Create(ctx, v, meta.CreateOptions{})
+			case *rbac.ClusterRole:
+				got, e = rb.ClusterRoles().Create(ctx, v, meta.CreateOptions{})
+			case *rbac.ClusterRoleBinding:
+				got, e = rb.ClusterRoleBindings().Create(ctx, v, meta.CreateOptions{})
+			default:
+				t.Fatal("unexpected capability object")
+			}
+			if e != nil {
+				t.Fatal("create capability object", e)
+			}
+			observed = append(observed, got)
+		}
+		receipt, e := cap.ObserveCapability(observed)
+		if e != nil {
+			t.Fatal("actual capability admission", e)
+		}
+		name, e := cap.Name()
+		if e != nil {
+			t.Fatal(e)
+		}
+		token, e := admin.ServiceAccounts(controllerNS).CreateToken(ctx, name, &authentication.TokenRequest{Spec: authentication.TokenRequestSpec{ExpirationSeconds: ptr(int64(600))}}, meta.CreateOptions{})
+		if e != nil || token == nil || token.Status.Token == "" || !token.Status.ExpirationTimestamp.After(time.Now()) || token.Status.ExpirationTimestamp.After(time.Now().Add(11*time.Minute)) {
+			t.Fatal("short-lived fixture API token unavailable", e)
+		}
+		// AnonymousClientConfig retains only transport/TLS information;
+		// the fixture token is the sole authentication credential.
+		tokenCfg := rest.AnonymousClientConfig(cfg)
+		tokenCfg.BearerToken = token.Status.Token
+		base := "dg-" + strings.ReplaceAll(cap.Workspace.ExecutionID.String(), "-", "") + "-" + fmt.Sprint(cap.Workspace.LaunchFence)
+		switch cap.Actor {
+		case WorkspaceTransferActor:
+			checkAuth(tokenCfg, "create", "", "pods", ns.Name, "", cap.Mode == WorkspaceLaunchCapability)
+			checkAuth(tokenCfg, "create", "", "secrets", ns.Name, "", cap.Mode == WorkspaceLaunchCapability)
+			checkAuth(tokenCfg, "get", "", "secrets", ns.Name, base+"-s-transfer", true)
+			checkAuth(tokenCfg, "get", "", "secrets", ns.Name, base+"-agent", false)
+			checkAuth(tokenCfg, "patch", "", "pods", ns.Name, base+"-c", true)
+		case WorkspaceAgentActor:
+			checkAuth(tokenCfg, "create", "", "pods", ns.Name, "", cap.Mode == WorkspaceLaunchCapability)
+			checkAuth(tokenCfg, "get", "", "secrets", ns.Name, base+"-agent", true)
+			checkAuth(tokenCfg, "get", "", "secrets", ns.Name, base+"-s-transfer", false)
+		case WorkspaceReclaimActor:
+			checkAuth(tokenCfg, "delete", "", "persistentvolumeclaims", ns.Name, cap.Bound.Claim.Name, true)
+			checkAuth(tokenCfg, "get", "", "persistentvolumes", "", cap.Bound.PVName, true)
+			checkAuth(tokenCfg, "get", "", "persistentvolumes", "", fresh.PVName, false)
+			checkAuth(tokenCfg, "create", "", "pods", ns.Name, "", false)
+			checkAuth(tokenCfg, "get", "", "secrets", ns.Name, base+"-agent", false)
+		}
+		checkAuth(tokenCfg, "get", "", "secrets", controllerNS, "foreign", false)
+		checkAuth(tokenCfg, "list", "", "secrets", ns.Name, "", false)
+		checkAuth(tokenCfg, "list", "", "pods", ns.Name, "", cap.Actor == WorkspaceReclaimActor)
+		checkAuth(tokenCfg, "create", "", "pods/exec", ns.Name, base, false)
+		checkAuth(tokenCfg, "create", "", "serviceaccounts/token", controllerNS, name, false)
+		checkAuth(tokenCfg, "create", "rbac.authorization.k8s.io", "rolebindings", ns.Name, "", false)
+		// Re-read exact objects using administrator fixture before guarded
+		// deletion. Tear down bindings first, then roles and account.
+		var reread []runtime.Object
+		for _, obj := range observed {
+			m := obj.(meta.Object)
+			var got runtime.Object
+			switch obj.(type) {
+			case *core.ServiceAccount:
+				got, e = admin.ServiceAccounts(controllerNS).Get(ctx, m.GetName(), meta.GetOptions{})
+			case *rbac.Role:
+				got, e = rb.Roles(ns.Name).Get(ctx, m.GetName(), meta.GetOptions{})
+			case *rbac.RoleBinding:
+				got, e = rb.RoleBindings(ns.Name).Get(ctx, m.GetName(), meta.GetOptions{})
+			case *rbac.ClusterRole:
+				got, e = rb.ClusterRoles().Get(ctx, m.GetName(), meta.GetOptions{})
+			case *rbac.ClusterRoleBinding:
+				got, e = rb.ClusterRoleBindings().Get(ctx, m.GetName(), meta.GetOptions{})
+			default:
+				t.Fatal("unexpected capability object")
+			}
+			if e != nil {
+				t.Fatal("capability reread", e)
+			}
+			reread = append(reread, got)
+		}
+		if e = cap.MatchesCapability(receipt, reread); e != nil {
+			t.Fatal("capability identity changed", e)
+		}
+		for i := len(reread) - 1; i >= 0; i-- {
+			obj := reread[i]
+			m := obj.(meta.Object)
+			uid, rv := m.GetUID(), m.GetResourceVersion()
+			opts := meta.DeleteOptions{Preconditions: &meta.Preconditions{UID: &uid, ResourceVersion: &rv}}
+			switch obj.(type) {
+			case *rbac.RoleBinding:
+				e = rb.RoleBindings(ns.Name).Delete(ctx, m.GetName(), opts)
+			case *rbac.ClusterRoleBinding:
+				e = rb.ClusterRoleBindings().Delete(ctx, m.GetName(), opts)
+			case *rbac.Role:
+				e = rb.Roles(ns.Name).Delete(ctx, m.GetName(), opts)
+			case *rbac.ClusterRole:
+				e = rb.ClusterRoles().Delete(ctx, m.GetName(), opts)
+			case *core.ServiceAccount:
+				// Bindings are gone, and the token may remain valid for
+				// authentication while RBAC informer caches converge.
+				auth, authErr := authclient.NewForConfig(tokenCfg)
+				if authErr != nil {
+					t.Fatal(authErr)
+				}
+				waitFor(20*time.Second, func() (bool, error) {
+					resource, name := "secrets", base+"-s-transfer"
+					if cap.Actor == WorkspaceAgentActor {
+						name = base + "-agent"
+					}
+					if cap.Actor == WorkspaceReclaimActor {
+						resource, name = "persistentvolumeclaims", cap.Bound.Claim.Name
+					}
+					check, e := auth.SelfSubjectAccessReviews().Create(ctx, &authorization.SelfSubjectAccessReview{Spec: authorization.SelfSubjectAccessReviewSpec{ResourceAttributes: &authorization.ResourceAttributes{Verb: "get", Resource: resource, Namespace: ns.Name, Name: name}}}, meta.CreateOptions{})
+					if e != nil {
+						return false, e
+					}
+					if check.Status.Allowed {
+						return false, nil
+					}
+					// Revocation must also remove the top-level create
+					// privilege of any original launch controller.
+					check, e = auth.SelfSubjectAccessReviews().Create(ctx, &authorization.SelfSubjectAccessReview{Spec: authorization.SelfSubjectAccessReviewSpec{ResourceAttributes: &authorization.ResourceAttributes{Verb: "create", Resource: "pods", Namespace: ns.Name}}}, meta.CreateOptions{})
+					if e != nil {
+						return false, e
+					}
+					return !check.Status.Allowed, nil
+				})
+				e = admin.ServiceAccounts(controllerNS).Delete(ctx, m.GetName(), opts)
+			}
+			if e != nil {
+				t.Fatal("exact capability revoke", e)
+			}
+		}
+		// All exact objects must be absent; no claim or Pod was mutated
+		// through these test credentials.
+		if _, e = admin.ServiceAccounts(controllerNS).Get(ctx, name, meta.GetOptions{}); !apierrors.IsNotFound(e) {
+			t.Fatal("capability account remains", e)
+		}
+		if _, e = rb.RoleBindings(ns.Name).Get(ctx, name, meta.GetOptions{}); !apierrors.IsNotFound(e) {
+			t.Fatal("capability binding remains", e)
+		}
+		if _, e = rb.Roles(ns.Name).Get(ctx, name, meta.GetOptions{}); !apierrors.IsNotFound(e) {
+			t.Fatal("capability role remains", e)
+		}
+		if cap.Actor == WorkspaceReclaimActor {
+			if _, e = rb.ClusterRoleBindings().Get(ctx, name+"-reader", meta.GetOptions{}); !apierrors.IsNotFound(e) {
+				t.Fatal("capability reader binding remains", e)
+			}
+			if _, e = rb.ClusterRoles().Get(ctx, name+"-reader", meta.GetOptions{}); !apierrors.IsNotFound(e) {
+				t.Fatal("capability reader role remains", e)
+			}
+		}
+	}
+	cap := WorkspaceCapabilityPlan{Workspace: plan, Bound: bound, ControlNamespace: controllerNS, ControlNamespaceUID: controlNamespace.UID, HolderID: uuid.New(), Fence: plan.LaunchFence, Actor: WorkspaceTransferActor, Mode: WorkspaceLaunchCapability}
+	proveCapability(cap)
+	cap.HolderID = uuid.New()
+	cap.Fence++
+	cap.Mode = WorkspaceCleanupCapability
+	proveCapability(cap)
+	cap.Actor = WorkspaceAgentActor
+	proveCapability(cap)
+	cap.Actor = WorkspaceReclaimActor
+	proveCapability(cap)
+	t.Log("Actual short-lived per-holder controller tokens enforced named phase/Secret/PV access and revoked bindings; successor cleanup-only cannot create")
 	pods := admin.Pods(ns.Name)
 	start := func(p WorkspacePlan, b BoundWorkspace, phase, name, script string, ready bool) *core.Pod {
 		t.Helper()
