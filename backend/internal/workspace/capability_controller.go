@@ -31,9 +31,24 @@ type CapabilityController struct {
 	binding, namespace string
 	namespaceUID       types.UID
 	launchGuard        kube.PhaseGuard
+	slots              chan struct{}
 }
 
 func NewCapabilityController(manager CapabilityManager, binding, namespace string, uid types.UID, guard kube.PhaseGuard) (*CapabilityController, error) {
+	return newCapabilityController(manager, binding, namespace, uid, guard, 0)
+}
+
+// NewCapabilityControllerWithConcurrency allows an explicitly bounded
+// number of simultaneous management operations in one controller process.
+// Every operation reserves a dedicated advisory connection plus a separate
+// journal connection; prevent this controller from exhausting its pool.
+func NewCapabilityControllerWithConcurrency(manager CapabilityManager, binding, namespace string, uid types.UID, guard kube.PhaseGuard, maximum int) (*CapabilityController, error) {
+	if maximum < 1 || maximum > 8 {
+		return nil, ErrUncertain
+	}
+	return newCapabilityController(manager, binding, namespace, uid, guard, maximum)
+}
+func newCapabilityController(manager CapabilityManager, binding, namespace string, uid types.UID, guard kube.PhaseGuard, maximum int) (*CapabilityController, error) {
 	if manager.Journal == nil || manager.Journal.db == nil || manager.Journal.db.Dialector.Name() != "postgres" ||
 		manager.Provider == nil || manager.Audience == "" || len(manager.Audience) > 512 ||
 		!model.ValidExecutionBinding(binding) ||
@@ -46,7 +61,17 @@ func NewCapabilityController(manager CapabilityManager, binding, namespace strin
 		// transaction connection are mandatory.
 		return nil, ErrUncertain
 	}
-	return &CapabilityController{manager: manager, binding: binding, namespace: namespace, namespaceUID: uid, launchGuard: guard}, nil
+	poolMaximum := pool.Stats().MaxOpenConnections
+	if maximum == 0 {
+		maximum = 4
+		if poolMaximum > 0 {
+			maximum = min(maximum, poolMaximum/2)
+		}
+	}
+	if maximum < 1 || maximum > 8 || poolMaximum > 0 && maximum > poolMaximum/2 {
+		return nil, ErrUncertain
+	}
+	return &CapabilityController{manager: manager, binding: binding, namespace: namespace, namespaceUID: uid, launchGuard: guard, slots: make(chan struct{}, maximum)}, nil
 }
 
 // Use a different lock domain than the long-lived worker execution
@@ -57,6 +82,14 @@ func NewCapabilityController(manager CapabilityManager, binding, namespace strin
 func (c *CapabilityController) withOperation(ctx context.Context, r Ref, fn func(kube.PhaseGuard) error) (err error) {
 	if c == nil || !validRef(r) || r.Binding != c.binding {
 		return ErrStale
+	}
+	// A saturated control plane is retryable, not authority to
+	// discard an uncertain grant. Limit lock-holding connections.
+	select {
+	case c.slots <- struct{}{}:
+		defer func() { <-c.slots }()
+	default:
+		return ErrCapabilityBusy
 	}
 	db, err := c.manager.Journal.db.DB()
 	if err != nil {
