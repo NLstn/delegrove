@@ -1,0 +1,143 @@
+package leaseworker
+
+import (
+	"errors"
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/nlstn/delegrove/backend/internal/model"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+// Exercise the same explicit grant file documented for the disposable
+// coordinator, not a separately maintained approximation of its privileges.
+func restrictedWorkspaceDB(t *testing.T, admin *gorm.DB, dsn string) *gorm.DB {
+	t.Helper()
+	parsed, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := parsed.Query().Get("search_path")
+	if !regexp.MustCompile(`^test_lease_[a-f0-9]{32}$`).MatchString(schema) {
+		t.Fatal("not a disposable schema")
+	}
+	role := "workspace_role_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	password := strings.ReplaceAll(uuid.NewString(), "-", "")
+	if err = admin.Exec("CREATE ROLE " + role + " LOGIN PASSWORD '" + password + "'").Error; err != nil {
+		t.Fatal("fixture role creation failed")
+	}
+	t.Cleanup(func() {
+		if err := admin.Exec("DROP OWNED BY " + role).Error; err != nil {
+			t.Error(err)
+		}
+		if err := admin.Exec("DROP ROLE " + role).Error; err != nil {
+			t.Error(err)
+		}
+	})
+	if err = admin.Exec("GRANT USAGE ON SCHEMA " + schema + " TO " + role).Error; err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile("../../../scripts/workspace-worker-grants.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Grant statements have no data arguments and execute in the test schema.
+	// Use one transaction, rather than a multi-statement prepared query.
+	if err = admin.Transaction(func(tx *gorm.DB) error {
+		// Strip full-line comments before splitting the static statements.
+		lines := strings.Split(strings.ReplaceAll(string(raw), "delegrove_workspace_worker", role), "\n")
+		for i, line := range lines {
+			if strings.HasPrefix(strings.TrimSpace(line), "--") {
+				lines[i] = ""
+			}
+		}
+		for _, stmt := range strings.Split(strings.Join(lines, "\n"), ";") {
+			stmt = strings.TrimSpace(stmt)
+			if stmt == "" || stmt == "BEGIN" || stmt == "COMMIT" {
+				continue
+			}
+			if err := tx.Exec(stmt).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	parsed.User = url.UserPassword(role, password)
+	db, err := gorm.Open(postgres.Open(parsed.String()), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal("restricted fixture connection failed")
+	}
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.SetMaxOpenConns(4)
+	t.Cleanup(func() { _ = pool.Close() })
+
+	denied := func(query string) {
+		t.Helper()
+		var pg *pgconn.PgError
+		if err := db.Exec(query).Error; !errors.As(err, &pg) || pg.Code != "42501" {
+			t.Fatalf("expected insufficient privilege for %s: %v", query, err)
+		}
+	}
+	for _, q := range []string{
+		"SELECT prompt FROM sessions LIMIT 1", "SELECT title FROM sessions LIMIT 1",
+		"SELECT secret_ref FROM credentials LIMIT 1", "SELECT token_digest FROM browser_sessions LIMIT 1",
+		"UPDATE sessions SET execution_binding = '' WHERE FALSE",
+		"SELECT group_policy FROM access_policies LIMIT 1", "UPDATE users SET suspended = FALSE WHERE FALSE",
+		"UPDATE worker_leases SET binding = '' WHERE FALSE",
+		"UPDATE external_workloads SET binding = '' WHERE FALSE",
+		"UPDATE execution_workspaces SET plan_digest = '' WHERE FALSE",
+		"UPDATE execution_workspaces SET agent_input_digest = '' WHERE FALSE",
+		"UPDATE execution_workspaces SET stage_receiver_digest = '' WHERE FALSE",
+		"UPDATE execution_workspaces SET artifact_digest = '' WHERE FALSE",
+		"UPDATE execution_workspaces SET finalized_at = NULL WHERE FALSE",
+		"UPDATE workspace_phases SET credential_digest = '' WHERE FALSE",
+		"UPDATE workspace_phases SET plan_digest = '' WHERE FALSE",
+		"UPDATE environment_revisions SET payload = NULL WHERE FALSE",
+		"UPDATE session_environments SET payload = NULL WHERE FALSE",
+		"DELETE FROM execution_workspaces WHERE FALSE", "DELETE FROM workspace_phases WHERE FALSE",
+		"DELETE FROM external_workloads WHERE FALSE", "DELETE FROM execution_usage WHERE FALSE",
+		"SELECT outcome FROM execution_usage LIMIT 1", "UPDATE execution_usage SET outcome = '' WHERE FALSE",
+	} {
+		denied(q)
+	}
+	for _, table := range []string{"connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "execution_artifacts", "source_stage_receipts", "workspace_capability_grants", "browser_sessions", "credentials"} {
+		denied("SELECT 1 FROM " + table + " LIMIT 1")
+		denied("DELETE FROM " + table + " WHERE FALSE")
+		var hasWrite bool
+		if err := db.Raw("SELECT has_any_column_privilege(current_user, ?, 'INSERT, UPDATE')", table).Scan(&hasWrite).Error; err != nil || hasWrite {
+			t.Fatalf("restricted worker has write access to %s: %v", table, err)
+		}
+	}
+	return db
+}
+
+func TestWorkspaceRoleRejectsRevokedQueuedAttempt(t *testing.T) {
+	db, dsn := pgDB(t)
+	f, plan := workspaceFixture(t, db)
+	binding := "sha256:" + strings.Repeat("a", 64)
+	worker := wsStore(t, restrictedWorkspaceDB(t, db, dsn), binding, plan)
+	session, execution := queueWorkspace(t, f, binding)
+	if err := db.Model(&model.User{}).Where("id = ?", f.scope.Owner).Update("suspended", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	if c, g, err := worker.claimWorkspace(t.Context()); !errors.Is(err, ErrIdle) || c != nil || g != nil {
+		t.Fatalf("revoked claim: %v", err)
+	}
+	assertStatus(t, db, session.ID, execution.ID, model.Cancelled)
+	var usage model.ExecutionUsage
+	if err := db.Take(&usage, "execution_id = ?", execution.ID).Error; err != nil || usage.EndReason != model.UsageAccessRevokedBeforeClaim {
+		t.Fatalf("missing pre-claim usage: %v", err)
+	}
+}
