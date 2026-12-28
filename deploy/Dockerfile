@@ -12,7 +12,9 @@ COPY backend/go.mod backend/go.sum ./
 RUN go mod download && go mod verify
 COPY backend/ ./
 RUN CGO_ENABLED=1 go build -trimpath -o /out/server ./cmd/server && \
-    CGO_ENABLED=1 go build -trimpath -o /out/worker ./cmd/worker
+    CGO_ENABLED=1 go build -trimpath -o /out/worker ./cmd/worker && \
+    CGO_ENABLED=1 go build -trimpath -o /out/workspace-control ./cmd/workspace-control && \
+    CGO_ENABLED=1 go build -trimpath -o /out/workspace-worker ./cmd/workspace-worker
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN printf 'delegrove:x:65532:65532:Delegrove:/nonexistent:/usr/sbin/nologin\n' >> /etc/passwd && \
@@ -20,6 +22,8 @@ RUN printf 'delegrove:x:65532:65532:Delegrove:/nonexistent:/usr/sbin/nologin\n' 
 COPY --from=go-build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=go-build /out/server /usr/local/bin/delegrove-server
 COPY --from=go-build /out/worker /usr/local/bin/delegrove-worker
+COPY --from=go-build /out/workspace-control /usr/local/bin/delegrove-workspace-control
+COPY --from=go-build /out/workspace-worker /usr/local/bin/delegrove-workspace-worker
 COPY --from=web /src/frontend/dist /app/frontend
 ENV FRONTEND_DIR=/app/frontend
 WORKDIR /app
