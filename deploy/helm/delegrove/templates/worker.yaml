@@ -1,0 +1,58 @@
+{{- if .Values.worker.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "delegrove.name" . }}-worker
+  labels:
+    {{- include "delegrove.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.worker.replicas }}
+  strategy: {type: Recreate}
+  selector:
+    matchLabels:
+      {{- include "delegrove.labels" . | nindent 6 }}
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        {{- include "delegrove.labels" . | nindent 8 }}
+        app.kubernetes.io/component: worker
+    spec:
+      serviceAccountName: {{ include "delegrove.name" . }}-worker
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "delegrove.podSecurity" . | nindent 8 }}
+      nodeSelector:
+        {{- toYaml .Values.nodeSelector | nindent 8 }}
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: worker
+          image: {{ .Values.image | quote }}
+          command: [/usr/local/bin/delegrove-worker]
+          securityContext:
+            {{- include "delegrove.containerSecurity" . | nindent 12 }}
+          env:
+            - {name: RUNNER_MODE, value: demo}
+            - {name: WORKER_MANAGED_DEPLOYMENT, value: "1"}
+            - name: WORKER_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.workerSecretRef | quote }}
+                  key: database-url
+            {{- if .Values.trustBundleConfigMap }}
+            {{- include "delegrove.trustEnv" . | nindent 12 }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.resources.worker | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            {{- if .Values.trustBundleConfigMap }}
+            {{- include "delegrove.trustMount" . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {sizeLimit: 32Mi}
+        {{- if .Values.trustBundleConfigMap }}
+        {{- include "delegrove.trustVolume" . | nindent 8 }}
+        {{- end }}
+{{- end }}
