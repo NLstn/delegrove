@@ -35,6 +35,7 @@ import (
 	"github.com/nlstn/delegrove/backend/internal/runner"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
+	auth "k8s.io/api/authentication/v1"
 	core "k8s.io/api/core/v1"
 	rbac "k8s.io/api/rbac/v1"
 	storage "k8s.io/api/storage/v1"
@@ -57,25 +58,31 @@ func combinedPtr[T any](v T) *T { return &v }
 
 // Dedicated TLS server behind a fixed TCP relay on the disposable kind
 // bridge. The TLS peer is the phase or workload, never the relay.
-func combinedFixtureServer(t *testing.T, h http.Handler, ca workloadCA, target string, ip net.IP) (*httptest.Server, []byte) {
+func combinedFixtureServer(t *testing.T, target string, ip net.IP, factory func(string, tls.Certificate) (*http.Server, error)) []byte {
 	t.Helper()
 	host, _, e := net.SplitHostPort(target)
 	if e != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsPrivate() || ip == nil || !ip.IsPrivate() {
 		t.Fatal("not a private fixture relay")
 	}
+	ca := makeWorkloadCA(t)
 	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	combinedMust(t, e)
-	cert := &x509.Certificate{SerialNumber: big.NewInt(919), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), IPAddresses: []net.IP{ip}, IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
-	der, e := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
+	cert := &x509.Certificate{SerialNumber: big.NewInt(919), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), IPAddresses: []net.IP{ip}, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	der, e := x509.CreateCertificate(rand.Reader, cert, ca.cert, &key.PublicKey, ca.key)
 	combinedMust(t, e)
-	s := httptest.NewUnstartedServer(h)
-	s.Listener.Close()
-	s.Listener, e = net.Listen("tcp", target)
+	s, e := factory(target, tls.Certificate{Certificate: [][]byte{der, ca.cert.Raw}, PrivateKey: key})
 	combinedMust(t, e)
-	s.TLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: ca.pool}
-	s.StartTLS()
-	t.Cleanup(s.Close)
-	return s, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	l, e := net.Listen("tcp", target)
+	combinedMust(t, e)
+	done := make(chan error, 1)
+	go func() { done <- s.ServeTLS(l, "", "") }()
+	t.Cleanup(func() {
+		_ = s.Close()
+		if e := <-done; e != nil && !errors.Is(e, http.ErrServerClosed) {
+			t.Error("private data fixture listener failed")
+		}
+	})
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.cert.Raw})
 }
 
 // Run the real three-phase provider and broker protocols together on the
@@ -255,6 +262,14 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 	b := f.f.b
 	f.put(t, f.f.alice, 0, githubAliceToken)
 	f.put(t, f.f.bob, 0, githubBobToken)
+	controlDB := f.f.db
+	if process {
+		controlDB, _ = processControlDB(t, f.f.db)
+		private, e := newBroker(controlDB, b.vault, b.policy, b.http.Transport)
+		combinedMust(t, e)
+		private.github = b.github // same synthetic provider and TLS fixture only
+		b = private
+	}
 	small := "small"
 	platform := env.PlatformPolicy{ID: "platform", Version: 2, Image: agentImage, CLI: env.OpenCodeVersion, AllowedModels: []string{small}, Defaults: env.Preferences{Model: &small}}
 	teams := []model.TeamEnvironment{{TeamID: f.f.alice.Team, Version: 2, AllowedModels: []string{small}}, {TeamID: f.f.bob.Team, Version: 2, AllowedModels: []string{small}}}
@@ -303,7 +318,7 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 		x.mode.Store(8)
 	}
 	x.fixturePath.Store("/workspace/source/nested/source.txt")
-	j := workspace.New(f.f.db)
+	j := workspace.New(controlDB)
 	allocation := kube.WorkspacePlan{Namespace: ns.Name, NamespaceUID: ns.UID, ExecutionID: r.ExecutionID, LaunchFence: r.Fence, SizeMiB: 64, Storage: pin}
 	if !process {
 		combinedMust(t, j.PlanAllocation(ctx, r, allocation))
@@ -370,18 +385,16 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 	key := make([]byte, 32)
 	_, e = rand.Read(key)
 	combinedMust(t, e)
-	resultStore, e := artifact.NewResultStore(f.f.db, artifact.ResultKeyring{Active: "combined-fixture", Keys: map[string][]byte{"combined-fixture": key}}, b.github, b.GitHubCredentials(), artifact.DefaultResultConfig())
+	resultStore, e := artifact.NewResultStore(controlDB, artifact.ResultKeyring{Active: "combined-fixture", Keys: map[string][]byte{"combined-fixture": key}}, b.github, b.GitHubCredentials(), artifact.DefaultResultConfig())
 	combinedMust(t, e)
-	stageHandler, e := b.WorkspaceStageHandler(authority.Verifier(), parent)
-	combinedMust(t, e)
-	collectorHandler, e := b.WorkspaceCollectorHandler(authority.Verifier(), parent, resultStore)
-	combinedMust(t, e)
-	phaseMux := http.NewServeMux()
-	phaseMux.Handle(workspaceStagePath, stageHandler)
-	phaseMux.Handle(workspaceStageAckPath, stageHandler)
-	phaseMux.Handle(workspaceCollectorPath, collectorHandler)
-	_, phaseServerCA := combinedFixtureServer(t, phaseMux, phaseCA, os.Getenv("DELEGROVE_WORKSPACE_LIVE_PHASE_TARGET"), phaseIP)
-	_, inferenceServerCA := combinedFixtureServer(t, b.InferenceHandler(), workloadCA, os.Getenv("DELEGROVE_WORKSPACE_LIVE_INFERENCE_TARGET"), inferenceIP)
+	phaseServerCA := combinedFixtureServer(t, os.Getenv("DELEGROVE_WORKSPACE_LIVE_PHASE_TARGET"), phaseIP,
+		func(addr string, identity tls.Certificate) (*http.Server, error) {
+			return NewWorkspaceTransferServer(addr, identity, phaseCA.cert, b, parent, resultStore)
+		})
+	inferenceServerCA := combinedFixtureServer(t, os.Getenv("DELEGROVE_WORKSPACE_LIVE_INFERENCE_TARGET"), inferenceIP,
+		func(addr string, identity tls.Certificate) (*http.Server, error) {
+			return NewPrivateInferenceServer(addr, identity, workloadCA.cert, b)
+		})
 	provisioner, e := NewProvisioner(b, workloadCA.cert, workloadCA.key, "litellm-personal")
 	combinedMust(t, e)
 	// The static provisioning reader above is separate. All actual phase
@@ -401,7 +414,60 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 	if !audienceOK {
 		t.Fatal("unexpected disposable API token audience")
 	}
-	manager := workspace.CapabilityManager{Journal: j, Provider: kube.WorkspaceCapabilityProvider{Core: admin.CoreV1(), RBAC: admin.RbacV1(), Authorization: admin.AuthorizationV1()}, Audience: apiAudience}
+	managerClient := admin
+	if process {
+		trustedNS := "delegrove-workspace-manager-" + suffix
+		_, e := admin.CoreV1().Namespaces().Create(ctx, &core.Namespace{ObjectMeta: meta.ObjectMeta{Name: trustedNS}}, meta.CreateOptions{})
+		combinedMust(t, e)
+		template := allocation
+		template.ExecutionID, template.LaunchFence, template.SizeMiB = uuid.Nil, 0, 0
+		mgrObjects, e := kube.WorkspaceManagementAccessObjects(template, controllerNS, controlNS.UID, trustedNS, "manager")
+		combinedMust(t, e)
+		inspectorObjects, e := kube.WorkspaceInspectionAccessObjects(template, trustedNS, "inspector")
+		combinedMust(t, e)
+		issue := func(account string) *kubernetes.Clientset {
+			t.Helper()
+			_, e := admin.CoreV1().ServiceAccounts(trustedNS).Create(ctx, &core.ServiceAccount{ObjectMeta: meta.ObjectMeta{Name: account}}, meta.CreateOptions{})
+			combinedMust(t, e)
+			token, e := admin.CoreV1().ServiceAccounts(trustedNS).CreateToken(ctx, account, &auth.TokenRequest{Spec: auth.TokenRequestSpec{Audiences: []string{apiAudience}, ExpirationSeconds: combinedPtr(int64(1800))}}, meta.CreateOptions{})
+			combinedMust(t, e)
+			if token.Status.Token == "" {
+				t.Fatal("missing static fixture token")
+			}
+			// Never copy the fixture administrator credential or impersonation.
+			scoped, e := budget.Apply(&rest.Config{Host: cfg.Host, TLSClientConfig: rest.TLSClientConfig{CAData: cfg.CAData}, BearerToken: token.Status.Token, Timeout: 10 * time.Second})
+			combinedMust(t, e)
+			client, e := kubernetes.NewForConfig(scoped)
+			combinedMust(t, e)
+			review, e := client.AuthenticationV1().SelfSubjectReviews().Create(ctx, &auth.SelfSubjectReview{}, meta.CreateOptions{})
+			combinedMust(t, e)
+			if review.Status.UserInfo.Username != "system:serviceaccount:"+trustedNS+":"+account {
+				t.Fatal("unexpected static fixture identity")
+			}
+			return client
+		}
+		managerClient = issue("manager")
+		inspector := issue("inspector")
+		for _, o := range append(mgrObjects, inspectorObjects...) {
+			switch v := o.(type) {
+			case *rbac.Role:
+				_, e = admin.RbacV1().Roles(v.Namespace).Create(ctx, v, meta.CreateOptions{})
+			case *rbac.RoleBinding:
+				_, e = admin.RbacV1().RoleBindings(v.Namespace).Create(ctx, v, meta.CreateOptions{})
+			case *rbac.ClusterRole:
+				_, e = admin.RbacV1().ClusterRoles().Create(ctx, v, meta.CreateOptions{})
+			case *rbac.ClusterRoleBinding:
+				_, e = admin.RbacV1().ClusterRoleBindings().Create(ctx, v, meta.CreateOptions{})
+			default:
+				t.Fatal("unexpected static management object")
+			}
+			combinedMust(t, e)
+		}
+		storeAPI = workspaceAPI(inspector)
+		combinedMust(t, storeAPI.CheckWorkspaceInstallation(ctx, template))
+		t.Log("Separate restricted control DB, actual manager and storage-inspection Kubernetes tokens configured")
+	}
+	manager := workspace.CapabilityManager{Journal: j, Provider: kube.WorkspaceCapabilityProvider{Core: managerClient.CoreV1(), RBAC: managerClient.RbacV1(), Authorization: managerClient.AuthorizationV1()}, Audience: apiAudience}
 	// The trusted authority serializes management operations in PostgreSQL
 	// independently of the worker and derives the entire plan itself.
 	launchGuard := func(ctx context.Context) error {
