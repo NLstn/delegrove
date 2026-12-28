@@ -18,6 +18,9 @@ export KUBECONFIG="$tmp/kubeconfig"
 export KIND_EXPERIMENTAL_PROVIDER=docker
 kind="$tmp/kind"
 created=false
+registry="${cluster}-registry"
+registry_created=false
+control="$cluster-control-plane"
 cleanup() {
   local result=$?
   trap - EXIT
@@ -33,6 +36,7 @@ cleanup() {
   if [[ $created == true && -x "$kind" ]]; then
     "$kind" delete cluster --name "$cluster" || true
   fi
+  if [[ $registry_created == true ]]; then docker rm -f "$registry" >/dev/null 2>&1 || true; fi
   rm -rf "$tmp"
   exit "$result"
 }
@@ -54,6 +58,14 @@ download https://github.com/gvisor/gvisor/releases/download/release-20261226.0/g
 mkdir "$tmp/gvisor"
 tar -xjf "$tmp/gvisor.tar.bz2" -C "$tmp/gvisor"
 chmod +x "$tmp/gvisor/runsc" "$tmp/gvisor/containerd-shim-runsc-v1"
+
+download https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/calico.yaml \
+  3368e62807b949438842e31f46c9b6df741731b4c755d0a622dd062b2cb20495 "$tmp/calico.yaml"
+# Resolve the test CNI images to pinned upstream manifest digests, too.
+sed -i \
+  -e 's|quay.io/calico/calico:v3.33.1|quay.io/calico/calico:v3.33.1@sha256:fc7c26a079896ada2bea3b0bd7732430e0b095a9af726ed2150fe0894d748d4b|g' \
+  -e 's|quay.io/calico/third-party-cni-plugins:v3.33.1|quay.io/calico/third-party-cni-plugins:v3.33.1@sha256:3e1f07559df83c36cc3ff6db7d288e8893893ea9517434d5d9cf1e326737b6f3|g' \
+  -e 's|quay.io/calico/node:v3.33.1|quay.io/calico/node:v3.33.1@sha256:1820b229f4aa6192bd2fc73930fcebd724387e6b8ff944c45061e81529bbd337|g' "$tmp/calico.yaml"
 
 # Inspect and pin the upstream release's deployment manifests and matching
 # controller RBAC; do not execute its deployment scripts or pull floating
@@ -129,6 +141,9 @@ created=true
 cat > "$tmp/kind.yaml" <<YAML
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  disableDefaultCNI: true
+  podSubnet: 192.168.0.0/16
 nodes:
 - role: control-plane
   extraMounts:
@@ -148,8 +163,24 @@ containerdConfigPatches:
 YAML
 "$kind" create cluster --name "$cluster" --kubeconfig "$KUBECONFIG" --config "$tmp/kind.yaml" \
   --image kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0 \
-  --wait 120s
+  --wait 0s
 k() { kubectl --kubeconfig "$KUBECONFIG" --context "kind-$cluster" "$@"; }
+# Real Calico enforcement and gVisor share this disposable single node.
+docker exec "$control" sh -ec '
+  file=/var/lib/kubelet/config.yaml
+  if grep -q "^podPidsLimit:" "$file"; then
+    sed -i "s/^podPidsLimit:.*/podPidsLimit: 128/" "$file"
+  else
+    printf "\npodPidsLimit: 128\n" >> "$file"
+  fi
+  systemctl restart kubelet
+'
+k apply --server-side -f "$tmp/calico.yaml"
+k -n kube-system rollout status daemonset/calico-node --timeout=300s
+k -n kube-system rollout status deployment/calico-kube-controllers --timeout=300s
+k wait --for=condition=Ready node --all --timeout=180s
+test "$(k get --raw "/api/v1/nodes/$control/proxy/configz" | jq -r '.kubeletconfig.podPidsLimit')" = 128
+
 k label node "$cluster-control-plane" delegrove.io/workspace-ci=true delegrove.node-restriction.kubernetes.io/pool=workspace-ci
 k apply -f - <<'YAML'
 apiVersion: node.k8s.io/v1
@@ -193,3 +224,111 @@ observer=$!
 go test -v ./internal/sandbox/kubernetes -run '^TestWorkspaceLiveCSI$' -count=1 -timeout=10m
 test -f "$tmp/runsc-observed"
 echo "Trusted node observed actual runsc runtime for the CSI workspace fixture"
+
+
+# Full private stage -> actual pinned OpenCode edit -> collector test.
+# Use an unpublished registry reachable only on the disposable kind network.
+docker run -d --name "$registry" --network bridge \
+  registry:3@sha256:b16f50434f3fc0f545c4b340b166b0d80f229c027859729bff1407396d006586 >/dev/null
+registry_created=true
+docker network connect kind "$registry"
+dir="/etc/containerd/certs.d/$registry:5000"
+docker exec "$control" mkdir -p "$dir"
+printf '[host."http://%s:5000"]\n' "$registry" | docker exec -i "$control" cp /dev/stdin "$dir/hosts.toml"
+mkdir "$tmp/workspace-images"
+for command in workspace-transfer workspace-agent inference-bridge opencode-relay-fixture; do
+  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$tmp/workspace-images/$command" "./cmd/$command"
+done
+(
+  cd "$tmp/workspace-images"
+  archive="$(npm pack @opencode/cli-linux-x64@2.2.0 --silent)"
+  test "$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)" = 'XTGFTiZTgugps6rgTXp4mPjOM8klsa5uHn/Shcms2o3k1bjSA3Sgl6O4yJ48y18WWxn9My5Pxt7JKcLID7LOHg=='
+  tar xzf "$archive" package/bin/opencode
+  mv package/bin/opencode opencode
+  chmod 0755 opencode
+  rm -rf package "$archive"
+)
+fixture_image() {
+  local name="$1" dockerfile="$2" ref="$registry:5000/$1:fixture" manifest
+  docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+    --output "type=docker,dest=$tmp/$name.tar" -f "$root/runner/$dockerfile" -t "$ref" "$tmp/workspace-images" >&2
+  docker exec -i "$control" ctr -n k8s.io images import --no-unpack - < "$tmp/$name.tar" >&2
+  docker exec "$control" ctr -n k8s.io images push --plain-http "$ref" >&2
+  manifest="$(docker exec "$control" ctr -n k8s.io images list | awk -v ref="$ref" '$1 == ref { print $3 }')"
+  [[ "$manifest" =~ ^sha256:[0-9a-f]{64}$ ]]
+  printf '%s:5000/%s@%s' "$registry" "$name" "$manifest"
+}
+export DELEGROVE_WORKSPACE_LIVE_TRANSFER_IMAGE="$(fixture_image delegrove-workspace-transfer Dockerfile.workspace-transfer)"
+export DELEGROVE_WORKSPACE_LIVE_AGENT_IMAGE="$(fixture_image delegrove-workspace-agent Dockerfile.workspace-agent)"
+export DELEGROVE_WORKSPACE_LIVE_BRIDGE_IMAGE="$(fixture_image delegrove-workspace-bridge Dockerfile.inference-fixture-bridge)"
+relay_digest="$(fixture_image delegrove-workspace-relay Dockerfile.opencode-fixture-relay)"
+hostbridge="$(docker inspect --format '{{(index .NetworkSettings.Networks "kind").Gateway}}' "$control")"
+[[ "$hostbridge" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+# Reserve two distinct private endpoints; TLS is never terminated by a relay.
+read -r phase_port inference_port < <(python3 - "$hostbridge" <<'PYPORTS'
+import socket, sys
+with socket.socket() as a, socket.socket() as b:
+    a.bind((sys.argv[1], 0))
+    b.bind((sys.argv[1], 0))
+    print(a.getsockname()[1], b.getsockname()[1])
+PYPORTS
+)
+export DELEGROVE_WORKSPACE_LIVE_PHASE_TARGET="$hostbridge:$phase_port"
+export DELEGROVE_WORKSPACE_LIVE_INFERENCE_TARGET="$hostbridge:$inference_port"
+k create namespace delegrove-workspace-gateways
+for route in artifact broker; do
+  if [[ "$route" == artifact ]]; then target="$DELEGROVE_WORKSPACE_LIVE_PHASE_TARGET"; else target="$DELEGROVE_WORKSPACE_LIVE_INFERENCE_TARGET"; fi
+  k apply -f - <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  namespace: delegrove-workspace-gateways
+  name: $route-relay
+  labels:
+    delegrove.io/sandbox-route: $route
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  containers:
+  - name: relay
+    image: $relay_digest
+    imagePullPolicy: Always
+    args: ["--target", "$target"]
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 10001
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    resources:
+      requests: {cpu: "50m", memory: "32Mi"}
+      limits: {cpu: "100m", memory: "64Mi"}
+    readinessProbe:
+      tcpSocket: {port: 8443}
+YAML
+  k -n delegrove-workspace-gateways wait --for=condition=Ready "pod/$route-relay" --timeout=120s
+done
+export DELEGROVE_WORKSPACE_LIVE_PHASE_IP="$(k -n delegrove-workspace-gateways get pod artifact-relay -o jsonpath='{.status.podIP}')"
+export DELEGROVE_WORKSPACE_LIVE_INFERENCE_IP="$(k -n delegrove-workspace-gateways get pod broker-relay -o jsonpath='{.status.podIP}')"
+export DELEGROVE_WORKSPACE_LIVE_RECEIPTS="$tmp/combined-receipts"
+# The controller test independently records each actual terminated container ID.
+# Observe exact IDs under runsc on the trusted node, including the native bridge.
+: > "$tmp/runtime-observed"
+(
+  while true; do
+    docker exec "$control" ctr -n k8s.io containers list | awk '/delegrove-workspace-(transfer|agent|bridge)/ && /io.containerd.runsc.v1/ {print $1}' >> "$tmp/runtime-observed"
+    sleep 0.5
+  done
+) &
+observer=$!
+DELEGROVE_TEST_OPENCODE="$tmp/workspace-images/opencode" go test -v ./internal/broker -run '^(TestWorkspaceCombinedInferenceCLI|TestWorkspaceLiveCombinedSession)$' -count=1 -timeout=10m
+kill "$observer" 2>/dev/null || true
+wait "$observer" 2>/dev/null || true
+observer=
+test "$(sort -u "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS" | wc -l)" = 4
+while read -r container; do
+  [[ "$container" =~ ^[0-9a-f]{64}$ ]]
+  grep -Fxq "$container" "$tmp/runtime-observed"
+done < "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS"
+echo "Verified exact stage, agent, bridge and collector container IDs using actual runsc"

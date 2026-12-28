@@ -1,0 +1,599 @@
+package broker
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/artifact"
+	env "github.com/nlstn/delegrove/backend/internal/environment"
+	"github.com/nlstn/delegrove/backend/internal/model"
+	"github.com/nlstn/delegrove/backend/internal/runner"
+	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
+	"github.com/nlstn/delegrove/backend/internal/workspace"
+	core "k8s.io/api/core/v1"
+	rbac "k8s.io/api/rbac/v1"
+	storage "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+)
+
+const combinedFixtureProbe = "registry.k8s.io/e2e-test-images/busybox@sha256:a9155b13325b2abef48e71de77bb8ac015412a566829f621d06bfae5c699b1b9"
+
+func combinedMust(t *testing.T, e error) {
+	t.Helper()
+	if e != nil {
+		t.Fatal(e)
+	}
+}
+func combinedPtr[T any](v T) *T { return &v }
+
+// Dedicated TLS server behind a fixed TCP relay on the disposable kind
+// bridge. The TLS peer is the phase or workload, never the relay.
+func combinedFixtureServer(t *testing.T, h http.Handler, ca workloadCA, target string, ip net.IP) (*httptest.Server, []byte) {
+	t.Helper()
+	host, _, e := net.SplitHostPort(target)
+	if e != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsPrivate() || ip == nil || !ip.IsPrivate() {
+		t.Fatal("not a private fixture relay")
+	}
+	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	combinedMust(t, e)
+	cert := &x509.Certificate{SerialNumber: big.NewInt(919), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), IPAddresses: []net.IP{ip}, IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	der, e := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
+	combinedMust(t, e)
+	s := httptest.NewUnstartedServer(h)
+	s.Listener.Close()
+	s.Listener, e = net.Listen("tcp", target)
+	combinedMust(t, e)
+	s.TLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: ca.pool}
+	s.StartTLS()
+	t.Cleanup(s.Close)
+	return s, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+// Run the real three-phase provider and broker protocols together on the
+// disposable hosted CSI/Calico/gVisor fixture. The fixture reserves a
+// synthetic lease; this is not the public dispatcher or production worker
+// process. Every subsequent Kubernetes, TLS, journal and artifact receipt
+// is real. Only synthetic GitHub and model gateways are contacted.
+func TestWorkspaceLiveCombinedSession(t *testing.T) {
+	path := os.Getenv("DELEGROVE_WORKSPACE_FIXTURE_KUBECONFIG")
+	receiptsPath := os.Getenv("DELEGROVE_WORKSPACE_LIVE_RECEIPTS")
+	if receiptsPath == "" {
+		t.Skip("requires disposable combined fixture")
+	}
+	run := os.Getenv("GITHUB_RUN_ID") + "-" + os.Getenv("GITHUB_RUN_ATTEMPT")
+	expected := "kind-delegrove-workspace-ci-" + run
+	if path == "" || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" || os.Getenv("GITHUB_RUN_ID") == "" || os.Getenv("GITHUB_RUN_ATTEMPT") == "" || !filepath.IsAbs(receiptsPath) {
+		t.Fatal("only disposable hosted fixture")
+	}
+	raw, e := clientcmd.LoadFromFile(path)
+	combinedMust(t, e)
+	if raw.CurrentContext != expected || len(raw.Contexts) != 1 {
+		t.Fatal("unexpected kubeconfig context")
+	}
+	cfg, e := clientcmd.NewNonInteractiveClientConfig(*raw, expected, &clientcmd.ConfigOverrides{}, nil).ClientConfig()
+	combinedMust(t, e)
+	apiURL, e := url.Parse(cfg.Host)
+	if e != nil || apiURL.Scheme != "https" || net.ParseIP(apiURL.Hostname()) == nil || !net.ParseIP(apiURL.Hostname()).IsLoopback() || cfg.Insecure || len(cfg.CAData) == 0 {
+		t.Fatal("not the pinned disposable API")
+	}
+	pg, e := url.Parse(os.Getenv("DELEGROVE_TEST_POSTGRES"))
+	if e != nil || pg.Scheme != "postgres" || pg.Hostname() != "127.0.0.1" || pg.Path != "/delegrove_test" || pg.User == nil || pg.User.Username() != "delegrove_test" {
+		t.Fatal("only the disposable postgres service is allowed")
+	}
+	pw, ok := pg.User.Password()
+	if !ok || pw != "ephemeral-ci-only" {
+		t.Fatal("unexpected fixture database identity")
+	}
+	cfg.Timeout = 10 * time.Second
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
+	defer cancel()
+	admin, e := kubernetes.NewForConfig(cfg)
+	combinedMust(t, e)
+	nodes, e := admin.CoreV1().Nodes().List(ctx, meta.ListOptions{})
+	combinedMust(t, e)
+	if len(nodes.Items) != 1 || nodes.Items[0].Name != "delegrove-workspace-ci-"+run+"-control-plane" || nodes.Items[0].Labels["delegrove.io/workspace-ci"] != "true" {
+		t.Fatal("unexpected disposable node")
+	}
+	gatewayNS := "delegrove-workspace-gateways"
+	gatewayIP := func(route, expected string) net.IP {
+		t.Helper()
+		p, e := admin.CoreV1().Pods(gatewayNS).Get(ctx, route+"-relay", meta.GetOptions{})
+		combinedMust(t, e)
+		ip := net.ParseIP(expected)
+		if ip == nil || !ip.IsPrivate() || p.Status.PodIP != expected || p.Labels[kube.RouteLabel] != route || p.Status.Phase != core.PodRunning {
+			t.Fatal("gateway not exact verified fixture")
+		}
+		return ip
+	}
+	phaseIP := gatewayIP("artifact", os.Getenv("DELEGROVE_WORKSPACE_LIVE_PHASE_IP"))
+	inferenceIP := gatewayIP("broker", os.Getenv("DELEGROVE_WORKSPACE_LIVE_INFERENCE_IP"))
+	if phaseIP.Equal(inferenceIP) {
+		t.Fatal("distinct gateway endpoints required")
+	}
+	transferImage := os.Getenv("DELEGROVE_WORKSPACE_LIVE_TRANSFER_IMAGE")
+	agentImage := os.Getenv("DELEGROVE_WORKSPACE_LIVE_AGENT_IMAGE")
+	bridgeImage := os.Getenv("DELEGROVE_WORKSPACE_LIVE_BRIDGE_IMAGE")
+	expectedRegistry := "delegrove-workspace-ci-" + run + "-registry:5000/"
+	for _, image := range []string{transferImage, agentImage, bridgeImage} {
+		if !strings.HasPrefix(image, expectedRegistry) || !strings.Contains(image, "@sha256:") {
+			t.Fatal("not a pinned local fixture image")
+		}
+	}
+	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	policy := kube.Policy{Namespace: "delegrove-sandbox-combined-" + suffix, RuntimeClass: "delegrove-workspace-gvisor", Handler: "runsc", Pool: "workspace-ci", ProbeImage: combinedFixtureProbe, PIDLimit: 128, Routes: []kube.Route{{Name: "artifact", Namespace: gatewayNS, Port: 8443}, {Name: "broker", Namespace: gatewayNS, Port: 8443}}}
+	combinedMust(t, policy.Validate())
+	ns, e := admin.CoreV1().Namespaces().Create(ctx, policy.NamespaceObject(), meta.CreateOptions{})
+	combinedMust(t, e)
+	_, e = admin.CoreV1().ServiceAccounts(ns.Name).Create(ctx, policy.WorkloadAccount(), meta.CreateOptions{})
+	combinedMust(t, e)
+	for _, p := range policy.NetworkPolicies() {
+		_, e = admin.NetworkingV1().NetworkPolicies(ns.Name).Create(ctx, p, meta.CreateOptions{})
+		combinedMust(t, e)
+	}
+	_, e = admin.SchedulingV1().PriorityClasses().Create(ctx, policy.PriorityClass(), meta.CreateOptions{})
+	combinedMust(t, e)
+	rc, e := admin.NodeV1().RuntimeClasses().Get(ctx, policy.RuntimeClass, meta.GetOptions{})
+	combinedMust(t, e)
+	combinedMust(t, policy.ValidateRuntimeClass(rc))
+	controllerNS := "delegrove-combined-control-" + suffix
+	_, e = admin.CoreV1().Namespaces().Create(ctx, &core.Namespace{ObjectMeta: meta.ObjectMeta{Name: controllerNS}}, meta.CreateOptions{})
+	combinedMust(t, e)
+	as := func(account string) *kubernetes.Clientset {
+		t.Helper()
+		_, e := admin.CoreV1().ServiceAccounts(controllerNS).Create(ctx, &core.ServiceAccount{ObjectMeta: meta.ObjectMeta{Name: account}}, meta.CreateOptions{})
+		combinedMust(t, e)
+		c := rest.CopyConfig(cfg)
+		c.Impersonate = rest.ImpersonationConfig{UserName: "system:serviceaccount:" + controllerNS + ":" + account, Groups: []string{"system:serviceaccounts", "system:serviceaccounts:" + controllerNS, "system:authenticated"}}
+		client, e := kubernetes.NewForConfig(c)
+		combinedMust(t, e)
+		return client
+	}
+	createRole := func(o any) {
+		t.Helper()
+		var e error
+		switch v := o.(type) {
+		case *rbac.Role:
+			_, e = admin.RbacV1().Roles(ns.Name).Create(ctx, v, meta.CreateOptions{})
+		case *rbac.RoleBinding:
+			_, e = admin.RbacV1().RoleBindings(ns.Name).Create(ctx, v, meta.CreateOptions{})
+		case *rbac.ClusterRole:
+			_, e = admin.RbacV1().ClusterRoles().Create(ctx, v, meta.CreateOptions{})
+		case *rbac.ClusterRoleBinding:
+			_, e = admin.RbacV1().ClusterRoleBindings().Create(ctx, v, meta.CreateOptions{})
+		default:
+			t.Fatal("unexpected reviewed role type")
+		}
+		combinedMust(t, e)
+	}
+	workspaceAPI := func(c *kubernetes.Clientset) kube.WorkspaceAPI {
+		return kube.WorkspaceAPI{Namespaces: c.CoreV1().Namespaces(), Claims: c.CoreV1().PersistentVolumeClaims(ns.Name), Volumes: c.CoreV1().PersistentVolumes(), Classes: c.StorageV1().StorageClasses(), Drivers: c.StorageV1().CSIDrivers()}
+	}
+	sc, e := admin.StorageV1().StorageClasses().Create(ctx, &storage.StorageClass{ObjectMeta: meta.ObjectMeta{Name: "delegrove-combined-" + suffix}, Provisioner: "hostpath.csi.k8s.io", Parameters: map[string]string{"csi.storage.k8s.io/fstype": "ext4"}, ReclaimPolicy: combinedPtr(core.PersistentVolumeReclaimDelete), VolumeBindingMode: combinedPtr(storage.VolumeBindingImmediate), AllowVolumeExpansion: combinedPtr(false)}, meta.CreateOptions{})
+	combinedMust(t, e)
+	driver, e := admin.StorageV1().CSIDrivers().Get(ctx, sc.Provisioner, meta.GetOptions{})
+	combinedMust(t, e)
+	pin, e := kube.InspectWorkspaceStorage(sc, driver, "ext4", 1024)
+	combinedMust(t, e)
+
+	// Same database, scope and vault for the two synthetic provider adapters.
+	x := makeInferenceFixture(t)
+	x.f.b = x.broker
+	f := makeGitHubBrokerFixtureOn(t, x.f)
+	b := f.f.b
+	f.put(t, f.f.alice, 0, githubAliceToken)
+	f.put(t, f.f.bob, 0, githubBobToken)
+	small := "small"
+	platform := env.PlatformPolicy{ID: "platform", Version: 2, Image: agentImage, CLI: env.OpenCodeVersion, AllowedModels: []string{small}, Defaults: env.Preferences{Model: &small}}
+	combinedMust(t, model.InstallEnvironmentBundle(f.f.db, model.EnvironmentBundle{Platform: &platform, Teams: []model.TeamEnvironment{{TeamID: f.f.alice.Team, Version: 2, AllowedModels: []string{small}}, {TeamID: f.f.bob.Team, Version: 2, AllowedModels: []string{small}}}}))
+	sourceRef := f.claimPrompt(t, f.f.alice, f.a, f.a.commit, "Read nested/source.txt, replace its contents with DELEGROVE_WORKSPACE_UPDATED followed by a newline, then report the edit.")
+	r := workspace.Ref{ExecutionID: sourceRef.ExecutionID, SessionID: sourceRef.SessionID, HolderID: sourceRef.HolderID, Fence: sourceRef.Fence, Binding: sourceRef.Binding}
+	var session model.Session
+	combinedMust(t, f.f.db.Take(&session, "id = ?", r.SessionID).Error)
+	deadline := time.Now().UTC().Add(7 * time.Minute).Truncate(time.Second)
+	combinedMust(t, f.f.db.Model(&session).Update("execution_adapter", model.WorkspaceAdapter).Error)
+	combinedMust(t, f.f.db.Model(&model.WorkerLease{}).Where("execution_id = ?", r.ExecutionID).Updates(map[string]any{"adapter": model.WorkspaceAdapter, "reserved_size": session.RunnerSize, "reserved_cpu_milli": session.CPUMilli, "reserved_memory_mib": session.MemoryMiB, "expires_at": deadline, "deadline": deadline}).Error)
+	frozen, e := model.CheckSessionEnvironment(f.f.db, r.SessionID, f.f.alice)
+	combinedMust(t, e)
+	input, inputDigest, e := runner.EncodeWorkspaceAgentInput(runner.WorkspaceAgentInput{Resolution: frozen, Prompt: session.Prompt})
+	combinedMust(t, e)
+	x.mode.Store(7)
+	x.fixturePath.Store("/workspace/source/nested/source.txt")
+	j := workspace.New(f.f.db)
+	allocation := kube.WorkspacePlan{Namespace: ns.Name, NamespaceUID: ns.UID, ExecutionID: r.ExecutionID, LaunchFence: r.Fence, SizeMiB: 64, Storage: pin}
+	combinedMust(t, j.PlanAllocation(ctx, r, allocation))
+	storageActor := as("provisioner")
+	roles, e := kube.WorkspaceAccessObjects(allocation, controllerNS, "provisioner")
+	combinedMust(t, e)
+	for _, o := range roles {
+		createRole(o)
+	}
+	storeAPI := workspaceAPI(storageActor)
+	combinedMust(t, j.RequestClaimCreate(ctx, r))
+	claim, e := storeAPI.CreateClaimGuarded(ctx, allocation, func(ctx context.Context) error { return j.CheckAllocationCreate(ctx, r, allocation) })
+	combinedMust(t, e)
+	combinedMust(t, j.ObserveClaim(ctx, r, claim))
+	wait := func(timeout time.Duration, fn func() (bool, error)) {
+		t.Helper()
+		end := time.Now().Add(timeout)
+		for {
+			done, e := fn()
+			combinedMust(t, e)
+			if done {
+				return
+			}
+			if time.Now().After(end) || ctx.Err() != nil {
+				t.Fatal("timed out waiting for actual provider state")
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
+	var bound kube.BoundWorkspace
+	wait(90*time.Second, func() (bool, error) {
+		c, e := admin.CoreV1().PersistentVolumeClaims(ns.Name).Get(ctx, claim.Name, meta.GetOptions{})
+		if e != nil {
+			return false, e
+		}
+		if c.Status.Phase != core.ClaimBound || c.Spec.VolumeName == "" {
+			return false, nil
+		}
+		pv, e := admin.CoreV1().PersistentVolumes().Get(ctx, c.Spec.VolumeName, meta.GetOptions{})
+		if e != nil {
+			return false, e
+		}
+		if pv.Status.Phase != core.VolumeBound {
+			return false, nil
+		}
+		bound, e = storeAPI.ObserveBound(ctx, allocation, claim)
+		return e == nil, e
+	})
+	combinedMust(t, j.ObserveBound(ctx, r, bound))
+	t.Log("Exact live CSI claim and PV bound")
+
+	phaseCA, workloadCA, controllerCA := makeWorkloadCA(t), makeWorkloadCA(t), makeWorkloadCA(t)
+	authority, e := workspace.NewPhaseAuthority(phaseCA.cert, phaseCA.key)
+	combinedMust(t, e)
+	parent := t.TempDir()
+	combinedMust(t, os.Chmod(parent, 0700))
+	key := make([]byte, 32)
+	_, e = rand.Read(key)
+	combinedMust(t, e)
+	resultStore, e := artifact.NewResultStore(f.f.db, artifact.ResultKeyring{Active: "combined-fixture", Keys: map[string][]byte{"combined-fixture": key}}, b.github, b.GitHubCredentials(), artifact.DefaultResultConfig())
+	combinedMust(t, e)
+	stageHandler, e := b.WorkspaceStageHandler(authority.Verifier(), parent)
+	combinedMust(t, e)
+	collectorHandler, e := b.WorkspaceCollectorHandler(authority.Verifier(), parent, resultStore)
+	combinedMust(t, e)
+	phaseMux := http.NewServeMux()
+	phaseMux.Handle(workspaceStagePath, stageHandler)
+	phaseMux.Handle(workspaceStageAckPath, stageHandler)
+	phaseMux.Handle(workspaceCollectorPath, collectorHandler)
+	_, phaseServerCA := combinedFixtureServer(t, phaseMux, phaseCA, os.Getenv("DELEGROVE_WORKSPACE_LIVE_PHASE_TARGET"), phaseIP)
+	_, inferenceServerCA := combinedFixtureServer(t, b.InferenceHandler(), workloadCA, os.Getenv("DELEGROVE_WORKSPACE_LIVE_INFERENCE_TARGET"), inferenceIP)
+	provisioner, e := NewProvisioner(b, workloadCA.cert, workloadCA.key, "litellm-personal")
+	combinedMust(t, e)
+	resultController, e := WorkspaceResultControllerHandler(controllerCA.cert, resultStore)
+	combinedMust(t, e)
+	controlMux := http.NewServeMux()
+	controlMux.Handle("/internal/workloads/", provisioner.Handler())
+	controlMux.Handle("/internal/workspaces/", resultController)
+	cs := httptest.NewUnstartedServer(controlMux)
+	cs.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: controllerCA.pool}
+	cs.StartTLS()
+	defer cs.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(cs.Certificate())
+	controller, e := NewControllerClient(cs.URL, roots, workloadCA.pool, controllerCredential(t, controllerCA, r.Binding, r.HolderID))
+	combinedMust(t, e)
+	defer controller.Close()
+
+	phaseActor := as("phase-controller")
+	pr, e := kube.WorkspacePhaseAccessObjects(allocation, controllerNS, "phase-controller")
+	combinedMust(t, e)
+	for _, o := range pr {
+		createRole(o)
+	}
+	agentActor := as("agent-controller")
+	ar, e := kube.WorkspaceAgentAccessObjects(allocation, controllerNS, "agent-controller")
+	combinedMust(t, e)
+	for _, o := range ar {
+		createRole(o)
+	}
+	attempt := kube.Attempt{ExecutionID: r.ExecutionID, Fence: r.Fence, CPUMilli: session.CPUMilli, MemoryMiB: session.MemoryMiB, ScratchMiB: session.ScratchMiB, Processes: session.Processes, Seconds: 150}
+	transferPolicy := kube.WorkspaceTransferPolicy{Sandbox: policy, HelperImage: transferImage, BrokerOrigin: "https://" + net.JoinHostPort(phaseIP.String(), "8443")}
+	phaseProvider := func(phase string) *kube.WorkspacePhaseProvider {
+		t.Helper()
+		p, e := kube.NewWorkspacePhaseProvider(phaseActor.CoreV1().Pods(ns.Name), phaseActor.CoreV1().Secrets(ns.Name), storeAPI, transferPolicy, attempt, allocation, bound, phase, rc)
+		combinedMust(t, e)
+		return p
+	}
+	agentAttempt := attempt
+	agentAttempt.Seconds = 240
+	agentProvider, e := kube.NewWorkspaceAgentProvider(agentActor.CoreV1().Pods(ns.Name), agentActor.CoreV1().Secrets(ns.Name), storeAPI, kube.WorkspaceAgentPolicy{Sandbox: policy, AgentImage: agentImage, BridgeImage: bridgeImage, BrokerOrigin: "https://" + net.JoinHostPort(inferenceIP.String(), "8443"), ModelAlias: frozen.Manifest.ModelAlias, ManifestDigest: frozen.ManifestDigest, InputDigest: inputDigest}, agentAttempt, allocation, bound, rc)
+	combinedMust(t, e)
+	start := func(p *kube.WorkspacePhaseProvider, phase string, seconds int64) (workspace.PhaseIdentity, kube.Handle) {
+		t.Helper()
+		name, digest := p.PlanIdentity()
+		plan := workspace.PhasePlan{Phase: phase, Name: name, Digest: digest, RunSeconds: seconds}
+		combinedMust(t, j.PlanPhase(ctx, r, plan))
+		combinedMust(t, j.RequestPhaseCreate(ctx, r, plan))
+		h, e := p.Prepare(ctx, func(ctx context.Context) error { return j.CheckPhaseCreate(ctx, r, plan) })
+		combinedMust(t, e)
+		id := workspace.PhaseIdentity{ExecutionID: r.ExecutionID, Binding: r.Binding, LaunchFence: r.Fence, NamespaceUID: string(ns.UID), ClaimUID: string(bound.Claim.UID), PVUID: string(bound.PVUID), VolumeDigest: bound.VolumeDigest, Phase: phase, Name: h.Name, PlanDigest: digest, PodUID: string(h.UID)}
+		combinedMust(t, j.CheckPhaseRead(ctx, r, plan))
+		combinedMust(t, j.ObservePod(ctx, r, id))
+		return id, h
+	}
+	activate := func(p *kube.WorkspacePhaseProvider, id workspace.PhaseIdentity, h kube.Handle) {
+		t.Helper()
+		combinedMust(t, j.RequestActivate(ctx, r, id))
+		guard := func(ctx context.Context) error { return j.CheckPhaseActivation(ctx, r, id) }
+		combinedMust(t, p.Activate(ctx, h, guard))
+		combinedMust(t, p.ObserveActivated(ctx, h, guard))
+		combinedMust(t, j.ConfirmActivation(ctx, r, id))
+	}
+	var containerIDs []string
+	finish := func(p *kube.WorkspacePhaseProvider, id workspace.PhaseIdentity, h kube.Handle, secret kube.WorkspacePhaseSecretReceipt) {
+		t.Helper()
+		var stopped kube.WorkspacePhaseStopReceipt
+		wait(150*time.Second, func() (bool, error) {
+			var err error
+			stopped, err = p.ObserveStop(ctx, h, kube.WorkspacePhaseTerminated, func(ctx context.Context) error { return j.CheckPhaseStopRead(ctx, r, id, false) })
+			if errors.Is(err, kube.ErrNotTerminated) {
+				return false, nil
+			}
+			return err == nil, err
+		})
+		if stopped.Phase != "Succeeded" || stopped.ExitCode != 0 {
+			pod, _ := admin.CoreV1().Pods(ns.Name).Get(ctx, h.Name, meta.GetOptions{})
+			if pod != nil {
+				t.Logf("fixture phase failed: %s (%s)", id.Phase, pod.Status.Reason)
+			}
+			t.Fatalf("actual %s failed: %s exit %d", id.Phase, stopped.Reason, stopped.ExitCode)
+		}
+		pod, e := admin.CoreV1().Pods(ns.Name).Get(ctx, h.Name, meta.GetOptions{})
+		combinedMust(t, e)
+		containerIDs = append(containerIDs, strings.TrimPrefix(stopped.ContainerID, "containerd://"))
+		if id.Phase == workspace.Agent {
+			if len(pod.Status.InitContainerStatuses) != 1 || pod.Status.InitContainerStatuses[0].State.Terminated == nil || stopped.SidecarDigest == "" {
+				t.Fatal("native bridge not positively terminated")
+			}
+			containerIDs = append(containerIDs, strings.TrimPrefix(pod.Status.InitContainerStatuses[0].State.Terminated.ContainerID, "containerd://"))
+		}
+		// The trusted node observer can sample the exact stopped containers
+		// before the durable cleanup below removes the Pod.
+		time.Sleep(2 * time.Second)
+		digest, e := j.ObserveProviderStop(ctx, r, id, stopped)
+		combinedMust(t, e)
+		combinedMust(t, j.RequestPhaseSecretRemoval(ctx, r, id, stopped, secret))
+		wait(40*time.Second, func() (bool, error) {
+			return p.ReleaseCredential(ctx, stopped, secret, func(ctx context.Context) error { return j.CheckPhaseSecretRemoval(ctx, r, id, stopped, secret) })
+		})
+		combinedMust(t, j.ObservePhaseSecretRemoved(ctx, r, id, stopped, secret))
+		wait(40*time.Second, func() (bool, error) {
+			return p.ReleasePod(ctx, stopped, func(ctx context.Context) error { return j.CheckPhaseRelease(ctx, r, id, stopped) })
+		})
+		combinedMust(t, j.ObserveAbsent(ctx, r, id, digest))
+		t.Logf("Actual %s exited successfully; exact Secret and Pod absent", id.Phase)
+	}
+	transfer := func(phase string) {
+		t.Helper()
+		p := phaseProvider(phase)
+		id, h := start(p, phase, attempt.Seconds)
+		key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		combinedMust(t, e)
+		csr, e := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, key)
+		combinedMust(t, e)
+		der, e := x509.MarshalPKCS8PrivateKey(key)
+		combinedMust(t, e)
+		defer clear(der)
+		cert, e := authority.Issue(ctx, j, r, id, csr, deadline)
+		combinedMust(t, e)
+		fp := sha256.Sum256(cert.DER)
+		activate(p, id, h)
+		combinedMust(t, j.RequestPhaseSecret(ctx, r, id))
+		secret, e := p.InstallCredential(ctx, h, kube.WorkspacePhaseCredentials{BrokerCA: phaseServerCA, Certificate: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.DER}), PrivateKey: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})}, hex.EncodeToString(fp[:]), func(ctx context.Context) error { return j.CheckPhaseSecretCreate(ctx, r, id) })
+		combinedMust(t, e)
+		combinedMust(t, j.ObservePhaseSecret(ctx, r, id, secret))
+		finish(p, id, h, secret)
+	}
+	transfer(workspace.Stage)
+	agentID, agentHandle := start(agentProvider, workspace.Agent, agentAttempt.Seconds)
+	activate(agentProvider, agentID, agentHandle)
+	combinedMust(t, j.RequestAgentCredential(ctx, r, agentID.PodUID))
+	creds, e := controller.Provision(ctx, ExecutionRef{ExecutionID: r.ExecutionID, SessionID: r.SessionID, HolderID: r.HolderID, Fence: r.Fence, PodUID: agentID.PodUID, Binding: r.Binding})
+	combinedMust(t, e)
+	defer clear(creds.PrivateKeyPEM)
+	leaf, _ := pem.Decode(creds.CertificatePEM)
+	if leaf == nil {
+		t.Fatal("missing issued leaf")
+	}
+	fp := sha256.Sum256(leaf.Bytes)
+	local := make([]byte, 32)
+	_, e = rand.Read(local)
+	combinedMust(t, e)
+	defer clear(local)
+	combinedMust(t, j.RequestPhaseSecret(ctx, r, agentID))
+	agentSecret, e := agentProvider.InstallAgentCredential(ctx, agentHandle, kube.WorkspaceAgentCredentials{BrokerCA: inferenceServerCA, Certificate: creds.CertificatePEM, PrivateKey: creds.PrivateKeyPEM, Ticket: creds.Ticket, LocalCapability: base64.RawURLEncoding.EncodeToString(local), Input: input}, hex.EncodeToString(fp[:]), func(ctx context.Context) error { return j.CheckPhaseSecretCreate(ctx, r, agentID) })
+	combinedMust(t, e)
+	combinedMust(t, j.ObservePhaseSecret(ctx, r, agentID, agentSecret))
+	finish(agentProvider, agentID, agentHandle, agentSecret)
+	if !x.workspaceWrite.Load() || !x.workspaceEdited.Load() || x.chatCalls.Load() < 3 {
+		t.Fatal("actual pinned CLI did not perform both tool round trips")
+	}
+	var inferenceRows []model.InferenceAttempt
+	combinedMust(t, f.f.db.Where("execution_id = ?", r.ExecutionID).Find(&inferenceRows).Error)
+	completed := 0
+	for _, a := range inferenceRows {
+		if a.OwnerID != f.f.alice.Owner || a.TeamID != f.f.alice.Team || a.SessionID != r.SessionID || a.ModelAlias != "small" || a.GatewayUser != "alice-upstream" || a.GatewayTeam != "alpha" {
+			t.Fatal("incorrect live inference attribution")
+		}
+		if a.State == "completed" && a.GatewayCallID != nil {
+			completed++
+		}
+	}
+	if completed < 3 {
+		t.Fatal("no durable attributed read/write tool round trips")
+	}
+	transfer(workspace.Collector)
+	if _, e = resultStore.Get(ctx, f.f.alice, r.ExecutionID); e == nil {
+		t.Fatal("unfinalized candidate visible")
+	}
+	combinedMust(t, controller.ObserveWorkspaceResult(ctx, r))
+	reclaimerActor := as("reclaimer")
+	reclaimRoles, e := kube.WorkspaceReclaimAccessObjects(allocation, bound, controllerNS, "reclaimer")
+	combinedMust(t, e)
+	for _, o := range reclaimRoles {
+		createRole(o)
+	}
+	reclaimer := kube.WorkspaceReclaimAPI{Reader: workspaceAPI(reclaimerActor), Claims: reclaimerActor.CoreV1().PersistentVolumeClaims(ns.Name), Pods: reclaimerActor.CoreV1().Pods(ns.Name)}
+	proof, e := reclaimer.Prepare(ctx, allocation, bound, func(ctx context.Context) error { return j.CanReclaim(ctx, r, bound) })
+	combinedMust(t, e)
+	combinedMust(t, j.RequestReclaim(ctx, r, proof))
+	wait(90*time.Second, func() (bool, error) {
+		return reclaimer.Reconcile(ctx, allocation, proof, func(ctx context.Context) error { return j.CheckReclaim(ctx, r, proof) })
+	})
+	combinedMust(t, j.ObserveReclaimed(ctx, r, proof))
+	combinedMust(t, controller.FinishWorkspace(ctx, r))
+	got, e := resultStore.Get(ctx, f.f.alice, r.ExecutionID)
+	combinedMust(t, e)
+	if got.BaseCommit != f.a.commit || got.BaseTree != f.a.tree || got.ResultTree == f.a.tree || !bytes.Contains(got.Patch, []byte("DELEGROVE_WORKSPACE_UPDATED")) || len(got.Changes) != 1 || got.Changes[0].Path != "nested/source.txt" || got.Changes[0].Kind != "modified" {
+		t.Fatal("wrong encrypted patch result")
+	}
+	// Verify the exact authenticated browser download path, not merely
+	// a direct trusted-store read. The fixture injects the authenticated
+	// scope as the existing browser middleware would.
+	download := func(scope model.Scope, want int) []byte {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/artifacts/"+r.ExecutionID.String()+"/patch", nil)
+		req = req.WithContext(model.WithScope(req.Context(), scope))
+		response := httptest.NewRecorder()
+		resultStore.Handler().ServeHTTP(response, req)
+		if response.Code != want {
+			t.Fatalf("download status=%d want=%d", response.Code, want)
+		}
+		return response.Body.Bytes()
+	}
+	rawPatch := download(f.f.alice, http.StatusOK)
+	if !bytes.Equal(rawPatch, got.Patch) {
+		t.Fatal("browser patch differs from verified artifact")
+	}
+	download(f.f.bob, http.StatusNotFound)
+	patchFile := filepath.Join(t.TempDir(), "result.patch")
+	combinedMust(t, os.WriteFile(patchFile, got.Patch, 0600))
+	fixtureGit(t, f.a.root, "apply", "--index", patchFile)
+	edited, e := os.ReadFile(filepath.Join(f.a.root, "nested", "source.txt"))
+	combinedMust(t, e)
+	if string(edited) != "DELEGROVE_WORKSPACE_UPDATED\n" {
+		t.Fatal("patch did not apply to pinned base")
+	}
+	if _, e = resultStore.Get(ctx, f.f.bob, r.ExecutionID); e == nil {
+		t.Fatal("another user retrieved result")
+	}
+	if f.unexpected.Load() != 0 {
+		t.Fatal("unexpected upstream GitHub request")
+	}
+	if _, e = admin.CoreV1().PersistentVolumeClaims(ns.Name).Get(ctx, bound.Claim.Name, meta.GetOptions{}); !apierrors.IsNotFound(e) {
+		t.Fatal("PVC retained")
+	}
+	if _, e = admin.CoreV1().PersistentVolumes().Get(ctx, bound.PVName, meta.GetOptions{}); !apierrors.IsNotFound(e) {
+		t.Fatal("PV retained")
+	}
+	pods, e := admin.CoreV1().Pods(ns.Name).List(ctx, meta.ListOptions{})
+	combinedMust(t, e)
+	secrets, e := admin.CoreV1().Secrets(ns.Name).List(ctx, meta.ListOptions{})
+	combinedMust(t, e)
+	if len(pods.Items) != 0 || len(secrets.Items) != 0 {
+		t.Fatal("workspace Pods or Secrets retained")
+	}
+	var terminal model.WorkerLease
+	combinedMust(t, f.f.db.Take(&terminal, "execution_id = ?", r.ExecutionID).Error)
+	var count int64
+	combinedMust(t, f.f.db.Model(&model.ExecutionUsage{}).Where("execution_id = ?", r.ExecutionID).Count(&count).Error)
+	if terminal.Phase != "terminal" || terminal.Result != model.Succeeded || count != 1 {
+		t.Fatal("terminal commit or exactly-once usage failed")
+	}
+	// All IDs originate from actual terminated Kubernetes containers.
+	if len(containerIDs) != 4 {
+		t.Fatal("missing positive container receipts")
+	}
+	combinedMust(t, os.WriteFile(receiptsPath, []byte(strings.Join(containerIDs, "\n")+"\n"), 0600))
+	t.Log("Actual stage → pinned OpenCode read/write → read-only collector → encrypted owner-scoped patch → exact CSI reclaim; no upstream writes")
+}
+
+// Fast local preflight of the very same synthetic read/write gateway mode
+// using the actual pinned CLI and inference bridge. No Kubernetes claim
+// is made here; the separate hosted combined test must verify that.
+func TestWorkspaceCombinedInferenceCLI(t *testing.T) {
+	binary := os.Getenv("DELEGROVE_TEST_OPENCODE")
+	if binary == "" {
+		t.Skip("no checksum-verified pinned CLI")
+	}
+	x := makeInferenceFixture(t)
+	small := "small"
+	platform := env.PlatformPolicy{ID: "platform", Version: 2, Image: "registry.example.test/runner@sha256:" + strings.Repeat("c", 64), CLI: env.OpenCodeVersion, AllowedModels: []string{small}, Defaults: env.Preferences{Model: &small}}
+	combinedMust(t, model.InstallEnvironmentBundle(x.f.db, model.EnvironmentBundle{Platform: &platform, Teams: []model.TeamEnvironment{{TeamID: x.f.alice.Team, Version: 2, AllowedModels: []string{small}}, {TeamID: x.f.bob.Team, Version: 2, AllowedModels: []string{small}}}}))
+	ref := x.f.executionAdapter(t, x.f.alice, model.KubernetesOpenCodeAdapter)
+	frozen, e := model.CheckSessionEnvironment(x.f.db, ref.SessionID, x.f.alice)
+	combinedMust(t, e)
+	root, scratch := t.TempDir(), t.TempDir()
+	source := filepath.Join(root, "source", "nested")
+	combinedMust(t, os.MkdirAll(source, 0700))
+	file := filepath.Join(source, "source.txt")
+	combinedMust(t, os.WriteFile(file, []byte("private synthetic source alice\n"), 0600))
+	x.mode.Store(7)
+	x.fixturePath.Store(file)
+	ca := makeWorkloadCA(t)
+	server := inferenceServer(t, x.broker, ca)
+	client := inferenceClient(t, server, ca.credential(t, ref))
+	ticket, e := x.broker.IssueInferenceTicket(t.Context(), ref, "litellm-personal")
+	combinedMust(t, e)
+	var local [32]byte
+	_, e = rand.Read(local[:])
+	combinedMust(t, e)
+	capability := base64.RawURLEncoding.EncodeToString(local[:])
+	h, e := runner.InferenceBridge(server.URL, client.Transport, runner.BridgeCredentials{LocalCapability: capability, Ticket: func(context.Context) (string, error) { return ticket, nil }})
+	combinedMust(t, e)
+	bridge := httptest.NewUnstartedServer(h)
+	bridge.Listener.Close()
+	bridge.Listener, e = net.Listen("tcp", "127.0.0.1:8081")
+	combinedMust(t, e)
+	bridge.Start()
+	defer bridge.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	e = runner.RunWorkspaceAgent(ctx, runner.WorkspaceAgentInput{Resolution: frozen, Prompt: "Read nested/source.txt and replace it with DELEGROVE_WORKSPACE_UPDATED followed by a newline."}, root, scratch, binary, capability, &out)
+	if e != nil || !x.workspaceWrite.Load() || !x.workspaceEdited.Load() || x.chatCalls.Load() < 3 || strings.Contains(out.String(), capability) {
+		t.Fatalf("actual CLI/bridge write fixture failed (%v, calls=%d)", e, x.chatCalls.Load())
+	}
+	got, e := os.ReadFile(file)
+	combinedMust(t, e)
+	if string(got) != "DELEGROVE_WORKSPACE_UPDATED\n" {
+		t.Fatal("actual CLI did not edit staged bytes")
+	}
+}

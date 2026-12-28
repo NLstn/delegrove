@@ -90,16 +90,18 @@ func inferenceClient(t *testing.T, server *httptest.Server, cert tls.Certificate
 }
 
 type inferenceFixture struct {
-	f              *brokerFixture
-	broker         *Broker
-	gateway        *httptest.Server
-	mode           atomic.Int64
-	chatCalls      atomic.Int64
-	lastUser       atomic.Value
-	callID         uuid.UUID
-	cancelObserved chan struct{}
-	fixturePath    atomic.Value
-	usageHandler   atomic.Value
+	f               *brokerFixture
+	broker          *Broker
+	gateway         *httptest.Server
+	mode            atomic.Int64
+	chatCalls       atomic.Int64
+	lastUser        atomic.Value
+	callID          uuid.UUID
+	cancelObserved  chan struct{}
+	fixturePath     atomic.Value
+	usageHandler    atomic.Value
+	workspaceWrite  atomic.Bool
+	workspaceEdited atomic.Bool
 }
 
 func makeInferenceFixture(t *testing.T) *inferenceFixture {
@@ -155,7 +157,7 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 				_, _ = w.Write([]byte(`{"error":{"type":"budget_exceeded","message":"` + key + `"}}`))
 				return
 			}
-			if x.mode.Load() == 5 || x.mode.Load() == 6 {
+			if mode := x.mode.Load(); mode == 5 || mode == 6 || mode == 7 {
 				w.Header().Set("x-litellm-call-id", uuid.NewString())
 				w.Header().Set("Content-Type", "text/event-stream")
 				var msgs []struct {
@@ -176,6 +178,7 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 				}
 				_ = json.Unmarshal(doc["tools"], &tools)
 				toolResult, marker, wantJira := false, false, false
+				toolCount := 0
 				for _, msg := range msgs {
 					if msg.Role == "user" && strings.Contains(string(msg.Content), "synthetic Jira issue ALPHA-42") {
 						wantJira = true
@@ -185,9 +188,13 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 				if wantJira {
 					expectedMarker = "DELEGROVE_JIRA_SYNTHETIC"
 				}
+				if mode == 7 {
+					expectedMarker = "private synthetic source alice"
+				}
 				for _, msg := range msgs {
 					if msg.Role == "tool" {
 						toolResult = true
+						toolCount++
 						marker = marker || strings.Contains(string(msg.Content), expectedMarker)
 					}
 				}
@@ -198,7 +205,10 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 				finish := "stop"
 				content := "Synthetic title"
 				delta := chunkDelta{Role: "assistant", Content: &content}
-				if toolResult {
+				if toolResult && (mode != 7 || toolCount >= 2) {
+					if mode == 7 {
+						x.workspaceEdited.Store(true)
+					}
 					content = "Synthetic tool result verified."
 					if wantJira {
 						content = "Synthetic Jira tool result verified."
@@ -214,7 +224,11 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 							}
 							continue
 						}
-						if tool.Function.Name == "read" {
+						name := "read"
+						if mode == 7 && marker {
+							name = "write"
+						}
+						if tool.Function.Name == name {
 							field := "path"
 							if _, ok := tool.Function.Parameters.Properties["filePath"]; ok {
 								field = "filePath"
@@ -223,9 +237,14 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 							if v := x.fixturePath.Load(); v != nil {
 								path = v.(string)
 							}
-							args, _ := json.Marshal(map[string]string{field: path})
+							argMap := map[string]string{field: path}
+							if mode == 7 && marker {
+								argMap["content"] = "DELEGROVE_WORKSPACE_UPDATED\n"
+								x.workspaceWrite.Store(true)
+							}
+							args, _ := json.Marshal(argMap)
 							arg := string(args)
-							delta = chunkDelta{Role: "assistant", ToolCalls: []chunkTool{{Index: 0, ID: "call_fixture", Type: "function", Function: &chunkFunction{Name: "read", Arguments: &arg}}}}
+							delta = chunkDelta{Role: "assistant", ToolCalls: []chunkTool{{Index: 0, ID: "call_fixture_" + name, Type: "function", Function: &chunkFunction{Name: name, Arguments: &arg}}}}
 							finish = "tool_calls"
 							break
 						}
