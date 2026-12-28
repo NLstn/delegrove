@@ -251,11 +251,16 @@ Jira server or user PAT is accessed. Production MCP transport and real user
 runner integration are still disabled. The internal mint/use operations are
 not registered as public browser or sandbox endpoints.
 
-## Workload MCP bridge (synthetic integration only)
+## Workload MCP bridge (private disposable integration)
 
 The disposable OpenCode fixture can explicitly opt into the legacy MCP
-Streamable HTTP subset. The normal provisioner still issues **inference-only**
-tickets, and production shared execution is not enabled. The fixture
+Streamable HTTP subset. The private workspace path instead derives access
+from exactly one selected, currently approved native Jira MCP binding in
+the frozen session. The trusted controller pins this selection with the
+agent input before scheduling; the broker checks it again against the
+active agent Pod and current connection before issuing a scoped ticket.
+Ordinary sessions without this selection receive **inference-only** tickets.
+Production shared execution remains disabled. The scoped
 provisioner sets the exact currently approved Jira connection, credential
 generation, revision and policy digest on the existing private workload
 ticket. Old or inference-only tickets have no MCP capability. The separate
@@ -291,11 +296,14 @@ model request before its MCP catalog has connected, even when the server
 itself responds correctly. For this fixture we start one private password-
 protected loopback OpenCode server and poll that same process's
 `opencode mcp list` until the configured server reports connected; the
-fixed Jira task then runs against that same server instead of starting
+approved Jira task then runs against that same server instead of starting
 another standalone instance. It is torn down with the fixture. The local
 OpenCode server password is per-attempt and distinct from any upstream
-credential. A production runner needs the same readiness gate and must
-not start a task relying on a required tool that is unavailable.
+credential. The private workspace runner applies the same readiness gate
+and allows only `mcp:delegrove_jira`; all other integrations remain denied.
+Unsupported MCP bindings, multiple MCP selections, instructions, skills and
+plugins fail closed rather than silently dropping the selected assets.
+A production runner must not start a task relying on an unavailable tool.
 
 The pinned OpenCode v2.2.0 loopback test exercises the real model-directed
 read and Jira MCP round trips with a deterministic synthetic gateway and
