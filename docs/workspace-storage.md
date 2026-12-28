@@ -141,8 +141,9 @@ phase evidence, requests exact artifact verification, then reclaims the
 workspace and asks the service to finalize. A lost final acknowledgement
 is reconciled from the matching terminal lease, session and execution
 transaction. No candidate bytes or patch cross this controller boundary.
-The public assignment, production dispatcher, and combined live
-three-phase test remain to be integrated.
+The public assignment and production dispatcher remain disabled. The
+hosted combined fixture below tests the private lifecycle without exposing
+a real user session or installing a production worker.
 
 The private guarded reclaimer records a durable witness of the exact bound
 PV's CSI external-provisioner deletion finalizer before requesting normal
@@ -168,15 +169,28 @@ or give the runner vault, database, or storage-controller credentials.
 cluster on a GitHub-hosted CI VM. It uses a pinned version of the upstream
 [CSI hostpath demo driver](https://github.com/kubernetes-csi/csi-driver-host-path)
 **only in that fixture** (privileged local storage, not a production driver).
-The fixture uses the pinned gVisor runtime for the workload Pods (CSI
-infrastructure itself uses its standard runtime) and verifies actual runsc
-through trusted node containerd observations.
+The fixture installs pinned Calico and uses the pinned gVisor runtime for
+workload Pods (CSI infrastructure uses its standard runtime). Trusted node
+containerd observations verify actual runsc, not merely a runtime class.
 The live test provisions through the restricted service account, checks
 access denial, observes and gracefully removes a never-activated exact
 gated Pod without removing its scheduling gate, attempts a second mount on the same node while the first
 writer lives, then exercises separate staging, agent and read-only collection
 Pods and a fresh independent claim. It observes positive termination before
 deletion and checks PV reclamation. It never uses an actual repository or
-user credential. This is complementary to the separate gVisor/Calico
-sandbox test; it does not demonstrate production CSI/encryption/physical
-quota enforcement or compatibility with a specific enterprise storage driver.
+user credential.
+
+The same disposable cluster also runs a combined stage → actual pinned
+OpenCode 2.2.0 read/write tool loop → collector using synthetic GitHub and
+model providers. This checks the exact durable journal and Kubernetes
+provider operations, separate phase/workload/controller TLS issuers, a
+read-only collector, the encrypted owner-only browser patch download,
+applicability to the pinned base, inference attribution and positive
+Secret/Pod/PVC/PV absence before finalization. The trusted node observer
+matches all four exact container IDs (stage, agent, bridge, collector)
+against runsc. The test creates a synthetic reservation; it does not run
+a production worker or prove public dispatch/clean installation.
+
+This complements the independent gVisor/Calico network-isolation checks.
+It does not demonstrate production CSI/encryption/physical quota
+enforcement or compatibility with a specific enterprise storage driver.

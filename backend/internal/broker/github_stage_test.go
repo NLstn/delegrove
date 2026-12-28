@@ -123,7 +123,12 @@ func nativeRepo(r sourceRepo) map[string]any {
 }
 func makeGitHubBrokerFixture(t *testing.T) *githubBrokerFixture {
 	t.Helper()
-	f := &githubBrokerFixture{f: makeBrokerFixture(t)}
+	return makeGitHubBrokerFixtureOn(t, makeBrokerFixture(t))
+}
+
+func makeGitHubBrokerFixtureOn(t *testing.T, base *brokerFixture) *githubBrokerFixture {
+	t.Helper()
+	f := &githubBrokerFixture{f: base}
 	f.mode.Store("")
 	f.a = makeSourceRepo(t, artifact.GitHubBinding{UserID: 1, AppID: 9, InstallationID: 101, OwnerID: 10, RepositoryID: 1001, Owner: "alice", Repository: "project", Branch: "main"})
 	f.b = makeSourceRepo(t, artifact.GitHubBinding{UserID: 2, AppID: 9, InstallationID: 202, OwnerID: 20, RepositoryID: 2002, Owner: "bob", Repository: "project", Branch: "main"})
@@ -238,7 +243,12 @@ func (f *githubBrokerFixture) put(t *testing.T, scope model.Scope, rev int64, to
 }
 func (f *githubBrokerFixture) claim(t *testing.T, scope model.Scope, repo sourceRepo, commit string) SourceStageRef {
 	t.Helper()
-	body, _ := json.Marshal(map[string]string{"Title": "Synthetic source", "Prompt": "Fixed disposable source task", "Repository": "https://github.com/" + repo.binding.Owner + "/" + repo.binding.Repository, "RepositoryCommit": commit, "TeamID": scope.Team.String(), "ProfileID": f.f.profile.ID.String()})
+	return f.claimPrompt(t, scope, repo, commit, "Fixed disposable source task")
+}
+
+func (f *githubBrokerFixture) claimPrompt(t *testing.T, scope model.Scope, repo sourceRepo, commit, prompt string) SourceStageRef {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"Title": "Synthetic source", "Prompt": prompt, "Repository": "https://github.com/" + repo.binding.Owner + "/" + repo.binding.Repository, "RepositoryCommit": commit, "TeamID": scope.Team.String(), "ProfileID": f.f.profile.ID.String()})
 	var s model.Session
 	if e := json.Unmarshal(f.f.request(t, scope, "POST", "/odata/Sessions", string(body), 201), &s); e != nil || s.EnvironmentDigest == "" {
 		t.Fatal("fixture session failed", e)
