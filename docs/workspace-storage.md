@@ -233,8 +233,13 @@ reissued by a successor; a missing unobserved object retains capacity.
 Rotation uses a distinct generation (or new holder/fence) only after
 the previous grant is revoked. Finalization rejects any remaining grant;
 a trusted verifier must attest negative authorization after exact
-object absence, and no token bytes are stored. No actual durable
-capability issuer or automated production RBAC deployment is enabled yet.
+object absence, and no token bytes are stored. The private capability manager advances these guarded transactions against
+the trusted management client, issues only an explicit-audience short-lived
+token after exact admission, and does not return the token before committing
+its expiry. It removes exact objects with UID/RV preconditions, then
+independently checks every retired RBAC rule through authorization reviews.
+The production listener, actor credential wiring and installation remain
+disabled; this is not yet a production issuer or automated deployment.
 
 ## Disposable verification
 
