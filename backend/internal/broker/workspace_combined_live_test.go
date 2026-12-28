@@ -35,7 +35,9 @@ import (
 	"github.com/nlstn/delegrove/backend/internal/runner"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
+	admission "k8s.io/api/admissionregistration/v1"
 	auth "k8s.io/api/authentication/v1"
+	authz "k8s.io/api/authorization/v1"
 	core "k8s.io/api/core/v1"
 	rbac "k8s.io/api/rbac/v1"
 	storage "k8s.io/api/storage/v1"
@@ -415,6 +417,7 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 		t.Fatal("unexpected disposable API token audience")
 	}
 	managerClient := admin
+	var verifyManagementAdmission func(context.Context) error
 	if process {
 		trustedNS := "delegrove-workspace-manager-" + suffix
 		_, e := admin.CoreV1().Namespaces().Create(ctx, &core.Namespace{ObjectMeta: meta.ObjectMeta{Name: trustedNS}}, meta.CreateOptions{})
@@ -465,7 +468,49 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 		}
 		storeAPI = workspaceAPI(inspector)
 		combinedMust(t, storeAPI.CheckWorkspaceInstallation(ctx, template))
-		t.Log("Separate restricted control DB, actual manager and storage-inspection Kubernetes tokens configured")
+		admissionObjects, e := kube.WorkspaceManagementAdmissionObjects(template, controllerNS, controlNS.UID, trustedNS, "manager")
+		combinedMust(t, e)
+		for _, o := range admissionObjects {
+			switch v := o.(type) {
+			case *admission.ValidatingAdmissionPolicy:
+				_, e = admin.AdmissionregistrationV1().ValidatingAdmissionPolicies().Create(ctx, v, meta.CreateOptions{})
+			case *admission.ValidatingAdmissionPolicyBinding:
+				_, e = admin.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, v, meta.CreateOptions{})
+			default:
+				t.Fatal("unexpected admission object")
+			}
+			combinedMust(t, e)
+		}
+		guardReader := kube.WorkspaceAdmissionReader{Policies: inspector.AdmissionregistrationV1().ValidatingAdmissionPolicies(), Bindings: inspector.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings()}
+		verifyManagementAdmission = func(ctx context.Context) error { return guardReader.Check(ctx, admissionObjects) }
+		wait(60*time.Second, func() (bool, error) {
+			if verifyManagementAdmission(ctx) != nil {
+				return false, nil
+			}
+			for _, verb := range []string{"create", "delete"} {
+				review, e := managerClient.AuthorizationV1().SelfSubjectAccessReviews().Create(ctx, &authz.SelfSubjectAccessReview{Spec: authz.SelfSubjectAccessReviewSpec{ResourceAttributes: &authz.ResourceAttributes{Group: "rbac.authorization.k8s.io", Resource: "clusterroles", Verb: verb}}}, meta.CreateOptions{})
+				if e != nil {
+					return false, e
+				}
+				if !review.Status.Allowed {
+					return false, nil
+				}
+			}
+			// Dry-run must be denied by this actual CEL policy, not RBAC.
+			_, e = managerClient.RbacV1().ClusterRoles().Create(ctx, &rbac.ClusterRole{ObjectMeta: meta.ObjectMeta{Name: "unrelated-" + suffix}}, meta.CreateOptions{DryRun: []string{meta.DryRunAll}})
+			return e != nil && strings.Contains(e.Error(), "workspace manager may only mutate the installation's reclaim reader"), nil
+		})
+		other, e := admin.RbacV1().ClusterRoles().Create(ctx, &rbac.ClusterRole{ObjectMeta: meta.ObjectMeta{Name: "unrelated-" + suffix}}, meta.CreateOptions{})
+		combinedMust(t, e)
+		e = managerClient.RbacV1().ClusterRoles().Delete(ctx, other.Name, meta.DeleteOptions{DryRun: []string{meta.DryRunAll}})
+		if e == nil || !strings.Contains(e.Error(), "workspace manager may only mutate the installation's reclaim reader") {
+			t.Fatal("unrelated role delete was not rejected by admission")
+		}
+		_, e = managerClient.RbacV1().ClusterRoleBindings().Create(ctx, &rbac.ClusterRoleBinding{ObjectMeta: meta.ObjectMeta{Name: "unrelated-binding-" + suffix}, RoleRef: rbac.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: ns.Name + "-capability-manager"}, Subjects: []rbac.Subject{{Kind: "ServiceAccount", Namespace: trustedNS, Name: "manager"}}}, meta.CreateOptions{DryRun: []string{meta.DryRunAll}})
+		if e == nil || !strings.Contains(e.Error(), "workspace manager may only mutate the installation's reclaim reader") {
+			t.Fatal("unrelated role binding was not rejected by admission")
+		}
+		t.Log("Separate restricted control DB, actual manager and storage-inspection Kubernetes tokens and active fail-closed RBAC admission guard configured")
 	}
 	manager := workspace.CapabilityManager{Journal: j, Provider: kube.WorkspaceCapabilityProvider{Core: managerClient.CoreV1(), RBAC: managerClient.RbacV1(), Authorization: managerClient.AuthorizationV1()}, Audience: apiAudience}
 	// The trusted authority serializes management operations in PostgreSQL
@@ -484,7 +529,10 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 			if e != nil || uid != string(ns.UID) {
 				return kube.ErrUncertain
 			}
-			return storeAPI.CheckWorkspaceInstallation(ctx, template)
+			if e := storeAPI.CheckWorkspaceInstallation(ctx, template); e != nil {
+				return e
+			}
+			return verifyManagementAdmission(ctx)
 		}
 	}
 	capAuthority, e := workspace.NewCapabilityControllerWithConcurrency(manager, r.Binding, controllerNS, controlNS.UID, launchGuard, 4)
