@@ -447,3 +447,10 @@ while read -r container; do
 done < "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS"
 kill -0 "$pid_observer"
 echo "Verified actual private worker process and four exact runsc container IDs"
+
+# Qualify the separately compiled private controller, including failed startup
+# with stale installation pins and independent actual management/probe/inspection
+# credentials. The process never admits a shared task or calls an upstream.
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$tmp/workspace-control" ./cmd/workspace-control
+docker exec -i "$control" sh -ec 'umask 077; cat >/usr/local/bin/delegrove-fixture-workspace-control; chmod 700 /usr/local/bin/delegrove-fixture-workspace-control' < "$tmp/workspace-control"
+go test -v ./cmd/workspace-control -run '^TestControlLiveStandaloneProcess$' -count=1 -timeout=13m
