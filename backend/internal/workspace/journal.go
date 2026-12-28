@@ -1254,11 +1254,19 @@ func (j *Journal) Heartbeat(ctx context.Context, r Ref, ttl time.Duration) (bool
 	}
 	var cleaning bool
 	err := j.transaction(ctx, r, true, func(l *locked) error {
-		if _, e := l.phases(); e != nil {
+		all, e := l.phases()
+		if e != nil {
 			return e
 		}
 		cleaning = l.lease.Phase == Cleaning
-		if !cleaning && l.authorize() != nil {
+		// Cleaning includes the still-authorized collector after agent
+		// success. It is not necessarily cleanup-only. Revoke/cancel or
+		// deadline while it is active must transition to abort, preventing
+		// new transfer and allowing guarded cancellation. After collector
+		// absence or reclaim intent, finalization rechecks authorization.
+		collectorPending := cleaning && l.lease.Result == model.Succeeded && l.row.AbortedAt == nil && l.row.ReclaimRequestedAt == nil &&
+			(all[Collector] == nil || all[Collector].AbsentAt == nil)
+		if (!cleaning || collectorPending) && l.authorize() != nil {
 			result := model.Failed
 			if l.session.Status == model.CancelRequested || l.scope.CheckMembership(l.tx, false) != nil ||
 				l.row.AccessRevision != l.revision {
