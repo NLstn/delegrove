@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/capacity"
 	"github.com/nlstn/delegrove/backend/internal/model"
+	"github.com/nlstn/delegrove/backend/internal/workspace"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -48,6 +49,12 @@ func (b *Broker) trustedTx(ctx context.Context, f func(*gorm.DB) error) error {
 // Match the existing lock order: policy, session, lease. Check the durable
 // activated workload, not a caller-supplied identity or cached lease result.
 func (b *Broker) live(tx *gorm.DB, ref ExecutionRef) (liveExecution, error) {
+	return b.liveChecked(tx, ref, false)
+}
+func (b *Broker) liveForInference(tx *gorm.DB, ref ExecutionRef) (liveExecution, error) {
+	return b.liveChecked(tx, ref, true)
+}
+func (b *Broker) liveChecked(tx *gorm.DB, ref ExecutionRef, inference bool) (liveExecution, error) {
 	var l liveExecution
 	uid, e := uuid.Parse(ref.PodUID)
 	if e != nil || uid == uuid.Nil || ref.ExecutionID == uuid.Nil || ref.SessionID == uuid.Nil || ref.HolderID == uuid.Nil || ref.Fence <= 0 || !model.ValidExecutionBinding(ref.Binding) {
@@ -57,7 +64,7 @@ func (b *Broker) live(tx *gorm.DB, ref ExecutionRef) (liveExecution, error) {
 	if e = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "owner_id", "team_id", "status", "runner_mode", "execution_adapter", "execution_binding").Take(&s, "id = ?", ref.SessionID).Error; e != nil {
 		return l, ErrDenied
 	}
-	if s.OwnerID == nil || s.TeamID == nil || s.RunnerMode != "shared" || (s.ExecutionAdapter != model.KubernetesProbeAdapter && s.ExecutionAdapter != model.KubernetesOpenCodeAdapter) || s.ExecutionBinding != ref.Binding || s.Status != model.Running {
+	if s.OwnerID == nil || s.TeamID == nil || s.RunnerMode != "shared" || (s.ExecutionAdapter != model.KubernetesProbeAdapter && s.ExecutionAdapter != model.KubernetesOpenCodeAdapter && !(inference && s.ExecutionAdapter == model.WorkspaceAdapter)) || s.ExecutionBinding != ref.Binding || s.Status != model.Running {
 		return l, ErrDenied
 	}
 	l.scope = model.Scope{Owner: *s.OwnerID, Team: *s.TeamID}
@@ -89,6 +96,11 @@ func (b *Broker) live(tx *gorm.DB, ref ExecutionRef) (liveExecution, error) {
 	}
 	if w.Binding != ref.Binding || w.PodUID != ref.PodUID || w.LaunchFence != ref.Fence || w.BoundAt == nil || w.ActivatedAt == nil || w.TerminalObservedAt != nil || w.CleanupConfirmedAt != nil {
 		return l, ErrDenied
+	}
+	if s.ExecutionAdapter == model.WorkspaceAdapter {
+		if e = workspace.New(tx).CheckAgentExecution(tx.Statement.Context, workspace.Ref{ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, HolderID: ref.HolderID, Fence: ref.Fence, Binding: ref.Binding}, ref.PodUID); e != nil {
+			return l, ErrDenied
+		}
 	}
 	var p model.AccessPolicy
 	if e = tx.Select("id", "revision").Take(&p, "id = ?", 1).Error; e != nil {

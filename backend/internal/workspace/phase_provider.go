@@ -49,12 +49,27 @@ func (j *Journal) CheckPhaseActivation(ctx context.Context, r Ref, id PhaseIdent
 		if e != nil {
 			return e
 		}
-		if !transferPhase(id.Phase) || p.ActivationRequestedAt == nil || p.ActivatedAt != nil || p.SecretCreateRequestedAt != nil ||
-			p.CredentialExpiresAt == nil || !l.now.Before(*p.CredentialExpiresAt) || p.TerminalObservedAt != nil || p.NeverActivatedAt != nil {
+		if p.ActivationRequestedAt == nil || p.ActivatedAt != nil || p.SecretCreateRequestedAt != nil || p.TerminalObservedAt != nil || p.NeverActivatedAt != nil ||
+			(transferPhase(id.Phase) && (p.CredentialExpiresAt == nil || !l.now.Before(*p.CredentialExpiresAt))) ||
+			(id.Phase == Agent && p.AgentCredentialRequestedAt != nil) {
 			return ErrUncertain
 		}
 		return l.readyFor(id.Phase, all)
 	})
+}
+
+func (l *locked) readyForSecret(p *model.WorkspacePhase, all map[string]*model.WorkspacePhase) error {
+	if p.Phase == Agent {
+		_, e := l.activeAgent(all, p.PodUID)
+		return e
+	}
+	return l.readyFor(p.Phase, all)
+}
+func phaseSecretName(p *model.WorkspacePhase) string {
+	if p.Phase == Agent {
+		return p.PodName + "-agent"
+	}
+	return p.PodName + "-transfer"
 }
 
 // RequestPhaseSecret is one-shot and only after positive activation
@@ -66,11 +81,11 @@ func (j *Journal) RequestPhaseSecret(ctx context.Context, r Ref, id PhaseIdentit
 		if e != nil {
 			return e
 		}
-		if !transferPhase(id.Phase) || p.ActivatedAt == nil || p.SecretCreateRequestedAt != nil || p.SecretObservedAt != nil ||
+		if p.ActivatedAt == nil || p.SecretCreateRequestedAt != nil || p.SecretObservedAt != nil ||
 			p.CredentialExpiresAt == nil || !l.now.Before(*p.CredentialExpiresAt) || p.TerminalObservedAt != nil || p.NeverActivatedAt != nil {
 			return ErrUncertain
 		}
-		if e = l.readyFor(id.Phase, all); e != nil {
+		if e = l.readyForSecret(p, all); e != nil {
 			return e
 		}
 		return l.phaseUpdate(p, map[string]any{"secret_create_requested_at": l.now})
@@ -82,15 +97,15 @@ func (j *Journal) CheckPhaseSecretCreate(ctx context.Context, r Ref, id PhaseIde
 		if e != nil {
 			return e
 		}
-		if !transferPhase(id.Phase) || p.ActivatedAt == nil || p.SecretCreateRequestedAt == nil || p.SecretObservedAt != nil ||
+		if p.ActivatedAt == nil || p.SecretCreateRequestedAt == nil || p.SecretObservedAt != nil ||
 			p.CredentialExpiresAt == nil || !l.now.Before(*p.CredentialExpiresAt) || p.TerminalObservedAt != nil || p.NeverActivatedAt != nil {
 			return ErrUncertain
 		}
-		return l.readyFor(id.Phase, all)
+		return l.readyForSecret(p, all)
 	})
 }
 func expectedSecret(p *model.WorkspacePhase) kube.WorkspacePhaseSecretReceipt {
-	return kube.WorkspacePhaseSecretReceipt{Name: p.PodName + "-transfer", UID: types.UID(p.SecretUID), CertificateDigest: p.CredentialDigest, DataDigest: p.SecretDataDigest}
+	return kube.WorkspacePhaseSecretReceipt{Name: phaseSecretName(p), UID: types.UID(p.SecretUID), CertificateDigest: p.CredentialDigest, DataDigest: p.SecretDataDigest}
 }
 func (j *Journal) ObservePhaseSecret(ctx context.Context, r Ref, id PhaseIdentity, secret kube.WorkspacePhaseSecretReceipt) error {
 	return j.transaction(ctx, r, true, func(l *locked) error {
@@ -98,8 +113,8 @@ func (j *Journal) ObservePhaseSecret(ctx context.Context, r Ref, id PhaseIdentit
 		if e != nil {
 			return e
 		}
-		if !transferPhase(id.Phase) || p.SecretCreateRequestedAt == nil || p.SecretRemovedAt != nil || p.AbsentAt != nil || l.row.ReclaimRequestedAt != nil ||
-			secret.Name != p.PodName+"-transfer" || !exactID(string(secret.UID)) || secret.CertificateDigest != p.CredentialDigest || !hashValid(secret.DataDigest, 32) {
+		if p.SecretCreateRequestedAt == nil || p.SecretRemovedAt != nil || p.AbsentAt != nil || l.row.ReclaimRequestedAt != nil ||
+			secret.Name != phaseSecretName(p) || !exactID(string(secret.UID)) || secret.CertificateDigest != p.CredentialDigest || !hashValid(secret.DataDigest, 32) {
 			return ErrUncertain
 		}
 		if p.SecretObservedAt != nil {
@@ -154,7 +169,8 @@ func loadProviderStop(p *model.WorkspacePhase, id PhaseIdentity) (kube.Workspace
 	return stop, nil
 }
 func checkProviderStop(l *locked, p *model.WorkspacePhase, id PhaseIdentity, stop kube.WorkspacePhaseStopReceipt) error {
-	if !stop.ValidFor(id.Name, types.UID(id.PodUID), id.PlanDigest) {
+	if !stop.ValidFor(id.Name, types.UID(id.PodUID), id.PlanDigest) ||
+		(stop.Kind == kube.WorkspacePhaseTerminated && (id.Phase == Agent) != (stop.SidecarDigest != "")) {
 		return ErrUncertain
 	}
 	switch stop.Kind {
@@ -183,7 +199,7 @@ func checkProviderStop(l *locked, p *model.WorkspacePhase, id PhaseIdentity, sto
 func (j *Journal) ObserveProviderStop(ctx context.Context, r Ref, id PhaseIdentity, stop kube.WorkspacePhaseStopReceipt) (string, error) {
 	var result string
 	raw, e := json.Marshal(stop)
-	if e != nil || len(raw) > 4096 || !stop.ValidFor(id.Name, types.UID(id.PodUID), id.PlanDigest) {
+	if e != nil || len(raw) > 4096 || !stop.ValidFor(id.Name, types.UID(id.PodUID), id.PlanDigest) || (stop.Kind == kube.WorkspacePhaseTerminated && (id.Phase == Agent) != (stop.SidecarDigest != "")) {
 		return "", ErrUncertain
 	}
 	e = j.transaction(ctx, r, true, func(l *locked) error {
@@ -293,6 +309,6 @@ func (j *Journal) CheckPhaseRunning(ctx context.Context, r Ref, id PhaseIdentity
 			p.CredentialExpiresAt == nil || !l.now.Before(*p.CredentialExpiresAt) {
 			return ErrUncertain
 		}
-		return l.readyFor(id.Phase, all)
+		return l.readyForSecret(p, all)
 	})
 }

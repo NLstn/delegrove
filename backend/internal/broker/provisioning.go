@@ -5,7 +5,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"math/big"
@@ -17,6 +19,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/model"
+	"github.com/nlstn/delegrove/backend/internal/workspace"
 	"gorm.io/gorm"
 )
 
@@ -153,11 +156,14 @@ func (p *Provisioner) Handler() http.Handler {
 		}
 		var res ProvisionResponse
 		e = p.broker.trustedTx(r.Context(), func(tx *gorm.DB) error {
-			live, e := p.broker.live(tx, ref)
+			live, e := p.broker.liveForInference(tx, ref)
 			if e != nil {
 				return e
 			}
-			if live.lease.Adapter != model.KubernetesOpenCodeAdapter || !live.now.Before(proof.expiresAt) || live.now.Before(p.issuer.NotBefore) || !live.now.Before(p.issuer.NotAfter) {
+			if (live.lease.Adapter != model.KubernetesOpenCodeAdapter && !(live.lease.Adapter == model.WorkspaceAdapter && !p.jiraFixture)) || !live.now.Before(proof.expiresAt) || live.now.Before(p.issuer.NotBefore) || !live.now.Before(p.issuer.NotAfter) {
+				return ErrDenied
+			}
+			if live.lease.Adapter == model.WorkspaceAdapter && renew {
 				return ErrDenied
 			}
 			expiry := live.now.Add(time.Hour)
@@ -184,6 +190,12 @@ func (p *Provisioner) Handler() http.Handler {
 					return ErrUnavailable
 				}
 				res.Issuer = p.issuer.Raw
+				if live.lease.Adapter == model.WorkspaceAdapter {
+					d := sha256.Sum256(res.Certificate)
+					if e = workspace.New(tx).RecordAgentCredential(r.Context(), workspace.Ref{ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, HolderID: ref.HolderID, Fence: ref.Fence, Binding: ref.Binding}, ref.PodUID, hex.EncodeToString(d[:]), expiry.UTC().Truncate(time.Second)); e != nil {
+						return ErrDenied
+					}
+				}
 			}
 			res.Ticket, e = p.broker.issueInferenceTicket(tx, ref, live, p.connection, expiry, p.jiraFixture)
 			return e

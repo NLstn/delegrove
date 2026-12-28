@@ -29,15 +29,16 @@ type PhaseSecretAPI interface {
 // guard; the provider checks it and the exact CSI binding around operations.
 // This is not a public dispatch adapter or an authorization implementation.
 type WorkspacePhaseProvider struct {
-	pods       PodAPI
-	secrets    PhaseSecretAPI
-	storage    WorkspaceAPI
-	expected   *core.Pod
-	rc         *node.RuntimeClass
-	allocation WorkspacePlan
-	bound      BoundWorkspace
-	phase      string
-	digest     string
+	pods        PodAPI
+	secrets     PhaseSecretAPI
+	storage     WorkspaceAPI
+	expected    *core.Pod
+	rc          *node.RuntimeClass
+	allocation  WorkspacePlan
+	bound       BoundWorkspace
+	phase       string
+	digest      string
+	agentPolicy *WorkspaceAgentPolicy
 }
 
 type PhaseGuard func(context.Context) error
@@ -58,7 +59,12 @@ func NewWorkspacePhaseProvider(pods PodAPI, secrets PhaseSecretAPI, storage Work
 }
 
 func (p *WorkspacePhaseProvider) PlanIdentity() (string, string) { return p.expected.Name, p.digest }
-func (p *WorkspacePhaseProvider) secretName() string             { return p.expected.Name + "-transfer" }
+func (p *WorkspacePhaseProvider) secretName() string {
+	if p.phase == "agent" {
+		return workspaceAgentSecretName(p.expected.Name)
+	}
+	return p.expected.Name + "-transfer"
+}
 
 func (p *WorkspacePhaseProvider) check(ctx context.Context, g PhaseGuard) error {
 	if p == nil || g == nil {
@@ -184,10 +190,22 @@ func (p *WorkspacePhaseProvider) secretOwner(h Handle) *core.Pod {
 }
 func (p *WorkspacePhaseProvider) secretReceipt(s *core.Secret, h Handle, fingerprint string) (WorkspacePhaseSecretReceipt, error) {
 	var out WorkspacePhaseSecretReceipt
-	if !matchSecretIdentity(s, p.secretOwner(h), p.secretName(), true) || len(s.Data) != 3 {
+	if !matchSecretIdentity(s, p.secretOwner(h), p.secretName(), true) {
 		return out, ErrUncertain
 	}
-	data, e := phaseSecretData(WorkspacePhaseCredentials{s.Data["broker-ca.pem"], s.Data["workload-cert.pem"], s.Data["workload-key.pem"]}, fingerprint)
+	var data map[string][]byte
+	var e error
+	if p.phase == "agent" {
+		if len(s.Data) != 6 || p.agentPolicy == nil {
+			return out, ErrUncertain
+		}
+		data, e = agentCredentialData(WorkspaceAgentCredentials{BrokerCA: s.Data["broker-ca.pem"], Certificate: s.Data["workload-cert.pem"], PrivateKey: s.Data["workload-key.pem"], Ticket: string(s.Data["broker-ticket"]), LocalCapability: string(s.Data["local-capability"]), Input: s.Data["input.json"]}, fingerprint, p.agentPolicy.InputDigest)
+	} else {
+		if len(s.Data) != 3 {
+			return out, ErrUncertain
+		}
+		data, e = phaseSecretData(WorkspacePhaseCredentials{s.Data["broker-ca.pem"], s.Data["workload-cert.pem"], s.Data["workload-key.pem"]}, fingerprint)
+	}
 	if e != nil || !reflect.DeepEqual(data, s.Data) {
 		return out, ErrUncertain
 	}
@@ -199,10 +217,17 @@ func (p *WorkspacePhaseProvider) secretReceipt(s *core.Secret, h Handle, fingerp
 }
 func (p *WorkspacePhaseProvider) InstallCredential(ctx context.Context, h Handle, c WorkspacePhaseCredentials, fingerprint string, g PhaseGuard) (WorkspacePhaseSecretReceipt, error) {
 	var zero WorkspacePhaseSecretReceipt
+	if p.phase == "agent" {
+		return zero, ErrUncertain
+	}
 	data, e := phaseSecretData(c, fingerprint)
 	if e != nil {
 		return zero, e
 	}
+	return p.installPhaseData(ctx, h, data, fingerprint, g)
+}
+func (p *WorkspacePhaseProvider) installPhaseData(ctx context.Context, h Handle, data map[string][]byte, fingerprint string, g PhaseGuard) (WorkspacePhaseSecretReceipt, error) {
+	var zero WorkspacePhaseSecretReceipt
 	pod, e := p.readPod(ctx, h, g)
 	if e != nil || p.validateActive(pod, h, false) != nil || pod.Status.Phase == core.PodSucceeded || pod.Status.Phase == core.PodFailed || pod.Status.Phase == core.PodUnknown {
 		return zero, ErrUncertain
@@ -347,17 +372,18 @@ const (
 )
 
 type WorkspacePhaseStopReceipt struct {
-	Handle      Handle
-	PlanDigest  string
-	Kind        string
-	Digest      string
-	NodeName    string
-	ContainerID string
-	StartedAt   time.Time
-	FinishedAt  time.Time
-	Phase       string
-	Reason      string
-	ExitCode    int32
+	Handle        Handle
+	PlanDigest    string
+	Kind          string
+	Digest        string
+	NodeName      string
+	ContainerID   string
+	StartedAt     time.Time
+	FinishedAt    time.Time
+	Phase         string
+	Reason        string
+	ExitCode      int32
+	SidecarDigest string `json:",omitempty"`
 }
 
 func (r WorkspacePhaseStopReceipt) hash() (string, error) { r.Digest = ""; return workspaceHash(r) }
@@ -372,15 +398,15 @@ func (r WorkspacePhaseStopReceipt) ValidFor(name string, uid types.UID, plan str
 	}
 	switch r.Kind {
 	case WorkspacePhaseNeverActivated:
-		return r.NodeName == "" && r.ContainerID == "" && r.StartedAt.IsZero() && r.FinishedAt.IsZero() && r.Phase == "" && r.Reason == "" && r.ExitCode == 0
+		return r.NodeName == "" && r.ContainerID == "" && r.StartedAt.IsZero() && r.FinishedAt.IsZero() && r.Phase == "" && r.Reason == "" && r.ExitCode == 0 && r.SidecarDigest == ""
 	case WorkspacePhaseTerminated:
 		return r.NodeName != "" && r.ContainerID != "" && !r.StartedAt.IsZero() && !r.FinishedAt.IsZero() && !r.FinishedAt.Before(r.StartedAt) &&
-			(r.Phase == string(core.PodFailed) || r.Phase == string(core.PodSucceeded) && r.ExitCode == 0) && r.ExitCode >= 0 && r.ExitCode <= 255 && r.Reason != "" && r.Reason != "ContainerStatusUnknown" && r.Reason != "Unknown"
+			(r.Phase == string(core.PodFailed) || r.Phase == string(core.PodSucceeded) && r.ExitCode == 0) && r.ExitCode >= 0 && r.ExitCode <= 255 && r.Reason != "" && r.Reason != "ContainerStatusUnknown" && r.Reason != "Unknown" && (r.SidecarDigest == "" || exactSHA256(r.SidecarDigest))
 	}
 	return false
 }
 func (p *WorkspacePhaseProvider) matchStop(r WorkspacePhaseStopReceipt) bool {
-	return r.ValidFor(p.expected.Name, r.Handle.UID, p.digest)
+	return r.ValidFor(p.expected.Name, r.Handle.UID, p.digest) && (r.Kind != WorkspacePhaseTerminated || (p.phase == "agent") == (r.SidecarDigest != ""))
 }
 func (p *WorkspacePhaseProvider) stopFromPod(o *core.Pod, h Handle, kind string, cleanup bool) (WorkspacePhaseStopReceipt, error) {
 	var zero WorkspacePhaseStopReceipt
@@ -404,7 +430,20 @@ func (p *WorkspacePhaseProvider) stopFromPod(o *core.Pod, h Handle, kind string,
 		if e := p.validateActive(o, h, cleanup); e != nil {
 			return zero, e
 		}
-		if o.Spec.NodeName == "" || (o.Status.Phase != core.PodSucceeded && o.Status.Phase != core.PodFailed) || o.Status.Reason == "NodeLost" ||
+		if o.Spec.NodeName == "" {
+			return zero, ErrNotTerminated
+		}
+		if p.phase == "agent" {
+			if !OpenCodeFixtureTerminated(o) {
+				return zero, ErrNotTerminated
+			}
+			bridge := o.Status.InitContainerStatuses[0]
+			d, e := workspaceHash(bridge.State.Terminated)
+			if e != nil {
+				return zero, e
+			}
+			r.SidecarDigest = d
+		} else if (o.Status.Phase != core.PodSucceeded && o.Status.Phase != core.PodFailed) || o.Status.Reason == "NodeLost" ||
 			len(o.Status.ContainerStatuses) != 1 || len(o.Status.InitContainerStatuses) != 0 || len(o.Status.EphemeralContainerStatuses) != 0 ||
 			!positivelyTerminated(o.Status.ContainerStatuses[0], "workspace-"+p.phase) {
 			return zero, ErrNotTerminated

@@ -237,7 +237,7 @@ func (l *locked) phaseUpdate(p *model.WorkspacePhase, values map[string]any) err
 	if res.RowsAffected != 1 {
 		return ErrUncertain
 	}
-	return nil
+	return l.mirrorAgentFields(p, values)
 }
 func (l *locked) leaseUpdate(values map[string]any) error {
 	res := l.tx.Model(&model.WorkerLease{}).Where("execution_id = ? AND holder_id = ? AND fence = ?", l.lease.ExecutionID, l.lease.HolderID, l.lease.Fence).Updates(values)
@@ -388,11 +388,13 @@ func (l *locked) phases() (map[string]*model.WorkspacePhase, error) {
 			(p.ActivationRequestedAt != nil && (p.BoundAt == nil || (transferPhase(p.Phase) && p.CredentialIssuedAt == nil))) ||
 			(p.CredentialIssuedAt == nil) != (p.CredentialExpiresAt == nil) ||
 			(p.CredentialIssuedAt == nil) != (p.CredentialDigest == "") ||
-			(p.CredentialIssuedAt != nil && (p.BoundAt == nil || !hashValid(p.CredentialDigest, 32) ||
-				(p.Phase != Stage && p.Phase != Collector) || !p.CredentialExpiresAt.After(*p.CredentialIssuedAt) ||
-				p.CredentialIssuedAt.Before(*p.BoundAt) || (p.ActivationRequestedAt != nil && p.CredentialIssuedAt.After(*p.ActivationRequestedAt)))) ||
+			(p.AgentCredentialRequestedAt != nil && (p.Phase != Agent || p.ActivatedAt == nil || p.AgentCredentialRequestedAt.Before(*p.ActivatedAt))) ||
+			(p.CredentialIssuedAt != nil && (p.BoundAt == nil || !hashValid(p.CredentialDigest, 32) || !p.CredentialExpiresAt.After(*p.CredentialIssuedAt) ||
+				p.CredentialIssuedAt.Before(*p.BoundAt) ||
+				(transferPhase(p.Phase) && (p.ActivationRequestedAt != nil && p.CredentialIssuedAt.After(*p.ActivationRequestedAt))) ||
+				(p.Phase == Agent && (p.AgentCredentialRequestedAt == nil || p.CredentialIssuedAt.Before(*p.AgentCredentialRequestedAt))))) ||
 			(p.ActivatedAt != nil && p.ActivationRequestedAt == nil) ||
-			(p.SecretCreateRequestedAt != nil && (!transferPhase(p.Phase) || p.ActivatedAt == nil || p.CredentialIssuedAt == nil)) ||
+			(p.SecretCreateRequestedAt != nil && (p.ActivatedAt == nil || p.CredentialIssuedAt == nil)) ||
 			(p.SecretObservedAt == nil) != (p.SecretUID == "") ||
 			(p.SecretObservedAt == nil) != (p.SecretDataDigest == "") ||
 			(p.SecretObservedAt != nil && (p.SecretCreateRequestedAt == nil || !exactID(p.SecretUID) || !hashValid(p.SecretDataDigest, 32))) ||
@@ -426,6 +428,9 @@ func (l *locked) phases() (map[string]*model.WorkspacePhase, error) {
 		(w.ArtifactID != nil && !completed(out[Collector])) ||
 		(w.ReclaimRequestedAt != nil && !stopped(out)) {
 		return nil, ErrUncertain
+	}
+	if e := l.checkAgentReceipt(out[Agent]); e != nil {
+		return nil, e
 	}
 	return out, nil
 }
@@ -480,8 +485,14 @@ func (j *Journal) PlanPhase(ctx context.Context, r Ref, p PhasePlan) error {
 			}
 			return ErrUncertain
 		}
-		return l.tx.Create(&model.WorkspacePhase{ExecutionID: r.ExecutionID, Phase: p.Phase, LaunchFence: l.row.LaunchFence,
-			NamespaceUID: l.row.NamespaceUID, PodName: p.Name, PlanDigest: p.Digest, RunSeconds: p.RunSeconds}).Error
+		if e := l.tx.Create(&model.WorkspacePhase{ExecutionID: r.ExecutionID, Phase: p.Phase, LaunchFence: l.row.LaunchFence,
+			NamespaceUID: l.row.NamespaceUID, PodName: p.Name, PlanDigest: p.Digest, RunSeconds: p.RunSeconds}).Error; e != nil {
+			return e
+		}
+		if p.Phase == Agent {
+			return l.planAgentReceipt(p)
+		}
+		return nil
 	})
 }
 func (j *Journal) RequestPhaseCreate(ctx context.Context, r Ref, p PhasePlan) error {
@@ -810,6 +821,9 @@ func (j *Journal) ObserveTerminal(ctx context.Context, r Ref, evidence TerminalE
 			return ErrUncertain
 		}
 		if e = l.phaseUpdate(p, map[string]any{"terminal_observed_at": l.now, "terminal_digest": d, "terminal_finished_at": evidence.FinishedAt.UTC().Truncate(time.Microsecond), "terminal_success": success}); e != nil {
+			return e
+		}
+		if e = l.mirrorAgentTerminal(p, evidence); e != nil {
 			return e
 		}
 		out = d

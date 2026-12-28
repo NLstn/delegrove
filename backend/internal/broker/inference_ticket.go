@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/model"
+	"github.com/nlstn/delegrove/backend/internal/workspace"
 	"gorm.io/gorm"
 )
 
@@ -25,6 +28,7 @@ type WorkloadProof struct {
 	PodUID               string
 	Binding              string
 	CertificateExpiresAt time.Time
+	CertificateDigest    string
 }
 
 func verifiedWorkload(r *http.Request) (WorkloadProof, error) {
@@ -53,7 +57,8 @@ func verifiedWorkload(r *http.Request) (WorkloadProof, error) {
 	if e != nil || exec == uuid.Nil || exec.String() != pieces[6] {
 		return proof, ErrDenied
 	}
-	return WorkloadProof{ExecutionID: exec, PodUID: pod.String(), Binding: binding, CertificateExpiresAt: leaf.NotAfter.UTC()}, nil
+	d := sha256.Sum256(leaf.Raw)
+	return WorkloadProof{ExecutionID: exec, PodUID: pod.String(), Binding: binding, CertificateExpiresAt: leaf.NotAfter.UTC(), CertificateDigest: hex.EncodeToString(d[:])}, nil
 }
 
 type ticketAuthorization struct {
@@ -82,9 +87,12 @@ func (b *Broker) issueWorkloadTicket(ctx context.Context, ref ExecutionRef, conn
 	}
 	var token string
 	e := b.trustedTx(ctx, func(tx *gorm.DB) error {
-		live, e := b.live(tx, ref)
+		live, e := b.liveForInference(tx, ref)
 		if e != nil {
 			return e
+		}
+		if live.lease.Adapter == model.WorkspaceAdapter {
+			return ErrDenied
 		}
 		token, e = b.issueInferenceTicket(tx, ref, live, connection, live.lease.Deadline, jira)
 		return e
@@ -165,10 +173,16 @@ func (b *Broker) authorizeInference(tx *gorm.DB, digest string, proof WorkloadPr
 		return auth, ErrDenied
 	}
 	ref := ExecutionRef{ExecutionID: t.ExecutionID, SessionID: t.SessionID, HolderID: t.HolderID, Fence: t.Fence, PodUID: t.PodUID, Binding: t.ExecutionBinding}
-	live, e := b.live(tx, ref)
+	live, e := b.liveForInference(tx, ref)
 	if e != nil {
 		return auth, e
 	}
+	if live.lease.Adapter == model.WorkspaceAdapter {
+		if e = workspace.New(tx).CheckAgentCredential(tx.Statement.Context, workspace.Ref{ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, HolderID: ref.HolderID, Fence: ref.Fence, Binding: ref.Binding}, ref.PodUID, proof.CertificateDigest, proof.CertificateExpiresAt); e != nil {
+			return auth, ErrDenied
+		}
+	}
+
 	if live.scope.Owner != t.OwnerID || live.scope.Team != t.TeamID || live.revision != t.AccessRevision || !live.now.Before(t.ExpiresAt) || !live.now.Before(proof.CertificateExpiresAt) {
 		return auth, ErrDenied
 	}

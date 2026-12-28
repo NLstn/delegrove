@@ -94,3 +94,23 @@ func WorkspacePhaseAccessObjects(p WorkspacePlan, controllerNamespace, controlle
 	binding := &rbac.RoleBinding{ObjectMeta: meta.ObjectMeta{Name: name, Namespace: p.Namespace}, RoleRef: rbac.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: name}, Subjects: []rbac.Subject{subject}}
 	return []runtime.Object{role, binding}, nil
 }
+
+// WorkspaceAgentAccessObjects restricts a separate trusted agent controller
+// to one exact agent Pod and its immutable projected Secret. As with the
+// transfer actor, top-level create cannot be name-restricted by RBAC.
+func WorkspaceAgentAccessObjects(p WorkspacePlan, controllerNamespace, controllerAccount string) ([]runtime.Object, error) {
+	if !p.valid() || !nameOK(controllerNamespace) || !nameOK(controllerAccount) || controllerNamespace == p.Namespace {
+		return nil, fmt.Errorf("valid pinned workspace and separate agent identity required")
+	}
+	pod := "dg-" + strings.ReplaceAll(p.ExecutionID.String(), "-", "") + "-" + strconv.FormatInt(p.LaunchFence, 10)
+	name := "delegrove-agent-" + p.ClaimName()
+	subject := rbac.Subject{Kind: "ServiceAccount", Namespace: controllerNamespace, Name: controllerAccount}
+	role := &rbac.Role{ObjectMeta: meta.ObjectMeta{Name: name, Namespace: p.Namespace}, Rules: []rbac.PolicyRule{
+		{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"create"}},
+		{APIGroups: []string{""}, Resources: []string{"pods"}, ResourceNames: []string{pod}, Verbs: []string{"get", "patch", "delete"}},
+		{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"create"}},
+		{APIGroups: []string{""}, Resources: []string{"secrets"}, ResourceNames: []string{workspaceAgentSecretName(pod)}, Verbs: []string{"get", "delete"}},
+	}}
+	binding := &rbac.RoleBinding{ObjectMeta: meta.ObjectMeta{Name: name, Namespace: p.Namespace}, RoleRef: rbac.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: name}, Subjects: []rbac.Subject{subject}}
+	return []runtime.Object{role, binding}, nil
+}
