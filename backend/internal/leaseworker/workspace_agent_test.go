@@ -149,6 +149,9 @@ func TestWorkspaceSchedulerAgentController(t *testing.T) {
 	inputSource := &syntheticAgentInput{journal: j}
 	cfg := agentProviderConfig{Pods: pods, Secrets: secrets, Storage: api, Sandbox: policy, Runtime: rc, LaunchGuard: syntheticLaunchGuard, BridgeImage: "registry.example.test/delegrove/bridge@sha256:" + strings.Repeat("d", 64), BrokerOrigin: "https://10.42.0.4:8443", BrokerCA: brokerCA, Provisioner: provisioner, InputSource: inputSource}
 	driver.agent = cfg
+	// Actual Kubernetes admission and guarded reads consume session time.
+	// The pinned Pod deadline must leave time for those operations.
+	pods.createDelay = 2200 * time.Millisecond
 	secrets.loseCreate = true
 	if done, e = driver.step(ctx, c, g); done || e == nil || provisioner.calls != 1 || pods.creates != 2 || secrets.creates != 2 {
 		t.Fatal("lost agent Secret reply not held", e)
