@@ -347,3 +347,39 @@ func TestWorkspaceGatedNeverScheduledEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkspaceInstallationTemplateReadOnlyStartupCheck(t *testing.T) {
+	p, ns, sc, driver, _, _ := workspaceFixture(t)
+	template := p
+	template.ExecutionID = uuid.Nil
+	template.LaunchFence = 0
+	template.SizeMiB = 0
+	calls := 0
+	api := WorkspaceAPI{
+		Namespaces: workspaceGetter[core.Namespace](func(context.Context, string, meta.GetOptions) (*core.Namespace, error) { return ns.DeepCopy(), nil }),
+		Classes: workspaceGetter[storage.StorageClass](func(context.Context, string, meta.GetOptions) (*storage.StorageClass, error) {
+			return sc.DeepCopy(), nil
+		}),
+		Drivers: workspaceGetter[storage.CSIDriver](func(context.Context, string, meta.GetOptions) (*storage.CSIDriver, error) {
+			return driver.DeepCopy(), nil
+		}),
+		Volumes: workspaceGetter[core.PersistentVolume](func(context.Context, string, meta.GetOptions) (*core.PersistentVolume, error) {
+			calls++
+			return nil, ErrUncertain
+		}),
+		Claims: workspaceClaims{get: func() (*core.PersistentVolumeClaim, error) { calls++; return nil, ErrUncertain }, create: func(*core.PersistentVolumeClaim) (*core.PersistentVolumeClaim, error) {
+			calls++
+			return nil, ErrUncertain
+		}},
+	}
+	if e := api.CheckWorkspaceInstallation(t.Context(), template); e != nil || calls != 0 {
+		t.Fatal("startup check accessed provider allocation", e)
+	}
+	if e := api.CheckWorkspaceInstallation(t.Context(), p); e == nil {
+		t.Fatal("session allocation passed as operator template")
+	}
+	sc.UID = "replaced"
+	if e := api.CheckWorkspaceInstallation(t.Context(), template); e == nil || calls != 0 {
+		t.Fatal("replaced storage class accepted")
+	}
+}
