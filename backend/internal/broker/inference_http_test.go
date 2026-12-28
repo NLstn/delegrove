@@ -157,7 +157,7 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 				_, _ = w.Write([]byte(`{"error":{"type":"budget_exceeded","message":"` + key + `"}}`))
 				return
 			}
-			if mode := x.mode.Load(); mode == 5 || mode == 6 || mode == 7 {
+			if mode := x.mode.Load(); mode == 5 || mode == 6 || mode == 7 || mode == 8 {
 				w.Header().Set("x-litellm-call-id", uuid.NewString())
 				w.Header().Set("Content-Type", "text/event-stream")
 				var msgs []struct {
@@ -178,6 +178,7 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 				}
 				_ = json.Unmarshal(doc["tools"], &tools)
 				toolResult, marker, wantJira := false, false, false
+				jiraMarker := false
 				toolCount := 0
 				for _, msg := range msgs {
 					if msg.Role == "user" && strings.Contains(string(msg.Content), "synthetic Jira issue ALPHA-42") {
@@ -188,7 +189,7 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 				if wantJira {
 					expectedMarker = "DELEGROVE_JIRA_SYNTHETIC"
 				}
-				if mode == 7 {
+				if mode == 7 || mode == 8 {
 					expectedMarker = "private synthetic source alice"
 				}
 				for _, msg := range msgs {
@@ -196,26 +197,31 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 						toolResult = true
 						toolCount++
 						marker = marker || strings.Contains(string(msg.Content), expectedMarker)
+						jiraMarker = jiraMarker || strings.Contains(string(msg.Content), "DELEGROVE_JIRA_SYNTHETIC")
 					}
 				}
-				if toolResult && !marker {
+				if toolResult && !marker && !(mode == 8 && jiraMarker) {
 					w.WriteHeader(400)
 					return
 				}
 				finish := "stop"
 				content := "Synthetic title"
 				delta := chunkDelta{Role: "assistant", Content: &content}
-				if toolResult && (mode != 7 || toolCount >= 2) {
-					if mode == 7 {
+				finished := toolResult && (mode != 7 || toolCount >= 2) && (mode != 8 || toolCount >= 3 && jiraMarker && marker)
+				if finished {
+					if mode == 7 || mode == 8 {
 						x.workspaceEdited.Store(true)
 					}
 					content = "Synthetic tool result verified."
 					if wantJira {
 						content = "Synthetic Jira tool result verified."
+						if mode == 8 {
+							content += " Synthetic tool result verified."
+						}
 					}
 				} else {
 					for _, tool := range tools {
-						if wantJira {
+						if wantJira && (mode != 8 || !jiraMarker) {
 							if _, ok := tool.Function.Parameters.Properties["key"]; ok && strings.Contains(tool.Function.Name, "jira") {
 								arg := `{"key":"ALPHA-42"}`
 								delta = chunkDelta{Role: "assistant", ToolCalls: []chunkTool{{Index: 0, ID: "call_jira_fixture", Type: "function", Function: &chunkFunction{Name: tool.Function.Name, Arguments: &arg}}}}
@@ -225,7 +231,7 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 							continue
 						}
 						name := "read"
-						if mode == 7 && marker {
+						if (mode == 7 || mode == 8) && marker {
 							name = "write"
 						}
 						if tool.Function.Name == name {
@@ -238,7 +244,7 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 								path = v.(string)
 							}
 							argMap := map[string]string{field: path}
-							if mode == 7 && marker {
+							if (mode == 7 || mode == 8) && marker {
 								argMap["content"] = "DELEGROVE_WORKSPACE_UPDATED\n"
 								x.workspaceWrite.Store(true)
 							}
