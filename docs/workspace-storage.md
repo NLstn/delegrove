@@ -205,6 +205,31 @@ driver trust and installation isolation remain separate operator
 requirements. Never mount this workspace in the control-plane API process
 or give the runner vault, database, or storage-controller credentials.
 
+## Scoped controller capabilities
+
+A trusted capability factory will use the reviewed per-holder manifests
+in `WorkspaceCapabilityPlan`. They bind one execution/holder/fence/actor
+to a distinct ServiceAccount in a dedicated labeled controller-identity
+namespace; launch and cleanup capabilities have distinct names. Exact
+bound storage, namespace incarnations, plan digest and each actual object
+UID are pinned without retaining a token. Cleanup capabilities remove
+Pod and Secret create, while retaining only the named read/delete/patch
+operations needed for guarded stop. The reclaimer has exact PVC/PV
+permissions, and only its supplementary Pod list. The provisioner remains
+a separate installation actor. The runner account never gets these tokens.
+
+The disposable fixture requests actual short-lived API tokens for these
+accounts, checks denied cross-actor/foreign Secret, Pod/exec, token and
+RBAC operations, and removes the exact bindings before deleting accounts.
+Revocation is observed through the token's actual API access reviews; it
+is not assumed instantaneous. This is not a production token issuer.
+RBAC is additive and top-level create cannot be name-restricted; an
+installation must exclude unrelated grants and retain actual sandbox
+admission and journal guards. The next factory step needs one-shot
+per-object create intent, exact observed UIDs, current lease authorization,
+token expiry/renewal and revocation before capacity release. No durable
+capability issuance or automated production RBAC deployment exists yet.
+
 ## Disposable verification
 
 `scripts/test-kubernetes-workspace.sh` creates a unique single-node kind
