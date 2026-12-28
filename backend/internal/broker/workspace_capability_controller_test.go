@@ -60,6 +60,19 @@ func (a *capabilityAuthorityFixture) AcquireStep(ctx context.Context, r workspac
 		return workspace.CapabilityControllerResult{RetireDigest: d}, nil
 	}
 }
+func (a *capabilityAuthorityFixture) Active(_ context.Context, r workspace.Ref) ([]workspace.ActiveCapability, error) {
+	if r != a.ref {
+		return nil, workspace.ErrStale
+	}
+	if a.calls.Load() == 0 {
+		return []workspace.ActiveCapability{}, nil
+	}
+	d, e := a.plan.Digest()
+	if e != nil {
+		return nil, e
+	}
+	return []workspace.ActiveCapability{{Actor: a.plan.Actor, Digest: d, Mode: a.plan.Mode, HolderID: r.HolderID, Fence: r.Fence, Generation: a.plan.Generation}}, nil
+}
 func (a *capabilityAuthorityFixture) RetireStep(_ context.Context, r workspace.Ref, actor, digest string) (bool, error) {
 	d, e := a.plan.Digest()
 	if e != nil || r != a.ref || actor != a.plan.Actor || digest != d {
@@ -134,6 +147,14 @@ func TestWorkspaceCapabilityPrivateControllerTLS(t *testing.T) {
 	if response.StatusCode != http.StatusBadRequest || authority.calls.Load() != 0 {
 		t.Fatal("caller-supplied holder was not rejected")
 	}
+	active, e := good.Active(t.Context(), ref)
+	combinedMust(t, e)
+	if len(active) != 0 {
+		t.Fatal("unexpected active grant")
+	}
+	if _, e = wrongHolder.Active(t.Context(), ref); e == nil {
+		t.Fatal("foreign holder read active grant pointers")
+	}
 	pending, e := good.Acquire(t.Context(), ref, p, b, plan.Actor, plan.Mode)
 	combinedMust(t, e)
 	if pending.Plan != plan || pending.Client != nil || pending.RetireDigest != "" {
@@ -141,7 +162,7 @@ func TestWorkspaceCapabilityPrivateControllerTLS(t *testing.T) {
 	}
 	acquired, e := good.Acquire(t.Context(), ref, p, b, plan.Actor, plan.Mode)
 	combinedMust(t, e)
-	if acquired.Plan != plan || acquired.Client == nil {
+	if acquired.Plan != plan || acquired.Client == nil || !acquired.ExpiresAt.After(time.Now()) {
 		t.Fatal("missing verified client")
 	}
 	defer acquired.Client.Close()
@@ -151,6 +172,11 @@ func TestWorkspaceCapabilityPrivateControllerTLS(t *testing.T) {
 	combinedMust(t, e)
 	if got.Name != "expected" {
 		t.Fatal("wrong API response")
+	}
+	active, e = good.Active(t.Context(), ref)
+	combinedMust(t, e)
+	if len(active) != 1 || active[0].Digest != d || active[0].Actor != plan.Actor {
+		t.Fatal("incorrect active grant pointer")
 	}
 	again, e := good.Acquire(t.Context(), ref, p, b, plan.Actor, plan.Mode)
 	combinedMust(t, e)
