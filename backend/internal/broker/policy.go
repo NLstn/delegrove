@@ -103,6 +103,11 @@ func origin(s string) bool {
 	u, e := url.Parse(s)
 	return e == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.Opaque == "" && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && u.Path == "" && u.RawPath == "" && u.String() == s
 }
+
+// ValidatePolicy checks the exact broker configuration contract without
+// accessing a connection or provider. It does not attest live credentials.
+func ValidatePolicy(p Policy) error { return p.validate() }
+
 func (p Policy) validate() error {
 	if len(p.Bindings) > 64 {
 		return ErrInvalid
