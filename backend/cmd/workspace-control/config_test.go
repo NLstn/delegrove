@@ -1,0 +1,177 @@
+package main
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"math/big"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/artifact"
+	"github.com/nlstn/delegrove/backend/internal/broker"
+	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/clientcmd"
+	clientapi "k8s.io/client-go/tools/clientcmd/api"
+)
+
+func must(t *testing.T, e error) {
+	t.Helper()
+	if e != nil {
+		t.Fatal(e)
+	}
+}
+func put(t *testing.T, path string, b []byte, mode os.FileMode) string {
+	t.Helper()
+	must(t, os.WriteFile(path, b, mode))
+	return path
+}
+func certPEM(raw []byte) []byte {
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: raw})
+}
+func keyPEM(t *testing.T, key *ecdsa.PrivateKey) []byte {
+	raw, e := x509.MarshalPKCS8PrivateKey(key)
+	must(t, e)
+	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw})
+}
+func fixtureCA(t *testing.T) (*x509.Certificate, *ecdsa.PrivateKey, []byte) {
+	t.Helper()
+	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	must(t, e)
+	cert := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(4 * time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature}
+	der, e := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
+	must(t, e)
+	parsed, e := x509.ParseCertificate(der)
+	must(t, e)
+	return parsed, key, certPEM(der)
+}
+func fixtureServer(t *testing.T, dir, name, addr, origin, ip string) listenerConfig {
+	t.Helper()
+	ca, caKey, rawCA := fixtureCA(t)
+	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	must(t, e)
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(2), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(3 * time.Hour), IPAddresses: []net.IP{net.ParseIP(ip)}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, BasicConstraintsValid: true}
+	raw, e := x509.CreateCertificate(rand.Reader, leaf, ca, &key.PublicKey, caKey)
+	must(t, e)
+	return listenerConfig{Address: addr, Origin: origin, CertificateFile: put(t, filepath.Join(dir, name+"-cert"), certPEM(raw), 0600), KeyFile: put(t, filepath.Join(dir, name+"-key"), keyPEM(t, key), 0600), CAFile: put(t, filepath.Join(dir, name+"-ca"), rawCA, 0600)}
+}
+func fixtureConfig(t *testing.T) config {
+	t.Helper()
+	dir := t.TempDir()
+	_, _, runnerCA := fixtureCA(t)
+	_, _, controllerCA := fixtureCA(t)
+	_, workloadKey, workloadCA := fixtureCA(t)
+	_, phaseKey, phaseCA := fixtureCA(t)
+	sandbox := kube.Policy{Namespace: "delegrove-sandbox-control-fixture", RuntimeClass: "delegrove-gvisor", Handler: "runsc", Pool: "fixture-pool", ProbeImage: "registry.example.test/probe@sha256:" + strings.Repeat("a", 64), PIDLimit: 64, Routes: []kube.Route{{Name: "artifact", Namespace: "delegrove-gateways", Port: 9443}, {Name: "broker", Namespace: "delegrove-gateways", Port: 8443}}}
+	storage := kube.WorkspacePlan{Namespace: sandbox.Namespace, NamespaceUID: types.UID(uuid.NewString()), Storage: kube.WorkspaceStorage{ClassName: "workspace-fixture", ClassUID: types.UID(uuid.NewString()), ClassDigest: strings.Repeat("a", 64), DriverName: "fixture.csi.example", DriverUID: types.UID(uuid.NewString()), DriverDigest: strings.Repeat("b", 64), Filesystem: "ext4", MaxMiB: 1024}}
+	c := config{ExpectedBinding: "sha256:" + strings.Repeat("b", 64), Sandbox: sandbox, StorageTemplate: storage, ControlNamespace: "delegrove-workspace-control-fixture", ControlNamespaceUID: types.UID(uuid.NewString()), ManagementAccount: account{"trusted-fixture", "manager"}, InspectionAccount: account{"trusted-fixture", "inspection"}, ProbeAccount: account{"trusted-fixture", "probe"}, RunnerAPIOrigin: "https://127.0.0.1:6443", RunnerAPICAFile: put(t, filepath.Join(dir, "runner-ca"), runnerCA, 0600), ManagementTokenFile: put(t, filepath.Join(dir, "manage-token"), []byte("synthetic-management-token"), 0600), InspectionTokenFile: put(t, filepath.Join(dir, "inspect-token"), []byte("synthetic-inspection-token"), 0600), ProbeContext: "fixture", HostObservations: put(t, filepath.Join(dir, "host-evidence"), []byte("synthetic fixture only\n"), 0600), AllowCanaries: []string{"10.0.0.2:9443", "10.0.0.3:8443"}, DenyCanaries: []string{"10.0.0.4:8443"}, APIAudience: "https://kubernetes.default.svc.cluster.local", APIQPS: 20, APIBurst: 40, ManagementConcurrency: 4, DatabaseRole: "delegrove_workspace_control", ControllerCAFile: put(t, filepath.Join(dir, "controller-ca"), controllerCA, 0600), WorkloadCAFile: put(t, filepath.Join(dir, "workload-ca"), workloadCA, 0600), WorkloadKeyFile: put(t, filepath.Join(dir, "workload-key"), keyPEM(t, workloadKey), 0600), PhaseCAFile: put(t, filepath.Join(dir, "phase-ca"), phaseCA, 0600), PhaseKeyFile: put(t, filepath.Join(dir, "phase-key"), keyPEM(t, phaseKey), 0600), Controller: fixtureServer(t, dir, "control-listener", "127.0.0.1:19444", "https://127.0.0.1:19444", "127.0.0.1"), Transfer: fixtureServer(t, dir, "transfer", "127.0.0.1:19443", "https://10.0.0.2:9443", "10.0.0.2"), Inference: fixtureServer(t, dir, "inference", "127.0.0.1:18443", "https://10.0.0.3:8443", "10.0.0.3"), VaultOrigin: "https://vault.example.test", VaultMount: "secret", VaultTokenFile: put(t, filepath.Join(dir, "vault-token"), []byte("synthetic-vault-token"), 0600), InferenceConnection: "litellm-personal", TransferParent: filepath.Join(dir, "transfer-scratch")}
+	must(t, os.Mkdir(c.TransferParent, 0700))
+	raw := clientapi.Config{CurrentContext: c.ProbeContext, Contexts: map[string]*clientapi.Context{c.ProbeContext: {Cluster: "fixture", AuthInfo: "probe"}}, Clusters: map[string]*clientapi.Cluster{"fixture": {Server: c.RunnerAPIOrigin, CertificateAuthorityData: runnerCA}}, AuthInfos: map[string]*clientapi.AuthInfo{"probe": {Token: "synthetic-probe-token"}}}
+	encoded, e := clientcmd.Write(raw)
+	must(t, e)
+	c.ProbeKubeconfig = put(t, filepath.Join(dir, "probe.yaml"), encoded, 0600)
+	owner, team := uuid.New(), uuid.New()
+	policy := broker.Policy{Bindings: []broker.Binding{{Provider: "litellm", Name: "litellm-personal", Label: "Model", Audience: "https://model.example.test", ModelAliases: map[string]string{"small": "fixture-model"}, Mappings: []broker.Mapping{{OwnerID: owner, TeamID: team, Subject: "synthetic-user", Team: "synthetic-team"}}}, {Provider: "github-app", Name: "github-personal", Label: "Source", Audience: "https://api.github.com", Mappings: []broker.Mapping{{OwnerID: owner, TeamID: team, Subject: "1", GitHubRepositories: []artifact.GitHubBinding{{UserID: 1, AppID: 9, InstallationID: 101, OwnerID: 10, RepositoryID: 1001, Owner: "fixture", Repository: "repo", Branch: "main"}}}}}}}
+	policyBytes, e := json.Marshal(policy)
+	must(t, e)
+	c.BrokerPolicyFile = put(t, filepath.Join(dir, "broker-policy"), policyBytes, 0600)
+	key := make([]byte, 32)
+	_, e = rand.Read(key)
+	must(t, e)
+	rawKeys, e := json.Marshal(artifact.ResultKeyring{Active: "fixture", Keys: map[string][]byte{"fixture": key}})
+	must(t, e)
+	clear(key)
+	c.ResultKeyringFile = put(t, filepath.Join(dir, "keyring"), rawKeys, 0600)
+	return c
+}
+func TestControlExplicitPrivateConfigAndCommand(t *testing.T) {
+	c := fixtureConfig(t)
+	raw, e := json.Marshal(c)
+	must(t, e)
+	path := put(t, filepath.Join(t.TempDir(), "config.json"), raw, 0600)
+	parsed, e := readConfig(path)
+	must(t, e)
+	s, e := parsed.load()
+	must(t, e)
+	defer s.clearKeys()
+	must(t, broker.ValidatePolicy(s.policy))
+	must(t, artifact.ValidateResultKeyring(s.keyring))
+	if !supportedPolicy(s.policy, c.InferenceConnection) || s.verifier.ExpectedBinding != c.ExpectedBinding {
+		t.Fatal("unexpected prepared config")
+	}
+	for _, mutate := range []func(*config){
+		func(x *config) { x.Controller.Address = "0.0.0.0:19444" }, func(x *config) { x.Transfer.Origin = "https://203.0.113.1:9443" }, func(x *config) { x.Transfer.Origin = "https://10.0.0.2:8443" }, func(x *config) { x.Inference.Origin = "https://10.0.0.9:8443" }, func(x *config) { x.ManagementAccount.Namespace = x.ControlNamespace }, func(x *config) { x.InspectionAccount = x.ManagementAccount }, func(x *config) { x.ManagementTokenFile = x.InspectionTokenFile }, func(x *config) { x.ManagementConcurrency = 8 }, func(x *config) { x.ControlNamespaceUID = x.StorageTemplate.NamespaceUID }, func(x *config) { x.RunnerAPIOrigin = "https://127.0.0.1:6444" }, func(x *config) { x.PhaseCAFile = x.WorkloadCAFile }, func(x *config) { x.PhaseKeyFile = "relative-key" },
+	} {
+		bad := c
+		mutate(&bad)
+		if x, e := bad.load(); e == nil {
+			x.clearKeys()
+			t.Fatal("unsafe config accepted")
+		}
+	}
+	must(t, os.Chmod(c.ManagementTokenFile, 0644))
+	if _, e = c.load(); e == nil {
+		t.Fatal("public token file accepted")
+	}
+	must(t, os.Chmod(c.ManagementTokenFile, 0600))
+	must(t, os.WriteFile(c.InspectionTokenFile, []byte("synthetic-management-token"), 0600))
+	if _, e = c.load(); e == nil {
+		t.Fatal("reused token accepted")
+	}
+	must(t, os.WriteFile(c.InspectionTokenFile, []byte("synthetic-inspection-token"), 0600))
+	for _, bad := range []string{`{"Unknown":true}`, `{"ExpectedBinding":"x","ExpectedBinding":"x"}`, string(raw) + "{}"} {
+		must(t, os.WriteFile(path, []byte(bad), 0600))
+		if _, e = readConfig(path); e == nil {
+			t.Fatal("non-strict JSON accepted")
+		}
+	}
+	must(t, os.WriteFile(path, raw, 0600))
+	if bin := os.Getenv("DELEGROVE_WORKSPACE_CONTROL_BINARY"); bin != "" {
+		if e = exec.Command(bin, "--config", path, "--check-config").Run(); e == nil {
+			t.Fatal("implicit disposable confirmation accepted")
+		}
+		for _, mode := range []string{"--check-config", "--render-roles"} {
+			out, e := exec.Command(bin, "--config", path, "--confirm-disposable", mode).CombinedOutput()
+			if e != nil {
+				t.Fatal("actual private command failed", e, string(out))
+			}
+			if strings.Contains(string(out), "synthetic-management-token") || strings.Contains(string(out), "synthetic-vault-token") {
+				t.Fatal("command exposed secret")
+			}
+			if mode == "--render-roles" && (!strings.Contains(string(out), "ClusterRoleBinding") || strings.Contains(string(out), "escalate") || strings.Contains(string(out), `"kind": "Namespace"`) || strings.Contains(string(out), `"kind": "NetworkPolicy"`)) {
+				t.Fatal("wrong static role render")
+			}
+		}
+	}
+}
+
+func TestControlRoleChecksDoNotContradictRenderedGrants(t *testing.T) {
+	c := fixtureConfig(t)
+	management, inspection, probe, e := roleChecks(c)
+	must(t, e)
+	for _, checks := range [][]accessCheck{management, inspection, probe} {
+		for _, deny := range checks {
+			if deny.allow {
+				continue
+			}
+			for _, allow := range checks {
+				if !allow.allow {
+					continue
+				}
+				if deny.group == allow.group && deny.resource == allow.resource && deny.sub == allow.sub && deny.verb == allow.verb && deny.namespace == allow.namespace && (allow.name == "" || allow.name == deny.name) {
+					t.Fatalf("denied check contradicts rendered permission: %+v", deny)
+				}
+			}
+		}
+	}
+}
