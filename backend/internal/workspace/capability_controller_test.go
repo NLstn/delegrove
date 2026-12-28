@@ -40,6 +40,18 @@ func TestCapabilityControllerDerivesAndSerializesOperations(t *testing.T) {
 		ctx := f.ctx
 		second, e := NewCapabilityController(m, r.Binding, p.ControlNamespace, p.ControlNamespaceUID, guard)
 		ok(t, e)
+		limited, e := NewCapabilityControllerWithConcurrency(m, r.Binding, p.ControlNamespace, p.ControlNamespaceUID, guard, 1)
+		ok(t, e)
+		if _, e = NewCapabilityControllerWithConcurrency(m, r.Binding, p.ControlNamespace, p.ControlNamespaceUID, guard, 5); e == nil {
+			t.Fatal("pool-exhausting concurrency accepted")
+		}
+		limited.slots <- struct{}{}
+		_, e = limited.AcquireStep(ctx, r, p.Actor, p.Mode)
+		<-limited.slots
+		if !errors.Is(e, ErrCapabilityBusy) || provider.creates != 0 {
+			t.Fatal("saturated controller entered provider", e)
+		}
+
 		// A management operation in another controller replica must not
 		// overlap provider creates or even begin another token intent.
 		entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan error, 1)
