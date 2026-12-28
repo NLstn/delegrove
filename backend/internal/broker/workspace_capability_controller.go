@@ -218,9 +218,21 @@ type WorkspaceCapabilityControllerClient struct {
 	ca           []byte
 	namespace    string
 	namespaceUID types.UID
+	budget       *kube.WorkspaceAPIBudget
 }
 
 func NewWorkspaceCapabilityControllerClient(controller *ControllerClient, origin string, ca []byte, namespace string, uid types.UID) (*WorkspaceCapabilityControllerClient, error) {
+	return newWorkspaceCapabilityControllerClient(controller, origin, ca, namespace, uid, nil)
+}
+
+func NewWorkspaceCapabilityControllerClientWithBudget(controller *ControllerClient, origin string, ca []byte, namespace string, uid types.UID, budget *kube.WorkspaceAPIBudget) (*WorkspaceCapabilityControllerClient, error) {
+	if budget == nil {
+		return nil, ErrInvalid
+	}
+	return newWorkspaceCapabilityControllerClient(controller, origin, ca, namespace, uid, budget)
+}
+
+func newWorkspaceCapabilityControllerClient(controller *ControllerClient, origin string, ca []byte, namespace string, uid types.UID, budget *kube.WorkspaceAPIBudget) (*WorkspaceCapabilityControllerClient, error) {
 	if controller == nil || controller.http == nil || origin == "" || len(ca) == 0 || len(ca) > 64<<10 || namespace == "" || uid == "" {
 		return nil, ErrInvalid
 	}
@@ -233,7 +245,7 @@ func NewWorkspaceCapabilityControllerClient(controller *ControllerClient, origin
 	operationTransport := transport.Clone()
 	operationTransport.ResponseHeaderTimeout = workspaceCapabilityHTTPTimeout
 	client := &http.Client{Transport: operationTransport, Timeout: workspaceCapabilityHTTPTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return &WorkspaceCapabilityControllerClient{controller: controller, http: client, origin: origin, ca: bytes.Clone(ca), namespace: namespace, namespaceUID: uid}, nil
+	return &WorkspaceCapabilityControllerClient{controller: controller, http: client, origin: origin, ca: bytes.Clone(ca), namespace: namespace, namespaceUID: uid, budget: budget}, nil
 }
 
 // Close closes only the dedicated capability transport; the independently
@@ -332,7 +344,12 @@ func (c *WorkspaceCapabilityControllerClient) Acquire(ctx context.Context, ref w
 	if e != nil {
 		return WorkspaceCapabilityAcquisition{}, ErrDenied
 	}
-	client, e := kube.NewWorkspaceCapabilityClient(c.origin, c.ca, plan, token)
+	var client *kube.WorkspaceCapabilityClient
+	if c.budget != nil {
+		client, e = kube.NewWorkspaceCapabilityClientWithBudget(c.origin, c.ca, plan, token, c.budget)
+	} else {
+		client, e = kube.NewWorkspaceCapabilityClient(c.origin, c.ca, plan, token)
+	}
 	if e != nil {
 		return WorkspaceCapabilityAcquisition{}, ErrDenied
 	}
