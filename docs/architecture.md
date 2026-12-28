@@ -1,4 +1,4 @@
-# Architecture and implementation roadmap
+# Architecture
 
 ## Control plane
 
@@ -38,15 +38,9 @@ The initial [Kubernetes sandbox contract](kubernetes-sandbox.md) uses one standa
 - Use isolated workload identity and sandboxed workloads (VM/sandbox runtime for untrusted workloads), no Docker socket, no host mounts, no ambient production credentials.
 - Logs/snapshots may include source code and secrets; protect access, retention, encryption, export and redaction.
 
-## Roadmap
+## Implementation roadmap
 
-1. **Identity & profiles**: OIDC, organization/user entities, policy scoping, immutable profile revisions, approved skill/plugin storage and config generation. No raw secrets in profile JSON.
-2. **Runner protocol**: separate host agent, lease/heartbeat and cancellation, cleanup/reconciliation, image pinning, resource quotas, workspace volume; replace one-shot CLI with versioned OpenCode server client.
-3. **Interactive sessions**: persist workspace and OpenCode state securely; introduce bound Resume and SendMessage actions when supported by the runtime, resume with fresh grants, event replay with sequence numbers and authenticated SSE.
-4. **Credentials & MCP**: vault provider interface, TTL grants, LiteLLM integration, Jira OAuth/PAT proxy, service identity for automations.
-5. **GitHub App**: verified webhooks, idempotency, authorize actor and installation, fetch trusted issue context, branch & draft PR publishing outside workload; no auto-merge.
-6. **GitLab/Jira**: additional adapters, issue mappings, review comments and follow-up instructions.
-7. **Production**: distributed queue/leases, transactional outbox, Kubernetes runners, audit, retention, quotas, observability and end-to-end security tests.
+The [delivery roadmap](roadmap.md) links each milestone to its implementation issues and exit tests. It covers identity, sandbox isolation, quotas, versioned user environments and LiteLLM before the first self-hosted pilot. Interactive sessions and approved draft PRs follow the pilot.
 
 ## Decisions
 
