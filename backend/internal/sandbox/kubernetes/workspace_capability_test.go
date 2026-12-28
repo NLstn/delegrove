@@ -23,7 +23,7 @@ func capabilityFixture(t *testing.T) WorkspaceCapabilityPlan {
 	if e != nil {
 		t.Fatal(e)
 	}
-	return WorkspaceCapabilityPlan{Workspace: p, Bound: b, ControlNamespace: "delegrove-workspace-control-synthetic", ControlNamespaceUID: types.UID(uuid.NewString()), HolderID: uuid.New(), Fence: p.LaunchFence, Actor: WorkspaceTransferActor, Mode: WorkspaceLaunchCapability}
+	return WorkspaceCapabilityPlan{Workspace: p, Bound: b, ControlNamespace: "delegrove-workspace-control-synthetic", ControlNamespaceUID: types.UID(uuid.NewString()), HolderID: uuid.New(), Fence: p.LaunchFence, Generation: 1, Actor: WorkspaceTransferActor, Mode: WorkspaceLaunchCapability}
 }
 func admittedCapability(t *testing.T, p WorkspaceCapabilityPlan) []runtime.Object {
 	t.Helper()
@@ -75,6 +75,20 @@ func TestWorkspaceCapabilityPlansAndExactReceipts(t *testing.T) {
 				}
 				if e = q.MatchesCapability(r, objs); e != nil {
 					t.Fatal(e)
+				}
+				for i, obj := range objs {
+					id, e := q.ObserveCapabilityObject(i, obj)
+					if e != nil || id != r.Objects[i] {
+						t.Fatal("individual receipt mismatch", e)
+					}
+				}
+				if _, e = q.ObserveCapabilityObject(-1, objs[0]); e == nil {
+					t.Fatal("invalid index accepted")
+				}
+				generation := q
+				generation.Generation++
+				if n, e := generation.Name(); e != nil || n == name {
+					t.Fatal("rotated generation reused name", e)
 				}
 				var sawBinding bool
 				for _, o := range objs {

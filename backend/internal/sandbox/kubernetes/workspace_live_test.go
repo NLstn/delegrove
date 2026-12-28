@@ -416,7 +416,7 @@ func TestWorkspaceLiveCSI(t *testing.T) {
 			}
 		}
 	}
-	cap := WorkspaceCapabilityPlan{Workspace: plan, Bound: bound, ControlNamespace: controllerNS, ControlNamespaceUID: controlNamespace.UID, HolderID: uuid.New(), Fence: plan.LaunchFence, Actor: WorkspaceTransferActor, Mode: WorkspaceLaunchCapability}
+	cap := WorkspaceCapabilityPlan{Workspace: plan, Bound: bound, ControlNamespace: controllerNS, ControlNamespaceUID: controlNamespace.UID, HolderID: uuid.New(), Fence: plan.LaunchFence, Generation: 1, Actor: WorkspaceTransferActor, Mode: WorkspaceLaunchCapability}
 	proveCapability(cap)
 	cap.HolderID = uuid.New()
 	cap.Fence++

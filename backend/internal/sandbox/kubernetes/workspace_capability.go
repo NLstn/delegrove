@@ -39,12 +39,13 @@ type WorkspaceCapabilityPlan struct {
 	ControlNamespaceUID types.UID
 	HolderID            uuid.UUID
 	Fence               int64
+	Generation          int64
 	Actor, Mode         string
 }
 
 func (p WorkspaceCapabilityPlan) Valid() bool {
 	if !p.Workspace.matchesBound(p.Bound) || !nameOK(p.ControlNamespace) || !strings.HasPrefix(p.ControlNamespace, "delegrove-workspace-control-") ||
-		p.ControlNamespace == p.Workspace.Namespace || p.ControlNamespaceUID == "" || p.ControlNamespaceUID == p.Workspace.NamespaceUID || p.HolderID == uuid.Nil || p.Fence < p.Workspace.LaunchFence {
+		p.ControlNamespace == p.Workspace.Namespace || p.ControlNamespaceUID == "" || p.ControlNamespaceUID == p.Workspace.NamespaceUID || p.HolderID == uuid.Nil || p.Fence < p.Workspace.LaunchFence || p.Generation < 1 || p.Generation > 1024 {
 		return false
 	}
 	switch p.Actor {
@@ -96,7 +97,7 @@ func (p WorkspaceCapabilityPlan) Objects() ([]runtime.Object, error) {
 	metadata := func(n, ns string) meta.ObjectMeta {
 		return meta.ObjectMeta{Name: n, Namespace: ns, Labels: map[string]string{
 			ExecutionLabel: p.Workspace.ExecutionID.String(), FenceLabel: strconv.FormatInt(p.Fence, 10),
-			"delegrove.io/capability-actor": p.Actor, "delegrove.io/capability-mode": p.Mode, "delegrove.io/capability-holder": p.HolderID.String(),
+			"delegrove.io/capability-actor": p.Actor, "delegrove.io/capability-mode": p.Mode, "delegrove.io/capability-holder": p.HolderID.String(), "delegrove.io/capability-generation": strconv.FormatInt(p.Generation, 10),
 		}, Annotations: map[string]string{workspaceCapabilityDigest: d}}
 	}
 	account := &core.ServiceAccount{ObjectMeta: metadata(name, p.ControlNamespace), AutomountServiceAccountToken: ptr(false)}
@@ -237,20 +238,56 @@ func (p WorkspaceCapabilityPlan) ObserveCapability(actual []runtime.Object) (Wor
 	}
 	out := WorkspaceCapabilityReceipt{PlanDigest: d}
 	seen := map[types.UID]bool{}
-	for i, w := range expected {
-		g := actual[i]
-		wm, wok := capabilityMeta(w)
-		gm, gok := capabilityMeta(g)
-		kind := capabilityKind(w)
-		if !wok || !gok || kind == "" || capabilityKind(g) != kind || reflect.ValueOf(g).IsNil() || gm.GetName() != wm.GetName() || gm.GetNamespace() != wm.GetNamespace() ||
-			gm.GetUID() == "" || gm.GetResourceVersion() == "" || seen[gm.GetUID()] || gm.GetDeletionTimestamp() != nil || len(gm.GetFinalizers()) != 0 || len(gm.GetOwnerReferences()) != 0 ||
-			!reflect.DeepEqual(gm.GetLabels(), wm.GetLabels()) || !reflect.DeepEqual(gm.GetAnnotations(), wm.GetAnnotations()) || !capabilitySpecEqual(w, g) {
-			return zero, fmt.Errorf("%w: capability object %s identity or spec", ErrUncertain, kind)
+	for i := range expected {
+		receipt, e := p.ObserveCapabilityObject(i, actual[i])
+		if e != nil || seen[receipt.UID] {
+			return zero, fmt.Errorf("%w: capability object %d identity or spec", ErrUncertain, i)
 		}
-		seen[gm.GetUID()] = true
-		out.Objects = append(out.Objects, WorkspaceCapabilityObjectReceipt{Kind: kind, Namespace: gm.GetNamespace(), Name: gm.GetName(), UID: gm.GetUID()})
+		seen[receipt.UID] = true
+		out.Objects = append(out.Objects, receipt)
+	}
+
+	return out, nil
+}
+
+// ExpectedCapabilityObjects returns the exact ordered object identities
+// without observed UIDs. It is suitable for durable create intent only.
+func (p WorkspaceCapabilityPlan) ExpectedCapabilityObjects() ([]WorkspaceCapabilityObjectReceipt, error) {
+	objs, e := p.Objects()
+	if e != nil {
+		return nil, e
+	}
+	out := make([]WorkspaceCapabilityObjectReceipt, 0, len(objs))
+	for _, o := range objs {
+		m, ok := capabilityMeta(o)
+		kind := capabilityKind(o)
+		if !ok || kind == "" {
+			return nil, ErrUncertain
+		}
+		out = append(out, WorkspaceCapabilityObjectReceipt{Kind: kind, Namespace: m.GetNamespace(), Name: m.GetName()})
 	}
 	return out, nil
+}
+
+// ObserveCapabilityObject validates one exact provider object before a
+// trusted factory records its individual create receipt. The full set is
+// still required before issuing a capability token.
+func (p WorkspaceCapabilityPlan) ObserveCapabilityObject(index int, actual runtime.Object) (WorkspaceCapabilityObjectReceipt, error) {
+	var zero WorkspaceCapabilityObjectReceipt
+	expected, e := p.Objects()
+	if e != nil || index < 0 || index >= len(expected) {
+		return zero, ErrUncertain
+	}
+	want := expected[index]
+	wm, wok := capabilityMeta(want)
+	gm, gok := capabilityMeta(actual)
+	kind := capabilityKind(want)
+	if !wok || !gok || kind == "" || capabilityKind(actual) != kind || reflect.ValueOf(actual).IsNil() || gm.GetName() != wm.GetName() || gm.GetNamespace() != wm.GetNamespace() ||
+		gm.GetUID() == "" || gm.GetResourceVersion() == "" || gm.GetDeletionTimestamp() != nil || len(gm.GetFinalizers()) != 0 || len(gm.GetOwnerReferences()) != 0 ||
+		!reflect.DeepEqual(gm.GetLabels(), wm.GetLabels()) || !reflect.DeepEqual(gm.GetAnnotations(), wm.GetAnnotations()) || !capabilitySpecEqual(want, actual) {
+		return zero, ErrUncertain
+	}
+	return WorkspaceCapabilityObjectReceipt{Kind: kind, Namespace: gm.GetNamespace(), Name: gm.GetName(), UID: gm.GetUID()}, nil
 }
 
 // MatchesCapability refuses any replacement object even if the new
