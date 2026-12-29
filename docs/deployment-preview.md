@@ -106,6 +106,9 @@ Keep the preview service private and do not add a public LoadBalancer.
    Schema revision 6 adds a reserved immutable interactive mode pin and
    a separate private runtime grant. Legacy one-shot input/Pod encodings
    remain unchanged; no normal admission or interactive dispatch is enabled.
+   Schema revision 9 adds private explicit finish evidence and a restricted
+   control-written workspace proof. No historical run receives a finish
+   proof; one-shot runs retain the existing terminal semantics.
    Schema revision 8 adds immutable private interactive model connection
    generation pins. Pre-inference grants remain non-inference-capable;
    no current connection is backfilled into an old grant.
