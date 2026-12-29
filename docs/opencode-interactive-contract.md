@@ -151,3 +151,22 @@ The actual pinned hold/reconnect/approval path records the exact reply and
 continues the model turn. A cancelled request with an unresolved claim
 remains ambiguous rather than prompting another reply. Only synthetic
 callbacks are used here; production authentication and dispatch are disabled.
+
+
+### Reusable reserved-mode local launcher
+
+The pinned native contract now runs through the reserved-mode workspace
+launcher, with exact frozen preferences and verified staged source,
+fresh separate scratch/HOME, pinned CLI version, fixed numeric loopback
+inference and source server, and distinct control-supplied Basic and
+local inference capabilities. Native read requests use the qualified
+ask/once/reject path. The launcher refuses an ordinary/unknown mode,
+unqualified native integration, invalid or equal capabilities, stale
+scratch, source symlinks, and external origins. It does not submit a
+prompt during startup, retain raw process output, expose a generic
+server port, or imply success at idle. A positive authenticated empty
+session snapshot establishes readiness; shutdown observes the exact
+process exit. The actual contract fixture exercises reconnect, both
+one-use decisions, cancellation and closed transport through this
+launcher; it is not a deployed interactive runtime. Legacy one-shot
+configuration and execution remain unchanged.
