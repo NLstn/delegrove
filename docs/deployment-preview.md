@@ -100,13 +100,16 @@ Keep the preview service private and do not add a public LoadBalancer.
    Schema revision 4 adds the private command admission journal and
    a separate monotonic command sequence. It preserves prior event rows
    and replay floors; no command dispatch or public route is enabled.
+   Schema revision 5 adds private encrypted pending permission records.
+   Existing command IDs, event cursors and authorization epochs are preserved;
+   only the trusted control may bind an exact once/reject decision.
    Do not delete epoch rows when a membership is removed; they are durable
    fences, not disposable audit records.
 2. As the database owner, grant the API role schema `USAGE`, table SELECT,
    INSERT, UPDATE, DELETE and required sequences within the dedicated schema;
    grant marker-table `schema_revisions` SELECT **only** (revoke all write
    grants). Revoke **all** privileges on `interactive_cursors`,
-   `interactive_events` and `interactive_commands` from the API role (including
+   `interactive_events`, `interactive_commands` and `interactive_permissions` from the API role (including
    inherited or column grants). The API refuses to start if any of those
    tables is accessible. Do not grant CREATE on the database/schema or role
    memberships.
