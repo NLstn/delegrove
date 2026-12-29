@@ -468,6 +468,21 @@ func BuildPatch(ctx context.Context, baseCommit, expectedBaseTree string, base, 
 	return Patch{BaseCommit: baseCommit, BaseTree: baseTree, ResultTree: resultTree, Changes: changes, Data: data}, nil
 }
 
+// CheckPatchRuntime proves the exact offline patch path is usable before a
+// packaged control starts accepting work. Only a fixed synthetic empty tree
+// and one small file are used; no repository, provider or credential access.
+func CheckPatchRuntime(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	base := Snapshot{files: map[string]file{}}
+	result := Snapshot{files: map[string]file{"probe.txt": {mode: "100644", data: []byte("synthetic patch runtime probe\n")}}}
+	patch, e := BuildPatch(ctx, strings.Repeat("0", 40), "4b825dc642cb6eb9a060e54bf8d69288fbee4904", base, result, DefaultLimits(), nil)
+	if e != nil || len(patch.Changes) != 1 || patch.Changes[0] != (Change{Path: "probe.txt", Kind: "added"}) || !bytes.Contains(patch.Data, []byte("+synthetic patch runtime probe")) {
+		return ErrGit
+	}
+	return nil
+}
+
 // String exposes only non-sensitive metadata, never the patch or credentials.
 func (p Patch) String() string {
 	return "Patch(" + strconv.Itoa(len(p.Changes)) + " files, " + strconv.Itoa(len(p.Data)) + " bytes)"
