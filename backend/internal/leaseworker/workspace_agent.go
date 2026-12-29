@@ -78,10 +78,15 @@ func (s *Store) agentPhaseState(ctx context.Context, c *Claim, g *Guard, cfg age
 	if e != nil {
 		return out, nil, e
 	}
+	// This is the legacy one-shot provider. A reserved mode is never
+	// accidentally dispatched with its credentials or Pod template.
+	if pin.RunMode != "" {
+		return out, nil, workspace.ErrUncertain
+	}
 	if needInput {
 		parsed, e := runner.DecodeWorkspaceAgentInput(input, pin.Digest)
 		if e != nil || parsed.Resolution.ManifestDigest != w.EnvironmentDigest || parsed.Resolution.ResolutionDigest != w.ResolutionDigest ||
-			parsed.Resolution.Manifest.Image != pin.Image || parsed.Resolution.Manifest.ModelAlias != pin.ModelAlias || parsed.JiraEnabled != pin.JiraEnabled {
+			parsed.Resolution.Manifest.Image != pin.Image || parsed.Resolution.Manifest.ModelAlias != pin.ModelAlias || parsed.JiraEnabled != pin.JiraEnabled || parsed.RunMode != pin.RunMode {
 			return out, nil, workspace.ErrUncertain
 		}
 	}
