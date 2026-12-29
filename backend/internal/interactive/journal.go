@@ -72,6 +72,8 @@ func scrub(err error) error {
 		return ErrConflict
 	case errors.Is(err, ErrCapacity):
 		return ErrCapacity
+	case errors.Is(err, ErrAmbiguous):
+		return ErrAmbiguous
 	default:
 		return ErrUnavailable
 	}
@@ -135,6 +137,9 @@ func cursor(tx *gorm.DB, sessionID uuid.UUID, owner model.Scope, create bool) (m
 		if tx.Model(&model.InteractiveEvent{}).Where("session_id = ?", sessionID).Count(&count).Error != nil || count != 0 {
 			return c, ErrUnavailable
 		}
+		if tx.Model(&model.InteractiveCommand{}).Where("session_id = ?", sessionID).Count(&count).Error != nil || count != 0 {
+			return c, ErrUnavailable
+		}
 		c = model.InteractiveCursor{SessionID: sessionID, OwnerID: owner.Owner, TeamID: owner.Team}
 		if create && tx.Create(&c).Error != nil {
 			return c, ErrUnavailable
@@ -142,7 +147,7 @@ func cursor(tx *gorm.DB, sessionID uuid.UUID, owner model.Scope, create bool) (m
 	} else if err != nil {
 		return c, ErrUnavailable
 	}
-	if c.OwnerID != owner.Owner || c.TeamID != owner.Team || c.ReplayFloor < 0 || c.LastSequence < c.ReplayFloor {
+	if c.OwnerID != owner.Owner || c.TeamID != owner.Team || c.ReplayFloor < 0 || c.LastSequence < c.ReplayFloor || c.LastCommandSequence < 0 {
 		return c, ErrDenied
 	}
 	return c, nil
