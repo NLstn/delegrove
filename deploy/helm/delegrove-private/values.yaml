@@ -18,6 +18,8 @@ control:
   bundleSecretRef: ""
   databaseSecretRef: ""
   textCatalogSecretRef: ""
+  # Optional independently reviewed complete system trust bundle.
+  systemTrustBundleConfigMap: ""
   # Additional approved control-only Vault and provider upstream endpoints.
   upstreamEgress: []
 worker:
