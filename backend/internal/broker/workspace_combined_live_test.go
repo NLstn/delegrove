@@ -610,7 +610,7 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 	}()
 	if process {
 		successorHolder := uuid.New()
-		runLiveWorkspaceProcess(t, ctx, admin, policy, allocation, controllerNS, controlNS.UID, apiAudience, r, controllerCredential(t, controllerCA, r.Binding, r.HolderID), controllerCredential(t, controllerCA, r.Binding, successorHolder), successorHolder, controlIdentity.Certificate[1], controllerCA.cert.Raw, workloadCA.cert.Raw, phaseCA.cert.Raw, phaseServerCA, inferenceServerCA, "https://"+listener.Addr().String(), transferImage, bridgeImage, phaseIP, inferenceIP, f, x, resultStore, receiptsPath, first, second)
+		runLiveWorkspaceProcess(t, ctx, admin, policy, allocation, controllerNS, controlNS.UID, apiAudience, r, controllerCredential(t, controllerCA, r.Binding, r.HolderID), func() tls.Certificate { return controllerCredential(t, controllerCA, r.Binding, successorHolder) }, successorHolder, controlIdentity.Certificate[1], controllerCA.cert.Raw, workloadCA.cert.Raw, phaseCA.cert.Raw, phaseServerCA, inferenceServerCA, "https://"+listener.Addr().String(), transferImage, bridgeImage, phaseIP, inferenceIP, f, x, resultStore, receiptsPath, first, second)
 		if m.calls.Load() != 2 || m.aliceCalls.Load() != 1 || m.bobCalls.Load() != 1 || m.unexpected.Load() != 0 {
 			t.Fatal("expected one authorized Jira read per team and no unexpected traffic")
 		}
