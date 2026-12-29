@@ -500,9 +500,9 @@ kill -KILL "$p"`, "fixture", id, pid, ticks).Run())
 	t.Log("Exact chart-installed worker stopped, SIGKILLed, and its original Pod and runtime task disappeared")
 }
 
-func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, allocation kube.WorkspacePlan, controlNS string, controlUID types.UID, actorNS, trustedNS, audience string, ref workspace.Ref, controllerCA, workloadCA, phaseCA workloadCA, key []byte, controlRole, controlDSN string, phaseIP, inferenceIP net.IP, transferImage, agentImage, bridgeImage string, f *githubBrokerFixture, m *mcpFixture, results *artifact.ResultStore, text *twoTeamTextFixture, upstreams *installedProviders, receiptsPath string, first, second liveTeamCase) {
+func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, allocation kube.WorkspacePlan, controlNS string, controlUID types.UID, actorNS, trustedNS, audience string, ref workspace.Ref, controllerCA, workloadCA, phaseCA workloadCA, key []byte, controlRole, controlDSN string, phaseIP, inferenceIP net.IP, transferImage, agentImage, bridgeImage string, f *githubBrokerFixture, m *mcpFixture, results *artifact.ResultStore, text *twoTeamTextFixture, upstreams *installedProviders, receiptsPath string, first, second liveTeamCase, reserved *installedInteractiveQualification) {
 	t.Helper()
-	if actorNS != trustedNS || upstreams == nil || text == nil || !strings.HasPrefix(trustedNS, "delegrove-trusted-installed-") {
+	if actorNS != trustedNS || upstreams == nil || (text == nil) == (reserved == nil) || !strings.HasPrefix(trustedNS, "delegrove-trusted-installed-") {
 		t.Fatal("wrong installed pilot scope")
 	}
 	node := os.Getenv("DELEGROVE_WORKSPACE_LIVE_PROCESS_NODE")
@@ -606,6 +606,20 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 		"TransferImage": transferImage, "TransferOrigin": phase["Origin"], "TransferCAPath": wfiles.put(t, "phase-ca.pem", cfiles["phase-ca.pem"]), "BridgeImage": bridgeImage, "InferenceOrigin": inference["Origin"], "InferenceCAPath": wfiles.put(t, "inference-ca.pem", cfiles["inference-ca.pem"]),
 		"ControllerOrigin": ctrl["Origin"], "ControllerServerCAPath": wfiles.put(t, "control-ca.pem", cfiles["control-ca.pem"]), "ControllerCertPath": wfiles.put(t, "client-cert.pem", installedPEMCert(cert.Certificate[0])), "ControllerKeyPath": wfiles.signer(t, "client-key.pem", cert.PrivateKey.(*ecdsa.PrivateKey)), "ControllerIssuerPath": wfiles.put(t, "controller-issuer.pem", installedPEMCert(controllerCA.cert.Raw)), "WorkloadIssuerPath": wfiles.put(t, "workload-issuer.pem", installedPEMCert(workloadCA.cert.Raw)), "PhaseIssuerPath": wfiles.put(t, "phase-issuer.pem", installedPEMCert(phaseCA.cert.Raw)), "ControlNamespace": controlNS, "ControlNamespaceUID": controlUID, "LeaseSeconds": 120, "RuntimeSeconds": 600, "APIQPS": 20, "APIBurst": 40,
 	}
+	if reserved != nil {
+		delete(control, "WorkloadKeyFile")
+		delete(cfiles, "workload-key.pem")
+		delete(control, "WorkspaceTextCatalogDir")
+		control["RuntimeImages"] = kube.WorkspaceRuntimeImages{Transfer: transferImage, Agent: agentImage, Bridge: bridgeImage, RunMode: env.WorkspaceInteractiveV1, InteractiveInstallation: ref.Binding, InteractiveIssuerDigest: reserved.issuerDigest()}
+		control["InteractiveCAFile"] = cfiles.put(t, "interactive-issuer.pem", installedPEMCert(reserved.issuer.cert.Raw))
+		control["InteractiveKeyFile"] = cfiles.signer(t, "interactive-key.pem", reserved.issuer.key)
+		rawRuntime, e := json.Marshal(artifact.ResultKeyring{Active: "interactive-fixture", Keys: map[string][]byte{"interactive-fixture": reserved.runtimeRoot}})
+		combinedMust(t, e)
+		control["InteractiveRuntimeKeyringFile"] = cfiles.put(t, "interactive-runtime-keyring.json", rawRuntime)
+		worker["RunMode"] = env.WorkspaceInteractiveV1
+		worker["InteractiveIssuerPath"] = wfiles.put(t, "interactive-issuer.pem", installedPEMCert(reserved.issuer.cert.Raw))
+		worker["InteractiveIssuerDigest"] = reserved.issuerDigest()
+	}
 	raw, e := json.Marshal(control)
 	combinedMust(t, e)
 	cfiles.put(t, "config.json", raw)
@@ -616,14 +630,17 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 	installedFixtureSecret(t, ctx, admin, trustedNS, "worker-bundle", wfiles)
 	installedFixtureSecret(t, ctx, admin, trustedNS, "control-db", map[string][]byte{"database-url": []byte(controlDSN)})
 	installedFixtureSecret(t, ctx, admin, trustedNS, "worker-db", map[string][]byte{"database-url": []byte(processRole(t, f.f.db))})
-	catalog := map[string][]byte{}
-	for _, a := range append(append([]env.WorkspaceTextAsset(nil), text.alpha...), text.beta...) {
-		path := text.path(a)
-		b, e := os.ReadFile(path)
-		combinedMust(t, e)
-		catalog[filepath.Base(path)] = b
+	if reserved == nil {
+		catalog := map[string][]byte{}
+		for _, a := range append(append([]env.WorkspaceTextAsset(nil), text.alpha...), text.beta...) {
+			path := text.path(a)
+			b, e := os.ReadFile(path)
+			combinedMust(t, e)
+			catalog[filepath.Base(path)] = b
+		}
+		installedFixtureSecret(t, ctx, admin, trustedNS, "text-catalog", catalog)
 	}
-	installedFixtureSecret(t, ctx, admin, trustedNS, "text-catalog", catalog)
+
 	_, e = admin.CoreV1().ConfigMaps(trustedNS).Create(ctx, &core.ConfigMap{ObjectMeta: meta.ObjectMeta{Name: "synthetic-system-trust"}, Immutable: combinedPtr(true), Data: map[string]string{"ca-bundle.pem": string(installedPEMCert(upstreams.root.cert.Raw))}}, meta.CreateOptions{})
 	combinedMust(t, e)
 	nodeIP := ""
@@ -639,6 +656,10 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 	values := map[string]any{"confirmDisposable": true, "image": image, "trustedNodePool": "workspace-chart-fixture", "gatewayNamespace": policy.Routes[0].Namespace, "observationsClaim": "observations",
 		"databaseEgress": []map[string]any{{"cidr": os.Getenv("DELEGROVE_WORKSPACE_LIVE_PG_IP") + "/32", "port": 5432, "protocol": "TCP"}}, "runnerAPIEgress": []map[string]any{{"cidr": apiIP + "/32", "port": 443, "protocol": "TCP"}, {"cidr": nodeIP + "/32", "port": 6443, "protocol": "TCP"}}, "verificationEgress": verification, "dnsEgress": dnsEgress,
 		"control": map[string]any{"serviceIP": installedControlIP, "bundleSecretRef": "control-bundle", "databaseSecretRef": "control-db", "textCatalogSecretRef": "text-catalog", "systemTrustBundleConfigMap": "synthetic-system-trust", "upstreamEgress": upstreamEgress}, "worker": map[string]any{"enabled": false, "bundleSecretRef": "worker-bundle", "databaseSecretRef": "worker-db"},
+	}
+	if reserved != nil {
+		values["agentRunMode"] = env.WorkspaceInteractiveV1
+		delete(values["control"].(map[string]any), "textCatalogSecretRef")
 	}
 	dir := t.TempDir()
 	vfile := filepath.Join(dir, "values.json")
@@ -674,9 +695,33 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 		}
 	}
 	install(false, "worker-bundle", true)
+	if reserved != nil {
+		x := m.inferenceFixture
+		reserved.firstModel = &interactivePilotModel{initial: interactiveLivePrompt(first), path: "/workspace/source/nested/source.txt", source: "private synthetic source " + first.Repo.binding.Owner, edit: first.Edit}
+		hook := reserved.firstModel.hook
+		reserved.beforeChat = x.chatCalls.Load()
+		x.interactiveChat.Store(&hook)
+	}
 	install(true, "worker-bundle", true)
 	controlPod := installedReadyPod(t, ctx, admin, trustedNS, release, "control")
 	originalWorker := installedReadyPod(t, ctx, admin, trustedNS, release, "worker")
+	if reserved != nil {
+		verifyInstalledInteractivePilot(t, ctx, admin, policy, node, f, m, results, receiptsPath, first, second, browserAPI, reserved, key, func() {
+			p := installedReadyPod(t, ctx, admin, trustedNS, release, "worker")
+			if p.UID != originalWorker.UID || p.Status.ContainerStatuses[0].ContainerID != originalWorker.Status.ContainerStatuses[0].ContainerID {
+				t.Fatal("installed interactive worker replaced unexpectedly")
+			}
+		})
+		unchanged := installedReadyPod(t, ctx, admin, trustedNS, release, "control")
+		if unchanged.UID != controlPod.UID || unchanged.Status.ContainerStatuses[0].ContainerID != controlPod.Status.ContainerStatuses[0].ContainerID {
+			t.Fatal("installed interactive control replaced unexpectedly")
+		}
+		install(false, "worker-bundle", true)
+		if _, e = helmRun(ctx, "uninstall", release, "--wait", "--timeout", "75s"); e != nil {
+			t.Fatal("installed interactive cleanup failed")
+		}
+		return
+	}
 	recoverWorker := func(lost liveTeamCase, before model.WorkerLease) (uuid.UUID, time.Time) {
 		stopInstalledWorker(t, ctx, admin, node, trustedNS, release, originalWorker)
 		var abandoned model.WorkerLease
