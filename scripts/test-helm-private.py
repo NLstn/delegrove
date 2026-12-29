@@ -107,3 +107,21 @@ for container in (control['initContainers'][1],control['containers'][0]):
     assert {'name':'system-trust','mountPath':'/package-system-trust','readOnly':True} in container['volumeMounts']
 assert 'system-trust' not in str(control['initContainers'][0]) and 'system-trust' not in str(worker)
 print('Explicit control-only system trust bundle validated')
+
+# Reserved mode is an explicit chart + typed bundle agreement. Only the
+# init container receives the nonsecret expected mode; the signed image,
+# private endpoints, DB boundaries and runtime mounts remain unchanged.
+assert all(next(e['value'] for e in p['initContainers'][0]['env'] if e['name']=='DELEGROVE_WORKSPACE_RUN_MODE')=='' for p in pods.values())
+render('--set','agentRunMode=interactive-v1',success=False) # catalog configured in fixture
+interactive=render('--set','agentRunMode=interactive-v1','--set','control.textCatalogSecretRef=')
+interactive_pods={d['spec']['template']['metadata']['labels']['app.kubernetes.io/component']:d['spec']['template']['spec'] for d in interactive if d['kind']=='Deployment'}
+assert set(interactive_pods)=={'control','worker'}
+for role,pod in interactive_pods.items():
+    prepare=pod['initContainers'][0]
+    assert {'name':'DELEGROVE_WORKSPACE_RUN_MODE','value':'interactive-v1'} in prepare['env']
+    assert all(v['name']!='catalog' for v in pod['volumes'])
+    assert pod['containers'][0]['env']==pods[role]['containers'][0]['env']
+    assert not any('runtime-root' in str(v) or 'interactive-key' in str(v) for v in pod['volumes'])
+assert {d['spec']['podSelector']['matchLabels']['app.kubernetes.io/component']:d['spec'] for d in interactive if d['kind']=='NetworkPolicy'}==policies
+render('--set','agentRunMode=unsupported',success=False)
+print('Reserved interactive chart mode is explicit; network and credential boundaries unchanged')
