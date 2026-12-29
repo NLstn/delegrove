@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/interactive"
 	wire "github.com/nlstn/delegrove/backend/internal/interactivewire"
+	"github.com/nlstn/delegrove/backend/internal/model"
 	"github.com/nlstn/delegrove/backend/internal/runner"
 	"github.com/nlstn/delegrove/backend/internal/runtimegrant"
 )
@@ -82,6 +83,15 @@ func testActualInteractiveProcessLoop(t *testing.T, binary string, in runner.Wor
 		}
 	case <-ctx.Done():
 		t.Fatal("agent did not stop after explicit finish")
+	}
+	// The actual pinned process has just stopped. A Kubernetes API
+	// receipt rounds its FinishedAt to whole seconds. Keep the
+	// coordinator's strict proof-before-exit check intact.
+	observedFinishedMillis := time.Now().UTC().Truncate(time.Second).UnixMilli()
+	var finishProof model.InteractiveFinishProof
+	combinedMust(t, x.f.db.Take(&finishProof, "execution_id = ?", scope.ExecutionID).Error)
+	if observedFinishedMillis < finishProof.AcceptedMillis {
+		t.Fatal("actual native exit rounds before control finish acceptance")
 	}
 	probe, e := bound.ProbeFinish(ctx)
 	if e != nil || probe == nil || probe.Status == nil || probe.Status.State != "accepted" || probe.Status.RequestID == nil || *probe.Status.RequestID != ownerDrive.finish {
