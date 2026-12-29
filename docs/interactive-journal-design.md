@@ -1,8 +1,9 @@
 # Private interactive journal design
 
 Status: cryptographic envelope and transactional journal are private
-primitives. Managed schema revision 3 creates two private tables. No public
-authorized SSE endpoint, command processing or interactive dispatch is enabled.
+primitives. Managed schema revision 4 adds the private command admission
+table to the two revision 3 journal tables. No public authorized SSE endpoint,
+runtime command dispatch or interactive admission is enabled.
 This is the next dependency of [#29](https://github.com/NLstn/delegrove/issues/29),
 not evidence that interactive sessions are ready for a live deployment.
 
@@ -21,13 +22,15 @@ or execution result.
 - Keep the runtime server and credentials on loopback. A broker-side typed
   bridge accepts only the versioned projection, not arbitrary HTTP methods,
   URLs, source JSON, tool arguments/results, file paths or reasoning.
-- New journal tables are private, not OData entities. Only the trusted control
-  service and separately authorized read path receive necessary grants; the
-  queue worker, workload and preview roles receive no general table access.
-  Managed schema revision 3 adds the tables; the managed management API
-  rejects every effective grant on either table, and the control grant permits
-  event inserts/deletes but not updates, or cursor deletion/scope changes.
-  The preview and workspace workers reject any grant on both tables.
+- Journal tables are private, not OData entities. Only the trusted control
+  service receives journal grants. A future owner replay path requires
+  independently authorized mediation, not a broad API database grant.
+  The managed API and preview/workspace workers reject every effective grant
+  on all three private tables. The control grant permits immutable event
+  inserts/deletes, cursor sequence/floor changes and command state/claim/
+  observation changes; it does not permit event updates, cursor deletion,
+  scope changes or overwriting encrypted prompts, identity, expiry or keyed
+  digests.
 - Keep source IDs and exact content fingerprints keyed, not plain or unkeyed
   hashes. Encrypt retained completed assistant text using the authenticated
   scope/sequence/source/retention envelope in `internal/interactive`.
@@ -114,3 +117,43 @@ guards. The following still require integration tests:
    disconnect, cancellation during a tool call, and worker loss. Run a
    synthetic two-team pilot without enabling real-user admission. The existing
    one-shot adapter remains unchanged.
+
+## Private follow-up command admission (not dispatched)
+
+The revision 4 journal admits only exact owner SendMessage commands, not
+permission decisions disguised as text. It encrypts the original prompt
+without changing it in a separate AES-GCM command domain. An immutable keyed
+digest binds the owner/session/execution/fence, idempotency UUID, kind, deadline
+and exact text; no raw prompt or unkeyed hash is indexed. The owner-facing
+guard must independently validate the expected execution and upstream access
+on every command. There is a separate monotonically increasing command
+sequence, bounded retention and storage (128/8 MiB per session, 512/32 MiB
+per owner across teams). An exact retry returns metadata only, never renews
+the at-most-60-second admission lifetime or resets a claimed command.
+
+A bridge claim commits under the live guard before the exact plaintext is
+returned once for a fixed runtime call. A second claim receives an explicit
+indeterminate result. An unresolved claimed command blocks later prompts in
+that execution, including after its deadline or an accidental fence change.
+Expired unclaimed commands are skipped, not executed. The source message ID
+is assigned from the immutable command UUID, not from untrusted input.
+Only an independently authenticated observation of the exact source
+admission ID AND returned exact payload can acknowledge a prior claim.
+A late positive observation may reconcile an ambiguous response while the
+original scope and fence are still live; it neither re-dispatches nor proves
+the task ran. A source event with only an ID does not suffice. The runtime
+bridge must validate the actual pinned response, and an ambiguous response
+requires a verified source read or explicit unresolved status, not a second
+prompt API call. The actual pinned runtime exact user-message GET provides
+a positive read-only receipt; a 404 (including the consumed inbox) remains
+unobserved and never licenses a second dispatch. A live bridge can recover
+only the previously claimed command identity, not a new plaintext delivery. The management status read checks current owner/team and
+upstream guard, and returns no prompt even after terminal state.
+
+The private maintenance primitive removes at most 32 command records past
+seven-day retention from a terminal session with no live lease; it never
+opens expired prompt text or resets the command sequence. No public API,
+scheduled sweep, authenticated bridge or actual runtime command management is
+wired in this revision. Permission requests still require a separately
+bound pending record, safe operation/resource projection, one-use expiry
+and explicit once/reject admission.
