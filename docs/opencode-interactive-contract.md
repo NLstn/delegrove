@@ -63,3 +63,62 @@ boundary before exposure. Durable application idempotency, workload-authority
 checks, reconnect reconciliation, access revocation and the Delegrove
 SSE/UI are still to be implemented and qualified. The client is not yet a
 session adapter; there are no new production endpoints or assignment paths.
+
+
+## Completed-message reconciliation (private plan only)
+
+The pinned snapshot returns both opaque `cursor.previous` and `cursor.next`
+strings even with fewer than the requested 32 rows (verified with limits 1
+and 32). Neither cursor nor page length proves completeness. A
+`session.text.ended` frame is an individual text block, not a reliable
+whole-message identity. Do not retain or expose it directly.
+
+The private reconcile plan requires actual overlap with a known stable message
+ID: initially the trusted admitted prompt once it has been observed, then the
+last durably acknowledged idle marker. It walks the bounded reverse-ordered
+snapshot in chronological order through the newest recognized terminal idle
+entry, excluding all newer active turns. It retains only complete assistant
+text parts for each stable message ID (`assistant-message:<id>`), no source
+user text, raw tool content, incomplete blocks or reasoning. The client
+preserves opaque markers for unrecognized/incomplete snapshot entries so
+the plan cannot silently advance over them inside a settled prefix. Missing
+overlap or a malformed/inconsistent settled prefix yields an explicit
+continuity gap. An initial prompt not yet delivered must not advance an
+anchor; delivery can be reconciled in a bounded wait.
+
+The plan has no side effects; the future private bridge must send all
+completed messages under independently authenticated journal scope and
+durably acknowledge the next anchor only when their append has succeeded.
+If an ACK is lost, the same old anchor yields the same stable IDs and exact
+whole-message parts for encrypted journal deduplication. No volatile delta or
+source ID becomes a public SSE ID. Permission decisions, lifecycle outcomes
+and durable command admission still need separate typed, policy-checked
+transport and storage. This is not a trusted worker outcome or terminal
+receipt.
+
+The actual pinned CLI fixture now verifies stable completed-message identity
+across a repeated snapshot, no duplicate after the acknowledged anchor, and
+no invented completed message when a pending read is interrupted. Synthetic
+unit fixtures cover multi-turn ordering, active-prefix exclusion, unknown and
+incomplete markers, invalid/duplicate IDs, missing overlap and size bounds.
+
+### Read-only command receipt
+
+The pinned OpenCode server exposes an exact
+`GET /api/session/{sessionID}/message/{messageID}` endpoint. The actual
+user response has its ID, type `user`, and exact `text`; a foreign session
+and missing message returned 404. The inbox GET can also return 404 after
+delivery. Therefore an absent inbox/message is **not** proof that a prompt
+was not admitted and never permits another POST.
+
+The private client accepts only the stable `msg_dg_<32 hex>` command ID,
+reads the exact selected session/message route, verifies its ID, type, and
+bounded text, and gives that receipt only to the independently authorized
+command observer for exact keyed comparison. A 404 remains unobserved, not
+retryable. A restarted bridge reads only the previously durably claimed
+identity from the control journal; no new plaintext delivery occurs. The
+pinned synthetic fixture joins actual command admission, one-time durable
+claim and positive read-only source reconciliation to real private journal
+persistence, then retries the completed-message snapshot against the
+encrypted journal and proves one retained event. The fixture's trusted
+scope callbacks are synthetic, not actual workload or OIDC authorization.
