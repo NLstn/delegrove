@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"math/big"
@@ -20,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/artifact"
 	"github.com/nlstn/delegrove/backend/internal/broker"
+	env "github.com/nlstn/delegrove/backend/internal/environment"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/clientcmd"
@@ -236,5 +240,53 @@ func TestControlRoleChecksDoNotContradictRenderedGrants(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestControlExplicitInteractiveConfiguration(t *testing.T) {
+	c := fixtureConfig(t)
+	dir := t.TempDir()
+	ca, key, raw := fixtureCA(t)
+	c.InteractiveCAFile = put(t, filepath.Join(dir, "interactive-ca"), raw, 0600)
+	c.InteractiveKeyFile = put(t, filepath.Join(dir, "interactive-key"), keyPEM(t, key), 0600)
+	roots, e := json.Marshal(artifact.ResultKeyring{Active: "private-runtime", Keys: map[string][]byte{"private-runtime": bytes.Repeat([]byte{92}, 32)}})
+	must(t, e)
+	c.InteractiveRuntimeKeyringFile = put(t, filepath.Join(dir, "runtime-root"), roots, 0600)
+	if _, e = c.load(); e == nil {
+		t.Fatal("ordinary configuration accepted interactive files")
+	}
+	c.RuntimeImages.RunMode = env.WorkspaceInteractiveV1
+	c.RuntimeImages.InteractiveInstallation = c.ExpectedBinding
+	digest := sha256.Sum256(ca.Raw)
+	c.RuntimeImages.InteractiveIssuerDigest = hex.EncodeToString(digest[:])
+	c.WorkloadKeyFile = ""
+	prepared, e := c.load()
+	must(t, e)
+	defer prepared.clearKeys()
+	if prepared.workloadKey != nil || prepared.interactiveKey == nil || prepared.interactiveCA == nil || prepared.runtimeKeys == nil || prepared.runtimeKeys.CheckDistinctRoots(prepared.keyring.Keys) != nil {
+		t.Fatal("invalid explicit reserved startup")
+	}
+	for _, bad := range []func(*config){
+		func(x *config) { x.RuntimeImages.InteractiveInstallation = "sha256:" + strings.Repeat("0", 64) },
+		func(x *config) { x.RuntimeImages.InteractiveIssuerDigest = strings.Repeat("a", 64) },
+		func(x *config) { x.InteractiveCAFile = x.WorkloadCAFile },
+		func(x *config) { x.InteractiveRuntimeKeyringFile = x.ResultKeyringFile },
+		func(x *config) { x.WorkloadKeyFile = c.InteractiveKeyFile },
+		func(x *config) { x.WorkspaceTextCatalogDir = t.TempDir() },
+	} {
+		changed := c
+		bad(&changed)
+		if s, e := changed.load(); e == nil {
+			s.clearKeys()
+			t.Fatal("unsafe reserved startup")
+		}
+	}
+	// A different path cannot conceal identical result/runtime root bytes.
+	result, e := os.ReadFile(c.ResultKeyringFile)
+	must(t, e)
+	must(t, os.WriteFile(c.InteractiveRuntimeKeyringFile, result, 0600))
+	if s, e := c.load(); e == nil {
+		s.clearKeys()
+		t.Fatal("aliased runtime root")
 	}
 }
