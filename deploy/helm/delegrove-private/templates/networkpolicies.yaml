@@ -1,0 +1,52 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "private.name" . }}-control
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "private.labels" . | nindent 6 }}
+      app.kubernetes.io/component: control
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          {{- include "private.labels" . | nindent 10 }}
+          app.kubernetes.io/component: worker
+    ports: [{port: 9444, protocol: TCP}]
+  - from:
+    - namespaceSelector:
+        matchLabels: {kubernetes.io/metadata.name: {{ .Values.gatewayNamespace | quote }}}
+      podSelector:
+        matchLabels: {delegrove.io/sandbox-route: artifact}
+    ports: [{port: 9443, protocol: TCP}]
+  - from:
+    - namespaceSelector:
+        matchLabels: {kubernetes.io/metadata.name: {{ .Values.gatewayNamespace | quote }}}
+      podSelector:
+        matchLabels: {delegrove.io/sandbox-route: broker}
+    ports: [{port: 8443, protocol: TCP}]
+  egress: {{- include "private.approvedEgress" (concat .Values.databaseEgress .Values.runnerAPIEgress .Values.verificationEgress .Values.dnsEgress .Values.control.upstreamEgress) | nindent 2 }}
+{{- if .Values.worker.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "private.name" . }}-worker
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "private.labels" . | nindent 6 }}
+      app.kubernetes.io/component: worker
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+  - to:
+    - podSelector:
+        matchLabels:
+          {{- include "private.labels" . | nindent 10 }}
+          app.kubernetes.io/component: control
+    ports: [{port: 9444, protocol: TCP}]
+  {{- include "private.approvedEgress" (concat .Values.databaseEgress .Values.runnerAPIEgress .Values.verificationEgress .Values.dnsEgress) | nindent 2 }}
+{{- end }}
