@@ -120,7 +120,7 @@ func restrictedWorkspaceDB(t *testing.T, admin *gorm.DB, dsn string) *gorm.DB {
 	} {
 		denied(q)
 	}
-	for _, table := range []string{"connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "execution_artifacts", "interactive_cursors", "interactive_events", "source_stage_receipts", "workspace_capability_grants", "browser_sessions", "credentials"} {
+	for _, table := range []string{"connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "execution_artifacts", "interactive_cursors", "interactive_events", "interactive_commands", "source_stage_receipts", "workspace_capability_grants", "browser_sessions", "credentials"} {
 		denied("SELECT 1 FROM " + table + " LIMIT 1")
 		denied("DELETE FROM " + table + " WHERE FALSE")
 		var hasWrite bool
@@ -165,6 +165,7 @@ func TestWorkspaceRoleRejectsAccidentalBroadGrant(t *testing.T) {
 		"SELECT ON workspace_capability_grants",
 		"SELECT ON interactive_events",
 		"UPDATE (last_sequence) ON interactive_cursors",
+		"SELECT ON interactive_commands",
 		"SELECT ON mcp_invocations",
 		"UPDATE (artifact_digest) ON execution_workspaces",
 		"UPDATE (agent_jira_enabled) ON execution_workspaces",
