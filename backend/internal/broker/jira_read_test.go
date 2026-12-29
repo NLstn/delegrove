@@ -14,7 +14,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/model"
-	"gorm.io/gorm"
 )
 
 type jiraFixture struct {
@@ -251,7 +250,7 @@ func TestBrokerJiraNativeDenialsAndRevocation(t *testing.T) {
 	token := j.mint(t, ref, "ALPHA-1")
 	before := j.readCalls.Load()
 	j.f.v.onRead(func() {
-		_ = j.f.db.Model(&model.AccessPolicy{}).Where("id = ?", 1).UpdateColumn("revision", gorm.Expr("revision + 1")).Error
+		_ = model.AdvanceGlobalAccessEpoch(j.f.db)
 	})
 	if _, e := b.UseJiraIssue(t.Context(), ref, token, JiraIssueArgs{Key: "ALPHA-1"}); !errors.Is(e, ErrDenied) || j.readCalls.Load() != before {
 		t.Fatal("revocation before dispatch ignored", e)
@@ -262,7 +261,7 @@ func TestBrokerJiraNativeDenialsAndRevocation(t *testing.T) {
 	token = j.mint(t, ref, "ALPHA-1")
 	hook := func() {
 		j.onIssue.Store(nil)
-		_ = j.f.db.Model(&model.AccessPolicy{}).Where("id = ?", 1).UpdateColumn("revision", gorm.Expr("revision + 1")).Error
+		_ = model.AdvanceGlobalAccessEpoch(j.f.db)
 	}
 	j.onIssue.Store(&hook)
 	identities := j.identityCalls.Load()
