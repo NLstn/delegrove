@@ -95,6 +95,7 @@ type inferenceFixture struct {
 	f               *brokerFixture
 	broker          *Broker
 	gateway         *httptest.Server
+	gatewayTrust    *x509.Certificate
 	mode            atomic.Int64
 	chatCalls       atomic.Int64
 	lastUser        atomic.Value
@@ -125,11 +126,22 @@ func newHeldInferenceFixture(id uuid.UUID) *heldInferenceFixture {
 	return &heldInferenceFixture{execution: id, started: make(chan struct{}), done: make(chan struct{})}
 }
 
-func makeInferenceFixture(t *testing.T) *inferenceFixture {
+type providerTLSFixture func(*testing.T, http.Handler) (*httptest.Server, *x509.Certificate)
+
+func localhostProviderFixture(t *testing.T, h http.Handler) (*httptest.Server, *x509.Certificate) {
 	t.Helper()
-	f := makeBrokerFixture(t)
+	s := httptest.NewTLSServer(h)
+	return s, s.Certificate()
+}
+
+func makeInferenceFixture(t *testing.T) *inferenceFixture {
+	return makeInferenceFixtureOn(t, makeBrokerFixture(t), localhostProviderFixture)
+}
+
+func makeInferenceFixtureOn(t *testing.T, f *brokerFixture, serve providerTLSFixture) *inferenceFixture {
+	t.Helper()
 	x := &inferenceFixture{f: f, callID: uuid.New(), cancelObserved: make(chan struct{}, 1)}
-	x.gateway = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	x.gateway, x.gatewayTrust = serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		user, team := "", ""
 		switch key {
@@ -378,10 +390,10 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 	}))
 	t.Cleanup(x.gateway.Close)
 	roots := x509.NewCertPool()
-	roots.AddCert(x.gateway.Certificate())
+	roots.AddCert(x.gatewayTrust)
 	p := Policy{Bindings: []Binding{{Provider: "litellm", Name: "litellm-personal", Label: "LiteLLM", Audience: x.gateway.URL, ModelAliases: map[string]string{"small": "gateway-small", "large": "gateway-large"}, Mappings: []Mapping{{OwnerID: f.alice.Owner, TeamID: f.alice.Team, Subject: "alice-upstream", Team: "alpha"}, {OwnerID: f.bob.Owner, TeamID: f.bob.Team, Subject: "bob-upstream", Team: "beta"}}}}}
 	var e error
-	x.broker, e = NewWithRoots(f.db, f.v, p, roots)
+	x.broker, e = NewWithRoots(f.db, f.secretStore(), p, roots)
 	if e != nil {
 		t.Fatal(e)
 	}
