@@ -11,6 +11,7 @@ import (
 
 	"github.com/nlstn/delegrove/backend/internal/access"
 	"github.com/nlstn/delegrove/backend/internal/api"
+	"github.com/nlstn/delegrove/backend/internal/artifact"
 	"github.com/nlstn/delegrove/backend/internal/auth"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	"gorm.io/gorm"
@@ -31,8 +32,8 @@ func sharedAssignment(get func(string) string) (string, string, error) {
 }
 func validateMode(local bool, addr string) error {
 	if local {
-		if brokerConfigured(os.Getenv) || inferenceConfigured(os.Getenv) {
-			return errors.New("connection broker requires OIDC mode")
+		if brokerConfigured(os.Getenv) || inferenceConfigured(os.Getenv) || os.Getenv(resultKeyringEnv) != "" {
+			return errors.New("connection broker and retained artifacts require OIDC mode")
 		}
 		if os.Getenv("SHARED_EXECUTION_ADAPTER") != "" || os.Getenv("SHARED_EXECUTION_BINDING") != "" {
 			return errors.New("shared adapter configuration cannot be combined with local development")
@@ -71,6 +72,20 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 	if err != nil {
 		return nil, nil, err
 	}
+	var resolver artifact.RepositoryCredentials
+	if connections != nil {
+		resolver = connections.GitHubCredentials()
+	}
+	result, closeResult, err := configuredArtifactReader(db, resolver, os.Getenv)
+	if err != nil {
+		return nil, nil, err
+	}
+	initialized := false
+	defer func() {
+		if !initialized {
+			closeResult()
+		}
+	}()
 
 	frontend, err := os.OpenRoot(env("FRONTEND_DIR", "../frontend/dist"))
 	if err != nil {
@@ -86,6 +101,15 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 	mux.Handle("/access/", service.AccessHandler())
 	mux.Handle("/environments/", service.EnvironmentHandler())
 	mux.Handle("/connections/", service.ConnectionHandler(connections))
+	artifactHandler := service.ArtifactHandler(result)
+	mux.Handle("/artifacts/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Limit the authentication plus live provider recheck within the
+		// ordinary API server's write deadline. Only a successful patch
+		// response may extend its own bounded write deadline.
+		work, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+		artifactHandler.ServeHTTP(w, r.WithContext(work))
+	}))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -117,7 +141,8 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 		return nil, nil, err
 	}
 	log.Printf("OIDC mode enabled. Shared execution adapter: %s (synthetic only).", adapter)
-	return mux, frontend.Close, nil
+	initialized = true
+	return mux, func() error { closeResult(); return frontend.Close() }, nil
 }
 
 func updateUser(db *gorm.DB, args []string) error {
