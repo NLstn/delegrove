@@ -88,6 +88,14 @@ Keep the preview service private and do not add a public LoadBalancer.
    advisory lock and commits DDL plus a schema revision together. Failed
    migrations do not publish a new revision. For future schema changes, bump
    `model.ManagedSchemaRevision` and keep backward migration tests current.
+   Schema revision 2 adds private authorization epoch state. Stop all old
+   API, worker and control processes before migrating and reapply the matching
+   database role grants; mixed-version execution is unsupported. Migration
+   advances the global floor past the former authorization counter, so prior
+   tickets cannot become newly valid and prior private workspace allocations
+   may only be reconciled/cleaned up. Repeated migration does not advance it.
+   Do not delete epoch rows when a membership is removed; they are durable
+   fences, not disposable audit records.
 2. As the database owner, grant the API role schema `USAGE`, table SELECT,
    INSERT, UPDATE, DELETE and required sequences within the dedicated schema;
    grant marker-table `schema_revisions` SELECT **only** (revoke all write
