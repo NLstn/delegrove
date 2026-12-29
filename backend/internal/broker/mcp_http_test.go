@@ -24,6 +24,7 @@ type mcpFixture struct {
 	*inferenceFixture
 	jira                          *httptest.Server
 	calls, identities, unexpected atomic.Int64
+	aliceCalls, bobCalls          atomic.Int64
 	onIssue                       atomic.Pointer[func()]
 	issueStatus                   atomic.Int32
 }
@@ -55,6 +56,11 @@ func makeMCPFixture(t *testing.T) *mcpFixture {
 			_ = json.NewEncoder(w).Encode(map[string]any{"key": key, "active": true})
 		case strings.HasPrefix(r.URL.Path, "/rest/api/2/issue/"+project+"-") && len(r.URL.Query()) == 1 && r.URL.Query().Get("fields") == "project,summary,status,issuetype,description":
 			x.calls.Add(1)
+			if project == "ALPHA" {
+				x.aliceCalls.Add(1)
+			} else {
+				x.bobCalls.Add(1)
+			}
 			if status := x.issueStatus.Load(); status != 0 {
 				w.WriteHeader(int(status))
 				_, _ = w.Write([]byte(jiraAliceFixturePAT))
