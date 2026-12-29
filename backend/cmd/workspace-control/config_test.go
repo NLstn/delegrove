@@ -173,6 +173,14 @@ func TestControlExplicitPrivateConfigAndCommand(t *testing.T) {
 		if !strings.Contains(string(out), "delegrove-workspace-provisioner") || !strings.Contains(string(out), "persistentvolumeclaims") || !strings.Contains(string(out), "trusted-workers") || strings.Contains(string(out), "synthetic-management-token") || strings.Contains(string(out), `"secrets"`) || strings.Contains(string(out), `"pods"`) {
 			t.Fatal("unexpected storage roles")
 		}
+		for _, override := range []string{"PATH=" + t.TempDir(), "TMPDIR=" + filepath.Join(t.TempDir(), "absent")} {
+			cmd := exec.Command(bin, "--config", path, "--confirm-disposable", "--check-config")
+			cmd.Env = append(os.Environ(), override)
+			out, e := cmd.CombinedOutput()
+			if e == nil || !strings.Contains(string(out), "requires Git and writable isolated patch scratch") {
+				t.Fatal("packaged control accepted missing patch runtime")
+			}
+		}
 		for _, mode := range []string{"--check-config", "--render-roles", "--render-admission"} {
 			out, e := exec.Command(bin, "--config", path, "--confirm-disposable", mode).CombinedOutput()
 			if e != nil {
