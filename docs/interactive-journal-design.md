@@ -1,8 +1,8 @@
 # Private interactive journal design
 
 Status: cryptographic envelope and transactional journal are private
-primitives. Managed schema revision 4 adds the private command admission
-table to the two revision 3 journal tables. No public authorized SSE endpoint,
+primitives. Managed schema revision 5 adds private pending permission
+records to the revision 4 command admission and revision 3 journal tables. No public authorized SSE endpoint,
 runtime command dispatch or interactive admission is enabled.
 This is the next dependency of [#29](https://github.com/NLstn/delegrove/issues/29),
 not evidence that interactive sessions are ready for a live deployment.
@@ -120,8 +120,8 @@ guards. The following still require integration tests:
 
 ## Private follow-up command admission (not dispatched)
 
-The revision 4 journal admits only exact owner SendMessage commands, not
-permission decisions disguised as text. It encrypts the original prompt
+The journal admits exact owner SendMessage commands, not permission
+decisions disguised as text. It encrypts the original prompt
 without changing it in a separate AES-GCM command domain. An immutable keyed
 digest binds the owner/session/execution/fence, idempotency UUID, kind, deadline
 and exact text; no raw prompt or unkeyed hash is indexed. The owner-facing
@@ -154,6 +154,45 @@ The private maintenance primitive removes at most 32 command records past
 seven-day retention from a terminal session with no live lease; it never
 opens expired prompt text or resets the command sequence. No public API,
 scheduled sweep, authenticated bridge or actual runtime command management is
-wired in this revision. Permission requests still require a separately
-bound pending record, safe operation/resource projection, one-use expiry
-and explicit once/reject admission.
+wired in this revision.
+
+## Private permission admission (not publicly dispatched)
+
+Only the pinned native read request has a qualified permission projection.
+A trusted bridge must read the exact current pending request through the
+fixed session endpoint, not register a bare source event. Relative resources
+are conservatively validated and checked against independent trusted
+canaries; a changed or unprojectable description is rejected rather than
+asking the owner to approve misleading data. Shell commands, wildcards,
+absolute paths, and persistent grants are not supported. The runtime ID
+never appears in an owner view.
+
+Private pending state has a random server-assigned UUID, independent scoped
+keyed source/content tags and AES-GCM encryption domain, and immutable
+expiry (at most five minutes or the lease deadline). Identical observations
+across key rotation retain the original UUID and deadline; differing payload
+or missing retained keys fail closed. Storage is bounded to 64/1 MiB per
+session and 256/4 MiB per owner across teams. The owner sees only the exact
+safe resource list for a live undecided request and metadata thereafter.
+
+Once/reject decisions bind one pending UUID and its exact encrypted request
+evidence to an application idempotency UUID, the original scope/fence and a
+command expiry of at most 60 seconds or the pending deadline. The conditional
+pending binding and command cursor update commit in the same transaction.
+All commands share a single ordered one-shot claim; a lost decision response
+blocks later messages and decisions in that execution. A legacy message-only
+claim cannot skip a decision. The trusted bridge must recheck the native
+pending request and current scope/access/expiry immediately before one reply.
+Only positive exact native admission evidence can acknowledge it. Absence,
+cancellation, timeout or unknown response does not imply approval and never
+licenses retry. Native permission UX is not a sandbox or provider security
+boundary. Pending rows can be pruned only after terminal/lease-free seven-day
+retention, in batches of 32; a linked command cannot be pruned first.
+
+All four private tables remain unavailable to the management API and workers.
+The control role may update only the pending decision binding; source, scope,
+expiry and ciphertext are immutable. Real workload and owner authentication,
+trusted canary provisioning, live bridge dispatch, and owner SSE exposure
+remain separate unimplemented integration gates. Synthetic fixtures exercise
+actual native held-read approval through the encrypted journal, not a
+production listener or user session.
