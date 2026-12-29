@@ -71,9 +71,10 @@ type ResultStore struct {
 	config      ResultConfig
 }
 
-// The production server deliberately does not configure this store until
-// the authenticated source/stop-workspace coordinator and deployment exist. There is no demo bypass, raw token route, arbitrary bucket or
-// caller-controlled encryption key. The trusted service owns its database.
+// A trusted service may configure this store with a protected operator
+// keyring and current scoped credentials. The OIDC API only mounts its read
+// handler when explicitly configured; the private controller owns writes.
+// There is no demo bypass, raw token route or caller-controlled key.
 func NewResultStore(db *gorm.DB, keys ResultKeyring, github *GitHubMaterializer, credentials RepositoryCredentials, cfg ResultConfig) (*ResultStore, error) {
 	if db == nil || github == nil || credentials == nil || !cfg.valid() {
 		return nil, ErrArtifactUnavailable
