@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nlstn/delegrove/backend/internal/artifact"
+	"github.com/nlstn/delegrove/backend/internal/runtimegrant"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
 )
 
@@ -17,6 +18,9 @@ import (
 // inference routes are reachable through this server. The broker derives
 // source/collection authority from the verified phase and journal.
 func NewWorkspaceTransferServer(addr string, identity tls.Certificate, phaseCA *x509.Certificate, b *Broker, parent string, store *artifact.ResultStore) (*http.Server, error) {
+	return newWorkspaceTransferServer(addr, identity, phaseCA, b, parent, store, nil)
+}
+func newWorkspaceTransferServer(addr string, identity tls.Certificate, phaseCA *x509.Certificate, b *Broker, parent string, store *artifact.ResultStore, keys *runtimegrant.RuntimeCapabilityKeyring) (*http.Server, error) {
 	verifier, e := workspace.NewPhaseVerifier(phaseCA)
 	if e != nil || b == nil {
 		return nil, ErrInvalid
@@ -25,7 +29,7 @@ func NewWorkspaceTransferServer(addr string, identity tls.Certificate, phaseCA *
 	if e != nil {
 		return nil, e
 	}
-	collector, e := b.WorkspaceCollectorHandler(verifier, parent, store)
+	collector, e := b.workspaceCollectorHandler(verifier, parent, store, keys)
 	if e != nil {
 		return nil, e
 	}
