@@ -30,6 +30,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/nlstn/delegrove/backend/internal/access"
 	"github.com/nlstn/delegrove/backend/internal/artifact"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
@@ -391,7 +392,6 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 	}
 	firstBridge := poll(first, true)
 	secondBridge := poll(second, false)
-	stop()
 	if !strings.Contains(logText(), "Synthetic verification passed") || !strings.Contains(logText(), "Disposable private workspace worker started") {
 		t.Fatal("actual startup verification not observed")
 	}
@@ -408,24 +408,32 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 	if cancelledUsage.EndReason != model.UsageCancelledBeforeClaim || cancelledUsage.Outcome != model.Cancelled || cancelledUsage.ReservedAt != nil || cancelledUsage.AllocatedMicros == nil || *cancelledUsage.AllocatedMicros != 0 || cancelledUsage.OwnerID != waiting.Scope.Owner || cancelledUsage.TeamID != waiting.Scope.Team {
 		t.Fatal("queued cancellation charged compute or was attributed incorrectly")
 	}
+	var aliceCursor, bobCursor model.SchedulingCursor
+	combinedMust(t, f.f.db.Take(&aliceCursor, "team_id = ? AND owner_id = ?", first.Scope.Team, uuid.Nil).Error)
+	combinedMust(t, f.f.db.Take(&bobCursor, "team_id = ? AND owner_id = ?", second.Scope.Team, uuid.Nil).Error)
+	if !aliceCursor.LastClaimedAt.Before(bobCursor.LastClaimedAt) {
+		t.Fatal("durable fair scheduling cursors were not advanced in order")
+	}
+	// Only after proving the independent successful lifecycles, start
+	// a fresh Alice execution and revoke her actual team membership while
+	// the external inference stream is visibly pending.
+	revoked := queueLiveTeamCase(t, f, first, ref.Binding, ref.HolderID)
+	hold := newHeldInferenceFixture(revoked.Ref.ExecutionID)
+	x.hold.Store(hold)
+	idsRevoked := verifyRevokedLiveCase(t, ctx, admin, policy, node, f, results, first, second, revoked, hold, done, &joined, logText)
+	stop()
 	var count int64
 	combinedMust(t, f.f.db.Model(&model.WorkerLease{}).Where("execution_id = ? OR phase <> ?", waiting.Ref.ExecutionID, "terminal").Count(&count).Error)
 	if count != 0 {
 		t.Fatal("unexpected live reservation or preclaim cancellation lease")
 	}
 	combinedMust(t, f.f.db.Model(&model.ExecutionUsage{}).Count(&count).Error)
-	if count != 3 {
+	if count != 4 {
 		t.Fatal("not exactly one compute receipt per submitted task")
 	}
 	combinedMust(t, f.f.db.Model(&model.ExecutionArtifact{}).Count(&count).Error)
 	if count != 2 {
 		t.Fatal("cancelled task retained an artifact or completed artifact missing")
-	}
-	var aliceCursor, bobCursor model.SchedulingCursor
-	combinedMust(t, f.f.db.Take(&aliceCursor, "team_id = ? AND owner_id = ?", first.Scope.Team, uuid.Nil).Error)
-	combinedMust(t, f.f.db.Take(&bobCursor, "team_id = ? AND owner_id = ?", second.Scope.Team, uuid.Nil).Error)
-	if !aliceCursor.LastClaimedAt.Before(bobCursor.LastClaimedAt) {
-		t.Fatal("durable fair scheduling cursors were not advanced in order")
 	}
 	pods, e := admin.CoreV1().Pods(policy.Namespace).List(ctx, meta.ListOptions{})
 	combinedMust(t, e)
@@ -434,7 +442,7 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 	if len(pods.Items) != 0 || len(secrets.Items) != 0 {
 		t.Fatal("worker retained pods or secrets")
 	}
-	ids := append(idsA, idsB...)
+	ids := append(append(idsA, idsB...), idsRevoked...)
 	seen := map[string]bool{}
 	for _, id := range ids {
 		if seen[id] {
@@ -442,11 +450,155 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 		}
 		seen[id] = true
 	}
-	if len(ids) != 8 || f.unexpected.Load() != 0 {
+	if len(ids) != 11 || f.unexpected.Load() != 0 {
 		t.Fatal("incorrect runtime evidence or unexpected upstream operation")
 	}
 	combinedMust(t, os.WriteFile(receiptsPath, []byte(strings.Join(ids, "\n")+"\n"), 0600))
-	t.Log("Actual private worker completed both teams' distinct source/Jira/model tasks, fair turn, owner-only artifacts, queued cancellation, exactly-once usage and exact grant/storage cleanup")
+	t.Log("Actual private worker completed both teams' distinct source/Jira/model tasks, fair turn, owner-only artifacts, queued cancellation, active membership revocation, exactly-once usage and exact grant/storage cleanup")
+}
+
+// A stopped provider connection is not sufficient evidence to release
+// quota. Require the exact phase and credential stop witnesses, confirmed
+// storage reclaim and the terminal usage receipt from the actual worker.
+func verifyRevokedLiveCase(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, node string, f *githubBrokerFixture, results *artifact.ResultStore, first, second, revoked liveTeamCase, hold *heldInferenceFixture, done <-chan error, joined *bool, logText func() string) []string {
+	t.Helper()
+	r := revoked.Ref
+	select {
+	case <-hold.started:
+	case e := <-done:
+		*joined = true
+		t.Fatalf("worker stopped before held inference: %v\n%s", e, logText())
+	case <-ctx.Done():
+		t.Fatalf("worker never reached held inference\n%s", logText())
+	}
+	var lease model.WorkerLease
+	combinedMust(t, f.f.db.Take(&lease, "execution_id = ?", r.ExecutionID).Error)
+	if lease.HolderID != r.HolderID || lease.Fence != r.Fence || lease.Binding != r.Binding || lease.Phase != "executing" || lease.OwnerID == nil || *lease.OwnerID != revoked.Scope.Owner || lease.TeamID == nil || *lease.TeamID != revoked.Scope.Team {
+		t.Fatal("held provider call did not have an exact active lease")
+	}
+	pod, e := admin.CoreV1().Pods(policy.Namespace).Get(ctx, workspace.ExpectedPhaseName(r.ExecutionID, r.Fence, workspace.Agent), meta.GetOptions{})
+	combinedMust(t, e)
+	bridgeID := ""
+	for _, status := range pod.Status.InitContainerStatuses {
+		if status.Name == "inference-bridge" {
+			bridgeID = strings.TrimPrefix(status.ContainerID, "containerd://")
+		}
+	}
+	if !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(bridgeID) {
+		t.Fatal("held inference was not in a real running bridge")
+	}
+	// Observe the broker's durable authorization and upstream call ID
+	// before revoking so a connection that never reached streaming cannot
+	// satisfy this fixture.
+	waitReceipt := time.Now().Add(10 * time.Second)
+	for {
+		var n int64
+		combinedMust(t, f.f.db.Model(&model.InferenceAttempt{}).Where("execution_id = ? AND state = ? AND gateway_call_id IS NOT NULL", r.ExecutionID, "authorized").Count(&n).Error)
+		if n > 0 {
+			break
+		}
+		if time.Now().After(waitReceipt) {
+			t.Fatal("held request lacked durable active inference receipt")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	operator := model.User{ID: uuid.New(), Issuer: "https://identity.example.test", Subject: "pilot-fixture-admin", Email: "pilot-fixture-admin@example.test", PlatformAdmin: true}
+	combinedMust(t, f.f.db.Create(&operator).Error)
+	combinedMust(t, access.New(f.f.db).SetManualRole(ctx, operator.ID, revoked.Scope.Team, revoked.Scope.Owner, ""))
+	callsAtRevocation := hold.calls.Load()
+	if got, e := results.Get(ctx, first.Scope, first.Ref.ExecutionID); !errors.Is(e, artifact.ErrArtifactDenied) || len(got.Patch) != 0 {
+		t.Fatal("revoked member retained access to previous patch")
+	}
+	if got, e := results.Get(ctx, second.Scope, second.Ref.ExecutionID); e != nil || !bytes.Contains(got.Patch, []byte(second.Edit)) {
+		t.Fatal("revocation denied another team's previously authorized patch", e)
+	}
+	select {
+	case <-hold.done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("active provider did not stop after membership revocation")
+	case <-ctx.Done():
+		t.Fatal("fixture timed out during revocation")
+	}
+	t.Log("Actual held gateway request stopped and prior owner artifact access revoked")
+	for {
+		select {
+		case e := <-done:
+			*joined = true
+			t.Fatalf("worker stopped before reclaim: %v\n%s", e, logText())
+		case <-ctx.Done():
+			t.Fatalf("worker failed to finish revoked execution\n%s", logText())
+		default:
+		}
+		combinedMust(t, f.f.db.Take(&lease, "execution_id = ?", r.ExecutionID).Error)
+		if lease.Phase == "terminal" {
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if lease.HolderID != r.HolderID || lease.Binding != r.Binding || lease.Fence < r.Fence || lease.Result != model.Cancelled || lease.EndReason != model.UsageAccessRevoked {
+		t.Fatalf("revoked lease has wrong terminal result %s / %s", lease.Result, lease.EndReason)
+	}
+	var row model.ExecutionWorkspace
+	combinedMust(t, f.f.db.Take(&row, "execution_id = ?", r.ExecutionID).Error)
+	if row.OwnerID != revoked.Scope.Owner || row.TeamID != revoked.Scope.Team || row.LaunchHolderID != r.HolderID || row.LaunchFence != r.Fence || row.ClaimUID == "" || row.PVUID == "" || row.FinalizedAt == nil || row.AbortedAt == nil || row.ReclaimedAt == nil || row.ArtifactID != nil {
+		t.Fatal("revoked execution finalized without exact abort/reclaim evidence")
+	}
+	var phases []model.WorkspacePhase
+	combinedMust(t, f.f.db.Where("execution_id = ?", r.ExecutionID).Find(&phases).Error)
+	if len(phases) != 2 {
+		t.Fatal("revoked execution began a collector or lacked activated stage/agent")
+	}
+	ids := []string{bridgeID}
+	for _, p := range phases {
+		var stop kube.WorkspacePhaseStopReceipt
+		combinedMust(t, json.Unmarshal([]byte(p.ProviderStopJSON), &stop))
+		if p.TerminalObservedAt == nil || p.AbsentAt == nil || p.SecretRemovedAt == nil || stop.NodeName != node || (p.Phase == workspace.Agent && stop.SidecarDigest == "") || (p.Phase == workspace.Stage && !p.TerminalSuccess) {
+			t.Fatal("revoked execution missing actual positive stop and secret-removal evidence")
+		}
+		ids = append(ids, strings.TrimPrefix(stop.ContainerID, "containerd://"))
+	}
+	for _, id := range ids {
+		if !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(id) {
+			t.Fatal("revoked execution lacks actual runtime container identity")
+		}
+	}
+	var grants []model.WorkspaceCapabilityGrant
+	combinedMust(t, f.f.db.Where("execution_id = ?", r.ExecutionID).Find(&grants).Error)
+	if len(grants) == 0 {
+		t.Fatal("no scoped capability evidence for revoked execution")
+	}
+	for _, g := range grants {
+		if g.RevokedAt == nil || g.RevocationDigest == "" {
+			t.Fatal("revoked execution released reservation before scoped capability revocation")
+		}
+	}
+	if _, e = admin.CoreV1().PersistentVolumeClaims(policy.Namespace).Get(ctx, row.ClaimName, meta.GetOptions{}); !apierrors.IsNotFound(e) {
+		t.Fatal("revoked execution retained PVC")
+	}
+	if _, e = admin.CoreV1().PersistentVolumes().Get(ctx, row.PVName, meta.GetOptions{}); !apierrors.IsNotFound(e) {
+		t.Fatal("revoked execution retained PV")
+	}
+	var usage model.ExecutionUsage
+	combinedMust(t, f.f.db.Take(&usage, "execution_id = ?", r.ExecutionID).Error)
+	if usage.Outcome != model.Cancelled || usage.EndReason != model.UsageAccessRevoked || usage.OwnerID != revoked.Scope.Owner || usage.TeamID != revoked.Scope.Team || usage.ReservedAt == nil || usage.ReleasedAt.IsZero() || usage.AllocatedMicros == nil || *usage.AllocatedMicros <= 0 {
+		t.Fatal("revoked execution lacked exactly attributed terminal compute usage")
+	}
+	var attempts []model.InferenceAttempt
+	combinedMust(t, f.f.db.Where("execution_id = ?", r.ExecutionID).Find(&attempts).Error)
+	if callsAtRevocation < 1 || hold.calls.Load() != callsAtRevocation || hold.ended.Load() != callsAtRevocation || int64(len(attempts)) < callsAtRevocation {
+		t.Fatal("revoked execution retained or initiated upstream inference")
+	}
+	for _, attempt := range attempts {
+		if attempt.State == "completed" || attempt.State == "authorized" || attempt.FinishedAt == nil || attempt.OwnerID != revoked.Scope.Owner || attempt.TeamID != revoked.Scope.Team {
+			t.Fatal("revoked execution retained active or completed inference")
+		}
+	}
+
+	if got, e := results.Get(ctx, revoked.Scope, r.ExecutionID); !errors.Is(e, artifact.ErrArtifactDenied) || len(got.Patch) != 0 {
+		t.Fatal("revoked execution published an artifact")
+	}
+	t.Log("Actual revoked worker cancelled the active task, removed exact pods/secrets/storage, revoked grants and released compute once")
+	return ids
 }
 
 func verifyLiveTeamResult(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, node string, f *githubBrokerFixture, results *artifact.ResultStore, c liveTeamCase, foreign model.Scope, bridgeID string) ([]string, model.ExecutionUsage) {
