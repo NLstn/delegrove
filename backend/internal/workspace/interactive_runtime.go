@@ -22,6 +22,7 @@ type InteractiveRuntimeGuard func(*gorm.DB) (runtimegrant.RuntimeBinding, time.T
 
 type InteractiveRuntimeAuthorization struct {
 	Pin      runtimegrant.RuntimeGrantPin
+	Model    model.InteractiveModelPin
 	canaries [][]byte
 }
 
@@ -181,7 +182,7 @@ func (j *Journal) AuthorizeInteractiveRuntime(ctx context.Context, ref Ref, keys
 		if err != nil {
 			return runtimegrant.ErrDenied
 		}
-		out = InteractiveRuntimeAuthorization{Pin: pin, canaries: secrets.Canaries()}
+		out = InteractiveRuntimeAuthorization{Pin: pin, Model: row.ModelPin(), canaries: secrets.Canaries()}
 		return nil
 	})
 	if err != nil {
