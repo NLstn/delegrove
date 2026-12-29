@@ -171,3 +171,21 @@ process exit. The actual contract fixture exercises reconnect, both
 one-use decisions, cancellation and closed transport through this
 launcher; it is not a deployed interactive runtime. Legacy one-shot
 configuration and execution remain unchanged.
+
+### Dedicated installed qualification
+
+The separate opt-in interactive workspace CI job uses the private
+interactive-v1 Helm installation, dedicated issuer/runtime keys and
+digest-pinned runner images. The fixture queues synthetic source with two
+distinct team/owner identities, uses the actual isolated Kubernetes
+agent and native OpenCode read-once decision, checks the resulting patch,
+admits a follow-up, and explicitly finishes. It verifies private journal
+completion and command acknowledgement, current owner and foreign-owner
+denials, per-owner usage and result authorization through the installed
+OIDC API, active stream revocation, actual stopped workloads and CSI
+reclamation. Interactive owner commands in this fixture use a trusted
+test-only authorization callback; they are not yet exposed to browsers.
+The original one-shot qualification remains a separate job. These
+fixtures require a successful hosted execution before claiming installed
+interactive qualification; local builds and admission checks alone are
+not that evidence. No production dispatch or real credentials are enabled.
