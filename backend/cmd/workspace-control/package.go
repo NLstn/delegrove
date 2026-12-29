@@ -15,7 +15,7 @@ import (
 // Package preparation is an init-only mode. The origin/certificates and
 // runner identity remain exactly as provided; only the three local listener
 // binds are substituted using the actual private Pod IP. No wildcard bind.
-func preparePackage(source, parent, catalogSource, podIP, observations, transfer, controllerOrigin, gatewayNamespace, verificationEndpoints string) error {
+func preparePackage(source, parent, catalogSource, podIP, observations, transfer, controllerOrigin, gatewayNamespace, verificationEndpoints string, expectedMode ...string) error {
 	bundle, e := pilotpackage.OpenBundle(source)
 	if e != nil {
 		return invalid
@@ -58,10 +58,25 @@ func preparePackage(source, parent, catalogSource, podIP, observations, transfer
 	} else if catalogSource != "" {
 		return invalid
 	}
+	mode := ""
+	if len(expectedMode) > 1 {
+		return invalid
+	}
+	if len(expectedMode) == 1 {
+		mode = expectedMode[0]
+	}
+	if mode != "" && mode != env.WorkspaceInteractiveV1 || c.RuntimeImages.RunMode != mode {
+		return invalid
+	}
 	if e = c.validate(); e != nil {
 		return invalid
 	}
-	paths := []string{c.RunnerAPICAFile, c.ManagementTokenFile, c.InspectionTokenFile, c.ProbeKubeconfig, c.ControllerCAFile, c.WorkloadCAFile, c.WorkloadKeyFile, c.PhaseCAFile, c.PhaseKeyFile, c.Controller.CertificateFile, c.Controller.KeyFile, c.Controller.CAFile, c.Transfer.CertificateFile, c.Transfer.KeyFile, c.Transfer.CAFile, c.Inference.CertificateFile, c.Inference.KeyFile, c.Inference.CAFile, c.BrokerPolicyFile, c.VaultTokenFile, c.ResultKeyringFile}
+	paths := []string{c.RunnerAPICAFile, c.ManagementTokenFile, c.InspectionTokenFile, c.ProbeKubeconfig, c.ControllerCAFile, c.WorkloadCAFile, c.PhaseCAFile, c.PhaseKeyFile, c.Controller.CertificateFile, c.Controller.KeyFile, c.Controller.CAFile, c.Transfer.CertificateFile, c.Transfer.KeyFile, c.Transfer.CAFile, c.Inference.CertificateFile, c.Inference.KeyFile, c.Inference.CAFile, c.BrokerPolicyFile, c.VaultTokenFile, c.ResultKeyringFile}
+	if c.RuntimeImages.RunMode == env.WorkspaceInteractiveV1 {
+		paths = append(paths, c.InteractiveCAFile, c.InteractiveKeyFile, c.InteractiveRuntimeKeyringFile)
+	} else {
+		paths = append(paths, c.WorkloadKeyFile)
+	}
 	if c.TrustedCAFile != "" {
 		paths = append(paths, c.TrustedCAFile)
 	}
