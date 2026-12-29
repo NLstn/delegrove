@@ -156,12 +156,12 @@ func TestPilotTerminalEventRetention(t *testing.T) {
 	if wrong.CorrectTarget || wrong.EligibleInBatch != 0 || wrong.RemovedInBatch != 0 {
 		t.Fatalf("wrong database accepted: %+v", wrong)
 	}
-	must(db.Exec("UPDATE schema_revisions SET revision=3 WHERE id=1").Error)
+	must(db.Exec("UPDATE schema_revisions SET revision=4 WHERE id=1").Error)
 	wrong = run(dbName, schemaName, "apply-30d")
 	if wrong.CorrectTarget || wrong.RemovedInBatch != 0 {
 		t.Fatal("unsupported revision accepted")
 	}
-	must(db.Exec("UPDATE schema_revisions SET revision=2 WHERE id=1").Error)
+	must(db.Exec("UPDATE schema_revisions SET revision=3 WHERE id=1").Error)
 	dry := run(dbName, schemaName, "")
 	if !dry.CorrectTarget || dry.ApplyRequested || dry.EligibleInBatch != 500 || dry.RemovedInBatch != 0 {
 		t.Fatalf("bad default dry run: %+v", dry)
