@@ -12,7 +12,7 @@ import (
 	"github.com/nlstn/delegrove/backend/internal/pilotpackage"
 )
 
-func preparePackage(source, parent, observations, controllerOrigin, gatewayNamespace, verificationEndpoints string) error {
+func preparePackage(source, parent, observations, controllerOrigin, gatewayNamespace, verificationEndpoints string, expectedMode ...string) error {
 	bundle, e := pilotpackage.OpenBundle(source)
 	if e != nil {
 		return errConfig
@@ -41,10 +41,23 @@ func preparePackage(source, parent, observations, controllerOrigin, gatewayNames
 	if e = pilotpackage.ValidateRoutes(c.Sandbox, gatewayNamespace); e != nil {
 		return errConfig
 	}
+	mode := ""
+	if len(expectedMode) > 1 {
+		return errConfig
+	}
+	if len(expectedMode) == 1 {
+		mode = expectedMode[0]
+	}
+	if mode != "" && mode != env.WorkspaceInteractiveV1 || c.RunMode != mode {
+		return errConfig
+	}
 	if e = c.validate(); e != nil {
 		return errConfig
 	}
 	paths := []string{c.ProbeKubeconfig, c.RunnerAPICAPath, c.StorageTokenPath, c.TransferCAPath, c.InferenceCAPath, c.ControllerServerCAPath, c.ControllerCertPath, c.ControllerKeyPath, c.ControllerIssuerPath, c.WorkloadIssuerPath, c.PhaseIssuerPath}
+	if c.RunMode == env.WorkspaceInteractiveV1 {
+		paths = append(paths, c.InteractiveIssuerPath)
+	}
 	if e = bundle.Stage(parent, "", raw, paths); e != nil {
 		return errConfig
 	}
