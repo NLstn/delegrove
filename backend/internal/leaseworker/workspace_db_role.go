@@ -29,7 +29,7 @@ func CheckWorkspaceWorkerRole(ctx context.Context, db *gorm.DB) error {
 	}
 	// Require that the new schema actually exists and reject grants even
 	// when the private tables happen to be empty.
-	private := []string{"credentials", "browser_sessions", "login_attempts", "access_events", "connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "mcp_invocations", "execution_artifacts", "interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "source_stage_receipts", "workspace_capability_grants"}
+	private := []string{"credentials", "browser_sessions", "login_attempts", "access_events", "connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "mcp_invocations", "execution_artifacts", "interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "source_stage_receipts", "workspace_capability_grants"}
 	for _, table := range private {
 		var broad bool
 		e := tx.Raw(`SELECT has_any_column_privilege(current_user, ?, 'SELECT, INSERT, UPDATE, REFERENCES') OR
@@ -47,7 +47,7 @@ func CheckWorkspaceWorkerRole(ctx context.Context, db *gorm.DB) error {
 		{"session_events", "message", "SELECT, UPDATE"}, {"execution_usage", "outcome", "SELECT, UPDATE"},
 		{"environment_revisions", "payload", "UPDATE, INSERT"}, {"session_environments", "payload", "UPDATE, INSERT"},
 		{"access_policies", "group_policy", "SELECT, UPDATE"},
-		{"execution_workspaces", "agent_input_digest", "UPDATE"}, {"execution_workspaces", "agent_jira_enabled", "UPDATE"}, {"execution_workspaces", "stage_sender_digest", "UPDATE"},
+		{"execution_workspaces", "agent_input_digest", "UPDATE"}, {"execution_workspaces", "agent_run_mode", "UPDATE"}, {"execution_workspaces", "agent_jira_enabled", "UPDATE"}, {"execution_workspaces", "stage_sender_digest", "UPDATE"},
 		{"execution_workspaces", "stage_receiver_digest", "UPDATE"}, {"execution_workspaces", "collector_digest", "UPDATE"},
 		{"execution_workspaces", "artifact_id", "UPDATE"}, {"execution_workspaces", "artifact_digest", "UPDATE"},
 		{"execution_workspaces", "finalized_at", "UPDATE"}, {"execution_workspaces", "plan_digest", "UPDATE"},
