@@ -32,6 +32,12 @@ broker:
   vaultMount: secret
   vaultTokenSecretRef: ""
   reconcileUsage: false
+# Retained owner-only results are optional and require the credential broker.
+# Use the same independently provisioned data keyring as the trusted collector.
+# The preview never enables real session assignment.
+results:
+  enabled: false
+  keyringSecretRef: ""
 # First run with worker disabled, then grant the dedicated restricted role.
 worker:
   enabled: false
