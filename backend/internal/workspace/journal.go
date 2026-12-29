@@ -117,10 +117,6 @@ func (j *Journal) transaction(ctx context.Context, r Ref, requireRow bool, fn fu
 		if e := model.LockAccessPolicy(tx); e != nil {
 			return e
 		}
-		var policy model.AccessPolicy
-		if e := tx.Select("id", "revision").Take(&policy, "id = ?", 1).Error; e != nil {
-			return e
-		}
 		var s model.Session
 		if e := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "owner_id", "team_id", "status", "runner_mode", "execution_adapter", "execution_binding", "repository_commit", "environment_digest", "scratch_mib", "cpu_milli", "memory_mib", "runner_size", "runner_size_revision", "runner_weight_milli", "processes", "created_at").Take(&s, "id = ?", r.SessionID).Error; e != nil {
 			return ErrStale
@@ -151,7 +147,11 @@ func (j *Journal) transaction(ctx context.Context, r Ref, requireRow bool, fn fu
 		if e = scope.Rows(tx).Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "session_id", "owner_id", "team_id", "status", "started_at", "finished_at").Take(&x, "id = ? AND session_id = ?", r.ExecutionID, r.SessionID).Error; e != nil || x.Status != model.Running || x.StartedAt == nil || x.FinishedAt != nil {
 			return ErrStale
 		}
-		lk := &locked{tx: tx, session: s, execution: x, lease: l, scope: scope, revision: policy.Revision, now: now}
+		epoch, e := scope.AccessEpoch(tx)
+		if e != nil {
+			return e
+		}
+		lk := &locked{tx: tx, session: s, execution: x, lease: l, scope: scope, revision: epoch, now: now}
 		var w model.ExecutionWorkspace
 		e = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Take(&w, "execution_id = ?", r.ExecutionID).Error
 		if e == nil {
