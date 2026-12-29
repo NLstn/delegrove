@@ -1,0 +1,7 @@
+apiVersion: v2
+name: delegrove-private
+description: Disposable private control and workspace worker package, with public dispatch disabled.
+type: application
+version: 0.1.0
+appVersion: "0.1.0-preview"
+kubeVersion: ">=1.30.0-0"
