@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -154,7 +155,7 @@ func (c *InteractiveIssuerClient) Provision(ctx context.Context, ref ExecutionRe
 		return zero, ErrDenied
 	}
 	for _, token := range []string{issued.LocalCapability, issued.NativePassword, issued.Bearer} {
-		if _, e = grantDigest(token); e != nil {
+		if !validIssuedInteractiveCapability(token) {
 			return zero, ErrDenied
 		}
 	}
@@ -168,4 +169,16 @@ func (c *InteractiveIssuerClient) Provision(ctx context.Context, ref ExecutionRe
 		Fingerprint: hex.EncodeToString(fp[:]), Generation: issued.Generation, ExpiresAt: leaf.NotAfter.UTC(),
 		Material: kube.WorkspaceInteractiveCredentials{BrokerCA: bytes.Clone(c.brokerCA), Certificate: append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issued.Certificate}), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issued.Issuer})...), PrivateKey: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), Bearer: issued.Bearer, LocalCapability: issued.LocalCapability, NativePassword: issued.NativePassword, Input: bytes.Clone(input)},
 	}, nil
+}
+
+// The issuer response needs format validation only. These independent
+// 256-bit capability values are not looked up in the ordinary grant table;
+// do not hash the native local password as a side effect of validating it.
+func validIssuedInteractiveCapability(value string) bool {
+	if len(value) != 43 {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(value)
+	defer clear(raw)
+	return err == nil && len(raw) == 32
 }
