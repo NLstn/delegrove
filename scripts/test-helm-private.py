@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Pin the disposable private chart's actual rendered security boundaries."""
+import os
+import pathlib
+import subprocess
+import yaml
+
+root = pathlib.Path(__file__).resolve().parents[1]
+chart = root / 'deploy/helm/delegrove-private'
+values = root / 'deploy/helm/private-test-values.yaml'
+helm = os.environ.get('HELM', 'helm')
+ns = 'delegrove-trusted-fixture'
+subprocess.run([helm, 'lint', str(chart), '-f', str(values), '-n', ns], check=True)
+
+
+def render(*overrides, success=True, namespace=ns):
+    p = subprocess.run([helm, 'template', 'fixture', str(chart), '-n', namespace, '-f', str(values), *overrides], text=True, capture_output=True)
+    if not success:
+        assert p.returncode != 0, f'unsafe config accepted: {overrides}'
+        return []
+    assert p.returncode == 0, p.stderr
+    return [doc for doc in yaml.safe_load_all(p.stdout) if doc]
+
+
+docs = render()
+assert {d['kind'] for d in docs} == {'ServiceAccount', 'Deployment', 'Service', 'NetworkPolicy'}
+assert all(d['automountServiceAccountToken'] is False for d in docs if d['kind'] == 'ServiceAccount')
+pods = {d['spec']['template']['metadata']['labels']['app.kubernetes.io/component']: d['spec']['template']['spec'] for d in docs if d['kind'] == 'Deployment'}
+assert set(pods) == {'control', 'worker'}
+assert len({p['serviceAccountName'] for p in pods.values()}) == 2
+for role, pod in pods.items():
+    assert pod['automountServiceAccountToken'] is False
+    assert pod['securityContext'] == {'runAsNonRoot': True, 'runAsUser': 65532, 'runAsGroup': 65532, 'seccompProfile': {'type': 'RuntimeDefault'}}
+    assert not any(pod.get(k) for k in ('hostNetwork', 'hostPID', 'hostIPC', 'shareProcessNamespace'))
+    assert pod['nodeSelector']['delegrove.io/trusted-pool'] == 'fixture-trusted'
+    vols = {v['name']: v for v in pod['volumes']}
+    assert not any(v.get('hostPath') for v in vols.values())
+    assert vols['input']['secret'] == {'secretName': role+'-config', 'defaultMode': 0o444}
+    assert vols['runtime']['emptyDir'] == {'medium': 'Memory', 'sizeLimit': '4Mi'}
+    assert vols['observations']['persistentVolumeClaim'] == {'claimName': 'fixture-observations', 'readOnly': True}
+    prepare, check = pod['initContainers']
+    runtime = pod['containers'][0]
+    for c in (prepare, check, runtime):
+        assert '@sha256:' in c['image']
+        assert c['securityContext'] == {'allowPrivilegeEscalation': False, 'readOnlyRootFilesystem': True, 'capabilities': {'drop': ['ALL']}}
+        assert c['resources']['requests'] and c['resources']['limits']
+    assert prepare['args'] == ['--confirm-disposable', '--prepare-package']
+    assert check['args'] == ['--confirm-disposable', '--config', '/package-runtime/files/config.json', '--check-config']
+    assert {m['name'] for m in prepare['volumeMounts']} == ({'input','runtime','transfer','catalog'} if role=='control' else {'input','runtime'})
+    assert {m['name'] for m in check['volumeMounts']} == ({'runtime','observations','transfer'} if role=='control' else {'runtime','observations'})
+    assert {m['name'] for m in runtime['volumeMounts']} == ({'runtime','observations','transfer'} if role=='control' else {'runtime','observations','ready'})
+    assert all(m['readOnly'] is True for c in (check,runtime) for m in c['volumeMounts'] if m['name'] in ('runtime','observations'))
+    assert runtime['env'] == [{'name':'WORKSPACE_'+role.upper()+'_DATABASE_URL', 'valueFrom':{'secretKeyRef':{'name': role+'-database','key':'database-url'}}}]
+    assert not any('secretKeyRef' in str(c.get('env')) for c in (prepare,check))
+    assert next(e['value'] for e in prepare['env'] if e['name']=='DELEGROVE_VERIFICATION_ENDPOINTS')=='10.0.0.2:9443,10.0.0.3:8443,10.0.0.4:8443'
+    assert runtime['startupProbe'] and runtime['readinessProbe']
+    assert runtime['args'][:3] == ['--confirm-disposable','--config','/package-runtime/files/config.json']
+    assert ('--package-ready' in runtime['args']) == (role=='worker')
+    if role=='worker':
+        assert runtime['readinessProbe']['exec']['command'][-1]=='--check-package-ready'
+        assert not any(v['name'] in ('catalog','transfer') for v in pod['volumes'])
+services = [d for d in docs if d['kind']=='Service']
+assert len(services)==1 and services[0]['spec']['type']=='ClusterIP' and services[0]['spec']['clusterIP']=='10.96.1.40'
+assert {p['port'] for p in services[0]['spec']['ports']}=={9444,9443,8443}
+policies = {d['spec']['podSelector']['matchLabels']['app.kubernetes.io/component']: d['spec'] for d in docs if d['kind']=='NetworkPolicy'}
+assert all(set(p['policyTypes'])=={'Ingress','Egress'} for p in policies.values())
+assert policies['worker']['ingress']==[]
+assert policies['control']['ingress'][0]['from'][0]['podSelector']['matchLabels']['app.kubernetes.io/component']=='worker'
+for route, port in zip(('artifact','broker'),(9443,8443)):
+    rule=next(r for r in policies['control']['ingress'] if r['ports'][0]['port']==port)
+    assert rule['from']==[{'namespaceSelector':{'matchLabels':{'kubernetes.io/metadata.name':'delegrove-gateways-fixture'}},'podSelector':{'matchLabels':{'delegrove.io/sandbox-route':route}}}]
+assert policies['worker']['egress'][0]['ports']==[{'port':9444,'protocol':'TCP'}]
+assert policies['worker']['egress'][1:]==policies['control']['egress'][:5]
+assert {'cidr':'10.0.0.4/32'}==policies['worker']['egress'][5]['to'][0]['ipBlock']
+assert {'cidr':'10.10.1.3/32'}==policies['control']['egress'][5]['to'][0]['ipBlock']
+assert '10.10.1.3/32' not in str(policies['worker'])
+assert all('to' in r and r['to'] for p in policies.values() for r in p['egress'])
+assert not any(d['kind']=='Deployment' and d['spec']['template']['metadata']['labels']['app.kubernetes.io/component']=='worker' for d in render('--set','worker.enabled=false'))
+for setting in (
+ 'confirmDisposable=false', 'mode=production', 'image=mutable:latest', 'trustedNodePool=',
+ 'gatewayNamespace=delegrove-trusted-fixture','gatewayNamespace=delegrove-sandbox-fixture',
+ 'control.serviceIP=8.8.8.8', 'control.databaseSecretRef=control-config',
+ 'worker.bundleSecretRef=control-config','control.textCatalogSecretRef=worker-database',
+ 'control.upstreamEgress[0].cidr=0.0.0.0/0','runnerAPIEgress[0].protocol=UDP',
+ 'worker.egress[0].cidr=10.10.1.3/32','databaseEgress[0].cidr=10.10.0.0/16','verificationEgress[0].cidr=10.0.0.0/16','verificationEgress[0].cidr=8.8.8.8/32',
+ 'extraField=unexpected',
+): render('--set',setting,success=False)
+render(namespace='delegrove-sandbox-fixture',success=False)
+print('Private chart: strict disposable scope, separated init/runtime secrets, identities, bound private endpoints and network policy validated')
