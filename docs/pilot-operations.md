@@ -28,7 +28,7 @@ per-replica toggle and requires no new database permission.
    requests must return 403 with `SubmissionDisabled`, or a stricter
    pre-existing policy denial. Verify the denied submissions create no
    session, execution or event rows. Existing reads and owner cancellations
-   remain available. On managed schema revision 6, the quota change does
+   remain available. On managed schema revision 8, the quota change does
    not invalidate otherwise authorized active execution credentials.
 3. Keep the matching worker and private control process running while the
    existing queue drains. If a team requests cancellation, use the normal
@@ -107,7 +107,7 @@ Database/WAL/backup copies and downloaded results have their own protected
 retention/deletion requirements. Application expiry is not a claim of
 physical secure erase of storage or backups.
 
-### Optional bounded event maintenance (schema revision 6)
+### Optional bounded event maintenance (schema revision 8)
 
 Use [pilot-expire-events.sql](../scripts/pilot-expire-events.sql) from the exact
 installed version. It processes no more than 500 old events per transaction.
