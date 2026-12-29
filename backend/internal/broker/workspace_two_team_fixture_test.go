@@ -115,7 +115,7 @@ func liveTeamCases(f *githubBrokerFixture, aliceProfile, bobProfile uuid.UUID) (
 	return liveTeamCase{Scope: f.f.alice, Repo: f.a, ProfileID: aliceProfile, ModelAlias: "small", GatewayTarget: "gateway-small", GatewayUser: "alice-upstream", GatewayTeam: "alpha", IssueKey: "ALPHA-42", Edit: "DELEGROVE_WORKSPACE_UPDATED\n"},
 		liveTeamCase{Scope: f.f.bob, Repo: f.b, ProfileID: bobProfile, ModelAlias: "large", GatewayTarget: "gateway-large", GatewayUser: "bob-upstream", GatewayTeam: "beta", IssueKey: "BETA-42", Edit: "DELEGROVE_WORKSPACE_UPDATED_BOB\n"}
 }
-func queueLiveTeamCase(t *testing.T, f *githubBrokerFixture, c liveTeamCase, binding string, holder uuid.UUID) liveTeamCase {
+func queueLiveTeamCase(t *testing.T, f *githubBrokerFixture, c liveTeamCase, binding string, holder uuid.UUID, admission ...func(liveTeamCase, []byte) []byte) liveTeamCase {
 	t.Helper()
 	if !model.ValidExecutionBinding(binding) || holder == uuid.Nil || c.ProfileID == uuid.Nil || !((c.Scope == f.f.alice && c.Repo.binding == f.a.binding) || (c.Scope == f.f.bob && c.Repo.binding == f.b.binding)) {
 		t.Fatal("only exact disposable fixture principals and repositories")
@@ -124,7 +124,16 @@ func queueLiveTeamCase(t *testing.T, f *githubBrokerFixture, c liveTeamCase, bin
 	body, e := json.Marshal(map[string]string{"Title": "Synthetic source", "Prompt": prompt, "Repository": "https://github.com/" + c.Repo.binding.Owner + "/" + c.Repo.binding.Repository, "RepositoryCommit": c.Repo.commit, "TeamID": c.Scope.Team.String(), "ProfileID": c.ProfileID.String()})
 	combinedMust(t, e)
 	var session model.Session
-	combinedMust(t, json.Unmarshal(f.f.request(t, c.Scope, "POST", "/odata/Sessions", string(body), 201), &session))
+	var response []byte
+	switch len(admission) {
+	case 0:
+		response = f.f.request(t, c.Scope, "POST", "/odata/Sessions", string(body), 201)
+	case 1:
+		response = admission[0](c, body)
+	default:
+		t.Fatal("unexpected admission fixture count")
+	}
+	combinedMust(t, json.Unmarshal(response, &session))
 	if session.Status != model.Queued || session.ExecutionAdapter == model.WorkspaceAdapter || session.EnvironmentDigest == "" || session.ProfileID != c.ProfileID || session.Model != c.ModelAlias || !c.Scope.Owns(&session) {
 		t.Fatal("native fixture admission or frozen model incorrect")
 	}
