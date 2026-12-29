@@ -20,6 +20,11 @@
       }
     ]
   },
+  "RuntimeImages": {
+    "Transfer": "registry.example.test/transfer@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "Agent": "registry.example.test/agent@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "Bridge": "registry.example.test/bridge@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+  },
   "StorageTemplate": {
     "Namespace": "delegrove-sandbox-preview",
     "NamespaceUID": "11111111-1111-4111-8111-111111111111",
