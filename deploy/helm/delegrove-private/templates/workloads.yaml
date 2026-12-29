@@ -54,6 +54,7 @@ spec:
         - {name: DELEGROVE_CONTROLLER_ORIGIN, value: {{ printf "https://%s:9444" $root.Values.control.serviceIP | quote }}}
         - {name: DELEGROVE_GATEWAY_NAMESPACE, value: {{ $root.Values.gatewayNamespace | quote }}}
         - {name: DELEGROVE_VERIFICATION_ENDPOINTS, value: {{ include "private.verificationEndpoints" $root | quote }}}
+        - {name: DELEGROVE_WORKSPACE_RUN_MODE, value: {{ $root.Values.agentRunMode | quote }}}
         {{- if $control }}
         - name: DELEGROVE_POD_IP
           valueFrom: {fieldRef: {fieldPath: status.podIP}}
