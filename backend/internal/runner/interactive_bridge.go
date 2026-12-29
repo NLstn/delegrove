@@ -42,7 +42,17 @@ func NewPrivateInteractiveBridge(ctx context.Context, control *wire.Client, orig
 	if e != nil {
 		return nil, e
 	}
+	// Authenticated source state must agree with the durable control
+	// binding. This is a prerequisite, never a way to infer an ID.
+	// Callers must also wait for the launcher's readiness barrier.
+	var listed struct{ Data []struct{ ID string } }
+	if e = client.jsonCall(ctx, "GET", "/api/session", nil, 200, &listed); e != nil || listed.Data == nil {
+		return nil, ErrInteractiveNotReady
+	}
 	if view == nil {
+		if len(listed.Data) != 0 {
+			return nil, interactive.ErrAmbiguous
+		}
 		intent, e := control.BeginNative(ctx)
 		if e != nil {
 			return nil, e
@@ -58,6 +68,8 @@ func NewPrivateInteractiveBridge(ctx context.Context, control *wire.Client, orig
 			return nil, e
 		}
 		view = &bound
+	} else if len(listed.Data) != 1 || listed.Data[0].ID != view.SessionID {
+		return nil, interactive.ErrAmbiguous
 	}
 	bound, e := control.ForNativeSession(view.SessionID)
 	if e != nil {
@@ -242,4 +254,59 @@ func (b *PrivateInteractiveBridge) ReconcileCompleted(ctx context.Context) (int,
 		return 0, false, e
 	}
 	return len(receipts), true, nil
+}
+
+// ReviewFinish proves the newest actual native state is settled idle
+// after the trusted control supplies a command/event checkpoint challenge.
+// Ready is only a UI affordance, not task success. A positively requested
+// owner finish is accepted only from a new witness AFTER the explicit
+// request was already visible to this bridge. No automatically successful
+// exit for an idle/failed/interrupted native turn.
+func (b *PrivateInteractiveBridge) ReviewFinish(ctx context.Context) (*wire.FinishStatus, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.native == nil || ctx.Err() != nil {
+		return nil, errWorkspaceInteractive
+	}
+	probe, e := b.control.ProbeFinish(ctx)
+	if e != nil || probe == nil {
+		return nil, e
+	}
+	snapshot, e := b.native.recentMessages(ctx)
+	if e != nil {
+		return nil, e
+	}
+	// The newest native entry must itself be the witnessed idle anchor.
+	// An older idle in a snapshot with a newer still-active prompt does
+	// not prove readiness. Any recognized settled outcome is safe for the
+	// owner to explicitly finish; it does not assert task correctness.
+	if len(snapshot) == 0 || snapshot[0].id != probe.Challenge.Anchor || snapshot[0].kind != "idle" ||
+		(snapshot[0].outcome != "succeeded" && snapshot[0].outcome != "failed" && snapshot[0].outcome != "interrupted") {
+		return nil, nil
+	}
+	pending, e := b.native.pending(ctx)
+	if e != nil {
+		return nil, e
+	}
+	if len(pending) != 0 {
+		return nil, nil
+	}
+	if probe.Status != nil && probe.Status.State == "accepted" {
+		return probe.Status, nil
+	}
+	if probe.Status != nil && probe.Status.State == "requested" {
+		if probe.Status.RequestID == nil {
+			return nil, interactive.ErrDenied
+		}
+		v, e := b.control.AcceptFinish(ctx, wire.FinishAcceptance{Challenge: probe.Challenge, ReadyID: probe.Status.ReadyID, RequestID: *probe.Status.RequestID})
+		if e != nil {
+			return nil, e
+		}
+		return &v, nil
+	}
+	v, e := b.control.ObserveIdle(ctx, probe.Challenge)
+	if e != nil {
+		return nil, e
+	}
+	return &v, nil
 }
