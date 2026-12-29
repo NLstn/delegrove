@@ -139,6 +139,21 @@ func verifyInstalledInteractivePilot(t *testing.T, ctx context.Context, admin *k
 				}
 				if lease.Phase == "terminal" {
 					if lease.Result != model.Succeeded || ownerDrive.finish == uuid.Nil {
+						// Only nonsecret lifecycle fields: distinguish a missing
+						// finish request/proof, early native exit, and collector
+						// failure rather than relying on Pod logs after reclaim.
+						var finish model.InteractiveFinish
+						finishErr := db.Take(&finish, "execution_id = ?", ref.ExecutionID).Error
+						var proof model.InteractiveFinishProof
+						proofErr := db.Take(&proof, "execution_id = ?", ref.ExecutionID).Error
+						var agent model.WorkspacePhase
+						agentErr := db.Take(&agent, "execution_id = ? AND phase = ?", ref.ExecutionID, workspace.Agent).Error
+						var journal model.ExecutionWorkspace
+						journalErr := db.Take(&journal, "execution_id = ?", ref.ExecutionID).Error
+						var stop kube.WorkspacePhaseStopReceipt
+						stopOK := json.Unmarshal([]byte(agent.ProviderStopJSON), &stop) == nil
+						t.Logf("installed terminal evidence: ownerFinish=%t finishPresent=%t state=%s proofPresent=%t acceptedMs=%d agentPresent=%t terminalSuccess=%t finishedAt=%v stopReceipt=%t podPhase=%s exit=%d journalPresent=%t staged=%t collected=%t artifact=%t reclaimed=%t",
+							ownerDrive.finish != uuid.Nil, finishErr == nil, finish.State, proofErr == nil, proof.AcceptedMillis, agentErr == nil, agent.TerminalSuccess, agent.TerminalFinishedAt, stopOK, stop.Phase, stop.ExitCode, journalErr == nil, journal.StageSenderDigest != "" && journal.StageSenderDigest == journal.StageReceiverDigest, journal.CollectorDigest != "", journal.ArtifactID != nil, journal.ReclaimedAt != nil)
 						t.Fatalf("installed interactive failed: %s / %s, model steps=%d/%d/%d/%d, denied=%d", lease.Result, lease.EndReason, fixture.initialCalls.Load(), fixture.reads.Load(), fixture.writes.Load(), fixture.followups.Load(), fixture.failures.Load())
 					}
 					break
