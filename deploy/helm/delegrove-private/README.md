@@ -175,6 +175,11 @@ fixture stops the exact worker process while synthetic inference is active,
 scales its deployment to zero, proves original process and Pod death, then
 starts a distinct holder using a fresh immutable bundle. Recovery must wait
 for genuine lease expiry and release quota exactly once after cleanup, with
-no new launch grant. The candidate must pass all these checks; the operator
+no new launch grant. The installed preview API in a separate namespace uses independent migration
+and API roles, synthetic OIDC login and the same protected result keyring.
+Actual public OData admissions stay demo-only; the test alone assigns its
+exact disposable queued records to the private worker. The API must serve
+owner-scoped patches and usage, deny foreign access, honor revocation and
+revoke browser cookies on logout. The candidate must pass all these checks; the operator
 go/no-go decision remains a separate gate. No production data or providers
 are used.
