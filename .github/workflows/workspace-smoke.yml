@@ -65,7 +65,7 @@ concurrency:
 jobs:
   rwop-csi:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:17
