@@ -199,7 +199,15 @@ func TestWorkspaceCapabilityJournalSuccessorCleanupOnly(t *testing.T) {
 		cleanIDs := observeGrantForTest(t, f, cleanup)
 		ok(t, j.RequestCapabilityToken(ctx, next, cleanDigest))
 		ok(t, j.ObserveCapabilityToken(ctx, next, cleanDigest, time.Now().Add(10*time.Minute)))
+		// Repeated cleanup aborts and a later actual terminal observation
+		// must not erase the already established worker-loss disposition.
+		ok(t, j.Abort(ctx, next, model.Failed))
 		f.stop(stage, false)
+		var lease model.WorkerLease
+		ok(t, db.Take(&lease, "execution_id = ?", r.ExecutionID).Error)
+		if lease.Result != model.Failed || lease.EndReason != model.UsageWorkerLost {
+			t.Fatalf("cleanup overwrote worker-loss disposition: %s / %s", lease.Result, lease.EndReason)
+		}
 		// Exact phase positive stop allows normal reclamation, but a
 		// live controller grant still prevents finalization.
 		ok(t, j.RequestReclaim(ctx, next, f.reclaimProof(f.bound)))
@@ -207,6 +215,6 @@ func TestWorkspaceCapabilityJournalSuccessorCleanupOnly(t *testing.T) {
 		denied(t, j.Finish(ctx, next))
 		revokeGrantForTest(t, f, next, cleanDigest, cleanIDs)
 		ok(t, j.Finish(ctx, next))
-		f.assertFinished(model.Failed, model.UsageInfrastructureFailure)
+		f.assertFinished(model.Failed, model.UsageWorkerLost)
 	})
 }
