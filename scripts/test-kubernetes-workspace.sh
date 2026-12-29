@@ -436,17 +436,17 @@ export DELEGROVE_WORKSPACE_LIVE_RECEIPTS="$tmp/process-receipts"
   done
 ) &
 observer=$!
-go test -v ./internal/broker -run '^TestWorkspaceLiveWorkerProcess$' -count=1 -timeout=23m
+go test -v ./internal/broker -run '^TestWorkspaceLiveWorkerProcess$' -count=1 -timeout=29m
 kill "$observer" 2>/dev/null || true
 wait "$observer" 2>/dev/null || true
 observer=
-test "$(sort -u "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS" | wc -l)" = 11
+test "$(sort -u "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS" | wc -l)" = 14
 while read -r container; do
   [[ "$container" =~ ^[0-9a-f]{64}$ ]]
   grep -Fxq "$container" "$tmp/process-runtime-observed"
 done < "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS"
 kill -0 "$pid_observer"
-echo "Verified actual two-team private worker process and eleven exact runsc container IDs including active revocation"
+echo "Verified actual two-team private worker process and fourteen exact runsc container IDs including active revocation and worker-loss recovery"
 
 # Qualify the separately compiled private controller, including failed startup
 # with stale installation pins and independent actual management/probe/inspection
