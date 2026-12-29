@@ -1,6 +1,10 @@
 package model
 
-import "github.com/google/uuid"
+import (
+	"encoding/hex"
+	"github.com/google/uuid"
+	"regexp"
+)
 
 // These private tables are not registered with OData. Lifecycle and user
 // authorization precede access to them. Never grant them to workloads, the
@@ -98,4 +102,64 @@ type InteractiveRuntimeGrant struct {
 	KeyID             string    `gorm:"size:64;not null"`
 	IssuedMillis      int64     `gorm:"not null;check:interactive_runtime_issued,issued_millis > 0"`
 	ExpiresMillis     int64     `gorm:"not null;index;check:interactive_runtime_expiry,expires_millis > issued_millis"`
+	// Legacy pre-inference private grants have no model binding and
+	// are not inference-capable. Never backfill from a current connection.
+	ModelConnectionID       *uuid.UUID `gorm:"type:uuid"`
+	ModelConnectionRevision int64      `gorm:"not null;default:0"`
+	ModelGenerationID       *uuid.UUID `gorm:"type:uuid"`
+	ModelPolicyDigest       string     `gorm:"size:64;not null;default:''"`
+	ModelAlias              string     `gorm:"size:63;not null;default:''"`
+}
+
+// InteractiveModelPin is immutable within the exact runtime generation.
+// No key is persisted. Replacing/rotating the provider connection never
+// silently changes an already issued interactive model grant.
+type InteractiveModelPin struct {
+	ConnectionID, GenerationID uuid.UUID
+	ConnectionRevision         int64
+	PolicyDigest, Alias        string
+}
+
+var interactiveModelAlias = regexp.MustCompile("^[a-z][a-z0-9-]{0,62}$")
+
+func (p InteractiveModelPin) Valid() bool {
+	decoded, e := hex.DecodeString(p.PolicyDigest)
+	return p.ConnectionID != uuid.Nil && p.GenerationID != uuid.Nil && p.ConnectionRevision > 0 && e == nil && len(decoded) == 32 && hex.EncodeToString(decoded) == p.PolicyDigest && interactiveModelAlias.MatchString(p.Alias)
+}
+func (g InteractiveRuntimeGrant) ModelPin() InteractiveModelPin {
+	if g.ModelConnectionID == nil || g.ModelGenerationID == nil {
+		return InteractiveModelPin{}
+	}
+	return InteractiveModelPin{*g.ModelConnectionID, *g.ModelGenerationID, g.ModelConnectionRevision, g.ModelPolicyDigest, g.ModelAlias}
+}
+func (g *InteractiveRuntimeGrant) BindModel(p InteractiveModelPin) {
+	c, id := p.ConnectionID, p.GenerationID
+	g.ModelConnectionID = &c
+	g.ModelGenerationID = &id
+	g.ModelConnectionRevision = p.ConnectionRevision
+	g.ModelPolicyDigest = p.PolicyDigest
+	g.ModelAlias = p.Alias
+}
+
+// InteractiveNativeSession is the private one-creation intent and encrypted
+// native session/settled history checkpoint for one exact runtime grant.
+// Raw native identifiers and anchors are not indexed or exposed to owners.
+type InteractiveNativeSession struct {
+	ExecutionID       uuid.UUID `gorm:"type:uuid;primaryKey"`
+	SessionID         uuid.UUID `gorm:"type:uuid;not null;index"`
+	OwnerID           uuid.UUID `gorm:"type:uuid;not null"`
+	TeamID            uuid.UUID `gorm:"type:uuid;not null"`
+	Fence             int64     `gorm:"not null;check:interactive_native_fence,fence > 0"`
+	GrantGeneration   uuid.UUID `gorm:"type:uuid;not null;uniqueIndex"`
+	CreationID        uuid.UUID `gorm:"type:uuid;not null;uniqueIndex"`
+	State             string    `gorm:"size:16;not null;check:interactive_native_state,state IN ('creating','bound')"`
+	Revision          int64     `gorm:"not null;check:interactive_native_revision,revision >= 0"`
+	LastEventSequence int64     `gorm:"not null;check:interactive_native_sequence,last_event_sequence >= 0"`
+	KeyID             string    `gorm:"size:64;not null;default:''"`
+	PayloadTag        string    `gorm:"size:64;not null;default:''"`
+	AdvanceTag        string    `gorm:"size:64;not null;default:''"`
+	CipherBytes       int64     `gorm:"not null;check:interactive_native_size,cipher_bytes >= 0 AND cipher_bytes <= 2048"`
+	Ciphertext        []byte
+	CreatedMillis     int64 `gorm:"not null;check:interactive_native_created,created_millis > 0"`
+	RetainUntilMillis int64 `gorm:"not null;index;check:interactive_native_retention,retain_until_millis > created_millis"`
 }
