@@ -58,7 +58,7 @@ func main() {
 		} else if !os.IsNotExist(e) {
 			log.Fatal(invalid)
 		}
-		if e := preparePackage(pilotpackage.Input, pilotpackage.Parent, catalog, os.Getenv("DELEGROVE_POD_IP"), pilotpackage.Observations, pilotpackage.TransferParent, os.Getenv("DELEGROVE_CONTROLLER_ORIGIN"), os.Getenv("DELEGROVE_GATEWAY_NAMESPACE"), os.Getenv("DELEGROVE_VERIFICATION_ENDPOINTS")); e != nil {
+		if e := preparePackage(pilotpackage.Input, pilotpackage.Parent, catalog, os.Getenv("DELEGROVE_POD_IP"), pilotpackage.Observations, pilotpackage.TransferParent, os.Getenv("DELEGROVE_CONTROLLER_ORIGIN"), os.Getenv("DELEGROVE_GATEWAY_NAMESPACE"), os.Getenv("DELEGROVE_VERIFICATION_ENDPOINTS"), os.Getenv("DELEGROVE_WORKSPACE_RUN_MODE")); e != nil {
 			log.Fatal(invalid)
 		}
 		log.Print("Private disposable package files staged; live preflight still required")
