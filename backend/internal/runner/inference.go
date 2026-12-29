@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -98,6 +99,21 @@ func ReadInferenceCapabilityFile(path string) (string, error) {
 
 type ticketContextKey struct{}
 
+// InteractiveInferenceBridge selects the fixed private runtime listener.
+// It never enables MCP or accepts an ordinary renewable ticket. The
+// independently isolated trusted sidecar owns the distinct purpose bearer.
+func InteractiveInferenceBridge(origin string, transport http.RoundTripper, local, bearer string) (http.Handler, error) {
+	u, e := url.Parse(origin)
+	if e != nil || u.Scheme != "https" || u.User != nil || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" || u.Port() == "" || !validCapability(local) || !validCapability(bearer) || local == bearer {
+		return nil, errors.New("invalid private interactive inference origin")
+	}
+	ip := net.ParseIP(u.Hostname())
+	port, pe := strconv.Atoi(u.Port())
+	if ip == nil || (!ip.IsPrivate() && !ip.IsLoopback()) || pe != nil || port < 1 || port > 65535 || u.Host != net.JoinHostPort(ip.String(), strconv.Itoa(port)) {
+		return nil, errors.New("invalid private interactive inference origin")
+	}
+	return InferenceBridge(origin, transport, BridgeCredentials{LocalCapability: local, Ticket: func(context.Context) (string, error) { return bearer, nil }})
+}
 func InferenceBridge(brokerOrigin string, transport http.RoundTripper, credentials BridgeCredentials) (http.Handler, error) {
 	target, e := url.Parse(brokerOrigin)
 	if e != nil || target.Scheme != "https" || target.Hostname() == "" || target.User != nil || target.Path != "" || target.RawQuery != "" || target.ForceQuery || target.Fragment != "" || transport == nil || !validCapability(credentials.LocalCapability) || credentials.Ticket == nil {
@@ -197,4 +213,17 @@ func InferenceTransport(roots *x509.CertPool, certificate tls.Certificate) (*htt
 	t.TLSClientConfig = &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12}
 	t.ResponseHeaderTimeout = 10 * time.Second
 	return t, nil
+}
+
+// InteractiveInferenceTransport uses the same dedicated TLS trust as the
+// existing sidecar, with a separate bounded response-header budget for the
+// independently reauthorized source and model preflight. This does not
+// extend the server-side inference or lease deadline.
+func InteractiveInferenceTransport(roots *x509.CertPool, certificate tls.Certificate) (*http.Transport, error) {
+	tr, e := InferenceTransport(roots, certificate)
+	if e != nil {
+		return nil, e
+	}
+	tr.ResponseHeaderTimeout = 30 * time.Second
+	return tr, nil
 }
