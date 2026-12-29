@@ -10,7 +10,7 @@ import (
 // ManagedSchemaRevision is the deployment schema contract. Bump it with every
 // incompatible or additive PostgreSQL model change after the pilot baseline.
 // A migration job owns DDL; the API only reads the committed revision.
-const ManagedSchemaRevision = 1
+const ManagedSchemaRevision = 2
 
 type schemaRevision struct {
 	ID       int `gorm:"primaryKey;autoIncrement:false"`
