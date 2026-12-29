@@ -80,6 +80,7 @@ func TestManagedPreviewServerProcess(t *testing.T) {
 	must("GRANT USAGE ON SCHEMA " + schema + " TO " + runtime)
 	must("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA " + schema + " TO " + runtime)
 	must("REVOKE INSERT,UPDATE,DELETE ON " + schema + ".schema_revisions FROM " + runtime)
+	must("REVOKE ALL ON " + schema + ".interactive_cursors, " + schema + ".interactive_events FROM " + runtime)
 	if command([]string{"DATABASE_URL=" + roleURL(runtime)}, "migrate").Run() == nil {
 		t.Fatal("API role could migrate")
 	}
@@ -111,6 +112,20 @@ func TestManagedPreviewServerProcess(t *testing.T) {
 	listen := addr.Addr().String()
 	addr.Close()
 	params := []string{"DATABASE_URL=" + roleURL(runtime), "SCHEMA_MANAGED_EXTERNALLY=1", "RUNNER_MODE=demo", "LISTEN_ADDR=" + listen, "OIDC_ISSUER_URL=" + issuer.URL, "OIDC_CLIENT_ID=synthetic-preview", "OIDC_CLIENT_SECRET=synthetic-client-only", "PUBLIC_ORIGIN=https://delegrove.example.test", "OIDC_ALLOWED_EMAILS=alice@example.test", "SSL_CERT_FILE=" + ca, "FRONTEND_DIR=" + frontend}
+	// An accidental broad API grant on either new private table is refused
+	// before the browser-facing listener can start.
+	for _, table := range []string{"interactive_cursors", "interactive_events"} {
+		must("GRANT SELECT ON " + schema + "." + table + " TO " + runtime)
+		rejectCtx, rejectCancel := context.WithTimeout(t.Context(), 5*time.Second)
+		broad := exec.CommandContext(rejectCtx, binary)
+		broad.Env = append(append([]string{}, baseEnv...), params...)
+		log, rejection := broad.CombinedOutput()
+		rejectCancel()
+		must("REVOKE SELECT ON " + schema + "." + table + " FROM " + runtime)
+		if rejection == nil || !strings.Contains(string(log), "database schema setup failed") {
+			t.Fatalf("broad API journal grant not refused: %v %s", rejection, log)
+		}
+	}
 	// A protected result keyring alone must never expose an unauthenticated
 	// fallback or allow a reader without the trusted credential resolver.
 	badCtx, badCancel := context.WithTimeout(t.Context(), 5*time.Second)
