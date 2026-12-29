@@ -199,6 +199,24 @@ func TestReservedInteractivePodProjection(t *testing.T) {
 	if e != nil {
 		t.Fatal("read-only recovery", e)
 	}
+	// The receipt binds every credential field, including the independent native password.
+	data, e := interactiveCredentialData(cred, fp, p, a.ExecutionID, h)
+	if e != nil {
+		t.Fatal(e)
+	}
+	digest, e := interactiveCredentialDigest(data)
+	if e != nil || digest != receipt.DataDigest {
+		t.Fatal("incorrect receipt", e)
+	}
+	for _, key := range []string{"native-password", "local-capability", "interactive-bearer"} {
+		old := data[key]
+		data[key] = []byte(token(9))
+		changed, e := interactiveCredentialDigest(data)
+		if e != nil || digest == changed {
+			t.Fatal("credential tampering not bound", e)
+		}
+		data[key] = old
+	}
 	if _, e = provider.InstallInteractiveCredential(ctx, h, cred, fp, guard); e == nil {
 		t.Fatal("duplicate secret creation")
 	}
