@@ -91,7 +91,7 @@ func storageAPI(ctx context.Context, o leaseworker.DisposableWorkspaceOptions, t
 	return api, nil
 }
 
-func runWorkspace(ctx context.Context, db *gorm.DB, c config) error {
+func runWorkspace(ctx context.Context, db *gorm.DB, c config, packageReady bool) error {
 	o, v, token, e := c.loadStartup()
 	if e != nil {
 		return e
@@ -124,6 +124,12 @@ func runWorkspace(ctx context.Context, db *gorm.DB, c config) error {
 		return errors.New("verified disposable worker assembly failed; no workspace claimed")
 	}
 	defer worker.Close()
+	if packageReady {
+		if e = markPackageReady(); e != nil {
+			return e
+		}
+		defer clearPackageReady()
+	}
 	log.Print("Disposable private workspace worker started; public workspace assignment remains disabled")
 	return worker.Run(ctx)
 }
