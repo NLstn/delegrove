@@ -31,6 +31,8 @@ GRANT SELECT, INSERT, DELETE, UPDATE (state, claimed_millis, acknowledged_millis
 GRANT SELECT, INSERT, DELETE, UPDATE (decision_id) ON interactive_permissions TO delegrove_workspace_control;
 -- Never update/delete an issued runtime grant or expose it to API/worker.
 GRANT SELECT, INSERT ON interactive_runtime_grants TO delegrove_workspace_control;
+-- Native session identity/anchor stay encrypted; only checkpoint fields may change.
+GRANT SELECT, INSERT, DELETE, UPDATE (state, revision, last_event_sequence, key_id, payload_tag, advance_tag, cipher_bytes, ciphertext) ON interactive_native_sessions TO delegrove_workspace_control;
 GRANT INSERT, SELECT (id) ON session_events TO delegrove_workspace_control;
 GRANT INSERT, SELECT (execution_id) ON execution_usage TO delegrove_workspace_control;
 COMMIT;
