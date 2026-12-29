@@ -25,7 +25,7 @@ func CheckWorkspaceControlRole(db *gorm.DB, expectedRole string) error {
 			return denied
 		}
 	}
-	for _, table := range []string{"users", "memberships", "teams", "profiles", "session_environments", "environment_revisions", "connections", "vault_generations", "platform_quota", "team_quota", "user_quota", "member_quota"} {
+	for _, table := range []string{"users", "memberships", "access_epochs", "teams", "profiles", "session_environments", "environment_revisions", "connections", "vault_generations", "platform_quota", "team_quota", "user_quota", "member_quota"} {
 		var allowed bool
 		if e := db.Raw(`SELECT has_any_column_privilege(current_user, ?, 'INSERT,UPDATE,REFERENCES') OR has_table_privilege(current_user, ?, 'DELETE,TRUNCATE,TRIGGER')`, table, table).Scan(&allowed).Error; e != nil || allowed {
 			return denied
@@ -44,7 +44,7 @@ func CheckWorkspaceControlRole(db *gorm.DB, expectedRole string) error {
 		}
 	}
 	// Catch obviously incomplete roles before performing expensive runtime probes.
-	for _, p := range []struct{ table, column, verb string }{{"sessions", "prompt", "SELECT"}, {"sessions", "status", "UPDATE"}, {"access_policies", "revision", "UPDATE"}, {"execution_workspaces", "agent_input_digest", "UPDATE"}, {"workspace_phases", "credential_digest", "UPDATE"}, {"workspace_capability_grants", "digest", "INSERT"}, {"inference_tickets", "digest", "INSERT"}, {"mcp_invocations", "id", "INSERT"}, {"execution_artifacts", "execution_id", "INSERT"}, {"execution_usage", "execution_id", "INSERT"}} {
+	for _, p := range []struct{ table, column, verb string }{{"access_epochs", "revision", "SELECT"}, {"sessions", "prompt", "SELECT"}, {"sessions", "status", "UPDATE"}, {"access_policies", "revision", "UPDATE"}, {"execution_workspaces", "agent_input_digest", "UPDATE"}, {"workspace_phases", "credential_digest", "UPDATE"}, {"workspace_capability_grants", "digest", "INSERT"}, {"inference_tickets", "digest", "INSERT"}, {"mcp_invocations", "id", "INSERT"}, {"execution_artifacts", "execution_id", "INSERT"}, {"execution_usage", "execution_id", "INSERT"}} {
 		var allowed bool
 		if e := db.Raw("SELECT has_column_privilege(current_user, ?, ?, ?)", p.table, p.column, p.verb).Scan(&allowed).Error; e != nil || !allowed {
 			return denied
