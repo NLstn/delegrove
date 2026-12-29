@@ -5,6 +5,7 @@ package broker
 import (
 	"context"
 	"crypto/ecdsa"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -196,7 +197,11 @@ type installedFiles map[string][]byte
 func installedPEMCert(b []byte) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: b})
 }
-func (f installedFiles) put(name string, raw []byte) string {
+func (f installedFiles) put(t *testing.T, name string, raw []byte) string {
+	t.Helper()
+	if _, exists := f[name]; exists {
+		t.Fatalf("duplicate installed fixture file: %s", name)
+	}
 	f[name] = raw
 	return filepath.Join(pilotpackage.Files, name)
 }
@@ -204,11 +209,52 @@ func (f installedFiles) signer(t *testing.T, name string, key *ecdsa.PrivateKey)
 	raw, e := x509.MarshalPKCS8PrivateKey(key)
 	combinedMust(t, e)
 	defer clear(raw)
-	return f.put(name, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw}))
+	return f.put(t, name, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw}))
 }
 func (f installedFiles) listener(t *testing.T, name, ip string, bindPort, originPort int) map[string]string {
-	identity := processControlIdentity(t, net.ParseIP(ip))
-	return map[string]string{"Address": net.JoinHostPort("127.0.0.1", strconv.Itoa(bindPort)), "Origin": "https://" + net.JoinHostPort(ip, strconv.Itoa(originPort)), "CertificateFile": f.put(name+"-cert.pem", installedPEMCert(identity.Certificate[0])), "KeyFile": f.signer(t, name+"-key.pem", identity.PrivateKey.(*ecdsa.PrivateKey)), "CAFile": f.put(name+"-ca.pem", installedPEMCert(identity.Certificate[1]))}
+	identity := processControlIdentityWithLifetime(t, net.ParseIP(ip), 3*time.Hour, 4*time.Hour)
+	return map[string]string{"Address": net.JoinHostPort("127.0.0.1", strconv.Itoa(bindPort)), "Origin": "https://" + net.JoinHostPort(ip, strconv.Itoa(originPort)), "CertificateFile": f.put(t, name+"-cert.pem", installedPEMCert(identity.Certificate[0])), "KeyFile": f.signer(t, name+"-key.pem", identity.PrivateKey.(*ecdsa.PrivateKey)), "CAFile": f.put(t, name+"-ca.pem", installedPEMCert(identity.Certificate[1]))}
+}
+
+// Keep the phase signer separate from the TLS listener's server key.
+func (f installedFiles) phaseIssuer(t *testing.T, ca workloadCA) (string, string) {
+	t.Helper()
+	return f.put(t, "phase-issuer.pem", installedPEMCert(ca.cert.Raw)), f.signer(t, "phase-issuer-key.pem", ca.key)
+}
+
+func TestInstalledFixtureTLSMaterial(t *testing.T) {
+	files := installedFiles{}
+	listener := files.listener(t, "phase", "10.96.88.20", 9443, 8443)
+	issuer := makeWorkloadCAWithLifetime(t, 4*time.Hour)
+	caPath, keyPath := files.phaseIssuer(t, issuer)
+	if listener["KeyFile"] == keyPath || listener["CAFile"] == caPath || len(files) != 5 {
+		t.Fatal("phase signer and TLS listener must use distinct files")
+	}
+	cert, e := tls.X509KeyPair(files[filepath.Base(listener["CertificateFile"])], files[filepath.Base(listener["KeyFile"])])
+	combinedMust(t, e)
+	leaf, e := x509.ParseCertificate(cert.Certificate[0])
+	combinedMust(t, e)
+	if !time.Now().Add(time.Hour).Before(leaf.NotAfter) || !time.Now().Add(time.Hour).Before(issuer.cert.NotAfter) {
+		t.Fatal("packaged startup requires an hour of remaining fixture validity")
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(files[filepath.Base(listener["CAFile"])]) {
+		t.Fatal("missing TLS listener CA")
+	}
+	_, e = leaf.Verify(x509.VerifyOptions{Roots: roots, DNSName: "10.96.88.20"})
+	combinedMust(t, e)
+	if leaf.CheckSignatureFrom(issuer.cert) == nil {
+		t.Fatal("phase authority must not sign listener TLS identity")
+	}
+	signingBlock, rest := pem.Decode(files[filepath.Base(keyPath)])
+	if signingBlock == nil || len(rest) != 0 {
+		t.Fatal("incorrect phase signing key")
+	}
+	key, e := x509.ParsePKCS8PrivateKey(signingBlock.Bytes)
+	combinedMust(t, e)
+	if k, ok := key.(*ecdsa.PrivateKey); !ok || !k.PublicKey.Equal(issuer.cert.PublicKey) {
+		t.Fatal("phase signer does not match the separate phase CA")
+	}
 }
 
 // Preserve bounded startup diagnostics before the fixture uninstalls its
@@ -345,26 +391,27 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 	combinedMust(t, e)
 	keyring, e := json.Marshal(artifact.ResultKeyring{Active: "combined-fixture", Keys: map[string][]byte{"combined-fixture": key}})
 	combinedMust(t, e)
+	phaseIssuerCA, phaseIssuerKey := cfiles.phaseIssuer(t, phaseCA)
 	control := map[string]any{
 		"ExpectedBinding": ref.Binding, "Sandbox": policy, "RuntimeImages": kube.WorkspaceRuntimeImages{Transfer: transferImage, Agent: agentImage, Bridge: bridgeImage}, "StorageTemplate": template,
 		"ControlNamespace": controlNS, "ControlNamespaceUID": controlUID, "ManagementAccount": map[string]string{"Namespace": actorNS, "Name": "manager"}, "InspectionAccount": map[string]string{"Namespace": actorNS, "Name": "inspector"}, "ProbeAccount": map[string]string{"Namespace": actorNS, "Name": "probe"},
-		"RunnerAPIOrigin": runnerOrigin, "RunnerAPICAFile": cfiles.put("api-ca.pem", cfg.CAData), "ManagementTokenFile": cfiles.put("manager-token", []byte(token("manager"))), "InspectionTokenFile": cfiles.put("inspector-token", []byte(token("inspector"))), "ProbeKubeconfig": cfiles.put("probe.yaml", probe()), "ProbeContext": kubeContext, "HostObservations": pilotpackage.Observations, "AllowCanaries": allow, "DenyCanaries": deny, "APIAudience": audience, "APIQPS": 20, "APIBurst": 40, "ManagementConcurrency": 4, "DatabaseRole": controlRole,
-		"ControllerCAFile": cfiles.put("controller-issuer.pem", installedPEMCert(controllerCA.cert.Raw)), "WorkloadCAFile": cfiles.put("workload-issuer.pem", installedPEMCert(workloadCA.cert.Raw)), "WorkloadKeyFile": cfiles.signer(t, "workload-key.pem", workloadCA.key), "PhaseCAFile": cfiles.put("phase-issuer.pem", installedPEMCert(phaseCA.cert.Raw)), "PhaseKeyFile": cfiles.signer(t, "phase-key.pem", phaseCA.key),
-		"Controller": ctrl, "Transfer": phase, "Inference": inference, "BrokerPolicyFile": cfiles.put("policy.json", policyBytes), "VaultOrigin": upstreams.vaultEndpoint.URL, "VaultMount": "secret", "VaultTokenFile": cfiles.put("vault-token", vaultToken), "TrustedCAFile": cfiles.put("upstream-ca.pem", installedPEMCert(upstreams.root.cert.Raw)), "InferenceConnection": "litellm-personal", "ResultKeyringFile": cfiles.put("result-keyring.json", keyring), "TransferParent": pilotpackage.TransferParent, "WorkspaceTextCatalogDir": pilotpackage.Catalog,
+		"RunnerAPIOrigin": runnerOrigin, "RunnerAPICAFile": cfiles.put(t, "api-ca.pem", cfg.CAData), "ManagementTokenFile": cfiles.put(t, "manager-token", []byte(token("manager"))), "InspectionTokenFile": cfiles.put(t, "inspector-token", []byte(token("inspector"))), "ProbeKubeconfig": cfiles.put(t, "probe.yaml", probe()), "ProbeContext": kubeContext, "HostObservations": pilotpackage.Observations, "AllowCanaries": allow, "DenyCanaries": deny, "APIAudience": audience, "APIQPS": 20, "APIBurst": 40, "ManagementConcurrency": 4, "DatabaseRole": controlRole,
+		"ControllerCAFile": cfiles.put(t, "controller-issuer.pem", installedPEMCert(controllerCA.cert.Raw)), "WorkloadCAFile": cfiles.put(t, "workload-issuer.pem", installedPEMCert(workloadCA.cert.Raw)), "WorkloadKeyFile": cfiles.signer(t, "workload-key.pem", workloadCA.key), "PhaseCAFile": phaseIssuerCA, "PhaseKeyFile": phaseIssuerKey,
+		"Controller": ctrl, "Transfer": phase, "Inference": inference, "BrokerPolicyFile": cfiles.put(t, "policy.json", policyBytes), "VaultOrigin": upstreams.vaultEndpoint.URL, "VaultMount": "secret", "VaultTokenFile": cfiles.put(t, "vault-token", vaultToken), "TrustedCAFile": cfiles.put(t, "upstream-ca.pem", installedPEMCert(upstreams.root.cert.Raw)), "InferenceConnection": "litellm-personal", "ResultKeyringFile": cfiles.put(t, "result-keyring.json", keyring), "TransferParent": pilotpackage.TransferParent, "WorkspaceTextCatalogDir": pilotpackage.Catalog,
 	}
 	cert := controllerCredential(t, controllerCA, ref.Binding, ref.HolderID)
 	worker := map[string]any{
-		"ExpectedBinding": ref.Binding, "Sandbox": policy, "ProbeKubeconfig": wfiles.put("probe.yaml", probe()), "ProbeContext": kubeContext, "HostObservations": pilotpackage.Observations, "AllowCanaries": allow, "DenyCanaries": deny, "StorageTemplate": template,
-		"RunnerAPIOrigin": runnerOrigin, "RunnerAPICAPath": wfiles.put("api-ca.pem", cfg.CAData), "StorageTokenPath": wfiles.put("storage-token", []byte(token("provisioner"))),
-		"TransferImage": transferImage, "TransferOrigin": phase["Origin"], "TransferCAPath": wfiles.put("phase-ca.pem", cfiles["phase-ca.pem"]), "BridgeImage": bridgeImage, "InferenceOrigin": inference["Origin"], "InferenceCAPath": wfiles.put("inference-ca.pem", cfiles["inference-ca.pem"]),
-		"ControllerOrigin": ctrl["Origin"], "ControllerServerCAPath": wfiles.put("control-ca.pem", cfiles["control-ca.pem"]), "ControllerCertPath": wfiles.put("client-cert.pem", installedPEMCert(cert.Certificate[0])), "ControllerKeyPath": wfiles.signer(t, "client-key.pem", cert.PrivateKey.(*ecdsa.PrivateKey)), "ControllerIssuerPath": wfiles.put("controller-issuer.pem", installedPEMCert(controllerCA.cert.Raw)), "WorkloadIssuerPath": wfiles.put("workload-issuer.pem", installedPEMCert(workloadCA.cert.Raw)), "PhaseIssuerPath": wfiles.put("phase-issuer.pem", installedPEMCert(phaseCA.cert.Raw)), "ControlNamespace": controlNS, "ControlNamespaceUID": controlUID, "LeaseSeconds": 120, "RuntimeSeconds": 600, "APIQPS": 20, "APIBurst": 40,
+		"ExpectedBinding": ref.Binding, "Sandbox": policy, "ProbeKubeconfig": wfiles.put(t, "probe.yaml", probe()), "ProbeContext": kubeContext, "HostObservations": pilotpackage.Observations, "AllowCanaries": allow, "DenyCanaries": deny, "StorageTemplate": template,
+		"RunnerAPIOrigin": runnerOrigin, "RunnerAPICAPath": wfiles.put(t, "api-ca.pem", cfg.CAData), "StorageTokenPath": wfiles.put(t, "storage-token", []byte(token("provisioner"))),
+		"TransferImage": transferImage, "TransferOrigin": phase["Origin"], "TransferCAPath": wfiles.put(t, "phase-ca.pem", cfiles["phase-ca.pem"]), "BridgeImage": bridgeImage, "InferenceOrigin": inference["Origin"], "InferenceCAPath": wfiles.put(t, "inference-ca.pem", cfiles["inference-ca.pem"]),
+		"ControllerOrigin": ctrl["Origin"], "ControllerServerCAPath": wfiles.put(t, "control-ca.pem", cfiles["control-ca.pem"]), "ControllerCertPath": wfiles.put(t, "client-cert.pem", installedPEMCert(cert.Certificate[0])), "ControllerKeyPath": wfiles.signer(t, "client-key.pem", cert.PrivateKey.(*ecdsa.PrivateKey)), "ControllerIssuerPath": wfiles.put(t, "controller-issuer.pem", installedPEMCert(controllerCA.cert.Raw)), "WorkloadIssuerPath": wfiles.put(t, "workload-issuer.pem", installedPEMCert(workloadCA.cert.Raw)), "PhaseIssuerPath": wfiles.put(t, "phase-issuer.pem", installedPEMCert(phaseCA.cert.Raw)), "ControlNamespace": controlNS, "ControlNamespaceUID": controlUID, "LeaseSeconds": 120, "RuntimeSeconds": 600, "APIQPS": 20, "APIBurst": 40,
 	}
 	raw, e := json.Marshal(control)
 	combinedMust(t, e)
-	cfiles.put("config.json", raw)
+	cfiles.put(t, "config.json", raw)
 	raw, e = json.Marshal(worker)
 	combinedMust(t, e)
-	wfiles.put("config.json", raw)
+	wfiles.put(t, "config.json", raw)
 	installedFixtureSecret(t, ctx, admin, trustedNS, "control-bundle", cfiles)
 	installedFixtureSecret(t, ctx, admin, trustedNS, "worker-bundle", wfiles)
 	installedFixtureSecret(t, ctx, admin, trustedNS, "control-db", map[string][]byte{"database-url": []byte(controlDSN)})
