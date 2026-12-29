@@ -7,11 +7,12 @@ import "github.com/google/uuid"
 // management API or the queue worker. Only the trusted control owns the
 // journal; an independent read service may be designed later.
 type InteractiveCursor struct {
-	SessionID    uuid.UUID `gorm:"type:uuid;primaryKey"`
-	OwnerID      uuid.UUID `gorm:"type:uuid;not null"`
-	TeamID       uuid.UUID `gorm:"type:uuid;not null"`
-	LastSequence int64     `gorm:"not null;check:interactive_cursor_sequence,last_sequence >= replay_floor"`
-	ReplayFloor  int64     `gorm:"not null;check:interactive_cursor_floor,replay_floor >= 0"`
+	SessionID           uuid.UUID `gorm:"type:uuid;primaryKey"`
+	OwnerID             uuid.UUID `gorm:"type:uuid;not null"`
+	TeamID              uuid.UUID `gorm:"type:uuid;not null"`
+	LastSequence        int64     `gorm:"not null;check:interactive_cursor_sequence,last_sequence >= replay_floor"`
+	ReplayFloor         int64     `gorm:"not null;check:interactive_cursor_floor,replay_floor >= 0"`
+	LastCommandSequence int64     `gorm:"not null;default:0;check:interactive_cursor_command,last_command_sequence >= 0"`
 }
 
 type InteractiveEvent struct {
@@ -28,4 +29,28 @@ type InteractiveEvent struct {
 	ExpiresMillis int64     `gorm:"not null;index;check:interactive_event_expiry,expires_millis > created_millis"`
 	CipherBytes   int64     `gorm:"not null;check:interactive_event_size,cipher_bytes > 0 AND cipher_bytes <= 524288"`
 	Ciphertext    []byte    `gorm:"not null"`
+}
+
+// InteractiveCommand holds an immutable, encrypted owner command. State
+// transitions record intent and observed runtime admission, not execution
+// outcome. The raw prompt and runtime response are never indexed.
+type InteractiveCommand struct {
+	SessionID          uuid.UUID `gorm:"type:uuid;primaryKey;uniqueIndex:idx_interactive_command_sequence,priority:1"`
+	ID                 uuid.UUID `gorm:"type:uuid;primaryKey"`
+	Sequence           int64     `gorm:"not null;uniqueIndex:idx_interactive_command_sequence,priority:2;check:interactive_command_sequence,sequence > 0"`
+	ExecutionID        uuid.UUID `gorm:"type:uuid;not null;index:idx_interactive_command_scope,priority:1"`
+	OwnerID            uuid.UUID `gorm:"type:uuid;not null;index:idx_interactive_command_owner"`
+	TeamID             uuid.UUID `gorm:"type:uuid;not null"`
+	Fence              int64     `gorm:"not null;index:idx_interactive_command_scope,priority:2;check:interactive_command_fence,fence > 0"`
+	Kind               string    `gorm:"size:32;not null"`
+	KeyID              string    `gorm:"size:64;not null"`
+	PayloadTag         string    `gorm:"size:64;not null"`
+	CreatedMillis      int64     `gorm:"not null;check:interactive_command_created,created_millis > 0"`
+	ExpiresMillis      int64     `gorm:"not null;check:interactive_command_expiry,expires_millis > created_millis"`
+	RetainUntilMillis  int64     `gorm:"not null;index;check:interactive_command_retention,retain_until_millis >= expires_millis"`
+	CipherBytes        int64     `gorm:"not null;check:interactive_command_size,cipher_bytes > 0 AND cipher_bytes <= 524288"`
+	Ciphertext         []byte    `gorm:"not null"`
+	State              string    `gorm:"size:32;not null;check:interactive_command_state,(state = 'queued' AND claimed_millis = 0 AND acknowledged_millis = 0) OR (state = 'claimed' AND claimed_millis >= created_millis AND claimed_millis < expires_millis AND acknowledged_millis = 0) OR (state = 'acknowledged' AND claimed_millis >= created_millis AND claimed_millis < expires_millis AND acknowledged_millis >= claimed_millis)"`
+	ClaimedMillis      int64     `gorm:"not null;default:0"`
+	AcknowledgedMillis int64     `gorm:"not null;default:0"`
 }
