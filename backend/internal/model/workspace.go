@@ -30,6 +30,7 @@ type ExecutionWorkspace struct {
 	AgentImage             string    `gorm:"not null;default:'';size:512"`
 	AgentModelAlias        string    `gorm:"not null;default:'';size:63"`
 	AgentJiraEnabled       bool      `gorm:"not null;default:false"`
+	AgentRunMode           string    `gorm:"not null;default:'';size:32;check:workspace_agent_run_mode,agent_run_mode IN ('','interactive-v1')"`
 	PlanJSON               string    `gorm:"not null;size:4096"`
 	PlanDigest             string    `gorm:"not null;size:64"`
 	NamespaceUID           string    `gorm:"not null;uniqueIndex:idx_workspace_claim_name,priority:1;uniqueIndex:idx_workspace_claim_uid,priority:1,where:claim_uid <> ''"`
