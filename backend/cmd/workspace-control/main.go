@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"github.com/google/uuid"
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/nlstn/delegrove/backend/internal/artifact"
@@ -28,9 +30,20 @@ func main() {
 	confirm := flag.Bool("confirm-disposable", false, "confirm dedicated disposable installation")
 	render := flag.Bool("render-roles", false, "render non-secret reviewed static Kubernetes RBAC, never apply it")
 	renderAdmission := flag.Bool("render-admission", false, "render non-secret dedicated runner admission policies, never apply them")
+	renderStorage := flag.Bool("render-storage-roles", false, "render reviewed static provisioner RBAC for a separate trusted identity, never apply it")
+	storageNamespace := flag.String("storage-namespace", "", "explicit trusted static storage identity namespace")
+	storageAccount := flag.String("storage-account", "", "explicit trusted static storage service account")
 	check := flag.Bool("check-config", false, "validate explicit files and configuration without external I/O")
 	flag.Parse()
-	if !*confirm || flag.NArg() != 0 || (*render && *check || *renderAdmission && (*render || *check)) {
+	modes := 0
+	for _, mode := range []bool{*render, *renderAdmission, *renderStorage, *check} {
+		if mode {
+			modes++
+		}
+	}
+	if !*confirm || flag.NArg() != 0 || modes > 1 ||
+		(*renderStorage && (*storageNamespace == "" || *storageAccount == "")) ||
+		(!*renderStorage && (*storageNamespace != "" || *storageAccount != "")) {
 		log.Fatal("explicit --config and --confirm-disposable required")
 	}
 	c, e := readConfig(*path)
@@ -50,6 +63,13 @@ func main() {
 	}
 	if *render {
 		if e = renderRoles(c); e != nil {
+			log.Fatal(invalid)
+		}
+		return
+	}
+	if *renderStorage {
+		items, e := storageRoleObjects(c, account{Namespace: *storageNamespace, Name: *storageAccount})
+		if e != nil || renderObjectList(items) != nil {
 			log.Fatal(invalid)
 		}
 		return
@@ -92,6 +112,20 @@ func main() {
 		log.Fatal(e)
 	}
 }
+
+// The exact existing static provisioner role is independent of execution ID.
+// No additional capability is introduced. Use a valid synthetic plan only
+// to validate the installation template; no claim or execution is created.
+func storageRoleObjects(c config, storage account) ([]runtime.Object, error) {
+	if !storage.valid(c.ControlNamespace, c.Sandbox.Namespace) || strings.HasPrefix(storage.Name, "dg-cap-") ||
+		storage == c.ManagementAccount || storage == c.InspectionAccount || storage == c.ProbeAccount {
+		return nil, invalid
+	}
+	p := c.StorageTemplate
+	p.ExecutionID, p.LaunchFence, p.SizeMiB = uuid.New(), 1, 1
+	return kube.WorkspaceAccessObjects(p, storage.Namespace, storage.Name)
+}
+
 func renderRoles(c config) error {
 	management, e := kube.WorkspaceManagementAccessObjects(c.StorageTemplate, c.ControlNamespace, c.ControlNamespaceUID, c.ManagementAccount.Namespace, c.ManagementAccount.Name)
 	if e != nil {
