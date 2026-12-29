@@ -228,3 +228,8 @@ rejected stale pins and missing admission guard, live isolation/resource
 probes, distinct TLS route boundaries and clean shutdown. The complete
 two-team preview deployment remains a qualification gate. Do not expose
 these listeners publicly or use real provider credentials before that review.
+
+For retained result reads in a separately configured OIDC API, follow the
+[protected result keyring and owner access instructions](artifacts.md#owner-facing-retained-result-downloads).
+The synthetic chart intentionally does not mount the broker credentials or
+result keys and cannot admit a real workspace session.
