@@ -1,0 +1,127 @@
+# Disposable pilot qualification evidence
+
+This is a technical evidence index for operators and the maintainer's security
+review. It is **not a release, security sign-off or approval for production
+dispatch**. Use the independent [go/no-go checklist](pilot-operations.md)
+for the intended installation. This report records a frozen, synthetic
+candidate; later changes require fresh checks.
+
+## Frozen installed qualification
+
+- PR [#116](https://github.com/NLstn/delegrove/pull/116), reviewed head
+  `3d3bd8a4c58172431bbbfae920abf6a61fea8c54`, rebased main
+  `ce875af879c87f3461a46d41b5590f361d3e6078`. Both have the same tree
+  `6f33b70b3af5337dff4940a52cbe48b44cacefdb`.
+- Hosted [CSI and installed two-team/OIDC qualification](https://github.com/NLstn/delegrove/actions/runs/52532191655/job/162528227537)
+  completed on 29 December 2026. `TestWorkspaceLiveInstalledPilot` passed
+  in 1045.76 seconds at 14:29:57 UTC, including the actual installed API,
+  controller and worker. All eleven PR checks were green, as were all ten
+  push checks from the preceding main candidate. The earlier installed
+  worker-loss test in [#115](https://github.com/NLstn/delegrove/pull/115)
+  independently passed the [same core lifecycle](https://github.com/NLstn/delegrove/actions/runs/52512411557/job/162461202042)
+  before the API integration was added.
+- The [backend PostgreSQL qualification](https://github.com/NLstn/delegrove/actions/runs/52532191750/job/162528228569),
+  [clean management-preview install](https://github.com/NLstn/delegrove/actions/runs/52532191628/job/162528227220),
+  [gVisor/Calico isolation](https://github.com/NLstn/delegrove/actions/runs/52532191714/job/162528228614)
+  and [pinned LiteLLM gateway](https://github.com/NLstn/delegrove/actions/runs/52532191750/job/162528228855)
+  passed on that exact PR head.
+- Reproduce with the guarded hosted fixture `scripts/test-kubernetes-workspace.sh`
+  and the operator documentation. It creates a unique disposable Kubernetes
+  cluster, real PostgreSQL, gVisor, Calico and CSI. No live organization account,
+  private organization repository, real user credential or charged model endpoint
+  is used. Do not run that CI-only fixture against an actual deployment.
+
+## Acceptance evidence
+
+### Installation ([#27](https://github.com/NLstn/delegrove/issues/27))
+
+| Acceptance area | Evidence |
+| --- | --- |
+| Packaging | Versioned [management preview chart](../deploy/helm/delegrove) and [private worker/control chart](../deploy/helm/delegrove-private), immutable image/config pins, managed migrations, distinct DB and service identities, referenced secrets, TLS/private trust, health probes and resource requests. |
+| Preflight and operator setup | [Deployment preview](deployment-preview.md) covers external PostgreSQL, issuer, vault, approved gateway, initial admin, groups, quotas and preview setup; [private chart](../deploy/helm/delegrove-private/README.md) covers exact isolation, storage, CNI and runtime preflight. |
+| Clean installation and rollback | Linked clean-preview and CSI jobs exercised actual installed services, independent roles and restricted egress, rejected stale/bad pins and a failed upgrade, same-schema rollback and clean drain. The exact generated installed API values were rendered by Helm before the expensive fixture. Shared admission remains demo-only; development bypass and local Docker are not supported shared-runner choices. |
+
+The supported packaged path here is a **synthetic preview**, not a
+production real-user runner installation. The deployment instructions
+intentionally prohibit enabling an unreviewed shared workspace assignment.
+
+### Two-team qualification ([#28](https://github.com/NLstn/delegrove/issues/28))
+
+| Acceptance area | Evidence in the frozen jobs |
+| --- | --- |
+| Installed identity | Actual frontend served by the installed management chart; two independent RS256 OIDC browser sessions, one-time code with state/nonce/PKCE, secure cookie flags, independent migration/API/control/worker DB roles. The installed API rejects anonymous session and artifact reads. |
+| Admission | The installed native OData POST admits demo work only. The test harness assigns only its own known synthetic queued records to the private workspace partition; the first of the two success cases was queued through the original in-process OData fixture and the second through the installed API. Queued cancellation and later revoke/loss tasks use the installed API. No public private-workspace assignment is enabled. |
+| Source and result | Actual pinned OpenCode read/write against two different synthetic sources, Jira projects, models and approved text assets; sequential stage, agent, read-only collector and exact owner-scoped encrypted patches; zero upstream writes. The installed HTTP download matched the actual collected patch bytes, with private/no-store and attachment headers. |
+| Scope and usage | Alice and Bob could retrieve only their own completed sessions, patch and attributed compute/model usage. Foreign session or artifact in the caller's team returned 404; foreign team returned 403. The linked PostgreSQL backend test `TestSharedTaskOwnership` separately covers scoped SessionEvents, navigation, counts and expansions; retained output/artifact scope is tested by the encrypted-result suite. No claim of an interactive live event stream. |
+| Scheduling | Bob received the next fair turn ahead of Alice's older extra queued task; Alice cancelled her own unclaimed task through the installed API, with zero allocated compute. |
+| Revocation | Actual held inference survived an unrelated team change, then stopped on membership removal. The previous browser cookie could no longer read the prior owner's patch, session or usage, while Bob retained access. Logout revoked the remaining browser's session. |
+| Worker loss | Exact installed worker was stopped and killed while a synthetic provider request was in flight. Its original Pod and runtime task disappeared. A separately minted successor identity waited for genuine DB lease expiry and obtained cleanup-only fencing, not another launch. |
+| Resource/accounting | Exactly 14 distinct actual runsc identities across the installed scenario, exact Pod/Secret/grant/storage reclamation and five terminal usage receipts. A failure remains allocated until required stop and cleanup evidence is committed. |
+| Retention and operating controls | [Operator checklist](pilot-operations.md) specifies seven-day encrypted output expiry and bounded sweep, owner caps, 30-day terminal UI-event maintenance, log rotation, audit/usage/metadata policy prerequisites, admission pause/drain and same-schema rollback. The linked backend suites verify expired-result denial, result deletion, admission pause and terminal-event retention. |
+
+The fixture directly verifies provider requests against fixed-host synthetic
+endpoints, actual TLS OpenBao KV-v2 and independent scope. The separate pinned
+LiteLLM gateway workflow tests real gateway usage attribution against its
+disposable provider and database. These are complementary tests, not evidence
+of contact with a live enterprise gateway or private GitHub organization.
+
+### Measured installed qualification
+
+Measurements below are the emitted `schema:1` report from the **installed**
+scenario in the frozen #116 CSI job (14:29:56 UTC), not the preceding
+standalone worker scenario. Rounded to two decimal seconds except agent
+runtime. Allocation is reserved runner-capacity consumption, including
+setup, execution and cleanup, not just model-compute time. Queue wait is
+separate. Missing actual CPU and peak memory are **unknown**, never zero.
+
+| Case | Outcome / reason | Queue (s) | Allocated (s) | Agent (s) | Stop observed to release (s) | Storage reclaimed to release (s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Alpha success | succeeded / completed | 105.20 | 236.40 | 6 | 101.27 | 7.76 |
+| Beta success | succeeded / completed | 47.58 | 237.66 | 6 | 101.49 | 7.74 |
+| Preclaim cancel | cancelled / cancelled before claim | 47.83 | 0 | — | — | — |
+| Active revoke | cancelled / access revoked | 0.27 | 165.14 | 9 | 29.35 | 7.65 |
+| Worker lost | failed / worker lost | 0.66 | 290.40 | 135 | 29.55 | 7.83 |
+
+Each of the five cases reported null actual CPU and peak memory. Enforced
+memory and process caps were verified by the separate sandbox probes; actual
+consumption telemetry for these installed cases is not yet demonstrated.
+The hosted fixture includes deliberately guarded sequential phases and
+verification work; these durations are not production service-level objectives,
+billing estimates or typical user-facing latency. Short successful agent work
+reserved runner capacity for roughly four minutes, including collection and
+cleanup. Track measured, isolation-preserving improvements and missing actual
+resource telemetry under [#114](https://github.com/NLstn/delegrove/issues/114).
+Do not relax positive termination, storage reclaim or revocation requirements
+to improve the numbers.
+
+## Human review starting points
+
+Read the intended [architecture](architecture.md), then review the following
+boundaries together rather than assuming an individual green test proves
+the entire system.
+
+| Boundary | Code / configuration | Main question |
+| --- | --- | --- |
+| Browser identity and task ownership | `backend/internal/auth`, `backend/internal/access`, `backend/internal/api`, `backend/internal/model` | Can a user select only their current team and access only their scoped data/actions, including after revocation? |
+| Immutable environment and quota | `backend/internal/environment`, `backend/internal/model`, `backend/internal/capacity`, `backend/internal/leaseworker` | Can unapproved assets, changed snapshots, concurrent requests or expired attempts bypass their ceilings or scope? |
+| Credential and upstream boundaries | `backend/internal/broker`, `backend/cmd/inference-bridge`, `backend/cmd/workspace-control` | Are reusable secrets confined to trusted services and are current upstream entitlement, workload identity, operation and destination checked? |
+| Privileges and workload lifecycle | `backend/internal/workspace`, `backend/internal/sandbox`, `backend/cmd/workspace-worker`, `backend/cmd/workspace-transfer`, `backend/cmd/workspace-agent` | Are create/activate/stop/reclaim and credential retirement bound to exact installation, original launch identity and current fence; what happens after ambiguous replies or death? |
+| Retained results and data handling | `backend/internal/artifact`, `backend/internal/auth/artifacts.go`, `scripts/pilot-expire-events.sql` | Can a result, log or metadata leak secrets or another owner's content; do expiry and revocation apply to downloads and retained copies? |
+| Trusted installation and recovery | `deploy/helm/delegrove`, `deploy/helm/delegrove-private`, `backend/internal/pilotpackage`, `scripts/workspace-control-grants.sql`, `scripts/workspace-worker-grants.sql` | Are operator pins, signing material, DB roles, config mounts, egress and artifact keys independently scoped; can backups/rollback preserve fences without replay? |
+
+## Remaining limits
+
+- No actual real-user workspace admission, production dispatch, provider
+  credentials, production cluster, private organization source or writes.
+- No conclusion about a specific intended deployment's network paths,
+  credential issuer, operator permissions, backup/restore or approved
+  retention. The generated fixture is single-node and disposable.
+- Normal shared admission remains demo-only. Interactive streaming,
+  follow-ups/permission decisions, checkpoint/resume and reviewed draft PR
+  publication are separate roadmap work. Arbitrary plugin execution is
+  unsupported.
+- The organization must independently review the code and threat boundaries,
+  qualify its actual installation, validate applicable key/credential and
+  data-retention policies, test incident response and approve an explicit
+  rollout decision. A synthetic CI pass is not approval.
+
