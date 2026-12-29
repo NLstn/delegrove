@@ -109,8 +109,35 @@ type WorkspaceAdmissionReader struct {
 }
 
 func (r WorkspaceAdmissionReader) Check(ctx context.Context, expected []runtime.Object) error {
-	if r.Policies == nil || r.Bindings == nil || len(expected) != 4 {
+	if r.Policies == nil || r.Bindings == nil || len(expected) < 2 || len(expected)%2 != 0 {
 		return ErrUncertain
+	}
+	// Require one distinct denying binding for each expected policy, not
+	// merely an even number of objects.
+	policies, bindings := map[string]bool{}, map[string]bool{}
+	for _, o := range expected {
+		switch v := o.(type) {
+		case *admission.ValidatingAdmissionPolicy:
+			if v == nil || v.Name == "" || policies[v.Name] {
+				return ErrUncertain
+			}
+			policies[v.Name] = true
+		case *admission.ValidatingAdmissionPolicyBinding:
+			if v == nil || v.Name == "" || v.Spec.PolicyName != v.Name || bindings[v.Name] || len(v.Spec.ValidationActions) != 1 || v.Spec.ValidationActions[0] != admission.Deny {
+				return ErrUncertain
+			}
+			bindings[v.Name] = true
+		default:
+			return ErrUncertain
+		}
+	}
+	if len(policies) != len(bindings) {
+		return ErrUncertain
+	}
+	for name := range policies {
+		if !bindings[name] {
+			return ErrUncertain
+		}
 	}
 	for _, o := range expected {
 		switch v := o.(type) {
