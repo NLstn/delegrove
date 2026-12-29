@@ -9,6 +9,9 @@ on:
       - 'backend/internal/leaseworker/workspace*.go'
       - 'backend/internal/runner/workspace*.go'
       - 'backend/internal/runner/interactive_*.go'
+      - 'backend/internal/interactive/**'
+      - 'backend/internal/interactivewire/**'
+      - 'backend/internal/runtimegrant/**'
       - 'backend/cmd/workspace-*/**'
       - 'backend/cmd/interactive-*/**'
       - 'backend/internal/pilotpackage/**'
@@ -41,6 +44,9 @@ on:
       - 'backend/internal/leaseworker/workspace*.go'
       - 'backend/internal/runner/workspace*.go'
       - 'backend/internal/runner/interactive_*.go'
+      - 'backend/internal/interactive/**'
+      - 'backend/internal/interactivewire/**'
+      - 'backend/internal/runtimegrant/**'
       - 'backend/cmd/workspace-*/**'
       - 'backend/cmd/interactive-*/**'
       - 'backend/internal/pilotpackage/**'
@@ -101,5 +107,37 @@ jobs:
       - name: Verify isolated workspace and combined session on disposable CSI
         env:
           DELEGROVE_TEST_POSTGRES: postgres://delegrove_test:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/delegrove_test?sslmode=disable
+          DELEGROVE_WORKSPACE_TEST_PG_CONTAINER_ID: ${{ job.services.postgres.id }}
+        run: bash scripts/test-kubernetes-workspace.sh
+
+  interactive-rwop-csi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: delegrove_test
+          POSTGRES_PASSWORD: ephemeral-ci-only
+          POSTGRES_DB: delegrove_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U delegrove_test -d delegrove_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - name: Verify installed reserved interactive sessions on disposable CSI
+        env:
+          DELEGROVE_TEST_POSTGRES: postgres://delegrove_test:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/delegrove_test?sslmode=disable
+          DELEGROVE_WORKSPACE_FIXTURE_MODE: interactive
           DELEGROVE_WORKSPACE_TEST_PG_CONTAINER_ID: ${{ job.services.postgres.id }}
         run: bash scripts/test-kubernetes-workspace.sh
