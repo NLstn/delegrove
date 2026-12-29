@@ -75,6 +75,30 @@ for d in docs:
     assert cidrs == ({'192.0.2.10/32', '192.0.2.20/32', '192.0.2.30/32'} if component == 'api' else {'192.0.2.10/32'})
     if component != 'api': assert spec['ingress'] == []
 
+# Result decryption is opt-in and its source Secret never reaches the API
+# container, migration, demo worker, or vault-token preparation container.
+assert 'ARTIFACT_RESULT_KEYRING_FILE' not in {e['name'] for e in api['containers'][0]['env']}
+assert not any(v['name'].startswith('result-') for v in api['volumes'])
+with_results = render('--set', 'results.enabled=true,results.keyringSecretRef=test-result')
+result_api, result_worker, result_migration = [template(with_results,c) for c in ('api','worker','migration')]
+env = {e['name']:e.get('value') for e in result_api['containers'][0]['env']}
+assert env['ARTIFACT_RESULT_KEYRING_FILE']=='/run/results/keyring.json'
+assert env['RUNNER_MODE']=='demo' and 'SHARED_EXECUTION_ADAPTER' not in env
+volumes = {v['name']:v for v in result_api['volumes']}
+assert volumes['result-bootstrap']['secret']['secretName']=='test-result'
+assert volumes['result-bootstrap']['secret']['defaultMode']==0o440
+assert volumes['result-bootstrap']['secret']['items']==[{'key':'keyring.json','path':'keyring.json'}]
+assert volumes['result-runtime']['emptyDir']=={'medium':'Memory','sizeLimit':'1Mi'}
+mounts = {m['name']:m for m in result_api['containers'][0]['volumeMounts']}
+assert 'result-bootstrap' not in mounts and mounts['result-runtime']=={'name':'result-runtime','mountPath':'/run/results','readOnly':True}
+init = {c['name']:c for c in result_api['initContainers']}
+assert {m['name'] for m in init['prepare-result-keyring']['volumeMounts']}=={'result-bootstrap','result-runtime'}
+assert 'chmod 600 /runtime/keyring.json' in init['prepare-result-keyring']['args'][0]
+assert {m['name'] for m in init['prepare-vault-token']['volumeMounts']}=={'vault-bootstrap','vault-runtime'}
+for pod in (result_worker,result_migration):
+    assert not any(v['name'].startswith('result-') for v in pod['volumes'])
+    assert 'ARTIFACT_RESULT_KEYRING_FILE' not in {e['name'] for e in pod['containers'][0]['env']}
+
 minimal = render('--set', 'broker.enabled=false,broker.reconcileUsage=false,worker.enabled=false,ingress.enabled=false,ingress.controllerNamespace=')
 assert not any(d['kind']=='Ingress' for d in minimal)
 assert not any(d['kind']=='Deployment' and d['spec']['template']['metadata']['labels']['app.kubernetes.io/component']=='worker' for d in minimal)
@@ -90,6 +114,11 @@ for invalid in (
         'database.workerSecretRef=test-api', 'database.migrationSecretRef=test-api',
         'database.egress[0].cidr=0.0.0.0/0', 'ingress.tlsSecretRef=',
         'broker.vaultTokenSecretRef=test-api', 'broker.vaultOrigin=http://vault.example.test',
-        'worker.replicas=0', 'extraEnv.ALLOW_LOCAL_DEV=1'):
+         'results.enabled=true', 'results.enabled=true,results.keyringSecretRef=test-vault',
+        'results.enabled=true,results.keyringSecretRef=test-api',
+        'results.enabled=true,results.keyringSecretRef=test-tls',
+        'results.enabled=true,results.keyringSecretRef=test-result,broker.enabled=false,broker.reconcileUsage=false',
+        'results.enabled=true,results.keyringSecretRef=test-result,api.enabled=false,worker.enabled=false,ingress.enabled=false',
+        'worker.replicas=0', 'extraEnv.ALLOW_LOCAL_DEV=1' ):
     render('--set', invalid, success=False)
 print('Helm preview admission, secret isolation, restricted pods and exact egress checks passed')
