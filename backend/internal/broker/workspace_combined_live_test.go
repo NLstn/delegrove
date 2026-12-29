@@ -518,6 +518,17 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 		combinedMust(t, storeAPI.CheckWorkspaceInstallation(ctx, template))
 		admissionObjects, e := kube.WorkspaceManagementAdmissionObjects(template, controllerNS, controlNS.UID, trustedNS, "manager")
 		combinedMust(t, e)
+		markedNamespace, e := admin.CoreV1().Namespaces().Get(ctx, ns.Name, meta.GetOptions{})
+		combinedMust(t, e)
+		if markedNamespace.UID != ns.UID {
+			t.Fatal("fixture namespace UID changed")
+		}
+		markedNamespace.Labels[kube.WorkspaceRuntimeUIDLabel] = string(ns.UID)
+		_, e = admin.CoreV1().Namespaces().Update(ctx, markedNamespace, meta.UpdateOptions{})
+		combinedMust(t, e)
+		runtimeObjects, e := kube.WorkspaceRuntimeAdmissionObjects(policy, kube.WorkspaceRuntimeImages{Transfer: transferImage, Agent: agentImage, Bridge: bridgeImage}, template, controllerNS, controlNS.UID, controllerNS, "probe")
+		combinedMust(t, e)
+		admissionObjects = append(admissionObjects, runtimeObjects...)
 		for _, o := range admissionObjects {
 			switch v := o.(type) {
 			case *admission.ValidatingAdmissionPolicy:
@@ -530,7 +541,13 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 			combinedMust(t, e)
 		}
 		guardReader := kube.WorkspaceAdmissionReader{Policies: inspector.AdmissionregistrationV1().ValidatingAdmissionPolicies(), Bindings: inspector.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings()}
-		verifyManagementAdmission = func(ctx context.Context) error { return guardReader.Check(ctx, admissionObjects) }
+		verifyManagementAdmission = func(ctx context.Context) error {
+			actual, e := inspector.CoreV1().Namespaces().Get(ctx, policy.Namespace, meta.GetOptions{})
+			if e != nil || actual == nil || actual.UID != ns.UID || actual.Labels[kube.WorkspaceRuntimeUIDLabel] != string(ns.UID) {
+				return kube.ErrUncertain
+			}
+			return guardReader.Check(ctx, admissionObjects)
+		}
 		wait(60*time.Second, func() (bool, error) {
 			if verifyManagementAdmission(ctx) != nil {
 				return false, nil
