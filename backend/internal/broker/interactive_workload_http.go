@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 	"net"
 	"net/http"
 	"strconv"
@@ -52,6 +53,12 @@ func (b *Broker) newInteractiveWorkloadHandler(verifier *interactiveWorkloadVeri
 		}
 		var payload any
 		switch r.URL.Path {
+		case wire.NativeBeginPath, wire.NativeReadPath, wire.NativeAnchorPath:
+			payload = &wire.Empty{}
+		case wire.NativeBindPath:
+			payload = &wire.Binding{}
+		case wire.NativeAdvancePath:
+			payload = &wire.Advance{}
 		case wire.CompletedPath:
 			payload = &wire.Completed{}
 		case wire.ClaimPath, wire.ClaimedMessagePath:
@@ -92,7 +99,19 @@ func (b *Broker) newInteractiveWorkloadHandler(verifier *interactiveWorkloadVeri
 		}
 		// Canonical encoded requests: no duplicate fields, alternate
 		// casing, arbitrary tool arguments or supplied tenant scope.
-		if e = wire.DecodeCanonical(http.MaxBytesReader(w, r.Body, wire.MaxBody), payload); e != nil || !validInteractivePayload(payload) {
+		var runtimeID string
+		switch r.URL.Path {
+		case wire.NativeBeginPath, wire.NativeReadPath, wire.NativeBindPath:
+			e = wire.DecodeCanonical(http.MaxBytesReader(w, r.Body, wire.MaxBody), payload)
+		default:
+			bound := wire.Bound{Request: payload}
+			e = wire.DecodeCanonical(http.MaxBytesReader(w, r.Body, wire.MaxBody), &bound)
+			if e == nil && !bound.Valid() {
+				e = wire.ErrInvalid
+			}
+			runtimeID = bound.SessionID
+		}
+		if e != nil || !validInteractivePayload(payload) {
 			privateInteractiveFailure(w, 400, "invalid")
 			return
 		}
@@ -108,7 +127,15 @@ func (b *Broker) newInteractiveWorkloadHandler(verifier *interactiveWorkloadVeri
 			return
 		}
 		defer authorized.clear()
-		guard := b.interactiveJournalGuard(authorized.auth, keys, proof, bearer)
+		nativeGuard := func(a interactiveSourceAuthorization) interactive.NativeGuard {
+			live := b.interactiveJournalGuard(a, keys, proof, bearer)
+			return func(tx *gorm.DB) (interactive.NativeScope, error) {
+				scope, e := live(tx)
+				return interactive.NativeScope{Scope: scope, Generation: a.pin.Generation}, e
+			}
+		}
+		ng := nativeGuard(authorized.auth)
+		guard := journal.BoundNativeGuard(ng, runtimeID, r.URL.Path == wire.CompletedPath || r.URL.Path == wire.PermissionPath || r.URL.Path == wire.PermissionReceiptPath)
 		var result any
 		switch p := payload.(type) {
 		case *wire.Completed:
@@ -117,8 +144,39 @@ func (b *Broker) newInteractiveWorkloadHandler(verifier *interactiveWorkloadVeri
 			if e == nil {
 				result = wire.Appended{Sequence: appended.Sequence, Duplicate: appended.Duplicate}
 			}
+		case *wire.Binding:
+			var v interactive.NativeSessionView
+			v, e = journal.BindNativeSession(ctx, ng, p.ID, p.SessionID)
+			if e == nil {
+				result = wire.ProjectNative(v)
+			}
+		case *wire.Advance:
+			var v interactive.NativeSessionView
+			v, e = journal.AdvanceBoundNativeAnchor(ctx, ng, runtimeID, p.Journal())
+			if e == nil {
+				result = wire.ProjectNative(v)
+			}
 		case *wire.Empty:
-			if r.URL.Path == wire.ClaimPath {
+			if r.URL.Path == wire.NativeBeginPath {
+				var id uuid.UUID
+				id, e = journal.BeginNativeSession(ctx, ng)
+				result = wire.Creation{ID: id}
+			} else if r.URL.Path == wire.NativeReadPath {
+				var v *interactive.NativeSessionView
+				v, e = journal.NativeSession(ctx, ng)
+				var state wire.NativeState
+				if v != nil {
+					projected := wire.ProjectNative(*v)
+					state.Session = &projected
+				}
+				result = state
+			} else if r.URL.Path == wire.NativeAnchorPath {
+				var v interactive.NativeSessionView
+				v, e = journal.EnsureNativeAnchor(ctx, ng, runtimeID)
+				if e == nil {
+					result = wire.ProjectNative(v)
+				}
+			} else if r.URL.Path == wire.ClaimPath {
 				var command *interactive.CommandDelivery
 				command, e = journal.ClaimCommand(ctx, guard, authorized.canaries)
 				if e == nil {
@@ -190,7 +248,7 @@ func (b *Broker) newInteractiveWorkloadHandler(verifier *interactiveWorkloadVeri
 		} else if p, ok := payload.(*wire.ClaimCheck); ok {
 			check = p
 		}
-		if check != nil && journal.CheckClaim(ctx, b.interactiveJournalGuard(current.auth, keys, proof, bearer), check.ID, check.Kind) != nil {
+		if check != nil && journal.CheckClaim(ctx, journal.BoundNativeGuard(nativeGuard(current.auth), runtimeID, false), check.ID, check.Kind) != nil {
 			privateInteractiveFailure(w, 403, "denied")
 			return
 		}
@@ -200,6 +258,10 @@ func (b *Broker) newInteractiveWorkloadHandler(verifier *interactiveWorkloadVeri
 
 func validInteractivePayload(p any) bool {
 	switch v := p.(type) {
+	case *wire.Binding:
+		return v.Valid()
+	case *wire.Advance:
+		return v.Revision >= 2 && len(v.Receipts) <= 32
 	case *wire.Completed:
 		return v.Valid()
 	case *wire.Empty:
@@ -258,6 +320,10 @@ func (b *Broker) newInteractiveWorkloadServer(addr string, identity tls.Certific
 	if e != nil {
 		return nil, e
 	}
+	h, e = b.newInteractiveRuntimeHandler(verifier, keys, h)
+	if e != nil {
+		return nil, e
+	}
 	host, port, e := net.SplitHostPort(addr)
 	n, pe := strconv.Atoi(port)
 	ip := net.ParseIP(host)
@@ -267,5 +333,5 @@ func (b *Broker) newInteractiveWorkloadServer(addr string, identity tls.Certific
 	roots := x509.NewCertPool()
 	roots.AddCert(verifier.issuer)
 	return &http.Server{Addr: addr, Handler: h, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{identity}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots},
-		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: privateInteractiveRequestTime + 5*time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}, nil
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: maximumInferenceTime + 10*time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}, nil
 }
