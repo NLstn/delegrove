@@ -300,6 +300,13 @@ func testBrokerWorkspaceAgentBoundary(t *testing.T, mode string) {
 	request := ProvisionRequest{ExecutionID: r.ExecutionID, SessionID: r.SessionID, Fence: r.Fence, PodUID: agent.PodUID, CSR: csr}
 	sendProvision(t, client, controller.URL, "/internal/workloads/provision", request, 403)
 	must(j.RequestAgentCredential(ctx, r, agent.PodUID))
+	// Disposable metadata mutation only: a reserved mode must not gain
+	// an ordinary provider ticket through the existing mTLS provisioner.
+	if mode == "plain" {
+		must(x.f.db.Model(&model.ExecutionWorkspace{}).Where("execution_id = ?", r.ExecutionID).Update("agent_run_mode", env.WorkspaceInteractiveV1).Error)
+		sendProvision(t, client, controller.URL, "/internal/workloads/provision", request, 403)
+		must(x.f.db.Model(&model.ExecutionWorkspace{}).Where("execution_id = ?", r.ExecutionID).Update("agent_run_mode", "").Error)
+	}
 	res := sendProvision(t, client, controller.URL, "/internal/workloads/provision", request, 200)
 	sendProvision(t, client, controller.URL, "/internal/workloads/provision", request, 403)
 	must(j.RequestPhaseSecret(ctx, r, agent))
@@ -307,6 +314,12 @@ func testBrokerWorkspaceAgentBoundary(t *testing.T, mode string) {
 	agentClient := inferenceClient(t, server, tls.Certificate{Certificate: [][]byte{res.Certificate, res.Issuer}, PrivateKey: key})
 	response, e := proxyRequest(t, agentClient, server.URL, res.Ticket, "GET", "/v1/models", "")
 	models := readProxy(t, response, e, 200)
+	if mode == "plain" {
+		must(x.f.db.Model(&model.ExecutionWorkspace{}).Where("execution_id = ?", r.ExecutionID).Update("agent_run_mode", env.WorkspaceInteractiveV1).Error)
+		response, e = proxyRequest(t, agentClient, server.URL, res.Ticket, "GET", "/v1/models", "")
+		readProxy(t, response, e, 403)
+		must(x.f.db.Model(&model.ExecutionWorkspace{}).Where("execution_id = ?", r.ExecutionID).Update("agent_run_mode", "").Error)
+	}
 	replacement := inferenceClient(t, server, workloadCA.credential(t, agentRef))
 	response, e = proxyRequest(t, replacement, server.URL, res.Ticket, "GET", "/v1/models", "")
 	readProxy(t, response, e, 403)
