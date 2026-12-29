@@ -10,7 +10,7 @@ import (
 // ManagedSchemaRevision is the deployment schema contract. Bump it with every
 // incompatible or additive PostgreSQL model change after the pilot baseline.
 // A migration job owns DDL; the API only reads the committed revision.
-const ManagedSchemaRevision = 5
+const ManagedSchemaRevision = 6
 
 type schemaRevision struct {
 	ID       int `gorm:"primaryKey;autoIncrement:false"`
@@ -92,7 +92,7 @@ func CheckManagedManagementRole(db *gorm.DB) error {
 	if err := CheckManagedRuntimeRole(db); err != nil {
 		return err
 	}
-	for _, table := range []string{"interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions"} {
+	for _, table := range []string{"interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants"} {
 		var allowed bool
 		if err := db.Raw(`SELECT has_any_column_privilege(current_user, ?, 'SELECT,INSERT,UPDATE,REFERENCES') OR has_table_privilege(current_user, ?, 'DELETE,TRUNCATE,TRIGGER')`, table, table).Scan(&allowed).Error; err != nil || allowed {
 			return errors.New("managed management API must not have private interactive journal access")
