@@ -32,7 +32,9 @@ import (
 	"github.com/nlstn/delegrove/backend/internal/runtimegrant"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -40,7 +42,16 @@ import (
 // grant persistence, real native GitHub fixture and encrypted journal. Its
 // synthetic reserved agent receipt is NOT an installed runtime attestation.
 func TestPrivateInteractiveSourceAuthorization(t *testing.T) {
-	f := makeGitHubBrokerFixture(t)
+	t.Run("typed", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, "", false) })
+	if binary := os.Getenv("DELEGROVE_TEST_OPENCODE"); binary != "" {
+		t.Run("native", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, binary, false) })
+		t.Run("lost-native-create", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, binary, true) })
+	}
+}
+func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lostCreate bool) {
+	x := makeInferenceFixture(t)
+	x.f.b = x.broker
+	f := makeGitHubBrokerFixtureOn(t, x.f)
 	admin := f.f.db
 	ctx := t.Context()
 	must := func(e error) {
@@ -128,7 +139,6 @@ func TestPrivateInteractiveSourceAuthorization(t *testing.T) {
 		fp := sha256.Sum256(der)
 		return tls.Certificate{Certificate: [][]byte{der, interactiveCA.cert.Raw}, PrivateKey: key}, hex.EncodeToString(fp[:])
 	}
-	credential, leafDigest := makeCredential()
 	var w model.ExecutionWorkspace
 	must(admin.Take(&w, "execution_id = ?", ref.ExecutionID).Error)
 	var allocation kube.WorkspacePlan
@@ -137,7 +147,7 @@ func TestPrivateInteractiveSourceAuthorization(t *testing.T) {
 	prior := now.Add(-time.Millisecond)
 	name := workspace.ExpectedPhaseName(ref.ExecutionID, ref.Fence, workspace.Agent)
 	planDigest := strings.Repeat("e", 64)
-	phase := model.WorkspacePhase{ExecutionID: ref.ExecutionID, Phase: workspace.Agent, LaunchFence: ref.Fence, NamespaceUID: w.NamespaceUID, PodName: name, PlanDigest: planDigest, RunSeconds: 60, PodUID: pod.String(), CreateRequestedAt: &prior, BoundAt: &prior, ActivationRequestedAt: &prior, ActivatedAt: &prior, AgentCredentialRequestedAt: &prior, CredentialIssuedAt: &prior, CredentialDigest: leafDigest, CredentialExpiresAt: &certificateExpiry}
+	phase := model.WorkspacePhase{ExecutionID: ref.ExecutionID, Phase: workspace.Agent, LaunchFence: ref.Fence, NamespaceUID: w.NamespaceUID, PodName: name, PlanDigest: planDigest, RunSeconds: 60, PodUID: pod.String(), CreateRequestedAt: &prior, BoundAt: &prior, ActivationRequestedAt: &prior, ActivatedAt: &prior}
 	receipt := model.ExternalWorkload{ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, Binding: ref.Binding, LaunchFence: ref.Fence, Namespace: allocation.Namespace, NamespaceUID: w.NamespaceUID, Name: name, PlanDigest: planDigest, RunSeconds: 60, PodUID: pod.String(), PlannedAt: prior, CreateRequestedAt: &prior, BoundAt: &prior, ActivationRequestedAt: &prior, ActivatedAt: &prior}
 	must(admin.Create(&phase).Error)
 	must(admin.Create(&receipt).Error)
@@ -150,12 +160,105 @@ func TestPrivateInteractiveSourceAuthorization(t *testing.T) {
 		private.github = b.github
 		b = private
 	}
-	binding := runtimegrant.RuntimeBinding{Scope: runtimegrant.Scope{SessionID: ref.SessionID, ExecutionID: ref.ExecutionID, OwnerID: f.f.alice.Owner, TeamID: f.f.alice.Team, Fence: ref.Fence}, HolderID: ref.HolderID, PodID: pod, Installation: ref.Binding, InputDigest: input.Pin.Digest, PhasePlanDigest: planDigest, CertificateDigest: leafDigest, AccessEpoch: w.AccessRevision, Mode: env.WorkspaceInteractiveV1}
 	keys, e := runtimegrant.NewRuntimeCapabilityKeyring("control", map[string][]byte{"control": bytes.Repeat([]byte{92}, 32)})
 	must(e)
-	_, secrets, e := workspace.New(controlDB).MintInteractiveRuntimeGrant(ctx, ref, keys, func(*gorm.DB) (runtimegrant.RuntimeBinding, time.Time, error) { return binding, certificateExpiry, nil })
+	authority, e := newInteractiveWorkloadAuthority(interactiveCA.cert, controllerCA.cert, legacyCA.cert, phaseCA.cert, interactiveCA.key, ref.Binding)
 	must(e)
-	must(admin.Model(&model.WorkspacePhase{}).Where("execution_id = ? AND phase = ?", ref.ExecutionID, workspace.Agent).Updates(map[string]any{"secret_create_requested_at": now, "secret_observed_at": now, "secret_uid": uuid.NewString(), "secret_data_digest": strings.Repeat("a", 64)}).Error)
+	if _, e = newInteractiveWorkloadAuthority(interactiveCA.cert, controllerCA.cert, legacyCA.cert, interactiveCA.cert, interactiveCA.key, ref.Binding); e == nil {
+		t.Fatal("transfer CA reused as private interactive issuer")
+	}
+	handler, e := authority.handler(b, "litellm-personal", keys)
+	must(e)
+	issueServer := httptest.NewUnstartedServer(handler)
+	issueServer.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: controllerCA.pool}
+	issueServer.StartTLS()
+	defer issueServer.Close()
+	requestKey, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	must(e)
+	csr, e := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, requestKey)
+	must(e)
+	issueReq := interactiveIssueRequest{ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, Fence: ref.Fence, PodID: pod, CSR: csr}
+	issuerClient := inferenceClient(t, issueServer, controllerCredential(t, controllerCA, ref.Binding, ref.HolderID))
+	sendIssue := func(client *http.Client, req interactiveIssueRequest, want int) interactiveIssueResponse {
+		t.Helper()
+		raw, e := json.Marshal(req)
+		must(e)
+		response, e := client.Post(issueServer.URL+privateInteractiveIssuePath, "application/json", bytes.NewReader(raw))
+		must(e)
+		defer response.Body.Close()
+		if response.StatusCode != want {
+			t.Fatalf("interactive issuer status=%d want=%d", response.StatusCode, want)
+		}
+		var out interactiveIssueResponse
+		if want == 200 {
+			must(wire.DecodeCanonical(response.Body, &out))
+		}
+		return out
+	}
+	sendIssue(inferenceClient(t, issueServer, controllerCredential(t, controllerCA, ref.Binding, uuid.New())), issueReq, 403)
+	wrong := issueReq
+	wrong.PodID = uuid.New()
+	sendIssue(issuerClient, wrong, 403)
+	badCSR, e := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{DNSNames: []string{"unauthorized.test"}}, requestKey)
+	must(e)
+	wrong = issueReq
+	wrong.CSR = badCSR
+	sendIssue(issuerClient, wrong, 403)
+	// The signing control process cannot fabricate the coordinator's
+	// positive credential request. Use the actual separately restricted
+	// worker login to commit intent before calling the issuer.
+	sendIssue(issuerClient, issueReq, 403)
+	workerDB := admin
+	id := workspace.PhaseIdentity{ExecutionID: w.ExecutionID, Binding: w.Binding, LaunchFence: w.LaunchFence, NamespaceUID: w.NamespaceUID, ClaimUID: w.ClaimUID, PVUID: w.PVUID, VolumeDigest: w.VolumeDigest, Phase: workspace.Agent, Name: name, PlanDigest: planDigest, PodUID: pod.String()}
+	if os.Getenv("DELEGROVE_TEST_POSTGRES") != "" {
+		if e = workspace.New(controlDB).RequestInteractiveCredential(ctx, ref, id); e == nil {
+			t.Fatal("signer fabricated worker intent")
+		}
+		workerDB, e = gorm.Open(postgres.Open(processRole(t, admin)), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+		must(e)
+		pool, e := workerDB.DB()
+		must(e)
+		t.Cleanup(func() { _ = pool.Close() })
+	}
+	must(workspace.New(workerDB).RequestInteractiveCredential(ctx, ref, id))
+	if e = workspace.New(workerDB).RequestInteractiveCredential(ctx, ref, id); e == nil {
+		t.Fatal("worker repeated issuance intent")
+	}
+	issued := sendIssue(issuerClient, issueReq, 200)
+	// Retry resembles a lost issuance response and must never return
+	// plaintext, nor mint a second generation.
+	sendIssue(issuerClient, issueReq, 403)
+	leaf, e := x509.ParseCertificate(issued.Certificate)
+	must(e)
+	certificateExpiry = leaf.NotAfter.UTC()
+	fp := sha256.Sum256(leaf.Raw)
+	leafDigest := hex.EncodeToString(fp[:])
+	if !requestKey.PublicKey.Equal(leaf.PublicKey) || leaf.CheckSignatureFrom(interactiveCA.cert) != nil || !bytes.Equal(issued.Issuer, interactiveCA.cert.Raw) || issued.ExpiresMillis != leaf.NotAfter.UnixMilli() {
+		t.Fatal("issuer exact CSR and expiry witness")
+	}
+	credential := tls.Certificate{Certificate: [][]byte{issued.Certificate, issued.Issuer}, PrivateKey: requestKey}
+	var persisted model.InteractiveRuntimeGrant
+	must(admin.Take(&persisted, "execution_id = ?", ref.ExecutionID).Error)
+	if persisted.Generation != issued.Generation || persisted.CertificateDigest != leafDigest || persisted.PodID != pod || persisted.ExpiresMillis != issued.ExpiresMillis || !persisted.ModelPin().Valid() {
+		t.Fatal("issued material not pinned before delivery")
+	}
+	secrets := runtimegrant.RuntimeGrantSecrets{LocalCapability: issued.LocalCapability, ServerPassword: issued.NativePassword, InteractiveBearer: issued.Bearer}
+	// The phase remains synthetic. Actual worker-role journal transitions
+	// are used for its one-time Secret request and observed receipt, but
+	// no installed interactive Pod is being claimed.
+	binding := runtimegrant.RuntimeBinding{Scope: runtimegrant.Scope{SessionID: ref.SessionID, ExecutionID: ref.ExecutionID, OwnerID: f.f.alice.Owner, TeamID: f.f.alice.Team, Fence: ref.Fence}, HolderID: ref.HolderID, PodID: pod, Installation: ref.Binding, InputDigest: input.Pin.Digest, PhasePlanDigest: planDigest, CertificateDigest: leafDigest, AccessEpoch: w.AccessRevision, Mode: env.WorkspaceInteractiveV1}
+	authBefore := func() error {
+		_, e := workspace.New(controlDB).AuthorizeInteractiveRuntime(ctx, ref, keys, func(*gorm.DB) (runtimegrant.RuntimeBinding, time.Time, error) { return binding, certificateExpiry, nil }, secrets.InteractiveBearer)
+		return e
+	}
+	if e = authBefore(); e == nil {
+		t.Fatal("unobserved interactive Secret accepted")
+	}
+	must(workspace.New(workerDB).RequestPhaseSecret(ctx, ref, id))
+	if e = authBefore(); e == nil {
+		t.Fatal("mere Secret intent accepted")
+	}
+	must(workspace.New(workerDB).ObservePhaseSecret(ctx, ref, id, kube.WorkspacePhaseSecretReceipt{Name: name + "-agent", UID: types.UID(uuid.NewString()), CertificateDigest: leafDigest, DataDigest: strings.Repeat("a", 64)}))
 	verifier, e := newInteractiveWorkloadVerifier(interactiveCA.cert, controllerCA.cert, legacyCA.cert, ref.Binding)
 	must(e)
 	journalKeys, e := interactive.NewKeyring(artifact.ResultKeyring{Active: "result", Keys: map[string][]byte{"result": bytes.Repeat([]byte{39}, 32)}})
@@ -186,7 +289,12 @@ func TestPrivateInteractiveSourceAuthorization(t *testing.T) {
 				return
 			}
 		}
-		_, e = journal.AppendCompleted(r.Context(), b.interactiveJournalGuard(authorized.auth, keys, proof, bearer), "assistant-message:msg_fixture", []string{"synthetic reply " + githubAliceToken}, authorized.canaries)
+		// Check the source guard transactionally without fabricating a
+		// native event before the durable native runtime is established.
+		e = b.trustedTx(r.Context(), func(tx *gorm.DB) error {
+			_, e := b.interactiveJournalGuard(authorized.auth, keys, proof, bearer)(tx)
+			return e
+		})
 		if e != nil {
 			rw.WriteHeader(403)
 			return
@@ -232,11 +340,6 @@ func TestPrivateInteractiveSourceAuthorization(t *testing.T) {
 	must(admin.Model(&model.SourceStageReceipt{}).Where("execution_id = ?", ref.ExecutionID).Update("git_tree", strings.Repeat("0", 40)).Error)
 	call(client, secrets.InteractiveBearer, 403)
 	must(admin.Model(&model.SourceStageReceipt{}).Where("execution_id = ?", ref.ExecutionID).Update("git_tree", originalSource.GitTree).Error)
-	replay, e := journal.Replay(ctx, f.f.alice, ref.SessionID, 0, func(*gorm.DB, model.Scope, uuid.UUID) error { return nil })
-	must(e)
-	if len(replay.Items) != 1 || strings.Contains(replay.Items[0].Event.Text, githubAliceToken) || !replay.Items[0].Event.Redacted {
-		t.Fatal("exact encrypted dedupe/redaction not proved")
-	}
 
 	// Exercise the real typed private handler and outbound bridge client,
 	// not a test replica of their protocol. Both use the same verified
@@ -245,14 +348,14 @@ func TestPrivateInteractiveSourceAuthorization(t *testing.T) {
 	must(e)
 	// Synthetic one-response loss hooks. Real typed handler is otherwise
 	// used unchanged. A lost receipt may be retried, never the native action.
-	var dropMessageReceipt, dropPermissionReceipt, dropCompletedReceipt atomic.Bool
+	var dropMessageReceipt, dropPermissionReceipt, dropCompletedReceipt, dropAdvanceReceipt atomic.Bool
 	typedServer := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == wire.MessageReceiptPath && dropMessageReceipt.Swap(false) {
 			privateInteractiveFailure(rw, 503, "unavailable")
 			return
 		}
 		if r.URL.Path == wire.PermissionReceiptPath && dropPermissionReceipt.Swap(false) ||
-			r.URL.Path == wire.CompletedPath && dropCompletedReceipt.Swap(false) {
+			r.URL.Path == wire.CompletedPath && dropCompletedReceipt.Swap(false) || r.URL.Path == wire.NativeAdvancePath && dropAdvanceReceipt.Swap(false) {
 			// Commit the actual journal write, but lose only its response.
 			rec := httptest.NewRecorder()
 			actual.ServeHTTP(rec, r)
@@ -311,24 +414,72 @@ func TestPrivateInteractiveSourceAuthorization(t *testing.T) {
 	wrongBridge, e := wire.NewClient(typedServer.URL, roots, credential, secrets.LocalCapability)
 	must(e)
 	defer wrongBridge.Close()
-	if _, e = wrongBridge.Claim(ctx); !errors.Is(e, interactive.ErrDenied) {
+	if _, e = wrongBridge.ReadNative(ctx); !errors.Is(e, interactive.ErrDenied) {
 		t.Fatal("local capability accepted", e)
 	}
 	if f.reads.Load() != before {
 		t.Fatal("invalid typed requests touched upstream")
 	}
-	// Typed completed message append and exact duplicate return one
-	// retained event. The source ID is never a user-supplied scope.
-	part := wire.Completed{MessageID: "msg_fixture2", Parts: []string{"typed result ", githubAliceToken}}
-	added, e := bridge.Append(ctx, part)
-	must(e)
-	repeated, e := bridge.Append(ctx, part)
-	must(e)
-	if added.Sequence != 2 || added.Duplicate || repeated.Sequence != 2 || !repeated.Duplicate {
-		t.Fatal("typed dedupe mismatch")
-	}
 	scope := interactive.Scope{SessionID: ref.SessionID, ExecutionID: ref.ExecutionID, OwnerID: f.f.alice.Owner, TeamID: f.f.alice.Team, Fence: ref.Fence}
 	ownerGuard := fixtureMessageOwner(scope)
+	if binary != "" {
+		actualInput, e := runner.DecodeWorkspaceAgentInput(input.Data, input.Pin.Digest)
+		must(e)
+		nativeInference, e := b.newInteractiveInferenceHandler(verifier, keys)
+		must(e)
+		inferenceServer := httptest.NewUnstartedServer(nativeInference)
+		inferenceServer.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: interactiveCA.pool}
+		inferenceServer.StartTLS()
+		defer inferenceServer.Close()
+		inferenceRoots := x509.NewCertPool()
+		inferenceRoots.AddCert(inferenceServer.Certificate())
+		tr, e := runner.InteractiveInferenceTransport(inferenceRoots, credential)
+		must(e)
+		defer tr.CloseIdleConnections()
+		localInference, e := runner.InteractiveInferenceBridge(inferenceServer.URL, tr, secrets.LocalCapability, secrets.InteractiveBearer)
+		must(e)
+		loopback := httptest.NewServer(localInference)
+		defer loopback.Close()
+		testActualTypedNativeBridge(t, binary, actualInput, bridge, journal, scope, secrets, &dropMessageReceipt, &dropPermissionReceipt, &dropCompletedReceipt, &dropAdvanceReceipt, lostCreate, x, loopback.URL)
+		if !lostCreate {
+			var attempts int64
+			if e = admin.Model(&model.InferenceAttempt{}).Where("execution_id = ? AND state = ? AND generation_id = ?", ref.ExecutionID, "completed", persisted.ModelGenerationID).Count(&attempts).Error; e != nil || attempts < 2 {
+				t.Fatal("actual native model calls not attributed", e)
+			}
+		}
+		return
+	}
+	testPrivateInteractiveInference(t, b, admin, x, verifier, keys, interactiveCA, credential, secrets, persisted, false)
+	unbound, e := bridge.ForNativeSession("ses_fixture")
+	must(e)
+	if _, e = unbound.Claim(ctx); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("unbound claim", e)
+	}
+	intent, e := bridge.BeginNative(ctx)
+	must(e)
+	if _, e = bridge.BeginNative(ctx); !errors.Is(e, interactive.ErrAmbiguous) {
+		t.Fatal("duplicate create", e)
+	}
+	if _, e = bridge.ReadNative(ctx); !errors.Is(e, interactive.ErrAmbiguous) {
+		t.Fatal("unwitnessed creation", e)
+	}
+	view, e := bridge.BindNative(ctx, wire.Binding{ID: intent, SessionID: "ses_fixture"})
+	must(e)
+	if view.Revision != 1 || view.Anchor != "" {
+		t.Fatal("unexpected initial binding")
+	}
+	if _, e = bridge.BindNative(ctx, wire.Binding{ID: intent, SessionID: "ses_other"}); !errors.Is(e, interactive.ErrConflict) {
+		t.Fatal("replacement bound", e)
+	}
+	foreign, e := bridge.ForNativeSession("ses_other")
+	must(e)
+	if _, e = foreign.Claim(ctx); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("foreign native claim", e)
+	}
+	bridge = unbound
+	if _, e = bridge.Append(ctx, wire.Completed{MessageID: "msg_before", Parts: []string{"invalid"}}); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("unanchored append", e)
+	}
 	messageID := uuid.New()
 	_, e = journal.AdmitMessage(ctx, ownerGuard, messageID, "synthetic exact input")
 	must(e)
@@ -357,6 +508,46 @@ func TestPrivateInteractiveSourceAuthorization(t *testing.T) {
 	if e = bridge.CheckClaim(ctx, wire.ClaimCheck{ID: messageID, Kind: "message"}); e == nil {
 		t.Fatal("acknowledged message redispatch check succeeded")
 	}
+	part := wire.Completed{MessageID: "msg_fixture2", Parts: []string{"typed result ", githubAliceToken}}
+	added, e := bridge.Append(ctx, part)
+	must(e)
+	repeated, e := bridge.Append(ctx, part)
+	must(e)
+	if added.Sequence != 1 || added.Duplicate || repeated.Sequence != 1 || !repeated.Duplicate {
+		t.Fatal("typed dedupe mismatch")
+	}
+	anchored, e := bridge.EnsureAnchor(ctx)
+	must(e)
+	if anchored.Anchor != claimed.RuntimeMessageID || anchored.Revision != 2 || anchored.LastEventSequence != 0 {
+		t.Fatal("initial anchor not atomic with append")
+	}
+	replay, e := journal.Replay(ctx, f.f.alice, ref.SessionID, 0, func(*gorm.DB, model.Scope, uuid.UUID) error { return nil })
+	must(e)
+	if len(replay.Items) != 1 || strings.Contains(replay.Items[0].Event.Text, githubAliceToken) || !replay.Items[0].Event.Redacted {
+		t.Fatal("exact encrypted dedupe/redaction not proved")
+	}
+	// A mismatched native session may not append, acknowledge, advance,
+	// inspect pending messages or check a claim under the valid TLS grant.
+	if _, e = foreign.Append(ctx, part); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("foreign append", e)
+	}
+	if _, e = foreign.ClaimedMessage(ctx); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("foreign claimed message", e)
+	}
+	if _, e = foreign.ObserveMessage(ctx, wire.MessageReceipt{ID: messageID, RuntimeMessageID: claimed.RuntimeMessageID, Text: "synthetic exact input"}); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("foreign acknowledgement", e)
+	}
+	advance := wire.Advance{Revision: anchored.Revision, OldAnchor: anchored.Anchor, NewAnchor: "msg_idle", Receipts: []wire.EventReceipt{{MessageID: part.MessageID, Sequence: added.Sequence}}}
+	if _, e = foreign.AdvanceAnchor(ctx, advance); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("foreign advance", e)
+	}
+	advanced, e := bridge.AdvanceAnchor(ctx, advance)
+	must(e)
+	again, e := bridge.AdvanceAnchor(ctx, advance)
+	must(e)
+	if advanced != again || advanced.LastEventSequence != 1 {
+		t.Fatal("lost anchor ack advanced twice")
+	}
 	// Qualified pending read, one durable owner decision and native
 	// observation through the typed transport. No alternate permission
 	// action or broad grant is representable.
@@ -376,11 +567,7 @@ func TestPrivateInteractiveSourceAuthorization(t *testing.T) {
 	if d, e = bridge.Claim(ctx); e != nil || d != nil {
 		t.Fatal("unexpected pending command", e)
 	}
-	if binary := os.Getenv("DELEGROVE_TEST_OPENCODE"); binary != "" {
-		actualInput, e := runner.DecodeWorkspaceAgentInput(input.Data, input.Pin.Digest)
-		must(e)
-		testActualTypedNativeBridge(t, binary, actualInput, bridge, journal, scope, secrets, &dropMessageReceipt, &dropPermissionReceipt, &dropCompletedReceipt)
-	}
+	testPrivateInteractiveInference(t, b, admin, x, verifier, keys, interactiveCA, credential, secrets, persisted, true)
 	// Revoke upstream access AFTER one durable claim but before response.
 	// The second source proof fails; no plaintext is delivered and the
 	// claimed command remains explicitly ambiguous after restoring access.
