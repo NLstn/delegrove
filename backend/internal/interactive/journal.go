@@ -143,6 +143,9 @@ func cursor(tx *gorm.DB, sessionID uuid.UUID, owner model.Scope, create bool) (m
 		if tx.Model(&model.InteractivePermission{}).Where("session_id = ?", sessionID).Count(&count).Error != nil || count != 0 {
 			return c, ErrUnavailable
 		}
+		if tx.Model(&model.InteractiveFinish{}).Where("session_id = ?", sessionID).Count(&count).Error != nil || count != 0 {
+			return c, ErrUnavailable
+		}
 		if tx.Model(&model.InteractiveNativeSession{}).Where("session_id = ?", sessionID).Count(&count).Error != nil || count != 0 {
 			return c, ErrUnavailable
 		}
@@ -250,6 +253,9 @@ func (j *Journal) AppendCompleted(ctx context.Context, guard LiveGuard, source s
 			}
 			out = AppendResult{r.Sequence, true}
 			return nil
+		}
+		if err = finishAllowsNewActivity(tx, scope); err != nil {
+			return err
 		}
 		if c.LastSequence == math.MaxInt64 {
 			return ErrUnavailable
