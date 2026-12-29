@@ -504,7 +504,36 @@ func verifyRevokedLiveCase(t *testing.T, ctx context.Context, admin *kubernetes.
 	}
 	operator := model.User{ID: uuid.New(), Issuer: "https://identity.example.test", Subject: "pilot-fixture-admin", Email: "pilot-fixture-admin@example.test", PlatformAdmin: true}
 	combinedMust(t, f.f.db.Create(&operator).Error)
-	combinedMust(t, access.New(f.f.db).SetManualRole(ctx, operator.ID, revoked.Scope.Team, revoked.Scope.Owner, ""))
+	accessStore := access.New(f.f.db)
+	// Exercise the real restricted worker and TLS broker after an unrelated
+	// authorization mutation. Require a later heartbeat and a still-open
+	// provider stream before the actual membership revocation.
+	combinedMust(t, accessStore.SetManualRole(ctx, operator.ID, second.Scope.Team, second.Scope.Owner, model.TeamAdmin))
+	combinedMust(t, accessStore.SetManualRole(ctx, operator.ID, second.Scope.Team, second.Scope.Owner, model.TeamAdmin))
+	previousExpiry := lease.ExpiresAt
+	waitHeartbeat := time.Now().Add(12 * time.Second)
+	for {
+		select {
+		case <-hold.done:
+			t.Fatal("unrelated team change stopped active provider")
+		case <-ctx.Done():
+			t.Fatal("fixture timed out before independent heartbeat")
+		default:
+		}
+		combinedMust(t, f.f.db.Take(&lease, "execution_id = ?", r.ExecutionID).Error)
+		if lease.Phase != "executing" || lease.Fence != r.Fence || lease.HolderID != r.HolderID {
+			t.Fatal("unrelated team change disturbed active reservation")
+		}
+		if lease.ExpiresAt.After(previousExpiry) && time.Until(waitHeartbeat) < 9*time.Second {
+			break
+		}
+		if time.Now().After(waitHeartbeat) {
+			t.Fatal("no independent live heartbeat after unrelated change")
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	t.Log("Actual private worker and held inference survived unrelated team change")
+	combinedMust(t, accessStore.SetManualRole(ctx, operator.ID, revoked.Scope.Team, revoked.Scope.Owner, ""))
 	callsAtRevocation := hold.calls.Load()
 	if got, e := results.Get(ctx, first.Scope, first.Ref.ExecutionID); !errors.Is(e, artifact.ErrArtifactDenied) || len(got.Patch) != 0 {
 		t.Fatal("revoked member retained access to previous patch")
