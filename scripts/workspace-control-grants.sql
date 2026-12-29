@@ -27,6 +27,8 @@ GRANT SELECT, INSERT, UPDATE (last_sequence, replay_floor, last_command_sequence
 GRANT SELECT, INSERT, DELETE ON interactive_events TO delegrove_workspace_control;
 -- Only command transition evidence may be changed after admission.
 GRANT SELECT, INSERT, DELETE, UPDATE (state, claimed_millis, acknowledged_millis) ON interactive_commands TO delegrove_workspace_control;
+-- Permission rows cannot change source, scope, or encrypted data.
+GRANT SELECT, INSERT, DELETE, UPDATE (decision_id) ON interactive_permissions TO delegrove_workspace_control;
 GRANT INSERT, SELECT (id) ON session_events TO delegrove_workspace_control;
 GRANT INSERT, SELECT (execution_id) ON execution_usage TO delegrove_workspace_control;
 COMMIT;
