@@ -24,8 +24,8 @@ import (
 // Its destination, methods and paths are fixed and typed, never selected
 // by an agent, prompt, source event or browser.
 type Client struct {
-	origin, bearer string
-	http           *http.Client
+	origin, bearer, sessionID string
+	http                      *http.Client
 }
 
 func (*Client) String() string   { return "[private interactive bridge client]" }
@@ -63,6 +63,14 @@ func (c *Client) Close() {
 func (c *Client) call(ctx context.Context, path string, p, out any) error {
 	if c == nil || c.http == nil {
 		return interactive.ErrUnavailable
+	}
+	switch path {
+	case NativeBeginPath, NativeBindPath, NativeReadPath:
+	default:
+		if !nativeSession.MatchString(c.sessionID) {
+			return ErrInvalid
+		}
+		p = Bound{SessionID: c.sessionID, Request: p}
 	}
 	raw, e := json.Marshal(p)
 	if e != nil || len(raw) > MaxBody {
