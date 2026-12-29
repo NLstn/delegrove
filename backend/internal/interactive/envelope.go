@@ -39,8 +39,8 @@ func (s Scope) valid() bool {
 }
 
 type eventKeys struct {
-	cipher, commandCipher, permissionCipher                       cipher.AEAD
-	source, content, command, permissionSource, permissionContent []byte
+	cipher, commandCipher, permissionCipher, nativeCipher                        cipher.AEAD
+	source, content, command, permissionSource, permissionContent, nativeContent []byte
 }
 
 // Derive independent, versioned domains from the operator's result keyring.
@@ -119,7 +119,24 @@ func NewKeyring(root artifact.ResultKeyring) (*Keyring, error) {
 		if err != nil {
 			return nil, ErrUnavailable
 		}
-		out.keys[id] = eventKeys{cipher: aead, commandCipher: commandAEAD, permissionCipher: permissionAEAD, source: src, content: content, command: command, permissionSource: permissionSource, permissionContent: permissionContent}
+		nativeRaw, err := derive("native-session-encryption")
+		if err != nil {
+			return nil, ErrUnavailable
+		}
+		nativeBlock, err := aes.NewCipher(nativeRaw)
+		clear(nativeRaw)
+		if err != nil {
+			return nil, ErrUnavailable
+		}
+		nativeAEAD, err := cipher.NewGCMWithRandomNonce(nativeBlock)
+		if err != nil {
+			return nil, ErrUnavailable
+		}
+		nativeContent, err := derive("native-session-content")
+		if err != nil {
+			return nil, ErrUnavailable
+		}
+		out.keys[id] = eventKeys{cipher: aead, commandCipher: commandAEAD, permissionCipher: permissionAEAD, source: src, content: content, command: command, permissionSource: permissionSource, permissionContent: permissionContent, nativeCipher: nativeAEAD, nativeContent: nativeContent}
 	}
 	return out, nil
 }
