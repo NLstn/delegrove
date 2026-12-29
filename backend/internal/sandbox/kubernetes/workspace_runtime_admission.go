@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	env "github.com/nlstn/delegrove/backend/internal/environment"
 	admission "k8s.io/api/admissionregistration/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -16,9 +17,19 @@ const WorkspaceRuntimeUIDLabel = "delegrove.io/workspace-runtime-uid"
 // WorkspaceRuntimeImages pins each executable to its reviewed immutable image.
 type WorkspaceRuntimeImages struct {
 	Transfer, Agent, Bridge string
+	RunMode                 string `json:",omitempty"`
+	InteractiveInstallation string `json:",omitempty"`
+	InteractiveIssuerDigest string `json:",omitempty"`
 }
 
 func (i WorkspaceRuntimeImages) Validate(probe string) error {
+	if i.RunMode == env.WorkspaceInteractiveV1 {
+		if !strings.HasPrefix(i.InteractiveInstallation, "sha256:") || !exactSHA256(strings.TrimPrefix(i.InteractiveInstallation, "sha256:")) || !exactSHA256(i.InteractiveIssuerDigest) {
+			return ErrUncertain
+		}
+	} else if i.RunMode != "" || i.InteractiveInstallation != "" || i.InteractiveIssuerDigest != "" {
+		return ErrUncertain
+	}
 	seen := map[string]bool{probe: true}
 	for _, image := range []string{i.Transfer, i.Agent, i.Bridge} {
 		if !validFixtureImage(image) || seen[image] {
@@ -114,6 +125,9 @@ func WorkspaceRuntimeAdmissionObjects(sandbox Policy, images WorkspaceRuntimeIma
 			container, isFalse("c.securityContext.privileged"), noList("c.securityContext.capabilities.add"), noList("c.envFrom"), noList("c.volumeDevices"), noList("c.ports"), envValue)
 	}
 	agentLocalEnv := "c.name == 'opencode' && e.name == 'DELEGROVE_INFERENCE_TOKEN' && has(e.valueFrom.secretKeyRef) && e.valueFrom.secretKeyRef.name == object.metadata.name + '-agent' && e.valueFrom.secretKeyRef.key == 'local-capability' && " + isFalse("e.valueFrom.secretKeyRef.optional")
+	if images.RunMode == env.WorkspaceInteractiveV1 {
+		agentLocalEnv = "false"
+	}
 	hardenedContainers := containerSafe("object.spec.containers", agentLocalEnv) + " && (!has(object.spec.initContainers) || " + containerSafe("object.spec.initContainers", "false") + ")"
 	// The phase can mount only the PVC derived from its own exact Pod name
 	// and the same phase's exact authorized Secret. Kubernetes additionally
@@ -129,6 +143,10 @@ func WorkspaceRuntimeAdmissionObjects(sandbox Policy, images WorkspaceRuntimeIma
 	bridgeVolume := secretVolume("bridge-credentials", "-agent", "'broker-ca.pem','workload-cert.pem','workload-key.pem','broker-ticket'")
 	localVolume := secretVolume("local-capability", "-agent", "'local-capability'")
 	inputVolume := secretVolume("agent-input", "-agent", "'input.json'")
+	if images.RunMode == env.WorkspaceInteractiveV1 {
+		bridgeVolume = secretVolume("bridge-credentials", "-agent", "'broker-ca.pem','workload-cert.pem','workload-key.pem','interactive-bearer'")
+		localVolume = secretVolume("local-capability", "-agent", "'local-capability','native-password'")
+	}
 	// Name and path pairs are constrained so the agent cannot mount any
 	// bridge credential volume, even by changing the mount path.
 	mount := func(name, path string, ro bool) string {
@@ -153,18 +171,30 @@ func WorkspaceRuntimeAdmissionObjects(sandbox Policy, images WorkspaceRuntimeIma
 		"size(object.spec.containers[0].volumeMounts) == 3 && object.spec.containers[0].volumeMounts.all(m, "+mount("scratch", "/tmp", false)+" || "+mount("phase-credentials", "/run/phase", true)+" || ("+phase+" == 'collector' ? "+mount(workspaceVolume, workspaceMount, true)+" : "+mount(workspaceVolume, workspaceMount, false)+"))",
 		get("secrets", "object.metadata.name + '-transfer'"),
 	)
+	agentCommand, bridgeCommand := "/workspace-agent", "/inference-bridge"
+	agentMountCount := 4
+	agentMounts := mount(workspaceVolume, workspaceMount, false) + " || " + mount("scratch", "/scratch", false) + " || " + mount("scratch", "/tmp", false) + " || " + mount("agent-input", "/run/agent", true)
+	if images.RunMode == env.WorkspaceInteractiveV1 {
+		agentCommand, bridgeCommand = "/interactive-agent", "/interactive-bridge"
+		agentMountCount = 5
+		agentMounts += " || " + mount("local-capability", "/run/local", true)
+	}
 	agentShape := join(
-		"size(object.spec.containers) == 1 && object.spec.containers[0].name == 'opencode' && object.spec.containers[0].image == '"+images.Agent+"' && object.spec.containers[0].command == ['/workspace-agent']",
-		"has(object.spec.initContainers) && size(object.spec.initContainers) == 1 && object.spec.initContainers[0].name == 'inference-bridge' && object.spec.initContainers[0].image == '"+images.Bridge+"' && object.spec.initContainers[0].command == ['/inference-bridge'] && object.spec.initContainers[0].restartPolicy == 'Always'",
+		"size(object.spec.containers) == 1 && object.spec.containers[0].name == 'opencode' && object.spec.containers[0].image == '"+images.Agent+"' && object.spec.containers[0].command == ['"+agentCommand+"']",
+		"has(object.spec.initContainers) && size(object.spec.initContainers) == 1 && object.spec.initContainers[0].name == 'inference-bridge' && object.spec.initContainers[0].image == '"+images.Bridge+"' && object.spec.initContainers[0].command == ['"+bridgeCommand+"'] && object.spec.initContainers[0].restartPolicy == 'Always'",
 		"object.spec.activeDeadlineSeconds <= 600",
 		"size(object.spec.volumes) == 5 && object.spec.volumes.all(v, ("+allowedScratch+") || ("+allowedClaim+" && "+claimWritable+") || "+bridgeVolume+" || "+localVolume+" || "+inputVolume+")",
-		"size(object.spec.containers[0].volumeMounts) == 4 && object.spec.containers[0].volumeMounts.all(m, "+mount(workspaceVolume, workspaceMount, false)+" || "+mount("scratch", "/scratch", false)+" || "+mount("scratch", "/tmp", false)+" || "+mount("agent-input", "/run/agent", true)+")",
+		fmt.Sprintf("size(object.spec.containers[0].volumeMounts) == %d && object.spec.containers[0].volumeMounts.all(m, %s)", agentMountCount, agentMounts),
 		"size(object.spec.initContainers[0].volumeMounts) == 2 && object.spec.initContainers[0].volumeMounts.all(m, "+mount("bridge-credentials", "/run/bridge", true)+" || "+mount("local-capability", "/run/local", true)+")",
 		get("secrets", "object.metadata.name + '-agent'"),
 	)
 	annotations := "has(object.metadata.annotations) && 'delegrove.io/workspace-claim-uid' in object.metadata.annotations && 'delegrove.io/workspace-volume-digest' in object.metadata.annotations"
 	transferShape = join(transferShape, annotations, "size(object.metadata.annotations) == 2")
-	agentShape = join(agentShape, annotations, "size(object.metadata.annotations) == 4 && 'delegrove.io/manifest-digest' in object.metadata.annotations && 'delegrove.io/agent-input-digest' in object.metadata.annotations")
+	agentAnnotations := "size(object.metadata.annotations) == 4 && 'delegrove.io/manifest-digest' in object.metadata.annotations && 'delegrove.io/agent-input-digest' in object.metadata.annotations"
+	if images.RunMode == env.WorkspaceInteractiveV1 {
+		agentAnnotations = "size(object.metadata.annotations) == 7 && 'delegrove.io/manifest-digest' in object.metadata.annotations && 'delegrove.io/agent-input-digest' in object.metadata.annotations && 'delegrove.io/agent-run-mode' in object.metadata.annotations && object.metadata.annotations['delegrove.io/agent-run-mode'] == 'interactive-v1' && 'delegrove.io/interactive-installation' in object.metadata.annotations && object.metadata.annotations['delegrove.io/interactive-installation'] == '" + images.InteractiveInstallation + "' && 'delegrove.io/interactive-issuer-digest' in object.metadata.annotations && object.metadata.annotations['delegrove.io/interactive-issuer-digest'] == '" + images.InteractiveIssuerDigest + "'"
+	}
+	agentShape = join(agentShape, annotations, agentAnnotations)
 	shape := fmt.Sprintf("(%s ? (%s) : (%s ? (%s) : (%s)))", probeUser, probeShape, agentUser, agentShape, transferShape)
 	// The authorized creator cannot subsequently swap images, volumes,
 	// labels or security settings. K8s already enforces other immutable
@@ -188,6 +218,10 @@ func WorkspaceRuntimeAdmissionObjects(sandbox Policy, images WorkspaceRuntimeIma
 	// by authorization, using the request's original credentials. Never
 	// allow service-account-token Secrets (or foreign data refs).
 	owner := "object.metadata.ownerReferences[0]"
+	agentKeys := "size(object.data) == 6 && ['broker-ca.pem','workload-cert.pem','workload-key.pem','broker-ticket','local-capability','input.json'].all(k, k in object.data)"
+	if images.RunMode == env.WorkspaceInteractiveV1 {
+		agentKeys = "size(object.data) == 7 && ['broker-ca.pem','workload-cert.pem','workload-key.pem','interactive-bearer','local-capability','native-password','input.json'].all(k, k in object.data)"
+	}
 	secretIdentity := join(
 		"object.type == 'Opaque' && has(object.immutable) && object.immutable",
 		noList("object.metadata.annotations"), noList("object.metadata.labels"), noList("object.metadata.finalizers"),
@@ -197,7 +231,7 @@ func WorkspaceRuntimeAdmissionObjects(sandbox Policy, images WorkspaceRuntimeIma
 		fmt.Sprintf("((%s && object.metadata.name == %s.name + '-agent') || (%s && object.metadata.name == %s.name + '-transfer'))", agentUser, owner, transferUser, owner),
 		get("pods", owner+".name"), get("secrets", "object.metadata.name"),
 		"has(object.data)",
-		fmt.Sprintf("(%s ? (size(object.data) == 6 && ['broker-ca.pem','workload-cert.pem','workload-key.pem','broker-ticket','local-capability','input.json'].all(k, k in object.data)) : (size(object.data) == 3 && ['broker-ca.pem','workload-cert.pem','workload-key.pem'].all(k, k in object.data)))", agentUser),
+		fmt.Sprintf("(%s ? (%s) : (size(object.data) == 3 && ['broker-ca.pem','workload-cert.pem','workload-key.pem'].all(k, k in object.data)))", agentUser, agentKeys),
 	)
 	makePolicy := func(name, resource string, op admission.OperationType, match string, checks []admission.Validation) []runtime.Object {
 		p := &admission.ValidatingAdmissionPolicy{TypeMeta: meta.TypeMeta{APIVersion: "admissionregistration.k8s.io/v1", Kind: "ValidatingAdmissionPolicy"}, ObjectMeta: meta.ObjectMeta{Name: name}, Spec: admission.ValidatingAdmissionPolicySpec{
