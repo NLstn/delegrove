@@ -1,8 +1,9 @@
 # Private interactive journal design
 
 Status: cryptographic envelope and transactional journal are private
-primitives. Managed schema revision 5 adds private pending permission
-records to the revision 4 command admission and revision 3 journal tables. No public authorized SSE endpoint,
+primitives. Managed schema revision 6 adds a reserved mode and private
+runtime grant to the revision 5 pending permissions, revision 4 command
+admission and revision 3 event journal tables. No public authorized SSE endpoint,
 runtime command dispatch or interactive admission is enabled.
 This is the next dependency of [#29](https://github.com/NLstn/delegrove/issues/29),
 not evidence that interactive sessions are ready for a live deployment.
@@ -189,10 +190,65 @@ licenses retry. Native permission UX is not a sandbox or provider security
 boundary. Pending rows can be pruned only after terminal/lease-free seven-day
 retention, in batches of 32; a linked command cannot be pruned first.
 
-All four private tables remain unavailable to the management API and workers.
+All five private tables remain unavailable to the management API and workers.
 The control role may update only the pending decision binding; source, scope,
 expiry and ciphertext are immutable. Real workload and owner authentication,
 trusted canary provisioning, live bridge dispatch, and owner SSE exposure
 remain separate unimplemented integration gates. Synthetic fixtures exercise
 actual native held-read approval through the encrypted journal, not a
 production listener or user session.
+
+
+## Reserved interactive runtime identity (inactive)
+
+The canonical agent input has an explicit versioned interactive mode,
+separately pinned by the authorized preactivation control operation.
+An omitted mode preserves the exact original one-shot encoding and Pod
+plan. Unknown modes, mode changes, and mode/encoded-input mismatches fail
+closed. The existing one-shot runner, phase planner, Kubernetes provider,
+credential issuance and inference path reject the reserved interactive
+mode. No public admission or interactive Pod template is enabled.
+
+A separate control-only keyring derives three distinct purpose-bound
+capabilities: local inference, native server Basic password and private
+interactive bearer. Installation must verify that this root is distinct
+from all result/artifact roots. The immutable generation is newly random;
+the derivation also binds owner/team/session/execution, original holder
+and fence, installation, Pod ID, exact agent input and phase plan digests,
+credential fingerprint, current durable access epoch, mode and deadline.
+No key material is persisted or placed in a log. The keyring must be kept
+only in trusted control, with live keys retained until their grants expire.
+
+The private workspace journal independently checks the exact authorized
+current stage/agent/workload graph, reserved mode, current owner/policy
+and leaf evidence. Grant issuance is permitted before secret creation only
+once per execution, with expiry capped at the leaf/lease deadline and ten
+minutes. The immutable generation commits before any secrets are returned;
+a lost issuance response is cleanup-only, not a mint retry. During use the
+journal additionally requires positive observed immutable secret projection.
+It checks the separate interactive bearer, current exact proof and grant;
+a local token, Basic password, one-shot credential or expired/stale grant
+cannot substitute. The trusted control can reconstruct the exact canaries
+for output sanitization without accepting caller-supplied values. The API
+and worker cannot read this grant table; the control has only SELECT/INSERT,
+not UPDATE/DELETE. The initial epoch zero is supported only when independently
+read from the current durable access-epoch evidence.
+
+The remaining integration must supply an actually authenticated distinct
+controller provisioning and workload transport, upstream entitlement checks,
+the isolated interactive Pod/sidecar, and management-mediated owner SSE.
+Local tests against actual PostgreSQL use synthetic positive phase evidence
+and real restricted role grants, not an installed interactive Pod or user
+credential. No live dispatch or public owner command ingress is enabled.
+
+The private workload verifier requires an independently pinned direct
+interactive client CA, distinct public signing key from both the ordinary
+workload and controller issuers, and the canonical installation/Pod/
+execution/interactive/v1 URI. Verified TLS chain and exact leaf
+fingerprint/expiry are mandatory. The ordinary inference URI is not an
+interactive certificate and the interactive URI is not an inference
+certificate. Actual HTTPS fixtures prove direct issuer and purpose
+separation even when both CAs are accepted by the TLS listener. This
+verifier is not mounted on a public or production listener; the remaining
+authenticated bridge must combine it with the current runtime grant and
+repository policy for each journal operation.
