@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/model"
@@ -46,6 +47,9 @@ func (s *ResultStore) Handler() http.Handler {
 			}
 			if patch {
 				// Binary-safe exact Git patch, never HTML or runner-supplied filename.
+				// Authentication and repository rechecks have already finished.
+				// Bound the slow download independently of the general API deadline.
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Minute))
 				w.Header().Set("Content-Type", "application/octet-stream")
 				w.Header().Set("Content-Disposition", "attachment; filename=\"delegrove-"+id.String()+".patch\"")
 				w.Header().Set("Content-Length", strconv.Itoa(len(out.Patch)))
