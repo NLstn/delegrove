@@ -83,7 +83,7 @@ func TestBrokerWorkspaceControlRole(t *testing.T) {
 	if CheckWorkspaceControlRole(admin, role) == nil || CheckWorkspaceControlRole(control, "another_role") == nil {
 		t.Fatal("wrong control role accepted")
 	}
-	for _, grant := range []string{"SELECT ON browser_sessions", "UPDATE (execution_adapter) ON sessions", "UPDATE (holder_id) ON worker_leases", "UPDATE (pod_uid) ON external_workloads", "UPDATE (reclaimed_at) ON execution_workspaces", "UPDATE (terminal_digest) ON workspace_phases", "UPDATE (revision) ON connections", "UPDATE (revision) ON access_epochs", "DELETE ON access_epochs", "UPDATE (ciphertext) ON interactive_events", "DELETE ON interactive_cursors", "UPDATE (owner_id) ON interactive_cursors"} {
+	for _, grant := range []string{"SELECT ON browser_sessions", "UPDATE (execution_adapter) ON sessions", "UPDATE (holder_id) ON worker_leases", "UPDATE (pod_uid) ON external_workloads", "UPDATE (reclaimed_at) ON execution_workspaces", "UPDATE (terminal_digest) ON workspace_phases", "UPDATE (revision) ON connections", "UPDATE (revision) ON access_epochs", "DELETE ON access_epochs", "UPDATE (ciphertext) ON interactive_events", "DELETE ON interactive_cursors", "UPDATE (owner_id) ON interactive_cursors", "UPDATE (ciphertext) ON interactive_commands", "UPDATE (expires_millis) ON interactive_commands"} {
 		combinedMust(t, admin.Exec("GRANT "+grant+" TO "+role).Error)
 		if CheckWorkspaceControlRole(control, role) == nil {
 			t.Fatal("broader control grant accepted", grant)
