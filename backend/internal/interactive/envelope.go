@@ -39,7 +39,7 @@ func (s Scope) valid() bool {
 }
 
 type eventKeys struct {
-	cipher                   cipher.AEAD
+	cipher, commandCipher    cipher.AEAD
 	source, content, command []byte
 }
 
@@ -85,7 +85,20 @@ func NewKeyring(root artifact.ResultKeyring) (*Keyring, error) {
 		if err != nil {
 			return nil, ErrUnavailable
 		}
-		out.keys[id] = eventKeys{aead, src, content, command}
+		commandRaw, err := derive("command-encryption")
+		if err != nil {
+			return nil, ErrUnavailable
+		}
+		commandBlock, err := aes.NewCipher(commandRaw)
+		clear(commandRaw)
+		if err != nil {
+			return nil, ErrUnavailable
+		}
+		commandAEAD, err := cipher.NewGCMWithRandomNonce(commandBlock)
+		if err != nil {
+			return nil, ErrUnavailable
+		}
+		out.keys[id] = eventKeys{cipher: aead, commandCipher: commandAEAD, source: src, content: content, command: command}
 	}
 	return out, nil
 }
