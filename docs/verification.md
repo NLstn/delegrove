@@ -307,3 +307,50 @@ mounts/modes and no writable config/token, while invalid config must fail
 before it runs. This does not claim a fully installed live worker/control
 pilot, external provider access, or production readiness. That separate
 installed scenario remains a release gate.
+
+The hosted workspace CSI job also extends the standalone private-controller
+qualification to an **actual installed private Helm release** using the same
+pinned platform Dockerfile and separately protected operator fixture bundles.
+The control and worker must independently verify real kind/Calico/gVisor
+canaries, read-only live host evidence, exact CSI/namespace pins and restricted
+PostgreSQL roles before readiness. Their explicit verification egress includes
+both positive and negative canaries (validated against the typed config during
+init); only control has additional upstream egress. Fixed synthetic relays
+prove the live transfer/inference mTLS paths without terminating TLS, and
+separate gateway probes prove the matching TCP route works while the foreign
+and control ports time out. The control listener binds only its private Pod
+IP: a temporary, trusted worker-labelled TCP relay provides the test's mTLS
+probe path, not a localhost bind exception or a production route. It is
+removed before the actual private worker starts. The worker's current-process
+readiness marker must appear after its actual preflight.
+
+The fixture checks the fresh schema remains empty of sessions, executions,
+workload grants, leases and usage, stops the worker and confirms its Pod is
+absent before replacing the control bundle with a wrong namespace-UID pin.
+Readiness must fail in the actual control preflight, with no ready Service
+endpoint. A same-schema Helm rollback restores a distinct verified Pod and
+actual mTLS paths, and the final sandbox contains no probe Pods. The live
+observation PVC and one-node topology are explicitly disposable fixture
+prerequisites, not a production worker deployment or a claim that ordinary
+Pod scheduling provides an isolation boundary. The actual generated worker
+bundle is also checked with the compiled executable, and its independent DB
+role is verified on PostgreSQL.
+
+This qualification **does not execute a task through both installed chart
+processes**; the actual multi-team source/model/Jira/patch/cleanup scenario
+continues to be independently tested by the disposable workspace process
+fixture. Combining those into a single installed synthetic end-to-end pilot
+and making an explicit go/no-go decision remain required before enabling
+real dispatch.
+
+The private chart's optional control-only system trust ConfigMap is separate
+from provider-specific broker trust and never mounts in an agent or worker.
+`TestOfficialGitHubOperatorSystemTrust` starts a fresh Go test subprocess for
+each synthetic root/hostname case (system roots are cached), using the actual
+fixed-origin GitHub materializer with only a test dialer restricted to the
+explicit loopback TLS fixture. Its official DNS hostname and certificate
+verification stay intact: the approved root and hostname succeed, an
+unapproved root or wrong hostname fails. No public GitHub request or actual
+credential is used. This enables future disposable installed-source testing
+via explicit private fixture DNS and operator trust without a production
+provider URL override.
