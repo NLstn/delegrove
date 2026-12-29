@@ -150,7 +150,7 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 	t.Log("Shared trusted Kubernetes API budget: 20 QPS, burst 40; management concurrency 4")
 	timeout := 8 * time.Minute
 	if process {
-		timeout = 22 * time.Minute
+		timeout = 28 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
@@ -543,7 +543,8 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 		}
 	}()
 	if process {
-		runLiveWorkspaceProcess(t, ctx, admin, policy, allocation, controllerNS, controlNS.UID, apiAudience, r, controllerCredential(t, controllerCA, r.Binding, r.HolderID), controlIdentity.Certificate[1], controllerCA.cert.Raw, workloadCA.cert.Raw, phaseCA.cert.Raw, phaseServerCA, inferenceServerCA, "https://"+listener.Addr().String(), transferImage, bridgeImage, phaseIP, inferenceIP, f, x, resultStore, receiptsPath, first, second)
+		successorHolder := uuid.New()
+		runLiveWorkspaceProcess(t, ctx, admin, policy, allocation, controllerNS, controlNS.UID, apiAudience, r, controllerCredential(t, controllerCA, r.Binding, r.HolderID), controllerCredential(t, controllerCA, r.Binding, successorHolder), successorHolder, controlIdentity.Certificate[1], controllerCA.cert.Raw, workloadCA.cert.Raw, phaseCA.cert.Raw, phaseServerCA, inferenceServerCA, "https://"+listener.Addr().String(), transferImage, bridgeImage, phaseIP, inferenceIP, f, x, resultStore, receiptsPath, first, second)
 		if m.calls.Load() != 2 || m.aliceCalls.Load() != 1 || m.bobCalls.Load() != 1 || m.unexpected.Load() != 0 {
 			t.Fatal("expected one authorized Jira read per team and no unexpected traffic")
 		}
