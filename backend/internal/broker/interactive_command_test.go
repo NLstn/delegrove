@@ -375,3 +375,62 @@ func TestBrokerInteractiveCommandCapacity(t *testing.T) {
 		t.Fatal("capacity rejection allocated a cursor")
 	}
 }
+
+func TestBrokerInitialInteractiveSubmission(t *testing.T) {
+	f := makeBrokerFixture(t)
+	db := f.db
+	if os.Getenv("DELEGROVE_TEST_POSTGRES") != "" {
+		db, _ = processControlDB(t, f.db)
+	}
+	keys, _ := interactiveKeys(t)
+	j := interactiveJournal(t, db, keys)
+	ctx := t.Context()
+	scope := interactiveFixture(t, f, f.alice, uuid.Nil, 1)
+	id := interactive.InitialMessageID(scope)
+	prompt := "immutable initial synthetic text"
+	owner := fixtureMessageOwner(scope)
+	initial := func(*gorm.DB) (interactive.Scope, string, error) { return scope, prompt, nil }
+	if _, e := j.AdmitMessage(ctx, owner, id, prompt); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("owner supplied reserved id", e)
+	}
+	type outcome struct {
+		v interactive.MessageStatus
+		e error
+	}
+	out := make(chan outcome, 6)
+	for range 6 {
+		go func() { v, e := j.AdmitInitialMessage(ctx, initial); out <- outcome{v, e} }()
+	}
+	var first interactive.MessageStatus
+	for range 6 {
+		a := <-out
+		if a.e != nil || a.v.ID != id || a.v.Sequence != 1 || a.v.State != "queued" {
+			t.Fatal("initial concurrent admission", a.e)
+		}
+		if first.ID != uuid.Nil && first != a.v {
+			t.Fatal("initial retry changed receipt")
+		}
+		first = a.v
+	}
+	if _, e := j.AdmitInitialMessage(ctx, func(*gorm.DB) (interactive.Scope, string, error) { return scope, "altered", nil }); !errors.Is(e, interactive.ErrConflict) {
+		t.Fatal("changed original", e)
+	}
+	cmd, e := j.ClaimMessage(ctx, fixtureLive(scope))
+	if e != nil || cmd == nil || cmd.ID != id || cmd.Text != prompt {
+		t.Fatal("initial payload", e)
+	}
+	retry, e := j.AdmitInitialMessage(ctx, initial)
+	if e != nil || retry.State != "claimed" || retry.ExpiresMillis != first.ExpiresMillis {
+		t.Fatal("initial claim reset", e)
+	}
+	if _, e = j.ClaimMessage(ctx, fixtureLive(scope)); !errors.Is(e, interactive.ErrAmbiguous) {
+		t.Fatal("initial replay", e)
+	}
+	other := interactiveFixture(t, f, f.alice, uuid.Nil, 1)
+	if _, e = j.AdmitMessage(ctx, fixtureMessageOwner(other), uuid.New(), "follow up"); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = j.AdmitInitialMessage(ctx, func(*gorm.DB) (interactive.Scope, string, error) { return other, prompt, nil }); !errors.Is(e, interactive.ErrConflict) {
+		t.Fatal("initial after follow-up", e)
+	}
+}
