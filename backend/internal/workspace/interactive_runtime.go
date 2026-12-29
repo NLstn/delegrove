@@ -37,6 +37,14 @@ func (a InteractiveRuntimeAuthorization) Canaries() [][]byte {
 	return out
 }
 
+// Clear releases the control-only canary copies after one authorization.
+func (a *InteractiveRuntimeAuthorization) Clear() {
+	for _, c := range a.canaries {
+		clear(c)
+	}
+	a.canaries = nil
+}
+
 func runtimeGrantModel(p runtimegrant.RuntimeGrantPin) model.InteractiveRuntimeGrant {
 	b := p.Binding
 	return model.InteractiveRuntimeGrant{
@@ -177,6 +185,7 @@ func (j *Journal) AuthorizeInteractiveRuntime(ctx context.Context, ref Ref, keys
 		return nil
 	})
 	if err != nil {
+		out.Clear()
 		return InteractiveRuntimeAuthorization{}, runtimegrant.ErrDenied
 	}
 	return out, nil
