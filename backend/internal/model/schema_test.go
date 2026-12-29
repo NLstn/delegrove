@@ -3,6 +3,7 @@ package model
 import (
 	"net/url"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -98,7 +99,7 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	}
 	// Upgrade the previously qualified revision 2 without changing its
 	// durable authorization epoch or manufacturing journal rows.
-	if err := db.Migrator().DropTable(&InteractiveEvent{}, &InteractiveCursor{}); err != nil {
+	if err := db.Migrator().DropTable(&InteractiveCommand{}, &InteractiveEvent{}, &InteractiveCursor{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Exec("UPDATE schema_revisions SET revision=2 WHERE id=1").Error; err != nil {
@@ -113,7 +114,7 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	if got, err := scope.AccessEpoch(db); err != nil || got != 52 {
 		t.Fatalf("journal migration moved existing fence: %d %v", got, err)
 	}
-	for _, table := range []any{&InteractiveCursor{}, &InteractiveEvent{}} {
+	for _, table := range []any{&InteractiveCursor{}, &InteractiveEvent{}, &InteractiveCommand{}} {
 		if !db.Migrator().HasTable(table) {
 			t.Fatal("private interactive journal table missing")
 		}
@@ -121,6 +122,46 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 		if err := db.Model(table).Count(&count).Error; err != nil || count != 0 {
 			t.Fatal("migration manufactured private journal rows", err)
 		}
+	}
+	// Emulate revision 3 with a retained encrypted event and nonzero
+	// replay floor, then migrate to revision 4 without resetting either.
+	if err := db.Migrator().DropTable(&InteractiveCommand{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("ALTER TABLE interactive_cursors DROP COLUMN last_command_sequence").Error; err != nil {
+		t.Fatal(err)
+	}
+	sid := uuid.New()
+	if err := db.Exec("INSERT INTO interactive_cursors (session_id,owner_id,team_id,last_sequence,replay_floor) VALUES (?,?,?,?,?)", sid, scope.Owner, scope.Team, 7, 3).Error; err != nil {
+		t.Fatal(err)
+	}
+	event := InteractiveEvent{SessionID: sid, Sequence: 7, ExecutionID: uuid.New(), OwnerID: scope.Owner, TeamID: scope.Team, Fence: 1, KeyID: "fixture", SourceTag: strings.Repeat("a", 64), ContentTag: strings.Repeat("b", 64), CreatedMillis: 1, ExpiresMillis: 2, CipherBytes: 3, Ciphertext: []byte{1, 2, 3}}
+	if err := db.Create(&event).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE schema_revisions SET revision=3 WHERE id=1").Error; err != nil {
+		t.Fatal(err)
+	}
+	if RequireManagedSchema(db) == nil {
+		t.Fatal("revision 3 accepted before migration")
+	}
+	if err := MigrateManaged(db); err != nil {
+		t.Fatal(err)
+	}
+	var c InteractiveCursor
+	if err := db.Take(&c, "session_id = ?", sid).Error; err != nil || c.LastSequence != 7 || c.ReplayFloor != 3 || c.LastCommandSequence != 0 || c.OwnerID != scope.Owner || c.TeamID != scope.Team {
+		t.Fatal("command migration changed event cursor", err)
+	}
+	var kept InteractiveEvent
+	if err := db.Take(&kept, "session_id = ? AND sequence = ?", sid, 7).Error; err != nil || !reflect.DeepEqual(kept, event) {
+		t.Fatal("command migration altered existing event", err)
+	}
+	if got, err := scope.AccessEpoch(db); err != nil || got != 52 {
+		t.Fatalf("command migration moved existing fence: %d %v", got, err)
+	}
+	var commandCount int64
+	if err := db.Model(&InteractiveCommand{}).Count(&commandCount).Error; err != nil || commandCount != 0 {
+		t.Fatal("command migration fabricated rows", err)
 	}
 	if CheckManagedRuntimeRole(db) == nil {
 		t.Fatal("migration owner accepted as runtime")
