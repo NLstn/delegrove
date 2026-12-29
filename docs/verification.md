@@ -244,4 +244,11 @@ owner. Local TLS tests also prove that another team's prior ticket
 remains authorized and a removed/re-added membership cannot revive an
 old ticket. Tests cover no-op mapped login, expiry/renewal, suspension,
 global mapping transitions, migration fencing and read-only epoch grants.
-Worker interruption remains a separate pilot gate.
+A separate fixture phase kills the exact compiled private worker inside
+the disposable kind node during a fresh authorized Bob inference stream.
+It starts a separately certified successor with refreshed installation
+tokens, observes the original reservation through its actual lease expiry,
+and requires a distinct incremented fence, cleanup-only capability grants,
+positive stop/reclaim evidence, one worker-lost usage receipt, no collected
+patch and three additional unique runsc identities. It never advances the
+clock, edits the abandoned lease or runs on a real deployment.
