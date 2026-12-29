@@ -7,8 +7,8 @@ import (
 )
 
 // ArtifactHandler composes the standard OIDC cookie and team authorization
-// with the trusted result service. Do not mount production routes until the
-// credential resolver and stopped-workspace coordinator are configured.
+// with the trusted result service. A nil store exposes no artifact; an
+// explicitly configured store rechecks live repository access on every read.
 func (s *Service) ArtifactHandler(store *artifact.ResultStore) http.Handler {
 	return s.Tasks(store.Handler())
 }
