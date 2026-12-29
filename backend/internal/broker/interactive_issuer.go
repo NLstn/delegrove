@@ -17,10 +17,8 @@ import (
 
 	"github.com/google/uuid"
 	wire "github.com/nlstn/delegrove/backend/internal/interactivewire"
-	"github.com/nlstn/delegrove/backend/internal/model"
 	"github.com/nlstn/delegrove/backend/internal/runtimegrant"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
-	"gorm.io/gorm"
 )
 
 const privateInteractiveIssuePath = "/internal/workspaces/issue-interactive-v1"
@@ -136,20 +134,7 @@ func (a *interactiveWorkloadAuthority) handler(b *Broker, connection string, key
 		return nil, ErrInvalid
 	}
 	j := workspace.New(b.db)
-	authorizeModel := func(tx *gorm.DB, scope model.Scope, alias string) (model.InteractiveModelPin, error) {
-		c, g, a, e := b.loadActive(tx, scope, connection)
-		if e != nil || a.binding.Provider != "litellm" {
-			return model.InteractiveModelPin{}, ErrDenied
-		}
-		if _, ok := a.binding.ModelAliases[alias]; !ok {
-			return model.InteractiveModelPin{}, ErrDenied
-		}
-		pin := model.InteractiveModelPin{ConnectionID: c.ID, GenerationID: g.ID, ConnectionRevision: c.Revision, PolicyDigest: a.digest, Alias: alias}
-		if !pin.Valid() {
-			return model.InteractiveModelPin{}, ErrDenied
-		}
-		return pin, nil
-	}
+	authorizeModel := b.interactiveModelAuthorizer(connection)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
