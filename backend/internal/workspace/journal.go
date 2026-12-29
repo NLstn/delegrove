@@ -781,6 +781,13 @@ func (l *locked) abort(result string) error {
 		reason = model.UsageDeadline
 	} else if result == model.Cancelled {
 		reason = model.UsageCancelled
+	} else if !l.original() && l.row.AbortedAt != nil && l.lease.Result == model.Failed && l.lease.EndReason == model.UsageWorkerLost {
+		// Recovery already classified the abandoned attempt. Subsequent
+		// positive stop evidence or retries of Abort establish cleanup;
+		// they do not turn worker loss into an unrelated infrastructure
+		// failure. Current cancellation, revocation and deadline retain
+		// their precedence above.
+		reason = model.UsageWorkerLost
 	}
 	if l.row.AbortedAt == nil {
 		if e := l.update(map[string]any{"aborted_at": l.now}); e != nil {
