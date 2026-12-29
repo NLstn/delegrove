@@ -71,6 +71,12 @@ func CheckWorkspaceControlRole(db *gorm.DB, expectedRole string) error {
 			return denied
 		}
 	}
+	for _, column := range []string{"execution_id", "session_id", "owner_id", "team_id", "fence", "grant_generation", "retain_until_millis"} {
+		var allowed bool
+		if e := db.Raw("SELECT has_column_privilege(current_user, 'interactive_finishes', ?, 'UPDATE')", column).Scan(&allowed).Error; e != nil || allowed {
+			return denied
+		}
+	}
 	var broad bool
 	if e := db.Raw(`SELECT has_any_column_privilege(current_user, 'interactive_events', 'UPDATE,REFERENCES')
        OR has_table_privilege(current_user, 'interactive_events', 'TRUNCATE,TRIGGER')
@@ -83,11 +89,15 @@ func CheckWorkspaceControlRole(db *gorm.DB, expectedRole string) error {
        OR has_any_column_privilege(current_user, 'interactive_runtime_grants', 'UPDATE,REFERENCES')
        OR has_table_privilege(current_user, 'interactive_runtime_grants', 'DELETE,TRUNCATE,TRIGGER')
        OR has_any_column_privilege(current_user, 'interactive_native_sessions', 'REFERENCES')
-       OR has_table_privilege(current_user, 'interactive_native_sessions', 'TRUNCATE,TRIGGER')`).Scan(&broad).Error; e != nil || broad {
+       OR has_table_privilege(current_user, 'interactive_native_sessions', 'TRUNCATE,TRIGGER')
+       OR has_any_column_privilege(current_user, 'interactive_finishes', 'REFERENCES')
+       OR has_table_privilege(current_user, 'interactive_finishes', 'TRUNCATE,TRIGGER')
+       OR has_any_column_privilege(current_user, 'interactive_finish_proofs', 'UPDATE,REFERENCES')
+       OR has_table_privilege(current_user, 'interactive_finish_proofs', 'DELETE,TRUNCATE,TRIGGER')`).Scan(&broad).Error; e != nil || broad {
 		return denied
 	}
 	// Catch obviously incomplete roles before performing expensive runtime probes.
-	for _, p := range []struct{ table, column, verb string }{{"access_epochs", "revision", "SELECT"}, {"sessions", "prompt", "SELECT"}, {"sessions", "status", "UPDATE"}, {"access_policies", "revision", "UPDATE"}, {"execution_workspaces", "agent_input_digest", "UPDATE"}, {"execution_workspaces", "agent_run_mode", "UPDATE"}, {"workspace_phases", "credential_digest", "UPDATE"}, {"workspace_capability_grants", "digest", "INSERT"}, {"inference_tickets", "digest", "INSERT"}, {"mcp_invocations", "id", "INSERT"}, {"execution_artifacts", "execution_id", "INSERT"}, {"interactive_cursors", "session_id", "INSERT"}, {"interactive_cursors", "last_sequence", "UPDATE"}, {"interactive_cursors", "replay_floor", "UPDATE"}, {"interactive_cursors", "last_command_sequence", "UPDATE"}, {"interactive_commands", "ciphertext", "INSERT"}, {"interactive_commands", "ciphertext", "SELECT"}, {"interactive_commands", "state", "UPDATE"}, {"interactive_commands", "claimed_millis", "UPDATE"}, {"interactive_commands", "acknowledged_millis", "UPDATE"}, {"interactive_permissions", "ciphertext", "INSERT"}, {"interactive_permissions", "ciphertext", "SELECT"}, {"interactive_permissions", "decision_id", "UPDATE"}, {"interactive_runtime_grants", "generation", "INSERT"}, {"interactive_runtime_grants", "generation", "SELECT"}, {"interactive_runtime_grants", "model_connection_id", "INSERT"}, {"interactive_runtime_grants", "model_generation_id", "SELECT"}, {"interactive_native_sessions", "creation_id", "INSERT"}, {"interactive_native_sessions", "ciphertext", "SELECT"}, {"interactive_native_sessions", "revision", "UPDATE"}, {"interactive_events", "ciphertext", "INSERT"}, {"interactive_events", "ciphertext", "SELECT"}, {"execution_usage", "execution_id", "INSERT"}} {
+	for _, p := range []struct{ table, column, verb string }{{"access_epochs", "revision", "SELECT"}, {"sessions", "prompt", "SELECT"}, {"sessions", "status", "UPDATE"}, {"access_policies", "revision", "UPDATE"}, {"execution_workspaces", "agent_input_digest", "UPDATE"}, {"execution_workspaces", "agent_run_mode", "UPDATE"}, {"workspace_phases", "credential_digest", "UPDATE"}, {"workspace_capability_grants", "digest", "INSERT"}, {"inference_tickets", "digest", "INSERT"}, {"mcp_invocations", "id", "INSERT"}, {"execution_artifacts", "execution_id", "INSERT"}, {"interactive_cursors", "session_id", "INSERT"}, {"interactive_cursors", "last_sequence", "UPDATE"}, {"interactive_cursors", "replay_floor", "UPDATE"}, {"interactive_cursors", "last_command_sequence", "UPDATE"}, {"interactive_commands", "ciphertext", "INSERT"}, {"interactive_commands", "ciphertext", "SELECT"}, {"interactive_commands", "state", "UPDATE"}, {"interactive_commands", "claimed_millis", "UPDATE"}, {"interactive_commands", "acknowledged_millis", "UPDATE"}, {"interactive_permissions", "ciphertext", "INSERT"}, {"interactive_permissions", "ciphertext", "SELECT"}, {"interactive_permissions", "decision_id", "UPDATE"}, {"interactive_finishes", "ready_id", "INSERT"}, {"interactive_finishes", "state", "UPDATE"}, {"interactive_finish_proofs", "digest", "INSERT"}, {"interactive_finish_proofs", "accepted_millis", "SELECT"}, {"interactive_runtime_grants", "generation", "INSERT"}, {"interactive_runtime_grants", "generation", "SELECT"}, {"interactive_runtime_grants", "model_connection_id", "INSERT"}, {"interactive_runtime_grants", "model_generation_id", "SELECT"}, {"interactive_native_sessions", "creation_id", "INSERT"}, {"interactive_native_sessions", "ciphertext", "SELECT"}, {"interactive_native_sessions", "revision", "UPDATE"}, {"interactive_events", "ciphertext", "INSERT"}, {"interactive_events", "ciphertext", "SELECT"}, {"execution_usage", "execution_id", "INSERT"}} {
 		var allowed bool
 		if e := db.Raw("SELECT has_column_privilege(current_user, ?, ?, ?)", p.table, p.column, p.verb).Scan(&allowed).Error; e != nil || !allowed {
 			return denied
