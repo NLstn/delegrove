@@ -4,6 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"time"
+
+	"github.com/google/uuid"
+	env "github.com/nlstn/delegrove/backend/internal/environment"
 
 	"github.com/nlstn/delegrove/backend/internal/broker"
 	"github.com/nlstn/delegrove/backend/internal/runner"
@@ -18,6 +22,17 @@ type agentCredentialProvisioner interface {
 type agentInputSource interface {
 	WorkspaceAgentInput(context.Context, workspace.Ref) ([]byte, error)
 }
+
+// This capability is selected only at private installation assembly, never
+// from task data or a mode parameter supplied by an ordinary caller.
+type interactiveAgentProvisioner interface {
+	WorkspaceInteractiveInput(context.Context, workspace.Ref) ([]byte, error)
+	Provision(context.Context, broker.ExecutionRef, kube.WorkspaceInteractivePolicy, []byte, time.Time) (broker.InteractiveIssuedCredential, error)
+}
+type interactiveAgentConfig struct {
+	IssuerDigest string
+	Provisioner  interactiveAgentProvisioner
+}
 type agentProviderConfig struct {
 	Pods                      kube.PodAPI
 	Secrets                   kube.PhaseSecretAPI
@@ -29,6 +44,14 @@ type agentProviderConfig struct {
 	Provisioner               agentCredentialProvisioner
 	InputSource               agentInputSource
 	LaunchGuard               kube.PhaseGuard
+	Interactive               *interactiveAgentConfig
+}
+
+func validAgentInstallation(cfg agentProviderConfig) bool {
+	if cfg.Interactive != nil {
+		return cfg.InputSource == nil && cfg.Provisioner == nil && cfg.Interactive.Provisioner != nil && workspaceCapabilityDigest(cfg.Interactive.IssuerDigest) && len(cfg.BrokerCA) == 0
+	}
+	return cfg.InputSource != nil && cfg.Provisioner != nil && len(cfg.BrokerCA) != 0
 }
 
 // Only the trusted input listener reads raw prompt/frozen environment. The
@@ -37,6 +60,9 @@ type agentProviderConfig struct {
 func (s *Store) agentPhaseState(ctx context.Context, c *Claim, g *Guard, cfg agentProviderConfig, start bool) (phaseState, []byte, error) {
 	var out phaseState
 	var input []byte
+	if cfg.Interactive != nil && (cfg.Interactive.Provisioner == nil || cfg.Provisioner != nil || cfg.InputSource != nil || !workspaceCapabilityDigest(cfg.Interactive.IssuerDigest)) {
+		return out, nil, workspace.ErrUncertain
+	}
 	success := false
 	defer func() {
 		if !success {
@@ -61,10 +87,13 @@ func (s *Store) agentPhaseState(ctx context.Context, c *Claim, g *Guard, cfg age
 	}
 	needInput := start && (out.row == nil || out.row.ActivationRequestedAt == nil && out.row.SecretCreateRequestedAt == nil)
 	if needInput {
-		if cfg.InputSource == nil {
+		if cfg.Interactive != nil {
+			input, e = cfg.Interactive.Provisioner.WorkspaceInteractiveInput(ctx, workspaceRef(c))
+		} else if cfg.InputSource != nil {
+			input, e = cfg.InputSource.WorkspaceAgentInput(ctx, workspaceRef(c))
+		} else {
 			return out, nil, workspace.ErrUncertain
 		}
-		input, e = cfg.InputSource.WorkspaceAgentInput(ctx, workspaceRef(c))
 		if e != nil {
 			return out, nil, e
 		}
@@ -78,9 +107,13 @@ func (s *Store) agentPhaseState(ctx context.Context, c *Claim, g *Guard, cfg age
 	if e != nil {
 		return out, nil, e
 	}
-	// This is the legacy one-shot provider. A reserved mode is never
-	// accidentally dispatched with its credentials or Pod template.
-	if pin.RunMode != "" {
+	// The installation and exact preactivation pin must agree, including
+	// for recovery. Never reinterpret an old one-shot Pod as interactive.
+	expectedMode := ""
+	if cfg.Interactive != nil {
+		expectedMode = env.WorkspaceInteractiveV1
+	}
+	if pin.RunMode != expectedMode || expectedMode != "" && pin.JiraEnabled {
 		return out, nil, workspace.ErrUncertain
 	}
 	if needInput {
@@ -106,7 +139,15 @@ func (s *Store) agentPhaseState(ctx context.Context, c *Claim, g *Guard, cfg age
 	}
 	a := kube.Attempt{ExecutionID: c.Execution.ID, Fence: w.LaunchFence, CPUMilli: c.Session.CPUMilli, MemoryMiB: c.Session.MemoryMiB, ScratchMiB: c.Session.ScratchMiB, Processes: c.Session.Processes, Seconds: seconds}
 	policy := kube.WorkspaceAgentPolicy{Sandbox: cfg.Sandbox, AgentImage: pin.Image, BridgeImage: cfg.BridgeImage, BrokerOrigin: cfg.BrokerOrigin, ModelAlias: pin.ModelAlias, ManifestDigest: w.EnvironmentDigest, InputDigest: pin.Digest, JiraEnabled: pin.JiraEnabled}
-	provider, e := kube.NewWorkspaceAgentProvider(cfg.Pods, cfg.Secrets, cfg.Storage, policy, a, p, b, cfg.Runtime)
+	var provider *kube.WorkspacePhaseProvider
+	if cfg.Interactive != nil {
+		policy.RunMode = env.WorkspaceInteractiveV1
+		private := kube.WorkspaceInteractivePolicy{WorkspaceAgentPolicy: policy, Installation: w.Binding, InteractiveIssuerDigest: cfg.Interactive.IssuerDigest}
+		provider, e = kube.NewWorkspaceInteractiveProvider(cfg.Pods, cfg.Secrets, cfg.Storage, private, a, p, b, cfg.Runtime)
+		out.interactivePolicy = &private
+	} else {
+		provider, e = kube.NewWorkspaceAgentProvider(cfg.Pods, cfg.Secrets, cfg.Storage, policy, a, p, b, cfg.Runtime)
+	}
 	if e != nil {
 		return out, nil, e
 	}
@@ -141,7 +182,12 @@ func (s *Store) startWorkspaceAgent(ctx context.Context, c *Claim, g *Guard, cfg
 	read := s.phaseGuard(c, g, func(ctx context.Context) error { return j.CheckPhaseRead(ctx, r, st.plan) })
 	create := s.phaseLaunchGuard(c, g, cfg.LaunchGuard, func(ctx context.Context) error { return j.CheckPhaseCreate(ctx, r, st.plan) })
 	if st.row == nil {
-		if e = j.PlanPhase(ctx, r, st.plan); e != nil {
+		if st.interactivePolicy != nil {
+			qualified, err := j.PlanInteractiveAgentPhase(ctx, r, *st.interactivePolicy, cfg.Runtime, st.plan.RunSeconds)
+			if err != nil || qualified.Phase != st.plan {
+				return st.id, workspace.ErrUncertain
+			}
+		} else if e = j.PlanPhase(ctx, r, st.plan); e != nil {
 			return st.id, e
 		}
 	}
@@ -149,7 +195,12 @@ func (s *Store) startWorkspaceAgent(ctx context.Context, c *Claim, g *Guard, cfg
 		if e = s.checkWorkspaceLaunch(ctx, c, g, cfg.LaunchGuard); e != nil {
 			return st.id, e
 		}
-		if e = j.RequestPhaseCreate(ctx, r, st.plan); e != nil {
+		if st.interactivePolicy != nil {
+			qualified, err := j.RequestInteractiveAgentCreate(ctx, r, *st.interactivePolicy, cfg.Runtime, st.plan.RunSeconds)
+			if err != nil || qualified.Phase != st.plan {
+				return st.id, workspace.ErrUncertain
+			}
+		} else if e = j.RequestPhaseCreate(ctx, r, st.plan); e != nil {
 			return st.id, e
 		}
 		h, e := st.provider.Prepare(ctx, create)
@@ -188,7 +239,7 @@ func (s *Store) startWorkspaceAgent(ctx context.Context, c *Claim, g *Guard, cfg
 		}
 		return st.id, j.CheckPhaseRunning(ctx, r, st.id)
 	}
-	if cfg.Provisioner == nil || len(input) == 0 || row.AgentCredentialRequestedAt != nil || row.CredentialIssuedAt != nil || row.ActivationRequestedAt != nil {
+	if (cfg.Provisioner == nil && cfg.Interactive == nil) || len(input) == 0 || row.AgentCredentialRequestedAt != nil || row.CredentialIssuedAt != nil || row.ActivationRequestedAt != nil {
 		return st.id, workspace.ErrUncertain
 	}
 	recovered, e := st.provider.RecoverPrepared(ctx, read)
@@ -213,6 +264,9 @@ func (s *Store) startWorkspaceAgent(ctx context.Context, c *Claim, g *Guard, cfg
 	}
 	if e = s.checkWorkspaceLaunch(ctx, c, g, cfg.LaunchGuard); e != nil {
 		return st.id, e
+	}
+	if st.interactivePolicy != nil {
+		return st.id, s.installInteractiveAgentCredential(ctx, c, g, cfg, st, input)
 	}
 	if e = j.RequestAgentCredential(ctx, r, st.id.PodUID); e != nil {
 		return st.id, e
@@ -257,4 +311,44 @@ func (s *Store) finishWorkspaceAgent(ctx context.Context, c *Claim, g *Guard, cf
 	}
 	clear(input)
 	return s.finishWorkspacePhase(ctx, c, g, st)
+}
+
+// The reserved mode uses the independent once-only issuer and immutable
+// projection. Nothing can fall back to legacy credentials after a lost
+// response. The worker verifies the positive phase credential receipt
+// before adding the exact dedicated Secret and observing it.
+func (s *Store) installInteractiveAgentCredential(ctx context.Context, c *Claim, g *Guard, cfg agentProviderConfig, st phaseState, input []byte) error {
+	if cfg.Interactive == nil || st.interactivePolicy == nil || cfg.Interactive.Provisioner == nil || len(input) == 0 {
+		return workspace.ErrUncertain
+	}
+	j := workspace.New(s.db)
+	r := workspaceRef(c)
+	if e := j.RequestInteractiveCredential(ctx, r, st.id); e != nil {
+		return e
+	}
+	if e := s.checkWorkspaceLaunch(ctx, c, g, cfg.LaunchGuard); e != nil {
+		return e
+	}
+	creds, e := cfg.Interactive.Provisioner.Provision(ctx, broker.ExecutionRef{ExecutionID: r.ExecutionID, SessionID: r.SessionID, HolderID: r.HolderID, Fence: r.Fence, PodUID: st.id.PodUID, Binding: r.Binding}, *st.interactivePolicy, input, c.Lease.Deadline)
+	if e != nil {
+		return e
+	}
+	defer clear(creds.Material.PrivateKey)
+	defer clear(creds.Material.Input)
+	row, e := s.phaseRow(ctx, c, g, st.id)
+	if e != nil || row.AgentCredentialRequestedAt == nil || row.CredentialIssuedAt == nil || row.CredentialExpiresAt == nil || !row.CredentialExpiresAt.Equal(creds.ExpiresAt) || row.CredentialDigest != creds.Fingerprint || creds.Generation == uuid.Nil {
+		return workspace.ErrUncertain
+	}
+	if e = s.checkWorkspaceLaunch(ctx, c, g, cfg.LaunchGuard); e != nil {
+		return e
+	}
+	if e = j.RequestPhaseSecret(ctx, r, st.id); e != nil {
+		return e
+	}
+	secretGuard := s.phaseLaunchGuard(c, g, cfg.LaunchGuard, func(ctx context.Context) error { return j.CheckPhaseSecretCreate(ctx, r, st.id) })
+	receipt, e := st.provider.InstallInteractiveCredential(ctx, phaseHandle(st.id), creds.Material, row.CredentialDigest, secretGuard)
+	if e != nil {
+		return e
+	}
+	return j.ObservePhaseSecret(ctx, r, st.id, receipt)
 }
