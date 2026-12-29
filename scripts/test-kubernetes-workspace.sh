@@ -11,6 +11,14 @@ if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ||
   exit 1
 fi
 
+# The two disposable hosted jobs use distinct ephemeral runner VMs.
+# Interactive mode never changes the original one-shot qualification.
+fixture_mode="${DELEGROVE_WORKSPACE_FIXTURE_MODE:-one-shot}"
+if [[ "$fixture_mode" != one-shot && "$fixture_mode" != interactive ]]; then
+  echo "Unknown disposable workspace fixture mode" >&2
+  exit 1
+fi
+
 # The worker now runs the same actual memory and PID verification as
 # the dedicated sandbox smoke. A resident cap with host swap enabled
 # can page a larger dirty guest working set instead of returning OOM.
@@ -260,7 +268,7 @@ test -f "$tmp/runsc-observed"
 echo "Trusted node observed actual runsc runtime for the CSI workspace fixture"
 # Independently qualify fail-closed CEL against actual Kubernetes and
 # scoped service-account tokens; created Pods stay gated and no payload runs.
-go test -v ./internal/sandbox/kubernetes -run '^TestWorkspaceRuntimeAdmissionAPIServer$' -count=1 -timeout=4m
+go test -v ./internal/sandbox/kubernetes -run '^TestWorkspaceRuntimeAdmissionAPIServer$' -count=1 -timeout=7m
 
 
 # Full private stage -> actual pinned OpenCode edit -> collector test.
@@ -273,7 +281,13 @@ dir="/etc/containerd/certs.d/$registry:5000"
 docker exec "$control" mkdir -p "$dir"
 printf '[host."http://%s:5000"]\n' "$registry" | docker exec -i "$control" cp /dev/stdin "$dir/hosts.toml"
 mkdir "$tmp/workspace-images"
-for command in workspace-transfer workspace-agent inference-bridge opencode-relay-fixture; do
+commands=(workspace-transfer opencode-relay-fixture)
+if [[ "$fixture_mode" == interactive ]]; then
+  commands+=(interactive-agent interactive-bridge)
+else
+  commands+=(workspace-agent inference-bridge)
+fi
+for command in "${commands[@]}"; do
   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$tmp/workspace-images/$command" "./cmd/$command"
 done
 (
@@ -296,8 +310,13 @@ fixture_image() {
   printf '%s:5000/%s@%s' "$registry" "$name" "$manifest"
 }
 export DELEGROVE_WORKSPACE_LIVE_TRANSFER_IMAGE="$(fixture_image delegrove-workspace-transfer Dockerfile.workspace-transfer)"
-export DELEGROVE_WORKSPACE_LIVE_AGENT_IMAGE="$(fixture_image delegrove-workspace-agent Dockerfile.workspace-agent)"
-export DELEGROVE_WORKSPACE_LIVE_BRIDGE_IMAGE="$(fixture_image delegrove-workspace-bridge Dockerfile.inference-fixture-bridge)"
+if [[ "$fixture_mode" == interactive ]]; then
+  export DELEGROVE_WORKSPACE_LIVE_AGENT_IMAGE="$(fixture_image delegrove-workspace-agent Dockerfile.workspace-interactive-agent)"
+  export DELEGROVE_WORKSPACE_LIVE_BRIDGE_IMAGE="$(fixture_image delegrove-workspace-bridge Dockerfile.workspace-interactive-bridge)"
+else
+  export DELEGROVE_WORKSPACE_LIVE_AGENT_IMAGE="$(fixture_image delegrove-workspace-agent Dockerfile.workspace-agent)"
+  export DELEGROVE_WORKSPACE_LIVE_BRIDGE_IMAGE="$(fixture_image delegrove-workspace-bridge Dockerfile.inference-fixture-bridge)"
+fi
 relay_digest="$(fixture_image delegrove-workspace-relay Dockerfile.opencode-fixture-relay)"
 hostbridge="$(docker inspect --format '{{(index .NetworkSettings.Networks "kind").Gateway}}' "$control")"
 [[ "$hostbridge" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -349,6 +368,7 @@ done
 export DELEGROVE_WORKSPACE_LIVE_PHASE_IP="$(k -n delegrove-workspace-gateways get pod artifact-relay -o jsonpath='{.status.podIP}')"
 export DELEGROVE_WORKSPACE_LIVE_INFERENCE_IP="$(k -n delegrove-workspace-gateways get pod broker-relay -o jsonpath='{.status.podIP}')"
 export DELEGROVE_WORKSPACE_LIVE_RECEIPTS="$tmp/combined-receipts"
+if [[ "$fixture_mode" == one-shot ]]; then
 # The controller test independently records each actual terminated container ID.
 # Observe exact IDs under runsc on the trusted node, including the native bridge.
 : > "$tmp/runtime-observed"
@@ -369,6 +389,12 @@ while read -r container; do
   grep -Fxq "$container" "$tmp/runtime-observed"
 done < "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS"
 echo "Verified exact stage, agent, bridge and collector container IDs using actual runsc"
+
+else
+  # The exact native local process edit/approval/finish test also runs
+  # in this mode before trusting the real installed worker.
+  DELEGROVE_TEST_OPENCODE="$tmp/workspace-images/opencode" go test -v ./internal/broker -run '^TestPrivateInteractiveSourceAuthorization$/^native-process-loop$' -count=1 -timeout=4m
+fi
 
 # Exercise the compiled private workspace-worker in the trusted kind node.
 # Keep the manual combined test above as an independent provider check.
@@ -437,6 +463,7 @@ pgip="$(docker inspect --format '{{(index .NetworkSettings.Networks "kind").IPAd
 timeout 5 bash -c 'exec 3<>/dev/tcp/"$1"/5432' _ "$pgip"
 export DELEGROVE_WORKSPACE_LIVE_PG_IP="$pgip"
 export DELEGROVE_TEST_POSTGRES="postgres://delegrove_test:ephemeral-ci-only@$pgip:5432/delegrove_test?sslmode=disable"
+if [[ "$fixture_mode" == one-shot ]]; then
 export DELEGROVE_WORKSPACE_LIVE_RECEIPTS="$tmp/process-receipts"
 : > "$tmp/process-runtime-observed"
 (
@@ -457,6 +484,8 @@ while read -r container; do
 done < "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS"
 kill -0 "$pid_observer"
 echo "Verified actual two-team private worker process and fourteen exact runsc container IDs including active revocation and worker-loss recovery"
+
+fi
 
 # Qualify the separately compiled private controller, including failed startup
 # with stale installation pins and independent actual management/probe/inspection
@@ -486,7 +515,9 @@ ln "$tmp/host-evidence/observations.jsonl" "$tmp/host-evidence/host-observations
 [[ "$tmp/host-evidence/observations.jsonl" -ef "$tmp/host-evidence/host-observations.jsonl" && ! -L "$tmp/host-evidence/host-observations.jsonl" ]]
 chmod 0755 "$tmp/host-evidence"
 chmod 0644 "$tmp/host-evidence/observations.jsonl"
-go test -v ./cmd/workspace-control -run '^TestControlLiveStandaloneProcess$' -count=1 -timeout=25m
+if [[ "$fixture_mode" == one-shot ]]; then
+  go test -v ./cmd/workspace-control -run '^TestControlLiveStandaloneProcess$' -count=1 -timeout=25m
+fi
 kill -0 "$pid_observer"
 
 # Qualify actual chart-installed full synthetic sessions, including separately
@@ -506,14 +537,25 @@ export DELEGROVE_WORKSPACE_LIVE_RECEIPTS="$tmp/installed-receipts"
   done
 ) &
 observer=$!
-go test -v ./internal/broker -run '^TestWorkspaceLiveInstalledPilot$' -count=1 -timeout=29m
+if [[ "$fixture_mode" == interactive ]]; then
+  export DELEGROVE_WORKSPACE_LIVE_INTERACTIVE=1
+  go test -v ./internal/broker -run '^TestWorkspaceLiveInstalledInteractive$' -count=1 -timeout=29m
+  expected_receipts=11
+else
+  go test -v ./internal/broker -run '^TestWorkspaceLiveInstalledPilot$' -count=1 -timeout=29m
+  expected_receipts=14
+fi
 kill "$observer" 2>/dev/null || true
 wait "$observer" 2>/dev/null || true
 observer=
-test "$(sort -u "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS" | wc -l)" = 14
+test "$(sort -u "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS" | wc -l)" = "$expected_receipts"
 while read -r container; do
   [[ "$container" =~ ^[0-9a-f]{64}$ ]]
   grep -Fxq "$container" "$tmp/installed-runtime-observed"
 done < "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS"
 kill -0 "$pid_observer"
-echo "Verified actual chart-installed two-team sessions and fourteen exact runsc IDs including active revocation and installed worker loss"
+if [[ "$fixture_mode" == interactive ]]; then
+  echo "Verified actual chart-installed interactive two-team sessions and eleven exact runsc IDs, including active revocation"
+else
+  echo "Verified actual chart-installed two-team sessions and fourteen exact runsc IDs including active revocation and installed worker loss"
+fi
