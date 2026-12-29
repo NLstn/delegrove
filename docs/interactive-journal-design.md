@@ -1,0 +1,116 @@
+# Private interactive journal design
+
+Status: cryptographic envelope and transactional journal are private
+primitives. Managed schema revision 3 creates two private tables. No public
+authorized SSE endpoint, command processing or interactive dispatch is enabled.
+This is the next dependency of [#29](https://github.com/NLstn/delegrove/issues/29),
+not evidence that interactive sessions are ready for a live deployment.
+
+The pinned OpenCode runtime supplies a live event stream, not a durable public
+replay cursor. Delegrove must own the replay and command journal. The runner is
+not an authority for a user's identity, permission decision, policy, task state
+or execution result.
+
+## Trust boundaries
+
+- Bind private ingress to independently authenticated exact workload identity,
+  session, execution, original launch fence, active lease, environment and
+  current owner/team authorization. Check the existing workspace journal and
+  access-policy lock before accepting data. Never take scope from a source
+  event. A raw event ID is opaque input, not an authorization token.
+- Keep the runtime server and credentials on loopback. A broker-side typed
+  bridge accepts only the versioned projection, not arbitrary HTTP methods,
+  URLs, source JSON, tool arguments/results, file paths or reasoning.
+- New journal tables are private, not OData entities. Only the trusted control
+  service and separately authorized read path receive necessary grants; the
+  queue worker, workload and preview roles receive no general table access.
+  Managed schema revision 3 adds the tables; the managed management API
+  rejects every effective grant on either table, and the control grant permits
+  event inserts/deletes but not updates, or cursor deletion/scope changes.
+  The preview and workspace workers reject any grant on both tables.
+- Keep source IDs and exact content fingerprints keyed, not plain or unkeyed
+  hashes. Encrypt retained completed assistant text using the authenticated
+  scope/sequence/source/retention envelope in `internal/interactive`.
+  Derive separate keys for AEAD, source tags, content tags and command tags from
+  operator-managed result keys. Retain the old keys through expiration of
+  their dependent records; removal fails closed. Rotate well before random
+  nonce encryption limits. Never pass the result keys into a workload.
+
+The envelope accepts only a complete assistant message, concatenating adjacent
+text parts before sanitizing against trusted canaries. Do not retain or expose
+raw deltas: a token can span multiple parts. The trusted control path must
+supply the current runtime/bridge capability canaries, including the complete
+Basic auth credential representation. Redaction is defense in depth, not a
+general secret detector: an attacker may encode secrets or split them across
+multiple independent messages. Isolation, restricted inputs and output
+authorization remain required. Do not display or durably retain tool arguments,
+tool results, reasoning, paths, or arbitrary runtime permission fields.
+
+## Journal invariants
+
+- Each session has a monotonically increasing sequence and persisted replay
+  floor, initialized once and never reset by retry or pruning. Serialize
+  mutation under the established policy/session/lease lock order. Journal
+  append and cursor advancement must commit in a single transaction.
+- Immutable source identity is scoped by execution and fence. For retries,
+  search the keyed tags generated under all retained keys; authenticate the
+  row, compare exact content under its recorded key, and return the same
+  sequence only for identical input. A conflict is not another append.
+  A retained row whose key is unavailable prevents safe reconciliation.
+  Use the same canonical stable message identity for a completed assistant
+  message observed in the live stream or in a reconciling snapshot;
+  namespace other distinct runtime and trusted control-generated events.
+- Persist only bounded normalized events. Bound record bytes, event count,
+  owner storage and concurrent streams. Retention pruning must advance a
+  replay floor only for a removed contiguous prefix; never reset the sequence
+  or silently hide a gap. If a client cursor is older than that floor or
+  source reconciliation cannot establish continuity, report an explicit gap,
+  not a fabricated complete history.
+- Authorize the requested session and current membership/repository access
+  before replay, and recheck during each bounded delivery batch/heartbeat.
+  Do not hold a database lock during a network write. The public SSE transport
+  owns Delegrove IDs, not runtime IDs. Revocation terminates the stream;
+  reconnecting with a valid old cursor does not confer access. SSE text is
+  inert JSON data rendered as text, not executable markup.
+- Use durable per-command idempotency, exact scope/fence and immutable expiry,
+  keyed digest of the canonical typed request, and explicit once/reject
+  decisions against the exact still-pending permission. A cached match cannot
+  renew a deadline, bypass policy or dispatch a second time. No persistent
+  wildcard approval. A lost runtime response must be reconciled against
+  authenticated source state; never retry the prior grant on takeover. Keep
+  action admission separate from external dispatch and make ambiguous outcomes
+  visible rather than guessing whether an operation happened.
+
+## Private persistence and verification gates
+
+The journal transaction locks the existing policy row, then the scoped session
+and active lease. Its live/owner callbacks are internal dependencies supplied
+by a future trusted ingress, not credentials or production authorization.
+The independent DB checks reject terminal, stale, expired or revoked scope.
+The per-session cursor starts once, sequences and authenticated encrypted rows
+commit atomically, and current-key and retained-key retries deduplicate across
+connections. Capacity is bounded to 512 events/16 MiB per session and 2048
+events/64 MiB per owner across teams. The owner replay snapshot is limited to
+32 rows; expired entries trigger an explicit gap. Trusted maintenance can
+remove at most 32 expired rows of a contiguous prefix from a terminal session
+with no live lease, keeping the cursor and floor. There is no scheduled
+interactive sweep or public route in this revision. A real authenticated
+ingress and independently authorized per-delivery replay still need to be
+wired and qualified.
+
+The envelope suite checks scope and index tampering, expiry, fresh random
+nonce, result-key domain separation, key rotation and retirement, split and
+encoded canaries, exact duplicate content comparison, command binding, and
+size bounds. The journal fixtures exercise independent PostgreSQL control-role connections,
+concurrent append/deduplication, rollback, stale fence denial, current membership
+checks, explicit replay floor, capacity and restrictive grants with synthetic
+guards. The following still require integration tests:
+
+1. Current authorized replay and cross-team/owner denial; reconnect without
+   duplicates; revocation while a stream is open; bounded idle/disconnect
+   resource cleanup with real HTTP clients.
+2. Pinned OpenCode server behind the isolated worker with follow-up prompts,
+   exact single permission decision, expired and conflicting actions,
+   disconnect, cancellation during a tool call, and worker loss. Run a
+   synthetic two-team pilot without enabling real-user admission. The existing
+   one-shot adapter remains unchanged.
