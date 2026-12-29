@@ -25,6 +25,7 @@ import (
 	env "github.com/nlstn/delegrove/backend/internal/environment"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	"github.com/nlstn/delegrove/backend/internal/runner"
+	"github.com/nlstn/delegrove/backend/internal/runtimegrant"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
 	"gorm.io/gorm"
@@ -77,7 +78,70 @@ func (p *syntheticAgentProvisioner) Provision(ctx context.Context, r broker.Exec
 	return broker.WorkloadCredentials{Ticket: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32)), CertificatePEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: raw}), PrivateKeyPEM: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: k}), ExpiresAt: expiry}, nil
 }
 
+type syntheticInteractiveProvisioner struct {
+	journal       *workspace.Journal
+	ca            *x509.Certificate
+	key           *ecdsa.PrivateKey
+	roots         *runtimegrant.RuntimeCapabilityKeyring
+	calls, inputs int
+}
+
+func (p *syntheticInteractiveProvisioner) WorkspaceInteractiveInput(ctx context.Context, r workspace.Ref) ([]byte, error) {
+	p.inputs++
+	input, e := p.journal.PrepareInteractiveAgentInput(ctx, r, func(frozen env.Resolution, prompt string) ([]byte, string, error) {
+		return runner.EncodeWorkspaceAgentInput(runner.WorkspaceAgentInput{Resolution: frozen, Prompt: prompt, RunMode: env.WorkspaceInteractiveV1})
+	}, func(*gorm.DB, model.Scope, env.Resolution) error { return nil })
+	return input.Data, e
+}
+func (p *syntheticInteractiveProvisioner) Provision(ctx context.Context, r broker.ExecutionRef, policy kube.WorkspaceInteractivePolicy, input []byte, deadline time.Time) (broker.InteractiveIssuedCredential, error) {
+	p.calls++
+	var zero broker.InteractiveIssuedCredential
+	ref := workspace.Ref{ExecutionID: r.ExecutionID, SessionID: r.SessionID, HolderID: r.HolderID, Fence: r.Fence, Binding: r.Binding}
+	w, rows, e := p.journal.Inspect(ctx, ref)
+	if e != nil {
+		return zero, e
+	}
+	var id workspace.PhaseIdentity
+	for _, row := range rows {
+		if row.Phase == workspace.Agent && row.PodUID == r.PodUID {
+			id = workspace.PhaseIdentity{ExecutionID: w.ExecutionID, Binding: w.Binding, LaunchFence: w.LaunchFence, NamespaceUID: w.NamespaceUID, ClaimUID: w.ClaimUID, PVUID: w.PVUID, VolumeDigest: w.VolumeDigest, Phase: row.Phase, Name: row.PodName, PlanDigest: row.PlanDigest, PodUID: row.PodUID}
+		}
+	}
+	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if e != nil {
+		return zero, e
+	}
+	var der []byte
+	if p.ca.NotAfter.Before(deadline) {
+		deadline = p.ca.NotAfter
+	}
+	grant, secrets, e := p.journal.IssueInteractiveCredential(ctx, ref, id, p.roots, deadline, func(_ *gorm.DB, _ model.Scope, alias string) (model.InteractiveModelPin, error) {
+		return model.InteractiveModelPin{ConnectionID: uuid.New(), GenerationID: uuid.New(), ConnectionRevision: 1, PolicyDigest: strings.Repeat("a", 64), Alias: alias}, nil
+	}, func(binding runtimegrant.RuntimeBinding, now, expires time.Time) (string, error) {
+		uri, _ := url.Parse("spiffe://delegrove/installation/" + strings.TrimPrefix(binding.Installation, "sha256:") + "/pod/" + binding.PodID.String() + "/execution/" + binding.Scope.ExecutionID.String() + "/interactive/v1")
+		leaf := &x509.Certificate{SerialNumber: big.NewInt(2), NotBefore: now.Add(-time.Minute), NotAfter: expires, URIs: []*url.URL{uri}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, BasicConstraintsValid: true}
+		der, e = x509.CreateCertificate(rand.Reader, leaf, p.ca, &key.PublicKey, p.key)
+		if e != nil {
+			return "", e
+		}
+		sum := sha256.Sum256(der)
+		return hex.EncodeToString(sum[:]), nil
+	})
+	if e != nil {
+		return zero, e
+	}
+	raw, e := x509.MarshalPKCS8PrivateKey(key)
+	if e != nil {
+		return zero, e
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: p.ca.Raw})
+	return broker.InteractiveIssuedCredential{Fingerprint: grant.Binding.CertificateDigest, Generation: grant.Generation, ExpiresAt: time.UnixMilli(grant.ExpiresMillis).UTC(), Material: kube.WorkspaceInteractiveCredentials{BrokerCA: caPEM, Certificate: append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), caPEM...), PrivateKey: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw}), Bearer: secrets.InteractiveBearer, LocalCapability: secrets.LocalCapability, NativePassword: secrets.ServerPassword, Input: bytes.Clone(input)}}, nil
+}
 func TestWorkspaceSchedulerAgentController(t *testing.T) {
+	t.Run("one-shot", func(t *testing.T) { testWorkspaceSchedulerAgentController(t, false) })
+	t.Run("interactive", func(t *testing.T) { testWorkspaceSchedulerAgentController(t, true) })
+}
+func testWorkspaceSchedulerAgentController(t *testing.T, private bool) {
 	db, _ := pgDB(t)
 	f, template := workspaceFixture(t, db)
 	binding := "sha256:" + strings.Repeat("a", 64)
@@ -148,18 +212,38 @@ func TestWorkspaceSchedulerAgentController(t *testing.T) {
 	provisioner := &syntheticAgentProvisioner{j: j}
 	inputSource := &syntheticAgentInput{journal: j}
 	cfg := agentProviderConfig{Pods: pods, Secrets: secrets, Storage: api, Sandbox: policy, Runtime: rc, LaunchGuard: syntheticLaunchGuard, BridgeImage: "registry.example.test/delegrove/bridge@sha256:" + strings.Repeat("d", 64), BrokerOrigin: "https://10.42.0.4:8443", BrokerCA: brokerCA, Provisioner: provisioner, InputSource: inputSource}
+	var interactiveProvisioner *syntheticInteractiveProvisioner
+	inputCalls := func() int { return inputSource.calls }
+	provisionCalls := func() int { return provisioner.calls }
+	if private {
+		key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		must(e)
+		caTemplate := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+		caDER, e := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &key.PublicKey, key)
+		must(e)
+		caParsed, e := x509.ParseCertificate(caDER)
+		must(e)
+		roots, e := runtimegrant.NewRuntimeCapabilityKeyring("fixture", map[string][]byte{"fixture": bytes.Repeat([]byte{9}, 32)})
+		must(e)
+		interactiveProvisioner = &syntheticInteractiveProvisioner{journal: j, ca: caParsed, key: key, roots: roots}
+		digest := sha256.Sum256(caDER)
+		cfg.Interactive = &interactiveAgentConfig{IssuerDigest: hex.EncodeToString(digest[:]), Provisioner: interactiveProvisioner}
+		cfg.Provisioner, cfg.InputSource, cfg.BrokerCA = nil, nil, nil
+		inputCalls = func() int { return interactiveProvisioner.inputs }
+		provisionCalls = func() int { return interactiveProvisioner.calls }
+	}
 	driver.agent = cfg
 	// Actual Kubernetes admission and guarded reads consume session time.
 	// The pinned Pod deadline must leave time for those operations.
 	pods.createDelay = 2200 * time.Millisecond
 	secrets.loseCreate = true
-	if done, e = driver.step(ctx, c, g); done || e == nil || provisioner.calls != 1 || pods.creates != 2 || secrets.creates != 2 {
+	if done, e = driver.step(ctx, c, g); done || e == nil || provisionCalls() != 1 || pods.creates != 2 || secrets.creates != 2 {
 		t.Fatal("lost agent Secret reply not held", e)
 	}
 	agentState, _, e := a.agentPhaseState(ctx, c, g, cfg, false)
 	must(e)
 	agent := agentState.id
-	if done, e = driver.step(ctx, c, g); done || e != nil || inputSource.calls != 1 || provisioner.calls != 1 || pods.creates != 2 || secrets.creates != 2 {
+	if done, e = driver.step(ctx, c, g); done || e != nil || inputCalls() != 1 || provisionCalls() != 1 || pods.creates != 2 || secrets.creates != 2 {
 		t.Fatal("agent recovery duplicated issuance", e)
 	}
 	again, _, e := a.agentPhaseState(ctx, c, g, cfg, false)
@@ -168,8 +252,11 @@ func TestWorkspaceSchedulerAgentController(t *testing.T) {
 		t.Fatal("different recovered agent")
 	}
 	raw, _ := json.Marshal(pods.pod)
-	if bytes.Contains(raw, []byte("Synthetic only")) || !bytes.Contains(secrets.secret.Data["input.json"], []byte("Synthetic only")) || len(secrets.secret.Data) != 6 {
+	if bytes.Contains(raw, []byte("Synthetic only")) || !bytes.Contains(secrets.secret.Data["input.json"], []byte("Synthetic only")) || len(secrets.secret.Data) != map[bool]int{false: 6, true: 7}[private] {
 		t.Fatal("session input not confined")
+	}
+	if private && (len(secrets.secret.Data["broker-ticket"]) != 0 || len(secrets.secret.Data["interactive-bearer"]) != 43 || len(secrets.secret.Data["native-password"]) != 43 || bytes.Equal(secrets.secret.Data["interactive-bearer"], secrets.secret.Data["local-capability"]) || pods.pod.Spec.Containers[0].Command[0] != "/interactive-agent" || pods.pod.Spec.InitContainers[0].Command[0] != "/interactive-bridge") {
+		t.Fatal("incorrect private projection")
 	}
 	if bytes.Equal(secrets.secret.Data["broker-ticket"], secrets.secret.Data["local-capability"]) {
 		t.Fatal("local and broker capability same")
@@ -182,7 +269,7 @@ func TestWorkspaceSchedulerAgentController(t *testing.T) {
 	}
 	pods.pod.Status.InitContainerStatuses = []core.ContainerStatus{terminated("inference-bridge")}
 	done, e = driver.step(ctx, c, g)
-	if done || e != nil || inputSource.calls != 1 || pods.pod != nil || secrets.secret != nil {
+	if done || e != nil || inputCalls() != 1 || pods.pod != nil || secrets.secret != nil {
 		t.Fatal("agent cleanup read prompt or failed", e)
 	}
 	var ext model.ExternalWorkload
@@ -194,6 +281,23 @@ func TestWorkspaceSchedulerAgentController(t *testing.T) {
 	must(e)
 	if len(phases) != 2 || phases[1].TerminalDigest != ext.TerminalDigest || phases[1].SecretRemovedAt == nil || phases[1].ProviderStopJSON == "" {
 		t.Fatal("phase receipt incomplete")
+	}
+	if private {
+		// A physical zero exit without independent explicit owner finish
+		// cannot launch the collector and leaves failed cleanup only.
+		var lease model.WorkerLease
+		must(db.Take(&lease, "execution_id = ?", x.ID).Error)
+		if lease.Result != model.Failed || lease.Phase != workspace.Cleaning {
+			t.Fatal("private zero exit treated as success")
+		}
+		if inputSource.calls != 0 || provisioner.calls != 0 {
+			t.Fatal("legacy fallback")
+		}
+		_, e = driver.step(ctx, c, g)
+		if pods.creates != 2 || inputCalls() != 1 || provisionCalls() != 1 {
+			t.Fatal("collector launched after unwitnessed finish", e)
+		}
+		return
 	}
 	// A normal step starts the actual guarded collector only after the
 	// agent and its native bridge are positively stopped and absent.
@@ -223,7 +327,7 @@ func TestWorkspaceSchedulerAgentController(t *testing.T) {
 	}
 	claims.obj = nil
 	*pv = nil
-	if done, e = driver.step(ctx, c, g); !done || e != nil || result.finishes != 1 || result.observes != 0 || inputSource.calls != 1 {
+	if done, e = driver.step(ctx, c, g); !done || e != nil || result.finishes != 1 || result.observes != 0 || inputCalls() != 1 {
 		t.Fatal("cancelled session finalization", e)
 	}
 	assertStatus(t, db, session.ID, x.ID, model.Cancelled)
