@@ -1,7 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"github.com/nlstn/delegrove/backend/internal/artifact"
+	env "github.com/nlstn/delegrove/backend/internal/environment"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +14,10 @@ import (
 )
 
 func TestPreparePrivateControlPackage(t *testing.T) {
+	t.Run("one-shot", func(t *testing.T) { testPreparePrivateControlPackage(t, false) })
+	t.Run("interactive", func(t *testing.T) { testPreparePrivateControlPackage(t, true) })
+}
+func testPreparePrivateControlPackage(t *testing.T, private bool) {
 	c := fixtureConfig(t)
 	source, parent := t.TempDir(), t.TempDir()
 	dest := filepath.Join(parent, "files")
@@ -16,7 +25,27 @@ func TestPreparePrivateControlPackage(t *testing.T) {
 	c.Transfer.Address = "127.0.0.1:9443"
 	c.Inference.Address = "127.0.0.1:8443"
 	c.TransferParent = filepath.Join(t.TempDir(), "private")
-	paths := []*string{&c.RunnerAPICAFile, &c.ManagementTokenFile, &c.InspectionTokenFile, &c.ProbeKubeconfig, &c.ControllerCAFile, &c.WorkloadCAFile, &c.WorkloadKeyFile, &c.PhaseCAFile, &c.PhaseKeyFile, &c.Controller.CertificateFile, &c.Controller.KeyFile, &c.Controller.CAFile, &c.Transfer.CertificateFile, &c.Transfer.KeyFile, &c.Transfer.CAFile, &c.Inference.CertificateFile, &c.Inference.KeyFile, &c.Inference.CAFile, &c.BrokerPolicyFile, &c.VaultTokenFile, &c.ResultKeyringFile}
+	paths := []*string{&c.RunnerAPICAFile, &c.ManagementTokenFile, &c.InspectionTokenFile, &c.ProbeKubeconfig, &c.ControllerCAFile, &c.WorkloadCAFile, &c.PhaseCAFile, &c.PhaseKeyFile, &c.Controller.CertificateFile, &c.Controller.KeyFile, &c.Controller.CAFile, &c.Transfer.CertificateFile, &c.Transfer.KeyFile, &c.Transfer.CAFile, &c.Inference.CertificateFile, &c.Inference.KeyFile, &c.Inference.CAFile, &c.BrokerPolicyFile, &c.VaultTokenFile, &c.ResultKeyringFile}
+	expectedMode := ""
+	if private {
+		expectedMode = env.WorkspaceInteractiveV1
+		ca, key, raw := fixtureCA(t)
+		dir := t.TempDir()
+		c.RuntimeImages.RunMode = expectedMode
+		c.RuntimeImages.InteractiveInstallation = c.ExpectedBinding
+		digest := sha256.Sum256(ca.Raw)
+		c.RuntimeImages.InteractiveIssuerDigest = hex.EncodeToString(digest[:])
+		c.WorkloadKeyFile = ""
+		c.InteractiveCAFile = put(t, filepath.Join(dir, "interactive-ca"), raw, 0600)
+		c.InteractiveKeyFile = put(t, filepath.Join(dir, "interactive-key"), keyPEM(t, key), 0600)
+		runtime, e := json.Marshal(artifact.ResultKeyring{Active: "private", Keys: map[string][]byte{"private": bytes.Repeat([]byte{92}, 32)}})
+		must(t, e)
+		c.InteractiveRuntimeKeyringFile = put(t, filepath.Join(dir, "runtime-root"), runtime, 0600)
+		paths = append(paths, &c.InteractiveCAFile, &c.InteractiveKeyFile, &c.InteractiveRuntimeKeyringFile)
+	} else {
+		paths = append(paths, &c.WorkloadKeyFile)
+	}
+
 	for _, p := range paths {
 		b, e := os.ReadFile(*p)
 		must(t, e)
@@ -34,11 +63,20 @@ func TestPreparePrivateControlPackage(t *testing.T) {
 		{"10.244.1.2", "https://10.96.1.41:9444", "delegrove-gateways"},
 		{"10.244.1.2", c.Controller.Origin, "foreign-gateways"},
 	} {
-		if e = preparePackage(source, parent, "", bad.ip, c.HostObservations, c.TransferParent, bad.origin, bad.ns, strings.Join(append(append([]string(nil), c.AllowCanaries...), c.DenyCanaries...), ",")); e == nil {
+		if e = preparePackage(source, parent, "", bad.ip, c.HostObservations, c.TransferParent, bad.origin, bad.ns, strings.Join(append(append([]string(nil), c.AllowCanaries...), c.DenyCanaries...), ","), expectedMode); e == nil {
 			t.Fatal("invalid bind or route accepted", bad)
 		}
 	}
-	must(t, preparePackage(source, parent, "", "10.244.1.2", c.HostObservations, c.TransferParent, c.Controller.Origin, "delegrove-gateways", strings.Join(append(append([]string(nil), c.AllowCanaries...), c.DenyCanaries...), ",")))
+	wrongMode := env.WorkspaceInteractiveV1
+	if private {
+		wrongMode = ""
+	}
+	endpoints := strings.Join(append(append([]string(nil), c.AllowCanaries...), c.DenyCanaries...), ",")
+	if e = preparePackage(source, parent, "", "10.244.1.2", c.HostObservations, c.TransferParent, c.Controller.Origin, "delegrove-gateways", endpoints, wrongMode); e == nil {
+		t.Fatal("mismatched chart mode accepted")
+	}
+	must(t, preparePackage(source, parent, "", "10.244.1.2", c.HostObservations, c.TransferParent, c.Controller.Origin, "delegrove-gateways", endpoints, expectedMode))
+
 	staged, e := readConfig(filepath.Join(dest, "config.json"))
 	must(t, e)
 	if staged.Controller.Address != "10.244.1.2:9444" || staged.Transfer.Address != "10.244.1.2:9443" || staged.Inference.Address != "10.244.1.2:8443" || staged.Controller.Origin != c.Controller.Origin || staged.ExpectedBinding != c.ExpectedBinding {
@@ -47,6 +85,9 @@ func TestPreparePrivateControlPackage(t *testing.T) {
 	startup, e := staged.load()
 	must(t, e)
 	defer startup.clearKeys()
+	if private && (startup.interactiveKey == nil || startup.runtimeKeys == nil || startup.workloadKey != nil) {
+		t.Fatal("reserved control startup lacks or mixes authorities")
+	}
 	if !supportedPolicy(startup.policy, c.InferenceConnection) {
 		t.Fatal("prepared policy invalid")
 	}
