@@ -191,8 +191,21 @@ func preflightClients(ctx context.Context, c config, s startup) (*kubernetes.Cli
 	if e != nil {
 		return nil, zero, nil, errKubernetes
 	}
+	runtimeExpected, e := kube.WorkspaceRuntimeAdmissionObjects(c.Sandbox, c.RuntimeImages, c.StorageTemplate, c.ControlNamespace, c.ControlNamespaceUID, c.ProbeAccount.Namespace, c.ProbeAccount.Name)
+	if e != nil {
+		return nil, zero, nil, errKubernetes
+	}
 	admission := kube.WorkspaceAdmissionReader{Policies: reader.AdmissionregistrationV1().ValidatingAdmissionPolicies(), Bindings: reader.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings()}
-	checkAdmission := func(ctx context.Context) error { return admission.Check(ctx, expected) }
+	checkAdmission := func(ctx context.Context) error {
+		namespace, e := reader.CoreV1().Namespaces().Get(ctx, c.Sandbox.Namespace, meta.GetOptions{})
+		if e != nil || namespace == nil || namespace.UID != c.StorageTemplate.NamespaceUID || namespace.Labels[kube.WorkspaceRuntimeUIDLabel] != string(namespace.UID) {
+			return errKubernetes
+		}
+		if e := admission.Check(ctx, expected); e != nil {
+			return e
+		}
+		return admission.Check(ctx, runtimeExpected)
+	}
 	if checkAdmission(ctx) != nil {
 		return nil, zero, nil, errKubernetes
 	}
