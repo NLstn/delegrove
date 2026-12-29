@@ -102,6 +102,7 @@ type inferenceFixture struct {
 	usageHandler    atomic.Value
 	workspaceWrite  atomic.Bool
 	workspaceEdited atomic.Bool
+	twoTeamPilot    atomic.Bool
 }
 
 func makeInferenceFixture(t *testing.T) *inferenceFixture {
@@ -120,6 +121,16 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 			w.WriteHeader(401)
 			return
 		}
+		target := "gateway-small"
+		sourceMarker := "private synthetic source alice"
+		issueKey := "ALPHA-42"
+		editedSource := "DELEGROVE_WORKSPACE_UPDATED\n"
+		if x.twoTeamPilot.Load() && user == "bob-upstream" {
+			target = "gateway-large"
+			sourceMarker = "private synthetic source bob"
+			issueKey = "BETA-42"
+			editedSource = "DELEGROVE_WORKSPACE_UPDATED_BOB\n"
+		}
 		switch r.URL.Path {
 		case "/spend/logs/v2":
 			if handler := x.usageHandler.Load(); handler != nil {
@@ -131,12 +142,12 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 			sum := sha256.Sum256([]byte(key))
 			_ = json.NewEncoder(w).Encode(map[string]any{"key": hex.EncodeToString(sum[:]), "info": map[string]any{"user_id": user, "team_id": team, "status": "active", "blocked": false}})
 		case "/v1/models":
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": "gateway-small"}, {"id": "forbidden"}}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": target}, {"id": "forbidden"}}})
 		case "/v1/chat/completions":
 			x.chatCalls.Add(1)
 			x.lastUser.Store(user)
 			var doc map[string]json.RawMessage
-			if json.NewDecoder(r.Body).Decode(&doc) != nil || string(doc["model"]) != `"gateway-small"` || string(doc["user"]) != fmt.Sprintf("%q", user) || r.Header.Get("X-LiteLLM-Team-ID") != "" || r.Header.Get("X-Untrusted") != "" {
+			if json.NewDecoder(r.Body).Decode(&doc) != nil || string(doc["model"]) != fmt.Sprintf("%q", target) || string(doc["user"]) != fmt.Sprintf("%q", user) || r.Header.Get("X-LiteLLM-Team-ID") != "" || r.Header.Get("X-Untrusted") != "" {
 				w.WriteHeader(400)
 				return
 			}
@@ -181,7 +192,7 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 				jiraMarker := false
 				toolCount := 0
 				for _, msg := range msgs {
-					if msg.Role == "user" && strings.Contains(string(msg.Content), "synthetic Jira issue ALPHA-42") {
+					if msg.Role == "user" && strings.Contains(string(msg.Content), "synthetic Jira issue "+issueKey) {
 						wantJira = true
 					}
 				}
@@ -190,14 +201,14 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 					expectedMarker = "DELEGROVE_JIRA_SYNTHETIC"
 				}
 				if mode == 7 || mode == 8 {
-					expectedMarker = "private synthetic source alice"
+					expectedMarker = sourceMarker
 				}
 				for _, msg := range msgs {
 					if msg.Role == "tool" {
 						toolResult = true
 						toolCount++
 						marker = marker || strings.Contains(string(msg.Content), expectedMarker)
-						jiraMarker = jiraMarker || strings.Contains(string(msg.Content), "DELEGROVE_JIRA_SYNTHETIC")
+						jiraMarker = jiraMarker || (strings.Contains(string(msg.Content), "DELEGROVE_JIRA_SYNTHETIC") && (!x.twoTeamPilot.Load() || strings.Contains(string(msg.Content), issueKey)))
 					}
 				}
 				if toolResult && !marker && !(mode == 8 && jiraMarker) {
@@ -223,7 +234,7 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 					for _, tool := range tools {
 						if wantJira && (mode != 8 || !jiraMarker) {
 							if _, ok := tool.Function.Parameters.Properties["key"]; ok && strings.Contains(tool.Function.Name, "jira") {
-								arg := `{"key":"ALPHA-42"}`
+								arg := fmt.Sprintf(`{"key":%q}`, issueKey)
 								delta = chunkDelta{Role: "assistant", ToolCalls: []chunkTool{{Index: 0, ID: "call_jira_fixture", Type: "function", Function: &chunkFunction{Name: tool.Function.Name, Arguments: &arg}}}}
 								finish = "tool_calls"
 								break
@@ -245,7 +256,7 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 							}
 							argMap := map[string]string{field: path}
 							if (mode == 7 || mode == 8) && marker {
-								argMap["content"] = "DELEGROVE_WORKSPACE_UPDATED\n"
+								argMap["content"] = editedSource
 								x.workspaceWrite.Store(true)
 							}
 							args, _ := json.Marshal(argMap)
@@ -257,7 +268,7 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 					}
 				}
 				for _, choice := range []chunkChoice{{Delta: delta}, {FinishReason: &finish}} {
-					encoded, _ := json.Marshal(chatChunk{ID: "synthetic", Object: "chat.completion.chunk", Created: 1, Model: "gateway-small", Choices: []chunkChoice{choice}})
+					encoded, _ := json.Marshal(chatChunk{ID: "synthetic", Object: "chat.completion.chunk", Created: 1, Model: target, Choices: []chunkChoice{choice}})
 					fmt.Fprintf(w, "data: %s\n\n", encoded)
 					w.(http.Flusher).Flush()
 				}
@@ -267,7 +278,7 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 			}
 			w.Header().Set("X-Unsafe-Upstream", key)
 			w.Header().Set("Content-Type", "text/event-stream")
-			fmt.Fprint(w, `data: {"id":"upstream","object":"chat.completion.chunk","created":1,"model":"gateway-small","choices":[{"index":0,"delta":{"role":"assistant","content":"Synthetic "},"finish_reason":null}]}`+"\n\n")
+			fmt.Fprintf(w, `data: {"id":"upstream","object":"chat.completion.chunk","created":1,"model":%q,"choices":[{"index":0,"delta":{"role":"assistant","content":"Synthetic "},"finish_reason":null}]}`+"\n\n", target)
 			w.(http.Flusher).Flush()
 			if x.mode.Load() == 3 {
 				<-r.Context().Done()
@@ -285,7 +296,7 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 				}
 				return
 			}
-			fmt.Fprint(w, `data: {"id":"upstream","object":"chat.completion.chunk","created":1,"model":"gateway-small","choices":[{"index":0,"delta":{"content":"response"},"finish_reason":"stop"}]}`+"\n\n")
+			fmt.Fprintf(w, `data: {"id":"upstream","object":"chat.completion.chunk","created":1,"model":%q,"choices":[{"index":0,"delta":{"content":"response"},"finish_reason":"stop"}]}`+"\n\n", target)
 			fmt.Fprint(w, "data: [DONE]\n\n")
 			w.(http.Flusher).Flush()
 		default:
