@@ -4,7 +4,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"math/big"
@@ -17,6 +19,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	env "github.com/nlstn/delegrove/backend/internal/environment"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	core "k8s.io/api/core/v1"
 	storage "k8s.io/api/storage/v1"
@@ -168,5 +171,45 @@ func TestDisposableWorkspaceCheckConfigCommand(t *testing.T) {
 	must(t, os.Chmod(c.StorageTokenPath, 0644))
 	if _, e = run(nil, "--confirm-disposable", "--check-config"); e == nil {
 		t.Fatal("insecure token accepted")
+	}
+}
+
+func TestWorkerExplicitInteractiveConfiguration(t *testing.T) {
+	c := fixtureConfig(t)
+	ca, _, raw := makeCA(t)
+	c.InteractiveIssuerPath = put(t, filepath.Join(t.TempDir(), "interactive-issuer"), raw, 0600)
+	digest := sha256.Sum256(ca.Raw)
+	c.InteractiveIssuerDigest = hex.EncodeToString(digest[:])
+	if _, _, _, e := c.loadStartup(); e == nil {
+		t.Fatal("ordinary config accepted reserved issuer")
+	}
+	c.RunMode = env.WorkspaceInteractiveV1
+	o, _, _, e := c.loadStartup()
+	must(t, e)
+	if o.InteractiveIssuer == nil || string(o.InteractiveIssuer.Raw) != string(ca.Raw) {
+		t.Fatal("worker issuer pin missing")
+	}
+	for _, bad := range []func(*config){
+		func(x *config) { x.RunMode = "unknown" },
+		func(x *config) { x.InteractiveIssuerDigest = strings.Repeat("0", 64) },
+		func(x *config) { x.InteractiveIssuerPath = x.ControllerIssuerPath },
+		func(x *config) { x.InteractiveIssuerPath = x.ControllerKeyPath },
+	} {
+		changed := c
+		bad(&changed)
+		if _, _, _, e = changed.loadStartup(); e == nil {
+			t.Fatal("invalid reserved worker config")
+		}
+	}
+	// Same issuer public key under renamed path is still rejected.
+	old, e := os.ReadFile(c.PhaseIssuerPath)
+	must(t, e)
+	must(t, os.WriteFile(c.InteractiveIssuerPath, old, 0600))
+	oldCA, e := readIssuer(c.PhaseIssuerPath)
+	must(t, e)
+	oldDigest := sha256.Sum256(oldCA.Raw)
+	c.InteractiveIssuerDigest = hex.EncodeToString(oldDigest[:])
+	if _, _, _, e = c.loadStartup(); e == nil {
+		t.Fatal("phase issuer reused")
 	}
 }
