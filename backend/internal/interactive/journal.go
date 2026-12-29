@@ -143,6 +143,9 @@ func cursor(tx *gorm.DB, sessionID uuid.UUID, owner model.Scope, create bool) (m
 		if tx.Model(&model.InteractivePermission{}).Where("session_id = ?", sessionID).Count(&count).Error != nil || count != 0 {
 			return c, ErrUnavailable
 		}
+		if tx.Model(&model.InteractiveNativeSession{}).Where("session_id = ?", sessionID).Count(&count).Error != nil || count != 0 {
+			return c, ErrUnavailable
+		}
 		c = model.InteractiveCursor{SessionID: sessionID, OwnerID: owner.Owner, TeamID: owner.Team}
 		if create && tx.Create(&c).Error != nil {
 			return c, ErrUnavailable
