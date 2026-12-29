@@ -227,5 +227,15 @@ actual runsc container identities with positive grant revocation and storage
 reclamation. Local disposable PostgreSQL and native pinned OpenCode tests
 also exercise the distinct Bob model and project path. These are synthetic
 qualification tests, not an authorization to enable public shared workspace
-assignment or use real providers. Revocation of an active session and worker
-interruption remain separate pilot gates.
+assignment or use real providers. The worker fixture then holds a fresh
+Alice inference stream, removes her actual team membership via the trusted
+administration store, and requires positive cancellation, grant revocation,
+cleanup and exactly-once usage for that execution, with no collected patch.
+It checks that Alice's previous patch is inaccessible and Bob's is still
+accessible, and adds three distinct runsc identities for the aborted task.
+A separate local TLS regression tests cancellation of the held stream.
+Currently a platform-wide access revision conservatively invalidates
+preexisting execution tickets for every team; fresh authorized tickets
+remain possible for unaffected members. Scope-specific invalidation is
+a future availability improvement, not a reason to weaken the guard.
+Worker interruption remains a separate pilot gate.
