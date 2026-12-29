@@ -189,6 +189,43 @@ func (s *openCodeServerSession) prompt(ctx context.Context, id, content string) 
 	return nil
 }
 
+// Only a previously assigned Delegrove command ID is eligible for this
+// private read. A 404 is "not observed", never proof that it is safe to
+// submit the prompt again. The pinned inbox route can return 404 after
+// delivery; the exact session/message GET is the positive receipt.
+var openCodeCommandID = regexp.MustCompile(`^msg_dg_[0-9a-f]{32}$`)
+
+type openCodePromptReceipt struct {
+	id, text string
+}
+
+func (s *openCodeServerSession) readAdmittedPrompt(ctx context.Context, id string) (*openCodePromptReceipt, error) {
+	if !openCodeCommandID.MatchString(id) || id == "msg_dg_"+strings.Repeat("0", 32) {
+		return nil, errors.New("invalid private command receipt ID")
+	}
+	var res struct {
+		Data struct {
+			ID, Type string
+			Text     *string
+		}
+	}
+	err := s.client.jsonCall(ctx, "GET", s.path()+"/message/"+id, nil, 200, &res)
+	if errors.Is(err, openCodeHTTPStatus(http.StatusNotFound)) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if res.Data.ID != id || res.Data.Type != "user" || res.Data.Text == nil ||
+		len(*res.Data.Text) == 0 || len(*res.Data.Text) > openCodeTextLimit || !utf8.ValidString(*res.Data.Text) {
+		return nil, errOpenCodeProtocol
+	}
+	// The receipt is raw private user text: use only for exact keyed
+	// comparison against an already durably claimed command. Never
+	// include it in a source event, display, log, or generic snapshot.
+	return &openCodePromptReceipt{id: id, text: *res.Data.Text}, nil
+}
+
 type openCodePending struct {
 	id, action string
 	// Private runtime-local information; must not be sent to a browser or
@@ -286,14 +323,19 @@ func (s *openCodeServerSession) recentMessages(ctx context.Context) ([]openCodeR
 			case "succeeded", "failed", "interrupted":
 				msg.outcome = r.Outcome
 			default:
-				continue
+				// Keep an opaque marker so reconciliation never silently
+				// advances past an unrecognized runtime state.
+				msg.kind = "unknown"
 			}
 		case "assistant":
 			if r.Model == nil || r.Model.ProviderID != "delegrove" || r.Model.ID != s.client.model {
 				return nil, errOpenCodeProtocol
 			}
 			if r.Time.Completed <= 0 {
-				continue
+				// The contents of an incomplete assistant turn must never
+				// be treated as a completed message or silently skipped.
+				msg.kind = "incomplete"
+				break
 			}
 			size := 0
 			for _, raw := range r.Content {
@@ -315,7 +357,7 @@ func (s *openCodeServerSession) recentMessages(ctx context.Context) ([]openCodeR
 				msg.finalText = append(msg.finalText, *text.Text)
 			}
 		default:
-			continue
+			msg.kind = "unknown"
 		}
 		out = append(out, msg)
 	}
