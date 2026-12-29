@@ -1,7 +1,8 @@
 # Private interactive journal design
 
 Status: cryptographic envelope and transactional journal are private
-primitives. Managed schema revision 8 pins the original model connection
+primitives. Managed schema revision 9 adds an explicit owner finish
+receipt; revision 8 pins the original model connection
 generation; revision 7 adds encrypted native session
 creation intent/checkpoint to the revision 6 mode and runtime grant,
 revision 5 pending permissions, revision 4 command admission and revision
@@ -408,9 +409,9 @@ Read-only recovery and deletion use the same receipt, not another issuance.
 The synthetic control fixture exercises actual mTLS issuance, CSR and
 holder rejection, duplicate issuance denial, native workload proof and
 restricted journal roles. Pod projection and cleanup are separately
-qualified against the strict fake Kubernetes API. The reserved executable,
-actual installed interactive Pod, production signer wiring and explicit
-finish are not enabled by these changes.
+qualified against the strict fake Kubernetes API. The reserved executable and finish path are developed separately below.
+The actual installed interactive Pod and production signer wiring remain
+disabled.
 
 ### Dedicated model transport
 
@@ -444,3 +445,92 @@ call attribution, wrong model/purpose/MCP rejection, unbound chat
 denial, rotation during a held stream and zero one-shot tickets are
 also tested. No external model usage, live dispatch or installed
 interactive runtime is enabled.
+
+### Readiness and explicit owner finish
+
+The trusted local agent launcher binds a dedicated authenticated
+numeric-loopback readiness gate before starting the pinned native
+server. The gate returns only its exact input digest after the positive
+authenticated fresh-empty-session witness. The init sidecar starts
+first but cannot consume durable native creation intent until this
+barrier is ready. The bridge independently checks an empty native
+session list before creation, or the exact already-bound identity after
+restart. A source listing is never used to invent a durable identity.
+
+Idle is not successful completion. The trusted bridge obtains a
+private finish challenge bound to the exact runtime generation, native
+revision, retained event sequence and command watermark. It must observe
+the newest actual native snapshot is the exact settled idle anchor and
+no native pending permissions. The independent control verifies no
+unacknowledged commands, unresolved permission links or active model
+attempts, and stores a short-lived opaque readiness identifier without
+raw native identities. New activity invalidates that readiness.
+
+Only an explicit owner finish with the exact current readiness ID and
+idempotency ID can commit a request. From that transaction onward new
+commands, permission registration, output advancement and model
+attempts fail closed. The bridge must reobserve current settled native
+state after it sees the explicit owner request, before accepting it.
+Acceptance atomically records keyed finish evidence and a nonsecret
+opaque proof in a separate immutable control-insert-only table, readable by the worker. An exact
+accepted receipt is recoverable without repeating native actions.
+A successful provider stop without this proof remains positive cleanup
+evidence but is a failed interactive execution, not collectible
+success. The existing one-shot behavior remains unchanged. Terminal,
+lease-free retention prunes at most 32 expired private finish records
+without resetting event or command sequences.
+
+Readiness is not a browser authorization path and does not enable
+dispatch. The two dedicated executable entry points and image templates use
+these same private process loops. The actual pinned native process
+and trusted sidecar loop were qualified together on a disposable local
+host: sidecar-before-agent readiness, an exact owner prompt, one
+authenticated model call, held idle, explicit owner finish, positive
+local native termination, and a drained sidecar. A local stop signal is
+only an idempotent termination affordance (the native process could
+already stop itself); it can never authorize collection without the
+independent control-insert-only proof and positive stopped provider
+receipt. The private control listener provisioning and actual installed
+interactive Pod are separate next steps. The initial polling loop is
+conservative and its source checks are independently reauthorized;
+measure latency and GitHub request volume in the installed qualification
+before opening shared pilot dispatch. Browser owner authorization is
+also separate subsequent work.
+
+### Private coordinator and historical result redaction
+
+The reserved-mode coordinator derives its gated Pod from the exact frozen
+input, observed allocation and admitted resources. It uses a separate
+private controller method for canonical input and one-time credential
+issuance; the ordinary controller cannot select this mode. The controller
+client generates the leaf key locally, verifies the direct approved
+interactive issuer, exact purpose, CSR, Pod and execution, deadline, and
+distinct capability values. Its restricted worker records issuance intent
+first, compares the positive credential receipt, and installs the exact
+immutable seven-key projection. A lost Secret response permits verified
+read-only recovery without another key, issuance, input read, or Pod.
+The ordinary adapter and reserved mode reject each other's durable pins.
+
+After the independent native readiness and binding, the sidecar requests
+the initial prompt through a typed operation with no text or scope
+parameters. Current control checks the exact original owner-submitted
+prompt against the frozen input digest, under the same authorization
+transaction as the first encrypted command. Its deterministic execution-
+scoped idempotency ID is reserved and never renews the command deadline.
+It cannot follow an earlier command or duplicate an already claimed
+native action. The actual local process fixture checks the original prompt
+reaches the synthetic inference endpoint exactly once.
+
+The reserved-mode collector requires the independently verified current
+collector TLS proof, positive stopped agent and accepted finish generation,
+and exact original grant/phase fingerprints. Only the trusted control
+retains the independent runtime root long enough to reconstruct historical
+redaction canaries, even after expiry; it never reauthorizes the stopped
+credential. Files, names and encoded variants containing these canaries
+are rejected. Bounded retained output is redacted before encrypted
+persistence. Missing historical key material and an ordinary collector
+both fail closed; an interactive candidate is pinned to the exact accepted
+finish generation. Disposable tests use actual mTLS, native CLI, scoped
+database operations and a synthetic stopped-provider/collector receipt to
+verify rejection, redaction and owner-only final result. This is not yet a
+live installed interactive Pod or browser session.
