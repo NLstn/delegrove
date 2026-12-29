@@ -1,14 +1,14 @@
 package broker
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,7 +30,7 @@ import (
 // The model gateway, active agent receipt and owner callback are synthetic;
 // no paid inference, real provider credentials, installed runner or
 // production dispatch is involved.
-func testActualTypedNativeBridge(t *testing.T, binary string, in runner.WorkspaceAgentInput, control *wire.Client, journal *interactive.Journal, scope interactive.Scope, secrets runtimegrant.RuntimeGrantSecrets, dropMessage, dropPermission, dropCompleted *atomic.Bool) {
+func testActualTypedNativeBridge(t *testing.T, binary string, in runner.WorkspaceAgentInput, control *wire.Client, journal *interactive.Journal, scope interactive.Scope, secrets runtimegrant.RuntimeGrantSecrets, dropMessage, dropPermission, dropCompleted, dropAdvance *atomic.Bool, lostCreate bool, x *inferenceFixture, inferenceOrigin string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
 	defer cancel()
@@ -44,20 +44,9 @@ func testActualTypedNativeBridge(t *testing.T, binary string, in runner.Workspac
 		t.Fatal(e)
 	}
 	var turns, reads atomic.Int32
-	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+secrets.LocalCapability {
-			w.WriteHeader(403)
-			return
-		}
-		if r.Method == "GET" && r.URL.Path == "/v1/models" {
-			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"data":[{"id":"small"}],"object":"list"}`)
-			return
-		}
-		if r.Method != "POST" || r.URL.Path != "/v1/chat/completions" {
-			w.WriteHeader(404)
-			return
-		}
+	// The actual PINNED broker contract is exercised, not a local
+	// shortcut around its provider identity and request validation.
+	hook := func(w http.ResponseWriter, doc map[string]json.RawMessage, target string) {
 		var req struct {
 			Model    string
 			Stream   bool
@@ -67,13 +56,9 @@ func testActualTypedNativeBridge(t *testing.T, binary string, in runner.Workspac
 			}
 			Tools []struct{ Function struct{ Name string } }
 		}
-		if json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&req) != nil || req.Model != "small" {
+		raw, e := json.Marshal(doc)
+		if e != nil || json.Unmarshal(raw, &req) != nil || req.Model != target || !req.Stream {
 			w.WriteHeader(400)
-			return
-		}
-		if !req.Stream {
-			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"id":"fixture","object":"chat.completion","created":1,"model":"small","choices":[{"index":0,"message":{"role":"assistant","content":"Synthetic title"},"finish_reason":"stop"}]}`)
 			return
 		}
 		turns.Add(1)
@@ -112,43 +97,66 @@ func testActualTypedNativeBridge(t *testing.T, binary string, in runner.Workspac
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		for _, choice := range []map[string]any{{"index": 0, "delta": delta, "finish_reason": nil}, {"index": 0, "delta": map[string]any{}, "finish_reason": finish}} {
-			raw, _ := json.Marshal(map[string]any{"id": "chatcmpl-fixture", "object": "chat.completion.chunk", "created": 1, "model": "small", "choices": []map[string]any{choice}})
+			raw, _ := json.Marshal(map[string]any{"id": "chatcmpl-fixture", "object": "chat.completion.chunk", "created": 1, "model": target, "choices": []map[string]any{choice}})
 			fmt.Fprintf(w, "data: %s\n\n", raw)
 			w.(http.Flusher).Flush()
 		}
 		fmt.Fprint(w, "data: [DONE]\n\n")
-	}))
-	defer mock.Close()
-	native, e := runner.StartReservedWorkspaceRuntime(ctx, in, root, scratch, binary, mock.URL, secrets.LocalCapability, secrets.ServerPassword, 0)
+	}
+	x.interactiveChat.Store(&hook)
+	defer x.interactiveChat.Store(nil)
+	native, e := runner.StartReservedWorkspaceRuntime(ctx, in, root, scratch, binary, inferenceOrigin, secrets.LocalCapability, secrets.ServerPassword, 0)
 	if e != nil {
 		t.Fatal("actual reserved native startup", e)
 	}
 	defer native.Stop()
-	// Establish the chosen native session in this fixture only. Production
-	// needs its own durable native session creation/binding handshake.
-	client := &http.Client{Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	defer client.CloseIdleConnections()
-	req, e := http.NewRequestWithContext(ctx, "POST", native.Origin()+"/api/session", bytes.NewBufferString(`{"title":"Synthetic typed fixture","model":{"providerID":"delegrove","id":"small"}}`))
+	if lostCreate {
+		// The disposable proxy loses only the positive native POST
+		// response, after actual pinned CLI creation. It is not the
+		// production bridge route and never forwards beyond loopback.
+		target, e := url.Parse(native.Origin())
+		if e != nil {
+			t.Fatal(e)
+		}
+		proxy := httputil.NewSingleHostReverseProxy(target)
+		proxy.Transport = &http.Transport{Proxy: nil}
+		var creates atomic.Int32
+		proxy.ModifyResponse = func(r *http.Response) error {
+			if r.Request.Method == "POST" && r.Request.URL.Path == "/api/session" {
+				if r.StatusCode != 200 {
+					return errors.New("native create did not succeed")
+				}
+				creates.Add(1)
+				return errors.New("synthetic lost native creation response")
+			}
+			return nil
+		}
+		proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, _ error) { w.WriteHeader(503) }
+		proxyServer := httptest.NewServer(proxy)
+		defer proxyServer.Close()
+		for i := 0; i < 2; i++ {
+			bridge, e := runner.NewPrivateInteractiveBridge(ctx, control, proxyServer.URL, secrets.ServerPassword, secrets.LocalCapability, "small")
+			if bridge != nil || !errors.Is(e, interactive.ErrAmbiguous) {
+				t.Fatal("uncertain native creation not blocked", e)
+			}
+		}
+		if creates.Load() != 1 {
+			t.Fatal("native create repeated or not performed")
+		}
+		if _, e = control.ReadNative(ctx); !errors.Is(e, interactive.ErrAmbiguous) {
+			t.Fatal("lost create not retained", e)
+		}
+		return
+	}
+	bridge, e := runner.NewPrivateInteractiveBridge(ctx, control, native.Origin(), secrets.ServerPassword, secrets.LocalCapability, "small")
 	if e != nil {
-		t.Fatal(e)
+		t.Fatal("native creation handshake", e)
 	}
-	req.SetBasicAuth("opencode", secrets.ServerPassword)
-	req.Header.Set("Content-Type", "application/json")
-	res, e := client.Do(req)
-	if e != nil {
-		t.Fatal(e)
+	defer func() { bridge.Close() }()
+	initial, e := control.ReadNative(ctx)
+	if e != nil || initial == nil || initial.Anchor != "" {
+		t.Fatal("private binding not stored", e)
 	}
-	var result struct{ Data struct{ ID string } }
-	e = json.NewDecoder(io.LimitReader(res.Body, 512<<10)).Decode(&result)
-	res.Body.Close()
-	if e != nil || res.StatusCode != 200 || result.Data.ID == "" {
-		t.Fatal("native fixture session creation", e)
-	}
-	bridge, e := runner.NewPrivateInteractiveBridge(control, native.Origin(), secrets.ServerPassword, secrets.LocalCapability, "small", result.Data.ID, "")
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer bridge.Close()
 	messageID := uuid.New()
 	if _, e = journal.AdmitMessage(ctx, fixtureMessageOwner(scope), messageID, "Read the synthetic marker using the read tool."); e != nil {
 		t.Fatal(e)
@@ -156,6 +164,11 @@ func testActualTypedNativeBridge(t *testing.T, binary string, in runner.Workspac
 	dropMessage.Store(true)
 	if worked, e := bridge.PollCommand(ctx); worked || !errors.Is(e, interactive.ErrUnavailable) {
 		t.Fatal("lost message receipt not preserved", e)
+	}
+	bridge.Close()
+	bridge, e = runner.NewPrivateInteractiveBridge(ctx, control, native.Origin(), secrets.ServerPassword, secrets.LocalCapability, "small")
+	if e != nil {
+		t.Fatal("restart bound bridge", e)
 	}
 	// Recover through the native exact message GET, never a second POST.
 	for {
@@ -208,24 +221,47 @@ func testActualTypedNativeBridge(t *testing.T, binary string, in runner.Workspac
 		t.Fatal("positive receipt reconciliation", e)
 	}
 	dropCompleted.Store(true)
-	lostCompleted := false
+	dropAdvance.Store(true)
+	lostCompleted, lostAdvance := false, false
 	for {
 		n, advanced, e := bridge.ReconcileCompleted(ctx)
-		if errors.Is(e, interactive.ErrUnavailable) && !lostCompleted {
-			lostCompleted = true
+		if errors.Is(e, interactive.ErrUnavailable) {
 			if advanced {
-				t.Fatal("lost journal ACK advanced anchor")
+				t.Fatal("lost ACK reported advancement")
+			}
+			// Compare DURABLE state, including after process restart.
+			view, re := control.ReadNative(ctx)
+			if re != nil || view == nil {
+				t.Fatal("read durable checkpoint", re)
+			}
+			if !lostCompleted {
+				lostCompleted = true
+				if view.Revision != 2 || view.LastEventSequence != 0 {
+					t.Fatal("lost append ACK advanced checkpoint")
+				}
+			} else if !lostAdvance {
+				lostAdvance = true
+				if view.Revision != 3 || view.LastEventSequence != 1 {
+					t.Fatal("lost advance ACK did not commit")
+				}
+			} else {
+				t.Fatal("unexpected repeated ACK loss")
+			}
+			bridge.Close()
+			bridge, e = runner.NewPrivateInteractiveBridge(ctx, control, native.Origin(), secrets.ServerPassword, secrets.LocalCapability, "small")
+			if e != nil {
+				t.Fatal("restart after ACK loss", e)
+			}
+			if lostAdvance {
+				break
 			}
 			continue
 		}
 		if e != nil {
 			t.Fatal("typed complete-message reconciliation", e)
 		}
-		if advanced {
-			if n != 1 || !lostCompleted {
-				t.Fatal("unexpected completed messages or missing lost ACK", n)
-			}
-			break
+		if advanced || n != 0 {
+			t.Fatal("expected injected lost acknowledgement")
 		}
 		select {
 		case <-ctx.Done():
