@@ -99,7 +99,7 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	}
 	// Upgrade the previously qualified revision 2 without changing its
 	// durable authorization epoch or manufacturing journal rows.
-	if err := db.Migrator().DropTable(&InteractiveCommand{}, &InteractiveEvent{}, &InteractiveCursor{}); err != nil {
+	if err := db.Migrator().DropTable(&InteractivePermission{}, &InteractiveCommand{}, &InteractiveEvent{}, &InteractiveCursor{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Exec("UPDATE schema_revisions SET revision=2 WHERE id=1").Error; err != nil {
@@ -114,7 +114,7 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	if got, err := scope.AccessEpoch(db); err != nil || got != 52 {
 		t.Fatalf("journal migration moved existing fence: %d %v", got, err)
 	}
-	for _, table := range []any{&InteractiveCursor{}, &InteractiveEvent{}, &InteractiveCommand{}} {
+	for _, table := range []any{&InteractiveCursor{}, &InteractiveEvent{}, &InteractiveCommand{}, &InteractivePermission{}} {
 		if !db.Migrator().HasTable(table) {
 			t.Fatal("private interactive journal table missing")
 		}
@@ -162,6 +162,41 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	var commandCount int64
 	if err := db.Model(&InteractiveCommand{}).Count(&commandCount).Error; err != nil || commandCount != 0 {
 		t.Fatal("command migration fabricated rows", err)
+	}
+	// Revision 4 admitted commands must survive the additive pending
+	// permission table migration with their encrypted input unchanged.
+	if err := db.Migrator().DropTable(&InteractivePermission{}); err != nil {
+		t.Fatal(err)
+	}
+	command := InteractiveCommand{SessionID: sid, ID: uuid.New(), Sequence: 1, ExecutionID: event.ExecutionID, OwnerID: scope.Owner, TeamID: scope.Team, Fence: 1, Kind: "SendMessage", KeyID: "fixture", PayloadTag: strings.Repeat("c", 64), CreatedMillis: 1, ExpiresMillis: 2, RetainUntilMillis: 3, CipherBytes: 3, Ciphertext: []byte{4, 5, 6}, State: "queued"}
+	if err := db.Create(&command).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&InteractiveCursor{}).Where("session_id = ?", sid).UpdateColumn("last_command_sequence", 1).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE schema_revisions SET revision=4 WHERE id=1").Error; err != nil {
+		t.Fatal(err)
+	}
+	if RequireManagedSchema(db) == nil {
+		t.Fatal("revision 4 accepted before migration")
+	}
+	if err := MigrateManaged(db); err != nil {
+		t.Fatal(err)
+	}
+	var keptCommand InteractiveCommand
+	if err := db.Take(&keptCommand, "session_id = ? AND id = ?", sid, command.ID).Error; err != nil || !reflect.DeepEqual(command, keptCommand) {
+		t.Fatal("permission migration altered existing command", err)
+	}
+	if err := db.Take(&c, "session_id = ?", sid).Error; err != nil || c.LastCommandSequence != 1 || c.LastSequence != 7 || c.ReplayFloor != 3 {
+		t.Fatal("permission migration altered cursor", err)
+	}
+	if got, err := scope.AccessEpoch(db); err != nil || got != 52 {
+		t.Fatal("permission migration moved access epoch", err)
+	}
+	var permissionCount int64
+	if err := db.Model(&InteractivePermission{}).Count(&permissionCount).Error; err != nil || permissionCount != 0 {
+		t.Fatal("permission migration fabricated rows", err)
 	}
 	if CheckManagedRuntimeRole(db) == nil {
 		t.Fatal("migration owner accepted as runtime")
