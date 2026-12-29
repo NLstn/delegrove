@@ -79,12 +79,23 @@ func (v *fixtureVault) readCount() int   { v.mu.Lock(); defer v.mu.Unlock(); ret
 func (v *fixtureVault) onRead(fn func()) { v.mu.Lock(); defer v.mu.Unlock(); v.beforeRead = fn }
 
 func brokerDB(t *testing.T) *gorm.DB {
+	db, _ := brokerDBWithOwner(t, false)
+	return db
+}
+
+// Installed chart qualification has an independently provisioned schema
+// owner. Ordinary broker fixtures retain the original simple schema setup.
+func brokerDBWithOwner(t *testing.T, independentOwner bool) (*gorm.DB, string) {
 	t.Helper()
 	cfg := &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)}
 	dsn := os.Getenv("DELEGROVE_TEST_POSTGRES")
 	var db *gorm.DB
 	var e error
+	var migrationDSN string
 	if dsn == "" {
+		if independentOwner {
+			t.Fatal("installed migration owner requires disposable PostgreSQL")
+		}
 		db, e = gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "broker.db")), cfg)
 	} else {
 		admin, err := gorm.Open(postgres.Open(dsn), cfg)
@@ -94,7 +105,32 @@ func brokerDB(t *testing.T) *gorm.DB {
 		pool, _ := admin.DB()
 		t.Cleanup(func() { pool.Close() })
 		schema := "broker_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-		if err = admin.Exec("CREATE SCHEMA " + schema).Error; err != nil {
+		u, err := url.Parse(dsn)
+		combinedMust(t, err)
+		q := u.Query()
+		q.Set("search_path", schema)
+		u.RawQuery = q.Encode()
+		ownerClause := ""
+		if independentOwner {
+			// Only exact generated fixture role/schema identifiers and random
+			// disposable password, never a real migration/admin credential.
+			role := "workspace_migration_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+			pw := strings.ReplaceAll(uuid.NewString(), "-", "")
+			combinedMust(t, admin.Exec("CREATE ROLE "+role+" LOGIN PASSWORD '"+pw+"'").Error)
+			t.Cleanup(func() {
+				if e := admin.Exec("DROP OWNED BY " + role).Error; e != nil {
+					t.Error("could not drop migration fixture grants")
+				}
+				if e := admin.Exec("DROP ROLE " + role).Error; e != nil {
+					t.Error("could not drop migration fixture role")
+				}
+			})
+			ownerClause = " AUTHORIZATION " + role
+			ownerURL := *u
+			ownerURL.User = url.UserPassword(role, pw)
+			migrationDSN = ownerURL.String()
+		}
+		if err = admin.Exec("CREATE SCHEMA " + schema + ownerClause).Error; err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {
@@ -102,13 +138,17 @@ func brokerDB(t *testing.T) *gorm.DB {
 				t.Error(err)
 			}
 		})
-		u, err := url.Parse(dsn)
-		if err != nil {
-			t.Fatal(err)
+		if independentOwner {
+			owner, err := gorm.Open(postgres.Open(migrationDSN), cfg)
+			if err != nil {
+				t.Fatal("synthetic migration owner could not connect")
+			}
+			ownerPool, err := owner.DB()
+			combinedMust(t, err)
+			err = model.MigrateManaged(owner)
+			_ = ownerPool.Close()
+			combinedMust(t, err)
 		}
-		q := u.Query()
-		q.Set("search_path", schema)
-		u.RawQuery = q.Encode()
 		db, e = gorm.Open(postgres.Open(u.String()), cfg)
 	}
 	if e != nil {
@@ -123,10 +163,12 @@ func brokerDB(t *testing.T) *gorm.DB {
 	} else {
 		pool.SetMaxOpenConns(12)
 	}
-	if e = model.Migrate(db); e != nil {
+	if independentOwner {
+		combinedMust(t, model.RequireManagedSchema(db))
+	} else if e = model.Migrate(db); e != nil {
 		t.Fatal(e)
 	}
-	return db
+	return db, migrationDSN
 }
 
 type brokerFixture struct {
@@ -152,10 +194,15 @@ func (f *brokerFixture) secretStore() Store {
 
 func makeBrokerFixtureWithStore(t *testing.T, store Store) *brokerFixture {
 	t.Helper()
-	f := &brokerFixture{db: brokerDB(t), v: &fixtureVault{values: map[uuid.UUID]string{}}, store: store, bind: "sha256:" + strings.Repeat("a", 64)}
+	return makeBrokerFixtureWithDB(t, store, brokerDB(t), "https://identity.example.test")
+}
+
+func makeBrokerFixtureWithDB(t *testing.T, store Store, db *gorm.DB, issuer string) *brokerFixture {
+	t.Helper()
+	f := &brokerFixture{db: db, v: &fixtureVault{values: map[uuid.UUID]string{}}, store: store, bind: "sha256:" + strings.Repeat("a", 64)}
 	team := model.Team{ID: uuid.New(), Slug: "fixture", Name: "Fixture"}
 	other := model.Team{ID: uuid.New(), Slug: "other", Name: "Other"}
-	alice := model.User{ID: uuid.New(), Issuer: "https://identity.example.test", Subject: "alice", Email: "alice@example.test"}
+	alice := model.User{ID: uuid.New(), Issuer: issuer, Subject: "alice", Email: "alice@example.test"}
 	bob := model.User{ID: uuid.New(), Issuer: alice.Issuer, Subject: "bob", Email: "bob@example.test"}
 	f.alice = model.Scope{Owner: alice.ID, Team: team.ID}
 	f.bob = model.Scope{Owner: bob.ID, Team: other.ID}
