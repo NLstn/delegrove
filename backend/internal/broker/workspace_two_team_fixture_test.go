@@ -28,6 +28,7 @@ type liveTeamCase struct {
 	ProfileID                                                           uuid.UUID
 	ModelAlias, GatewayTarget, GatewayUser, GatewayTeam, IssueKey, Edit string
 	CreatedAt                                                           time.Time
+	Prompt                                                              string
 }
 
 // Two disjoint, synthetic, immutable text selections. Only the trusted
@@ -115,12 +116,36 @@ func liveTeamCases(f *githubBrokerFixture, aliceProfile, bobProfile uuid.UUID) (
 	return liveTeamCase{Scope: f.f.alice, Repo: f.a, ProfileID: aliceProfile, ModelAlias: "small", GatewayTarget: "gateway-small", GatewayUser: "alice-upstream", GatewayTeam: "alpha", IssueKey: "ALPHA-42", Edit: "DELEGROVE_WORKSPACE_UPDATED\n"},
 		liveTeamCase{Scope: f.f.bob, Repo: f.b, ProfileID: bobProfile, ModelAlias: "large", GatewayTarget: "gateway-large", GatewayUser: "bob-upstream", GatewayTeam: "beta", IssueKey: "BETA-42", Edit: "DELEGROVE_WORKSPACE_UPDATED_BOB\n"}
 }
+func interactiveTeamProfiles(t *testing.T, f *brokerFixture, image string) (uuid.UUID, uuid.UUID) {
+	t.Helper()
+	small, large := "small", "large"
+	a, b := uuid.New(), uuid.New()
+	platform := env.PlatformPolicy{ID: "platform", Version: 2, Image: image, CLI: env.OpenCodeVersion, AllowedModels: []string{small, large}, Defaults: env.Preferences{Model: &small}}
+	teams := []model.TeamEnvironment{{TeamID: f.alice.Team, Version: 2, AllowedModels: []string{small}, Defaults: env.Preferences{Model: &small}}, {TeamID: f.bob.Team, Version: 2, AllowedModels: []string{large}, Defaults: env.Preferences{Model: &large}}}
+	profiles := []model.PersonalEnvironment{{ProfileID: a, OwnerID: f.alice.Owner, Name: "Alice interactive synthetic", Version: 1, Preferences: env.Preferences{Model: &small}}, {ProfileID: b, OwnerID: f.bob.Owner, Name: "Bob interactive synthetic", Version: 1, Preferences: env.Preferences{Model: &large}}}
+	combinedMust(t, model.InstallEnvironmentBundle(f.db, model.EnvironmentBundle{Platform: &platform, Teams: teams, Profiles: profiles}))
+	return a, b
+}
+func interactiveLivePrompt(c liveTeamCase) string {
+	return fmt.Sprintf("Read nested/source.txt, replace its contents with %s followed by a newline, and report the exact edit.", strings.TrimSuffix(c.Edit, "\n"))
+}
+func queueInteractiveLiveTeamCase(t *testing.T, f *githubBrokerFixture, c liveTeamCase, binding string, holder uuid.UUID, admission ...func(liveTeamCase, []byte) []byte) liveTeamCase {
+	return queueLiveTeamCaseMode(t, f, c, binding, holder, true, admission...)
+}
 func queueLiveTeamCase(t *testing.T, f *githubBrokerFixture, c liveTeamCase, binding string, holder uuid.UUID, admission ...func(liveTeamCase, []byte) []byte) liveTeamCase {
+	return queueLiveTeamCaseMode(t, f, c, binding, holder, false, admission...)
+}
+func queueLiveTeamCaseMode(t *testing.T, f *githubBrokerFixture, c liveTeamCase, binding string, holder uuid.UUID, private bool, admission ...func(liveTeamCase, []byte) []byte) liveTeamCase {
+
 	t.Helper()
 	if !model.ValidExecutionBinding(binding) || holder == uuid.Nil || c.ProfileID == uuid.Nil || !((c.Scope == f.f.alice && c.Repo.binding == f.a.binding) || (c.Scope == f.f.bob && c.Repo.binding == f.b.binding)) {
 		t.Fatal("only exact disposable fixture principals and repositories")
 	}
 	prompt := fmt.Sprintf("Read synthetic Jira issue %s using the approved tool, then read nested/source.txt, replace its contents with %s followed by a newline, and report both results.", c.IssueKey, strings.TrimSuffix(c.Edit, "\n"))
+	if private {
+		prompt = interactiveLivePrompt(c)
+	}
+	c.Prompt = prompt
 	body, e := json.Marshal(map[string]string{"Title": "Synthetic source", "Prompt": prompt, "Repository": "https://github.com/" + c.Repo.binding.Owner + "/" + c.Repo.binding.Repository, "RepositoryCommit": c.Repo.commit, "TeamID": c.Scope.Team.String(), "ProfileID": c.ProfileID.String()})
 	combinedMust(t, e)
 	var session model.Session
@@ -156,7 +181,7 @@ func queueLiveTeamCase(t *testing.T, f *githubBrokerFixture, c liveTeamCase, bin
 	}
 	frozen, e := model.CheckSessionEnvironment(f.f.db, session.ID, c.Scope)
 	combinedMust(t, e)
-	if frozen.Manifest.ModelAlias != c.ModelAlias || len(frozen.Manifest.MCP) != 1 || frozen.Manifest.MCP[0].CredentialName != "jira-personal" {
+	if frozen.Manifest.ModelAlias != c.ModelAlias || (!private && (len(frozen.Manifest.MCP) != 1 || frozen.Manifest.MCP[0].CredentialName != "jira-personal")) || (private && len(frozen.Manifest.MCP)+len(frozen.Manifest.Instructions)+len(frozen.Manifest.Skills)+len(frozen.Manifest.Plugins) != 0) {
 		t.Fatal("incorrect immutable environment")
 	}
 	return c
@@ -185,5 +210,23 @@ func TestWorkspaceTwoTeamFixtureAdmission(t *testing.T) {
 		if u.EndReason != model.UsageCancelledBeforeClaim || u.ReservedAt != nil || u.OwnerID != pair.owner.Scope.Owner || u.TeamID != pair.owner.Scope.Team || u.AllocatedMicros == nil || *u.AllocatedMicros != 0 {
 			t.Fatal("queued cancellation allocated resources or wrong attribution")
 		}
+	}
+}
+
+func TestWorkspaceInteractiveFixtureAdmission(t *testing.T) {
+	x := makeMCPFixture(t)
+	x.f.b = x.broker
+	f := makeGitHubBrokerFixtureOn(t, x.f)
+	a, b := interactiveTeamProfiles(t, f.f, "registry.example.test/runner@sha256:"+strings.Repeat("c", 64))
+	first, second := liveTeamCases(f, a, b)
+	holder := uuid.New()
+	first = queueInteractiveLiveTeamCase(t, f, first, f.f.bind, holder)
+	second = queueInteractiveLiveTeamCase(t, f, second, f.f.bind, holder)
+	if first.Ref.ExecutionID == second.Ref.ExecutionID || first.Scope.Team == second.Scope.Team || first.Prompt == second.Prompt || first.Prompt != interactiveLivePrompt(first) || second.Prompt != interactiveLivePrompt(second) {
+		t.Fatal("reserved pilot test principals or prompts not exact")
+	}
+	for _, pair := range []struct{ own, foreign liveTeamCase }{{first, second}, {second, first}} {
+		f.f.request(t, pair.foreign.Scope, "GET", "/odata/Sessions("+pair.own.Ref.SessionID.String()+")", "", 404)
+		f.f.request(t, pair.own.Scope, "GET", "/odata/Sessions("+pair.own.Ref.SessionID.String()+")", "", 200)
 	}
 }
