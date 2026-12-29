@@ -98,8 +98,12 @@ actual **disposable** pins and certificates. For this chart only:
   never become runtime catalog files. The main and file-check containers see
   only the private read-only copy and the read-only observation claim. The
   transfer working directory is a separate bounded disk scratch volume with
-  mode 0700; only trusted control may access it. No group-readable runtime
-  key, node mount, host namespace or automatically mounted token is needed.
+  mode 0700; only trusted control may access it. Both control's file-check
+  and main container use this scratch parent as `TMPDIR` for isolated Git
+  patch construction; the image includes Git and file-check performs a
+  fixed offline synthetic patch before any listener starts. No permission
+  on the read-only root filesystem or additional mount is needed. No group-readable
+  runtime key, node mount, host namespace or automatically mounted token is needed.
 - Configure exact IPv4 /32 `databaseEgress` and `runnerAPIEgress` endpoints,
   plus `verificationEgress` for every approved **and denied** synthetic TCP
   canary. Both trusted verifiers must reach all canaries before proving the
