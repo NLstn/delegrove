@@ -132,6 +132,7 @@ func brokerDB(t *testing.T) *gorm.DB {
 type brokerFixture struct {
 	db         *gorm.DB
 	v          *fixtureVault
+	store      Store
 	b          *Broker
 	alice, bob model.Scope
 	profile    model.Profile
@@ -140,9 +141,18 @@ type brokerFixture struct {
 	operations atomic.Int64
 }
 
-func makeBrokerFixture(t *testing.T) *brokerFixture {
+func makeBrokerFixture(t *testing.T) *brokerFixture { return makeBrokerFixtureWithStore(t, nil) }
+
+func (f *brokerFixture) secretStore() Store {
+	if f.store != nil {
+		return f.store
+	}
+	return f.v
+}
+
+func makeBrokerFixtureWithStore(t *testing.T, store Store) *brokerFixture {
 	t.Helper()
-	f := &brokerFixture{db: brokerDB(t), v: &fixtureVault{values: map[uuid.UUID]string{}}, bind: "sha256:" + strings.Repeat("a", 64)}
+	f := &brokerFixture{db: brokerDB(t), v: &fixtureVault{values: map[uuid.UUID]string{}}, store: store, bind: "sha256:" + strings.Repeat("a", 64)}
 	team := model.Team{ID: uuid.New(), Slug: "fixture", Name: "Fixture"}
 	other := model.Team{ID: uuid.New(), Slug: "other", Name: "Other"}
 	alice := model.User{ID: uuid.New(), Issuer: "https://identity.example.test", Subject: "alice", Email: "alice@example.test"}
@@ -196,7 +206,7 @@ func makeBrokerFixture(t *testing.T) *brokerFixture {
 	roots.AddCert(upstream.Certificate())
 	policy := Policy{Bindings: []Binding{{Name: "jira-personal", MCPBinding: "jira-broker", Label: "Jira test", Audience: upstream.URL, IdentityPath: "/identity", Operations: map[string]string{"read-check": "/read-check"}, Mappings: []Mapping{{OwnerID: alice.ID, TeamID: team.ID, Subject: "alice-upstream", Team: "alpha"}, {OwnerID: bob.ID, TeamID: other.ID, Subject: "bob-upstream", Team: "beta"}}}}}
 	var e error
-	f.b, e = NewWithRoots(f.db, f.v, policy, roots)
+	f.b, e = NewWithRoots(f.db, f.secretStore(), policy, roots)
 	if e != nil {
 		t.Fatal(e)
 	}
