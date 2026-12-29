@@ -54,3 +54,24 @@ type InteractiveCommand struct {
 	ClaimedMillis      int64     `gorm:"not null;default:0"`
 	AcknowledgedMillis int64     `gorm:"not null;default:0"`
 }
+
+// InteractivePermission records a qualified native request with encrypted
+// runtime identity and resource scope. Only the trusted control may bind
+// one decision command; none of these records grants sandbox permissions.
+type InteractivePermission struct {
+	SessionID         uuid.UUID  `gorm:"type:uuid;primaryKey;uniqueIndex:idx_permission_command,priority:1"`
+	ID                uuid.UUID  `gorm:"type:uuid;primaryKey"`
+	ExecutionID       uuid.UUID  `gorm:"type:uuid;not null;index:idx_interactive_permission_scope,priority:1"`
+	OwnerID           uuid.UUID  `gorm:"type:uuid;not null;index:idx_interactive_permission_owner"`
+	TeamID            uuid.UUID  `gorm:"type:uuid;not null"`
+	Fence             int64      `gorm:"not null;index:idx_interactive_permission_scope,priority:2;check:interactive_permission_fence,fence > 0"`
+	KeyID             string     `gorm:"size:64;not null;uniqueIndex:idx_interactive_permission_source,priority:1"`
+	SourceTag         string     `gorm:"size:64;not null;uniqueIndex:idx_interactive_permission_source,priority:2"`
+	ContentTag        string     `gorm:"size:64;not null"`
+	CreatedMillis     int64      `gorm:"not null;check:interactive_permission_created,created_millis > 0"`
+	ExpiresMillis     int64      `gorm:"not null;check:interactive_permission_expiry,expires_millis > created_millis"`
+	RetainUntilMillis int64      `gorm:"not null;index;check:interactive_permission_retention,retain_until_millis >= expires_millis"`
+	CipherBytes       int64      `gorm:"not null;check:interactive_permission_size,cipher_bytes > 0 AND cipher_bytes <= 524288"`
+	Ciphertext        []byte     `gorm:"not null"`
+	DecisionID        *uuid.UUID `gorm:"type:uuid;uniqueIndex:idx_permission_command,priority:2"`
+}
