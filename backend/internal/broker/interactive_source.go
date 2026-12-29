@@ -17,10 +17,11 @@ import (
 // the original exact source intersection. A still-valid TLS leaf or
 // successful inference is not an entitlement to retained session output.
 type interactiveSourceAuthorization struct {
-	pin    runtimegrant.RuntimeGrantPin
-	source sourceAuthorization
-	stage  uuid.UUID
-	proof  artifact.TransferProof
+	pin      runtimegrant.RuntimeGrantPin
+	modelPin model.InteractiveModelPin
+	source   sourceAuthorization
+	stage    uuid.UUID
+	proof    artifact.TransferProof
 }
 type interactiveSourceDelivery struct {
 	auth     interactiveSourceAuthorization
@@ -78,7 +79,7 @@ func (b *Broker) interactiveSourceLocked(tx *gorm.DB, keys *runtimegrant.Runtime
 	if !sourceReceiptMatches(receipt, source, receipt.StageID) {
 		return out, ErrDenied
 	}
-	out.auth = interactiveSourceAuthorization{checked.Pin, source, receipt.StageID, receiptProof(receipt)}
+	out.auth = interactiveSourceAuthorization{checked.Pin, checked.Model, source, receipt.StageID, receiptProof(receipt)}
 	out.canaries = checked.Canaries()
 	return out, nil
 }
