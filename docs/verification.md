@@ -263,3 +263,22 @@ Secret refusal. A real synthetic Pod remains gated throughout; gate removal is
 dry-run only. The local node-free API fixture validates CEL and RBAC, not runtime
 isolation. The hosted CSI fixture additionally installs these guards before
 launching the actual isolated workload.
+
+The operator procedure in [pilot operations](pilot-operations.md) is
+covered by `TestPilotPauseAdmissions` (OIDC-authenticated platform quota
+change, cross-team submissions denied without partial rows, existing read/
+cancel, scoped epochs unchanged and resume),
+`TestPilotDrainRetainsActiveAndAdmitsQueuedWork` (actual PostgreSQL
+reservations and pre-pause queue drain with exactly-once terminal usage),
+and `TestPilotTerminalEventRetention` (actual PostgreSQL schema revision 2,
+wrong target and dry-run safe, explicit 500-row batches, terminal evidence
+retained, active/recent/unproven/mismatched events untouched). These tests
+use only disposable fixtures; they never run maintenance against a live
+deployment.
+
+The actual compiled private control and worker command tests additionally verify
+file-only preflight and the existing narrow static storage-provisioner RBAC
+render, rejecting missing or ambiguous options, unsafe credential file modes,
+trusted-identity reuse and local-development mode. Rendering never applies a
+role. The live hosted worker test independently verifies the installed storage
+identity and actual runtime prerequisites.
