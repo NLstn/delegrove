@@ -183,3 +183,45 @@ owner-scoped patches and usage, deny foreign access, honor revocation and
 revoke browser cookies on logout. The candidate must pass all these checks; the operator
 go/no-go decision remains a separate gate. No production data or providers
 are used.
+
+### Reserved interactive disposable mode
+
+The default `agentRunMode: ""` continues to use the one-shot private
+worker and its legacy direct workload issuer. The separate
+`agentRunMode: interactive-v1` is an explicit synthetic qualification
+option, not public assignment or a production feature. Both typed bundles
+must declare the same reserved mode, or init fails before staging files.
+
+For an isolated interactive installation, configure:
+
+- Control `RuntimeImages.RunMode: "interactive-v1"`,
+  `RuntimeImages.InteractiveInstallation` equal to `ExpectedBinding`,
+  and `RuntimeImages.InteractiveIssuerDigest` equal to the lowercase
+  SHA-256 of the separately provisioned interactive CA DER certificate.
+  Pin the dedicated `Dockerfile.workspace-interactive-agent` and
+  `Dockerfile.workspace-interactive-bridge` images, and use the exact
+  approved frozen agent image. Render and apply the exact corresponding
+  *reserved* admission objects; they reject one-shot commands and
+  projections. Do not mix modes in one installation.
+- Control only: `InteractiveCAFile`, `InteractiveKeyFile`, and
+  `InteractiveRuntimeKeyringFile`. Use a separate P-256 client issuer
+  and independent 32-byte roots in the same `Active` / `Keys` format.
+  The root may not equal any result key; keep historical runtime roots
+  until their stopped results have been collected. `WorkloadCAFile`
+  is still a public trust-separation pin but omit `WorkloadKeyFile`.
+  Do not set `WorkspaceTextCatalogDir`; native integrations and selected
+  catalog assets are not qualified in this interactive path.
+- Worker: `RunMode: "interactive-v1"`, `InteractiveIssuerPath`
+  and the identical `InteractiveIssuerDigest`. Only the public issuer
+  certificate is projected into the worker configuration, never the
+  control runtime root or interactive signing key. Keep the existing
+  controller, transfer and server trust pins.
+
+The chart rejects a text catalog reference in reserved mode and applies
+the same restrictive network policies. The broker port serves only the
+dedicated typed workload and inference routes under the distinct direct
+issuer; the controller port omits ordinary workload provision/renewal and
+ordinary input. The private control collector independently verifies the
+exact stopped grant and finish evidence and rejects files containing its
+retained runtime secrets. Browser owner authorization and the live
+installed interactive Pod qualification remain separate prerequisites.
