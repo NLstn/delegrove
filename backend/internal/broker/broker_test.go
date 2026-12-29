@@ -422,7 +422,7 @@ func TestBrokerExecutionGrants(t *testing.T) {
 	// Revocation between vault read and upstream dispatch must stop traffic.
 	token = mustMint(t, f.b, ref)
 	f.v.onRead(func() {
-		if e := f.db.Model(&model.AccessPolicy{}).Where("id = ?", 1).UpdateColumn("revision", gorm.Expr("revision + 1")).Error; e != nil {
+		if e := model.AdvanceGlobalAccessEpoch(f.db); e != nil {
 			t.Error(e)
 		}
 	})
