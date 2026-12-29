@@ -69,6 +69,33 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	if e := RequireManagedSchema(db); e != nil {
 		t.Fatal(e)
 	}
+	// Recreate the prior schema's authorization state in this disposable
+	// namespace, then upgrade it. A second migration cannot change its floor.
+	if e := db.Migrator().DropTable(&AccessEpoch{}); e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Create(&AccessPolicy{ID: 1, Revision: 51}).Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=1 WHERE id=1").Error; e != nil {
+		t.Fatal(e)
+	}
+	if RequireManagedSchema(db) == nil {
+		t.Fatal("prior managed schema admitted")
+	}
+	if e := MigrateManaged(db); e != nil {
+		t.Fatal(e)
+	}
+	if e := MigrateManaged(db); e != nil {
+		t.Fatal(e)
+	}
+	scope := Scope{Owner: uuid.New(), Team: uuid.New()}
+	if got, e := scope.AccessEpoch(db); e != nil || got != 52 {
+		t.Fatalf("managed upgrade failed to fence old authorization: %d %v", got, e)
+	}
+	if e := RequireManagedSchema(db); e != nil {
+		t.Fatal(e)
+	}
 	if CheckManagedRuntimeRole(db) == nil {
 		t.Fatal("migration owner accepted as runtime")
 	}
