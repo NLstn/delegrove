@@ -106,6 +106,12 @@ Keep the preview service private and do not add a public LoadBalancer.
    Schema revision 6 adds a reserved immutable interactive mode pin and
    a separate private runtime grant. Legacy one-shot input/Pod encodings
    remain unchanged; no normal admission or interactive dispatch is enabled.
+   Schema revision 8 adds immutable private interactive model connection
+   generation pins. Pre-inference grants remain non-inference-capable;
+   no current connection is backfilled into an old grant.
+   Schema revision 7 adds private encrypted native session creation intent
+   and a settled-message checkpoint. Existing grant/event/command evidence
+   is preserved; no native session is created by migration.
    Do not delete epoch rows when a membership is removed; they are durable
    fences, not disposable audit records.
 2. As the database owner, grant the API role schema `USAGE`, table SELECT,
@@ -113,7 +119,7 @@ Keep the preview service private and do not add a public LoadBalancer.
    grant marker-table `schema_revisions` SELECT **only** (revoke all write
    grants). Revoke **all** privileges on `interactive_cursors`,
    `interactive_events`, `interactive_commands`, `interactive_permissions`
-   and `interactive_runtime_grants` from the API role (including
+   `interactive_runtime_grants` and `interactive_native_sessions` from the API role (including
    inherited or column grants). The API refuses to start if any of those
    tables is accessible. Do not grant CREATE on the database/schema or role
    memberships.
