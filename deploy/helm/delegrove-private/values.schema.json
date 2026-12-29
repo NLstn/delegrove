@@ -75,6 +75,10 @@
               "protocol"
             ]
           }
+        },
+        "systemTrustBundleConfigMap": {
+          "type": "string",
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$"
         }
       },
       "required": [
@@ -82,7 +86,8 @@
         "bundleSecretRef",
         "databaseSecretRef",
         "textCatalogSecretRef",
-        "upstreamEgress"
+        "upstreamEgress",
+        "systemTrustBundleConfigMap"
       ]
     },
     "worker": {
