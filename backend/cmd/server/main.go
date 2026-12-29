@@ -59,7 +59,7 @@ func main() {
 		log.Fatal("database open failed")
 	}
 	if os.Getenv("SCHEMA_MANAGED_EXTERNALLY") == "1" {
-		err = model.CheckManagedRuntimeRole(db)
+		err = model.CheckManagedManagementRole(db)
 	} else {
 		err = model.Migrate(db)
 	}
