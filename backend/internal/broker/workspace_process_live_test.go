@@ -157,12 +157,12 @@ func processNodeFile(t *testing.T, ctx context.Context, node, path string, b []b
 }
 
 func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, allocation kube.WorkspacePlan, controlNS string, controlUID types.UID, audience string,
-	ref workspace.Ref, client tls.Certificate, controlServerCA, controllerCA, workloadCA, phaseCA, transferCA, inferenceCA []byte,
+	ref workspace.Ref, client, successorClient tls.Certificate, successorHolder uuid.UUID, controlServerCA, controllerCA, workloadCA, phaseCA, transferCA, inferenceCA []byte,
 	controlOrigin, transferImage, bridgeImage string, phaseIP, inferenceIP net.IP, f *githubBrokerFixture, x *inferenceFixture, results *artifact.ResultStore, receiptsPath string, first, second liveTeamCase) {
 	t.Helper()
 	node := os.Getenv("DELEGROVE_WORKSPACE_LIVE_PROCESS_NODE")
 	expected := "delegrove-workspace-ci-" + os.Getenv("GITHUB_RUN_ID") + "-" + os.Getenv("GITHUB_RUN_ATTEMPT") + "-control-plane"
-	if node != expected || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" {
+	if successorHolder == uuid.Nil || successorHolder == ref.HolderID || node != expected || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" {
 		t.Fatal("unexpected disposable node")
 	}
 	processProbeRoles(t, ctx, admin, policy, controlNS)
@@ -242,13 +242,23 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 	combinedMust(t, e)
 	defer logFile.Close()
 	pidFile := dir + "/worker.pid"
-	cmd := exec.CommandContext(ctx, "docker", "exec", "-e", "WORKSPACE_WORKER_DATABASE_URL", node, "sh", "-ec", `umask 077; echo $$ > "$1"; exec /usr/local/bin/delegrove-fixture-workspace-worker --config "$2" --confirm-disposable`, "fixture", pidFile, configPath)
-	cmd.Env = append(os.Environ(), "WORKSPACE_WORKER_DATABASE_URL="+dsn)
-	cmd.Stdout, cmd.Stderr = logFile, logFile
-	combinedMust(t, cmd.Start())
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	joined := false
+	var cmd *exec.Cmd
+	var done chan error
+	joined := true
+	start := func() {
+		t.Helper()
+		if !joined {
+			t.Fatal("cannot start a second fixture worker before first exit")
+		}
+		process := exec.CommandContext(ctx, "docker", "exec", "-e", "WORKSPACE_WORKER_DATABASE_URL", node, "sh", "-ec", `umask 077; echo $$ > "$1"; exec /usr/local/bin/delegrove-fixture-workspace-worker --config "$2" --confirm-disposable`, "fixture", pidFile, configPath)
+		process.Env = append(os.Environ(), "WORKSPACE_WORKER_DATABASE_URL="+dsn)
+		process.Stdout, process.Stderr = logFile, logFile
+		combinedMust(t, process.Start())
+		finished := make(chan error, 1)
+		cmd, done, joined = process, finished, false
+		go func() { finished <- process.Wait() }()
+	}
+	start()
 	logText := func() string { b, _ := os.ReadFile(logFile.Name()); return string(b) }
 	stop := func() {
 		if joined {
@@ -421,6 +431,59 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 	hold := newHeldInferenceFixture(revoked.Ref.ExecutionID)
 	x.hold.Store(hold)
 	idsRevoked := verifyRevokedLiveCase(t, ctx, admin, policy, node, f, results, first, second, revoked, hold, done, &joined, logText)
+	// Another authorized Bob task demonstrates recovery from loss of the
+	// actual coordinator process while its agent is still running. No
+	// production process, clock manipulation or direct lease update.
+	lost := queueLiveTeamCase(t, f, second, ref.Binding, ref.HolderID)
+	lostHold := newHeldInferenceFixture(lost.Ref.ExecutionID)
+	x.hold.Store(lostHold)
+	lostBridge, leaseBefore := observeHeldLiveCase(t, ctx, admin, policy, f, lost, lostHold, done, &joined, logText)
+	kill := exec.CommandContext(ctx, "docker", "exec", node, "sh", "-ec", `p="$(cat "$1")"; case "$p" in (*[!0-9]*|"") exit 1;; esac; test "$(readlink "/proc/$p/exe")" = /usr/local/bin/delegrove-fixture-workspace-worker; kill -KILL "$p"`, "fixture", pidFile)
+	combinedMust(t, kill.Run())
+	select {
+	case err := <-done:
+		joined = true
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 137 {
+			t.Fatalf("fixture worker did not exit from exact SIGKILL: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("fixture worker did not exit after SIGKILL")
+	case <-ctx.Done():
+		t.Fatal("fixture timed out after SIGKILL")
+	}
+	// The process is gone and the original reservation still exists.
+	checkDead := exec.CommandContext(ctx, "docker", "exec", node, "sh", "-ec", `p="$(cat "$1")"; case "$p" in (*[!0-9]*|"") exit 1;; esac; test "$(readlink "/proc/$p/exe" 2>/dev/null || true)" != /usr/local/bin/delegrove-fixture-workspace-worker; rm -- "$1"`, "fixture", pidFile)
+	combinedMust(t, checkDead.Run())
+	var abandoned model.WorkerLease
+	combinedMust(t, f.f.db.Take(&abandoned, "execution_id = ?", lost.Ref.ExecutionID).Error)
+	if abandoned.HolderID != ref.HolderID || abandoned.Fence != leaseBefore.Fence || abandoned.Phase != "executing" || abandoned.ExpiresAt.Before(leaseBefore.ExpiresAt) {
+		t.Fatal("worker loss prematurely changed the live reservation")
+	}
+	originalExpiry := abandoned.ExpiresAt
+	var prematureUsage int64
+	combinedMust(t, f.f.db.Model(&model.ExecutionUsage{}).Where("execution_id = ?", lost.Ref.ExecutionID).Count(&prematureUsage).Error)
+	if prematureUsage != 0 {
+		t.Fatal("process exit released capacity without cleanup")
+	}
+	// Refresh short-lived installation credentials only after the actual
+	// original process exits. The successor has an independent controller
+	// certificate/holder; the restricted DB role and installation are same.
+	cfg.AuthInfos["probe"].Token = token("probe")
+	newProbe, e := clientcmd.Write(cfg)
+	combinedMust(t, e)
+	write("probe.yaml", newProbe)
+	write("storage-token", []byte(token("provisioner")))
+	newKey, e := x509.MarshalPKCS8PrivateKey(successorClient.PrivateKey)
+	combinedMust(t, e)
+	defer clear(newKey)
+	write("client-cert.pem", pemCert(successorClient.Certificate[0]))
+	write("client-key.pem", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: newKey}))
+	start()
+	idsLost := verifyLostLiveCase(t, ctx, admin, policy, node, f, results, lost, lostHold, lostBridge, successorHolder, originalExpiry, done, &joined, logText)
+	if strings.Count(logText(), "Disposable private workspace worker started") != 2 {
+		t.Fatal("actual successor startup was not observed")
+	}
 	stop()
 	var count int64
 	combinedMust(t, f.f.db.Model(&model.WorkerLease{}).Where("execution_id = ? OR phase <> ?", waiting.Ref.ExecutionID, "terminal").Count(&count).Error)
@@ -428,7 +491,7 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 		t.Fatal("unexpected live reservation or preclaim cancellation lease")
 	}
 	combinedMust(t, f.f.db.Model(&model.ExecutionUsage{}).Count(&count).Error)
-	if count != 4 {
+	if count != 5 {
 		t.Fatal("not exactly one compute receipt per submitted task")
 	}
 	combinedMust(t, f.f.db.Model(&model.ExecutionArtifact{}).Count(&count).Error)
@@ -442,7 +505,7 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 	if len(pods.Items) != 0 || len(secrets.Items) != 0 {
 		t.Fatal("worker retained pods or secrets")
 	}
-	ids := append(append(idsA, idsB...), idsRevoked...)
+	ids := append(append(append(idsA, idsB...), idsRevoked...), idsLost...)
 	seen := map[string]bool{}
 	for _, id := range ids {
 		if seen[id] {
@@ -450,19 +513,18 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 		}
 		seen[id] = true
 	}
-	if len(ids) != 11 || f.unexpected.Load() != 0 {
+	if len(ids) != 14 || f.unexpected.Load() != 0 {
 		t.Fatal("incorrect runtime evidence or unexpected upstream operation")
 	}
 	combinedMust(t, os.WriteFile(receiptsPath, []byte(strings.Join(ids, "\n")+"\n"), 0600))
-	t.Log("Actual private worker completed both teams' distinct source/Jira/model tasks, fair turn, owner-only artifacts, queued cancellation, active membership revocation, exactly-once usage and exact grant/storage cleanup")
+	t.Log("Actual private worker completed both teams' distinct source/Jira/model tasks, fair turn, owner-only artifacts, queued cancellation, active membership revocation, actual worker-loss recovery, exactly-once usage and exact grant/storage cleanup")
 }
 
-// A stopped provider connection is not sufficient evidence to release
-// quota. Require the exact phase and credential stop witnesses, confirmed
-// storage reclaim and the terminal usage receipt from the actual worker.
-func verifyRevokedLiveCase(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, node string, f *githubBrokerFixture, results *artifact.ResultStore, first, second, revoked liveTeamCase, hold *heldInferenceFixture, done <-chan error, joined *bool, logText func() string) []string {
+// Observe actual running workload identity and an already-authorized
+// upstream request before deliberately changing access or stopping a worker.
+func observeHeldLiveCase(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, f *githubBrokerFixture, c liveTeamCase, hold *heldInferenceFixture, done <-chan error, joined *bool, logText func() string) (string, model.WorkerLease) {
 	t.Helper()
-	r := revoked.Ref
+	r := c.Ref
 	select {
 	case <-hold.started:
 	case e := <-done:
@@ -473,7 +535,7 @@ func verifyRevokedLiveCase(t *testing.T, ctx context.Context, admin *kubernetes.
 	}
 	var lease model.WorkerLease
 	combinedMust(t, f.f.db.Take(&lease, "execution_id = ?", r.ExecutionID).Error)
-	if lease.HolderID != r.HolderID || lease.Fence != r.Fence || lease.Binding != r.Binding || lease.Phase != "executing" || lease.OwnerID == nil || *lease.OwnerID != revoked.Scope.Owner || lease.TeamID == nil || *lease.TeamID != revoked.Scope.Team {
+	if lease.HolderID != r.HolderID || lease.Fence != r.Fence || lease.Binding != r.Binding || lease.Phase != "executing" || lease.OwnerID == nil || *lease.OwnerID != c.Scope.Owner || lease.TeamID == nil || *lease.TeamID != c.Scope.Team {
 		t.Fatal("held provider call did not have an exact active lease")
 	}
 	pod, e := admin.CoreV1().Pods(policy.Namespace).Get(ctx, workspace.ExpectedPhaseName(r.ExecutionID, r.Fence, workspace.Agent), meta.GetOptions{})
@@ -502,6 +564,13 @@ func verifyRevokedLiveCase(t *testing.T, ctx context.Context, admin *kubernetes.
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	return bridgeID, lease
+}
+
+func verifyRevokedLiveCase(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, node string, f *githubBrokerFixture, results *artifact.ResultStore, first, second, revoked liveTeamCase, hold *heldInferenceFixture, done <-chan error, joined *bool, logText func() string) []string {
+	t.Helper()
+	r := revoked.Ref
+	bridgeID, lease := observeHeldLiveCase(t, ctx, admin, policy, f, revoked, hold, done, joined, logText)
 	operator := model.User{ID: uuid.New(), Issuer: "https://identity.example.test", Subject: "pilot-fixture-admin", Email: "pilot-fixture-admin@example.test", PlatformAdmin: true}
 	combinedMust(t, f.f.db.Create(&operator).Error)
 	accessStore := access.New(f.f.db)
@@ -567,66 +636,158 @@ func verifyRevokedLiveCase(t *testing.T, ctx context.Context, admin *kubernetes.
 	if lease.HolderID != r.HolderID || lease.Binding != r.Binding || lease.Fence < r.Fence || lease.Result != model.Cancelled || lease.EndReason != model.UsageAccessRevoked {
 		t.Fatalf("revoked lease has wrong terminal result %s / %s", lease.Result, lease.EndReason)
 	}
+	return verifyAbortedLiveCase(t, ctx, admin, policy, node, f, results, revoked, hold, bridgeID, callsAtRevocation, model.Cancelled, model.UsageAccessRevoked)
+}
+
+func verifyLostLiveCase(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, node string, f *githubBrokerFixture, results *artifact.ResultStore, lost liveTeamCase, hold *heldInferenceFixture, bridgeID string, successorHolder uuid.UUID, originalExpiry time.Time, done <-chan error, joined *bool, logText func() string) []string {
+	t.Helper()
+	r := lost.Ref
+	var lease model.WorkerLease
+	seenOriginal, seenSuccessor := false, false
+	var callsAtFence int64
+	for {
+		select {
+		case e := <-done:
+			*joined = true
+			t.Fatalf("successor stopped before cleanup: %v\n%s", e, logText())
+		case <-ctx.Done():
+			t.Fatalf("successor did not reclaim after actual lease expiry\n%s", logText())
+		default:
+		}
+		combinedMust(t, f.f.db.Take(&lease, "execution_id = ?", r.ExecutionID).Error)
+		var serverNow time.Time
+		combinedMust(t, f.f.db.Raw("SELECT clock_timestamp()").Scan(&serverNow).Error)
+		if lease.HolderID == r.HolderID && lease.Fence == r.Fence {
+			if seenSuccessor || !lease.ExpiresAt.Equal(originalExpiry) || lease.Phase != "executing" {
+				t.Fatal("abandoned holder was modified or resurrected")
+			}
+			if serverNow.Before(originalExpiry) {
+				seenOriginal = true
+				var n int64
+				combinedMust(t, f.f.db.Model(&model.ExecutionUsage{}).Where("execution_id = ?", r.ExecutionID).Count(&n).Error)
+				if n != 0 {
+					t.Fatal("reservation released before actual expiry/cleanup")
+				}
+			}
+		} else {
+			if lease.HolderID != successorHolder || lease.Fence != r.Fence+1 || serverNow.Before(originalExpiry) || lease.Binding != r.Binding || (lease.Phase != "cleaning" && lease.Phase != "terminal") {
+				t.Fatal("successor took unauthorized early/replayed launch ownership")
+			}
+			if !seenSuccessor {
+				seenSuccessor = true
+				callsAtFence = hold.calls.Load()
+				t.Log("Actual expired lease was fenced by distinct successor for cleanup only")
+			}
+			if lease.Phase == "terminal" {
+				break
+			}
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if !seenOriginal || !seenSuccessor || lease.Result != model.Failed || lease.EndReason != model.UsageWorkerLost {
+		t.Fatalf("worker loss terminal result was not proven: %s / %s", lease.Result, lease.EndReason)
+	}
+	select {
+	case <-hold.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("lost worker's provider stream remained active")
+	case <-ctx.Done():
+		t.Fatal("lost worker provider stream did not terminate")
+	}
+	ids := verifyAbortedLiveCase(t, ctx, admin, policy, node, f, results, lost, hold, bridgeID, callsAtFence, model.Failed, model.UsageWorkerLost)
+	// The old and successor grants must both be accounted for. The
+	// successor is never allowed to mint a new launch grant.
+	var grants []model.WorkspaceCapabilityGrant
+	combinedMust(t, f.f.db.Where("execution_id = ?", r.ExecutionID).Find(&grants).Error)
+	oldGrant, newGrant := false, false
+	for _, g := range grants {
+		if g.Fence == r.Fence && g.HolderID == r.HolderID {
+			oldGrant = true
+		}
+		if g.Fence == r.Fence+1 && g.HolderID == successorHolder {
+			newGrant = true
+			if g.Mode != kube.WorkspaceCleanupCapability {
+				t.Fatal("recovered execution minted a launch grant")
+			}
+		}
+	}
+	if !oldGrant || !newGrant {
+		t.Fatal("both actual holders' grant evidence was not retained")
+	}
+	var usage model.ExecutionUsage
+	combinedMust(t, f.f.db.Take(&usage, "execution_id = ?", r.ExecutionID).Error)
+	if usage.ReleasedAt.Before(originalExpiry) || usage.ReleasedAt.Equal(originalExpiry) {
+		t.Fatal("lost worker reservation released before exact cleanup")
+	}
+	return ids
+}
+
+// No aborted outcome releases quota until exact phase/credential stops,
+// storage reclaim and a terminal usage receipt have all been observed.
+func verifyAbortedLiveCase(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, node string, f *githubBrokerFixture, results *artifact.ResultStore, c liveTeamCase, hold *heldInferenceFixture, bridgeID string, callsAtFence int64, outcome, reason string) []string {
+	t.Helper()
+	r := c.Ref
+	var e error
 	var row model.ExecutionWorkspace
 	combinedMust(t, f.f.db.Take(&row, "execution_id = ?", r.ExecutionID).Error)
-	if row.OwnerID != revoked.Scope.Owner || row.TeamID != revoked.Scope.Team || row.LaunchHolderID != r.HolderID || row.LaunchFence != r.Fence || row.ClaimUID == "" || row.PVUID == "" || row.FinalizedAt == nil || row.AbortedAt == nil || row.ReclaimedAt == nil || row.ArtifactID != nil {
-		t.Fatal("revoked execution finalized without exact abort/reclaim evidence")
+	if row.OwnerID != c.Scope.Owner || row.TeamID != c.Scope.Team || row.LaunchHolderID != r.HolderID || row.LaunchFence != r.Fence || row.ClaimUID == "" || row.PVUID == "" || row.FinalizedAt == nil || row.AbortedAt == nil || row.ReclaimedAt == nil || row.ArtifactID != nil {
+		t.Fatal("aborted execution finalized without exact abort/reclaim evidence")
 	}
 	var phases []model.WorkspacePhase
 	combinedMust(t, f.f.db.Where("execution_id = ?", r.ExecutionID).Find(&phases).Error)
 	if len(phases) != 2 {
-		t.Fatal("revoked execution began a collector or lacked activated stage/agent")
+		t.Fatal("aborted execution began a collector or lacked activated stage/agent")
 	}
 	ids := []string{bridgeID}
 	for _, p := range phases {
 		var stop kube.WorkspacePhaseStopReceipt
 		combinedMust(t, json.Unmarshal([]byte(p.ProviderStopJSON), &stop))
 		if p.TerminalObservedAt == nil || p.AbsentAt == nil || p.SecretRemovedAt == nil || stop.NodeName != node || (p.Phase == workspace.Agent && stop.SidecarDigest == "") || (p.Phase == workspace.Stage && !p.TerminalSuccess) {
-			t.Fatal("revoked execution missing actual positive stop and secret-removal evidence")
+			t.Fatal("aborted execution missing actual positive stop and secret-removal evidence")
 		}
 		ids = append(ids, strings.TrimPrefix(stop.ContainerID, "containerd://"))
 	}
 	for _, id := range ids {
 		if !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(id) {
-			t.Fatal("revoked execution lacks actual runtime container identity")
+			t.Fatal("aborted execution lacks actual runtime container identity")
 		}
 	}
 	var grants []model.WorkspaceCapabilityGrant
 	combinedMust(t, f.f.db.Where("execution_id = ?", r.ExecutionID).Find(&grants).Error)
 	if len(grants) == 0 {
-		t.Fatal("no scoped capability evidence for revoked execution")
+		t.Fatal("no scoped capability evidence for aborted execution")
 	}
 	for _, g := range grants {
 		if g.RevokedAt == nil || g.RevocationDigest == "" {
-			t.Fatal("revoked execution released reservation before scoped capability revocation")
+			t.Fatal("aborted execution released reservation before scoped capability revocation")
 		}
 	}
 	if _, e = admin.CoreV1().PersistentVolumeClaims(policy.Namespace).Get(ctx, row.ClaimName, meta.GetOptions{}); !apierrors.IsNotFound(e) {
-		t.Fatal("revoked execution retained PVC")
+		t.Fatal("aborted execution retained PVC")
 	}
 	if _, e = admin.CoreV1().PersistentVolumes().Get(ctx, row.PVName, meta.GetOptions{}); !apierrors.IsNotFound(e) {
-		t.Fatal("revoked execution retained PV")
+		t.Fatal("aborted execution retained PV")
 	}
 	var usage model.ExecutionUsage
 	combinedMust(t, f.f.db.Take(&usage, "execution_id = ?", r.ExecutionID).Error)
-	if usage.Outcome != model.Cancelled || usage.EndReason != model.UsageAccessRevoked || usage.OwnerID != revoked.Scope.Owner || usage.TeamID != revoked.Scope.Team || usage.ReservedAt == nil || usage.ReleasedAt.IsZero() || usage.AllocatedMicros == nil || *usage.AllocatedMicros <= 0 {
-		t.Fatal("revoked execution lacked exactly attributed terminal compute usage")
+	if usage.Outcome != outcome || usage.EndReason != reason || usage.OwnerID != c.Scope.Owner || usage.TeamID != c.Scope.Team || usage.ReservedAt == nil || usage.ReleasedAt.IsZero() || usage.AllocatedMicros == nil || *usage.AllocatedMicros <= 0 {
+		t.Fatal("aborted execution lacked exactly attributed terminal compute usage")
 	}
 	var attempts []model.InferenceAttempt
 	combinedMust(t, f.f.db.Where("execution_id = ?", r.ExecutionID).Find(&attempts).Error)
-	if callsAtRevocation < 1 || hold.calls.Load() != callsAtRevocation || hold.ended.Load() != callsAtRevocation || int64(len(attempts)) < callsAtRevocation {
-		t.Fatal("revoked execution retained or initiated upstream inference")
+	if callsAtFence < 1 || hold.calls.Load() != callsAtFence || hold.ended.Load() != callsAtFence || int64(len(attempts)) < callsAtFence {
+		t.Fatal("aborted execution retained or initiated upstream inference")
 	}
 	for _, attempt := range attempts {
-		if attempt.State == "completed" || attempt.State == "authorized" || attempt.FinishedAt == nil || attempt.OwnerID != revoked.Scope.Owner || attempt.TeamID != revoked.Scope.Team {
-			t.Fatal("revoked execution retained active or completed inference")
+		if attempt.State == "completed" || attempt.State == "authorized" || attempt.FinishedAt == nil || attempt.OwnerID != c.Scope.Owner || attempt.TeamID != c.Scope.Team {
+			t.Fatal("aborted execution retained active or completed inference")
 		}
 	}
 
-	if got, e := results.Get(ctx, revoked.Scope, r.ExecutionID); !errors.Is(e, artifact.ErrArtifactDenied) || len(got.Patch) != 0 {
-		t.Fatal("revoked execution published an artifact")
+	if got, e := results.Get(ctx, c.Scope, r.ExecutionID); !errors.Is(e, artifact.ErrArtifactDenied) || len(got.Patch) != 0 {
+		t.Fatal("aborted execution published an artifact")
 	}
-	t.Log("Actual revoked worker cancelled the active task, removed exact pods/secrets/storage, revoked grants and released compute once")
+	t.Log("Actual aborted execution removed exact pods/secrets/storage, revoked grants and released compute once")
 	return ids
 }
 
