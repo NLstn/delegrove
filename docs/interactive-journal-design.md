@@ -252,3 +252,69 @@ separation even when both CAs are accepted by the TLS listener. This
 verifier is not mounted on a public or production listener; the remaining
 authenticated bridge must combine it with the current runtime grant and
 repository policy for each journal operation.
+
+### Private runtime source reauthorization
+
+The private source authorization adapter combines the separate-purpose
+mTLS proof, exact immutable runtime grant, active workspace and original
+acknowledged GitHub staging receipt. It independently checks the current
+approved source connection generation and exact repo/commit. The actual
+upstream identity and pinned commit/tree are reauthorized outside database
+locks, with local grant/scope/source checks around every provider call.
+The journal guard repeats the exact local checks in the append/claim/
+receipt transaction; a stale source receipt or changed entitlement cannot
+be substituted by a valid credential. Control-owned canaries include the
+runtime secrets and source credential; raw canaries are neither sent to the
+browser nor retained in event rows.
+
+A disposable actual TLS fixture tests the real native GitHub mock stage
+handoff, purpose-specific runtime TLS, the separate restricted-control
+grant and encrypted journal append. Foreign leaf and wrong-purpose token
+are denied before upstream access; upstream access removal, mismatched
+pinned tree and a source mutation between authorization and journal
+transaction fail closed. Exact duplicate append and redaction are verified.
+The active interactive phase receipt in this fixture is synthetic; it
+does not represent a chart-installed interactive Pod. The fixture
+listener is test-only. Typed workload ingress, real interactive phase
+provisioning, management-mediated owner stream and finish/cleanup
+remain separate integration gates.
+
+### Typed private workload transport and native bridge
+
+The dedicated interactive listener has only fixed versioned POST operations
+for a whole completed assistant message, one durable ordered claim,
+read-only ambiguous message identity, current claim check, exact message
+admission receipt, safe pending read request and exact once/reject receipt.
+Strict bounded canonical JSON rejects duplicate/unknown fields, tenant
+scope input, arbitrary native URL/proxy routes and trailing or ambiguous
+encodings before accessing upstream. mTLS and distinct runtime bearer
+prove the task; the control reauthorizes the exact pinned source and
+current grant before journal access and again before any response. A
+short command deadline or changed scope between claim and response
+withholds plaintext rather than requeueing or releasing the claim.
+
+The outbound bridge has a fixed private numeric TLS origin, explicit
+roots and client certificate, no redirects, ambient proxy, generic
+request method, caller-supplied route or automatic replay. It checks the
+current claim immediately before the single native action. A lost
+message receipt is reconciled via the exact native read-only admission
+route, not another prompt. A positive native permission reply retained
+inside the trusted process may be re-acknowledged, never re-dispatched;
+without positive evidence the claim remains ambiguous. The bridge
+publishes actual qualified pending reads and whole messages from an
+overlapping completed snapshot, retaining its previous anchor until
+all durable append responses arrive. A lost append ACK retries an
+identical stable source. The bridge's current anchor and selected
+native session are not yet durable across process recovery; a separate
+trusted binding/anchor and explicit finish mechanism remain required.
+
+Actual disposable qualification joins the checksum-pinned OpenCode CLI
+to this real typed TLS transport, independently restricted control
+database, native GitHub synthetic stage, current source reauthorization,
+encrypted journal and fixed synthetic local model. It exercises lost
+control message/permission and completed-event responses, one-use native
+read allow/reject, exact read-only recovery, upstream removal after a
+durable claim (no plaintext response or redispatch), and invalid/foreign
+protocol inputs before provider access. This is a private test listener
+and synthetic active phase receipt, not a chart-installed interactive
+workload or browser ingress. No production dispatch is enabled.
