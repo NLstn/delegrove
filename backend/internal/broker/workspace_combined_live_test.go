@@ -42,6 +42,7 @@ import (
 	storage "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -56,6 +57,55 @@ func combinedMust(t *testing.T, e error) {
 	}
 }
 func combinedPtr[T any](v T) *T { return &v }
+
+// The bounded fixture-only provisioning wait is not used by a real worker
+// or control startup. A missing resource, transport failure or pin mismatch
+// is not a transient authorization error and must fail immediately.
+func waitForNewInspectorRBAC(ctx context.Context, check func(context.Context) error) error {
+	c, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		e := check(c)
+		if e == nil || !apierrors.IsForbidden(e) {
+			return e
+		}
+		select {
+		case <-c.Done():
+			return fmt.Errorf("new inspector RBAC not observed: %w", e)
+		case <-ticker.C:
+		}
+	}
+}
+
+func TestNewInspectorFixtureWaitOnlyRetriesForbidden(t *testing.T) {
+	calls := 0
+	forbidden := apierrors.NewForbidden(schema.GroupResource{Group: "storage.k8s.io", Resource: "storageclasses"}, "fixture", errors.New("fixture cache not ready"))
+	e := waitForNewInspectorRBAC(t.Context(), func(context.Context) error {
+		calls++
+		if calls == 1 {
+			return fmt.Errorf("scoped GET: %w", forbidden)
+		}
+		return nil
+	})
+	if e != nil || calls != 2 {
+		t.Fatal("transient exact GET was not retried", e, calls)
+	}
+	calls = 0
+	missing := apierrors.NewNotFound(schema.GroupResource{Resource: "namespaces"}, "fixture")
+	e = waitForNewInspectorRBAC(t.Context(), func(context.Context) error { calls++; return missing })
+	if !apierrors.IsNotFound(e) || calls != 1 {
+		t.Fatal("non-forbidden failure was retried", e, calls)
+	}
+	c, cancel := context.WithCancel(t.Context())
+	cancel()
+	calls = 0
+	e = waitForNewInspectorRBAC(c, func(context.Context) error { calls++; return forbidden })
+	if !apierrors.IsForbidden(e) || calls != 1 {
+		t.Fatal("persistent forbidden did not fail closed", e, calls)
+	}
+}
 
 // Dedicated TLS server behind a fixed TCP relay on the disposable kind
 // bridge. The TLS peer is the phase or workload, never the relay.
@@ -448,6 +498,22 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 			}
 			combinedMust(t, e)
 		}
+		// New RBAC bindings are observed asynchronously by the API authorizer.
+		// Wait only for Forbidden on these three exact, read-only inspector
+		// requests; never retry an installation pin mismatch or other error.
+		combinedMust(t, workspaceAPI(admin).CheckWorkspaceInstallation(ctx, template))
+		combinedMust(t, waitForNewInspectorRBAC(ctx, func(c context.Context) error {
+			if _, e := inspector.CoreV1().Namespaces().Get(c, template.Namespace, meta.GetOptions{}); e != nil {
+				return fmt.Errorf("new inspector namespace GET: %w", e)
+			}
+			if _, e := inspector.StorageV1().StorageClasses().Get(c, template.Storage.ClassName, meta.GetOptions{}); e != nil {
+				return fmt.Errorf("new inspector storage class GET: %w", e)
+			}
+			if _, e := inspector.StorageV1().CSIDrivers().Get(c, template.Storage.DriverName, meta.GetOptions{}); e != nil {
+				return fmt.Errorf("new inspector CSI driver GET: %w", e)
+			}
+			return nil
+		}))
 		storeAPI = workspaceAPI(inspector)
 		combinedMust(t, storeAPI.CheckWorkspaceInstallation(ctx, template))
 		admissionObjects, e := kube.WorkspaceManagementAdmissionObjects(template, controllerNS, controlNS.UID, trustedNS, "manager")
