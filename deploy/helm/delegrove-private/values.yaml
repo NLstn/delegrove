@@ -1,0 +1,36 @@
+# Explicit synthetic-only installation. No production dispatch or broad role grants.
+mode: disposable-private
+confirmDisposable: false
+image: ""
+trustedNodePool: ""
+gatewayNamespace: ""
+# Existing trusted observation volume; never mounted into sandbox workloads.
+observationsClaim: ""
+# Shared explicit DB and runner API endpoints. DNS is optional and restricted to port 53.
+databaseEgress: []
+runnerAPIEgress: []
+# Exact private TCP positive and negative canaries, shared by both verifiers.
+verificationEgress: []
+dnsEgress: []
+control:
+  # Reserve this private IPv4 Service IP in the platform cluster first.
+  serviceIP: ""
+  bundleSecretRef: ""
+  databaseSecretRef: ""
+  textCatalogSecretRef: ""
+  # Additional approved control-only Vault and provider upstream endpoints.
+  upstreamEgress: []
+worker:
+  enabled: false
+  bundleSecretRef: ""
+  databaseSecretRef: ""
+resources:
+  control:
+    requests: {cpu: "250m", memory: "256Mi", ephemeral-storage: "256Mi"}
+    limits: {cpu: "2", memory: "1Gi", ephemeral-storage: "2Gi"}
+  worker:
+    requests: {cpu: "100m", memory: "128Mi"}
+    limits: {cpu: "1", memory: "512Mi"}
+  init:
+    requests: {cpu: "50m", memory: "32Mi"}
+    limits: {cpu: "250m", memory: "128Mi"}
