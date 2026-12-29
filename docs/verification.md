@@ -294,3 +294,16 @@ an unapproved repository same-ID skill/AGENTS canary excluded. The private
 controller TLS and actual hosted two-team worker fixtures exercise distinct
 team catalogs, missing/tampered/revoked content, authorized replay and actual
 scoped model messages with the selected assets. No real dispatch is enabled.
+
+The [disposable private process package](../deploy/helm/delegrove-private/README.md)
+has separate tests for exact projected Secret generation pinning, owner-only
+files, catalog digests, path/route/bind rejection, and current-process worker
+readiness. `test-helm-private.py` asserts the exact rendered Pod identities,
+init-only raw Secret access, network peers, probes and fail-closed values.
+The clean Kubernetes/Calico preview workflow validates chart objects via the
+real Kubernetes API and executes both chart init/check containers with
+disposable operator bundles; a fixed test command verifies their actual
+mounts/modes and no writable config/token, while invalid config must fail
+before it runs. This does not claim a fully installed live worker/control
+pilot, external provider access, or production readiness. That separate
+installed scenario remains a release gate.
