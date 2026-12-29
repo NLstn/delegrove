@@ -7,6 +7,9 @@
         "disposable-private"
       ]
     },
+    "agentRunMode": {
+      "enum": ["", "interactive-v1"]
+    },
     "confirmDisposable": {
       "type": "boolean"
     },
