@@ -30,6 +30,7 @@ var errWorkspaceAgent = errors.New("workspace agent could not complete its appro
 // resolution and exact session prompt, then mounted as an immutable private
 // per-execution Secret. No provider credential or caller-selected command.
 type WorkspaceAgentInput struct {
+	RunMode     string                           `json:"runMode,omitempty"`
 	Resolution  environment.Resolution           `json:"resolution"`
 	Prompt      string                           `json:"prompt"`
 	JiraEnabled bool                             `json:"jiraEnabled,omitempty"`
@@ -38,6 +39,9 @@ type WorkspaceAgentInput struct {
 
 func agentInputDigest(raw []byte) string { d := sha256.Sum256(raw); return hex.EncodeToString(d[:]) }
 func (in WorkspaceAgentInput) validate() error {
+	if !environment.ValidWorkspaceRunMode(in.RunMode) {
+		return errWorkspaceAgent
+	}
 	if strings.TrimSpace(in.Prompt) == "" || len(in.Prompt) > 16000 || strings.ContainsRune(in.Prompt, 0) || !utf8.ValidString(in.Prompt) {
 		return errWorkspaceAgent
 	}
@@ -96,6 +100,9 @@ func DecodeWorkspaceAgentInput(raw []byte, expected string) (WorkspaceAgentInput
 // routing the one approved model through the private loopback bridge. These
 // settings are defense in depth, NOT a sandbox security boundary.
 func RenderWorkspaceAgentConfig(in WorkspaceAgentInput, origin string) ([]byte, error) {
+	if in.RunMode != "" {
+		return nil, errWorkspaceAgent
+	}
 	// An input containing approved text must never be rendered while silently
 	// omitting it. Only the live runner supplies the exact materialized root.
 	return renderWorkspaceAgentConfig(in, origin, "")
@@ -162,6 +169,15 @@ func renderWorkspaceAgentConfig(in WorkspaceAgentInput, origin, materialized str
 		if e != nil {
 			return nil, errWorkspaceAgent
 		}
+	}
+	if in.RunMode == environment.WorkspaceInteractiveV1 {
+		// Native approval is UX only. Actual provider/runner policy remains
+		// independent. Initially only the exact relative read projection
+		// has a qualified interactive decision path.
+		if in.JiraEnabled {
+			return nil, errWorkspaceAgent
+		}
+		permissions = append(permissions, rule{"read", "*", "ask"})
 	}
 	if len(permissions) > 0 {
 		config["permissions"], e = json.Marshal(permissions)
@@ -321,49 +337,18 @@ func RunWorkspaceAgent(ctx context.Context, in WorkspaceAgentInput, root, scratc
 	return runWorkspaceAgent(ctx, in, root, scratch, binary, capability, "http://127.0.0.1:8081", output)
 }
 func runWorkspaceAgent(ctx context.Context, in WorkspaceAgentInput, root, scratch, binary, capability, origin string, output io.Writer) error {
-	if output == nil || !filepath.IsAbs(root) || !filepath.IsAbs(scratch) || !filepath.IsAbs(binary) || !validCapability(capability) || fixedSource(root) != nil {
+	if in.RunMode != "" || output == nil {
 		return errWorkspaceAgent
 	}
-	managed, e := materializeWorkspaceText(in, root, scratch)
+	env, e := prepareWorkspaceAgentProcess(ctx, in, root, scratch, binary, capability, origin)
 	if e != nil {
-		return errWorkspaceAgent
+		return e
 	}
-	config, e := renderWorkspaceAgentConfig(in, origin, managed)
-	if e != nil {
-		return errWorkspaceAgent
-	}
-	home := filepath.Join(scratch, "home")
-	for _, p := range []string{home, filepath.Join(home, "config"), filepath.Join(home, "data"), filepath.Join(home, "cache"), filepath.Join(home, "state"), filepath.Join(scratch, "tmp")} {
-		if e = os.MkdirAll(p, 0700); e != nil {
-			return errWorkspaceAgent
-		}
-	}
-	path := filepath.Join(scratch, "opencode.json")
-	f, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if e != nil {
-		return errWorkspaceAgent
-	}
-	n, e := f.Write(config)
-	closeErr := f.Close()
-	if e != nil || closeErr != nil || n != len(config) {
-		return errWorkspaceAgent
-	}
-	env := []string{"HOME=" + home, "PATH=/usr/local/bin:/usr/bin:/bin", "TMPDIR=" + filepath.Join(scratch, "tmp"), "XDG_CONFIG_HOME=" + filepath.Join(home, "config"), "XDG_DATA_HOME=" + filepath.Join(home, "data"), "XDG_CACHE_HOME=" + filepath.Join(home, "cache"), "XDG_STATE_HOME=" + filepath.Join(home, "state"), "OPENCODE_CONFIG_DIR=" + filepath.Join(home, "config"), "OPENCODE_CONFIG=" + path, "OPENCODE_DISABLE_AUTOUPDATE=true", "OPENCODE_DISABLE_MODELS_FETCH=true", "OPENCODE_DISABLE_DEFAULT_PLUGINS=true", "OPENCODE_DISABLE_PROJECT_CONFIG=true", "OPENCODE_CONFIG_PROJECT_DISABLE=1", "OPENCODE_DISABLE_CLAUDE_CODE=1", "OPENCODE_DISABLE_FILEWATCHER=1", "OPENCODE_DISABLE_FFF=1", "DELEGROVE_INFERENCE_TOKEN=" + capability, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "CI=true"}
 	command := func(args ...string) *exec.Cmd {
 		c := exec.CommandContext(ctx, binary, args...)
 		c.Env = env
 		c.Dir = filepath.Join(root, "source")
 		return c
-	}
-	ver, e := command("--version").Output()
-	if e != nil || strings.TrimSpace(string(ver)) != "opencode v"+environment.OpenCodeVersion {
-		return errWorkspaceAgent
-	}
-	if e = waitWorkspaceInference(ctx, origin, capability, in.Resolution.Manifest.ModelAlias); e != nil {
-		return e
-	}
-	if e = fixedSource(root); e != nil {
-		return e
 	}
 	args := []string{"run", "--standalone"}
 	redactions := []string{capability}
@@ -431,4 +416,55 @@ func runWorkspaceAgent(ctx context.Context, in WorkspaceAgentInput, root, scratc
 		}
 	}
 	return nil
+}
+
+// prepareWorkspaceAgentProcess materializes the same verified environment,
+// exact source, isolated HOME and pinned CLI for either launch path. It
+// never starts a model turn or exposes a service.
+func prepareWorkspaceAgentProcess(ctx context.Context, in WorkspaceAgentInput, root, scratch, binary, capability, origin string) ([]string, error) {
+	if !filepath.IsAbs(root) || !filepath.IsAbs(scratch) || !filepath.IsAbs(binary) || !validCapability(capability) || fixedSource(root) != nil {
+		return nil, errWorkspaceAgent
+	}
+	managed, e := materializeWorkspaceText(in, root, scratch)
+	if e != nil {
+		return nil, errWorkspaceAgent
+	}
+	config, e := renderWorkspaceAgentConfig(in, origin, managed)
+	if e != nil {
+		return nil, errWorkspaceAgent
+	}
+	home := filepath.Join(scratch, "home")
+	for _, p := range []string{home, filepath.Join(home, "config"), filepath.Join(home, "data"), filepath.Join(home, "cache"), filepath.Join(home, "state"), filepath.Join(scratch, "tmp")} {
+		if e = os.MkdirAll(p, 0700); e != nil {
+			return nil, errWorkspaceAgent
+		}
+	}
+	path := filepath.Join(scratch, "opencode.json")
+	f, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if e != nil {
+		return nil, errWorkspaceAgent
+	}
+	n, e := f.Write(config)
+	closeErr := f.Close()
+	if e != nil || closeErr != nil || n != len(config) {
+		return nil, errWorkspaceAgent
+	}
+	env := []string{"HOME=" + home, "PATH=/usr/local/bin:/usr/bin:/bin", "TMPDIR=" + filepath.Join(scratch, "tmp"), "XDG_CONFIG_HOME=" + filepath.Join(home, "config"), "XDG_DATA_HOME=" + filepath.Join(home, "data"), "XDG_CACHE_HOME=" + filepath.Join(home, "cache"), "XDG_STATE_HOME=" + filepath.Join(home, "state"), "OPENCODE_CONFIG_DIR=" + filepath.Join(home, "config"), "OPENCODE_CONFIG=" + path, "OPENCODE_DISABLE_AUTOUPDATE=true", "OPENCODE_DISABLE_MODELS_FETCH=true", "OPENCODE_DISABLE_DEFAULT_PLUGINS=true", "OPENCODE_DISABLE_PROJECT_CONFIG=true", "OPENCODE_CONFIG_PROJECT_DISABLE=1", "OPENCODE_DISABLE_CLAUDE_CODE=1", "OPENCODE_DISABLE_FILEWATCHER=1", "OPENCODE_DISABLE_FFF=1", "DELEGROVE_INFERENCE_TOKEN=" + capability, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "CI=true"}
+	command := func(args ...string) *exec.Cmd {
+		c := exec.CommandContext(ctx, binary, args...)
+		c.Env = env
+		c.Dir = filepath.Join(root, "source")
+		return c
+	}
+	ver, e := command("--version").Output()
+	if e != nil || strings.TrimSpace(string(ver)) != "opencode v"+environment.OpenCodeVersion {
+		return nil, errWorkspaceAgent
+	}
+	if e = waitWorkspaceInference(ctx, origin, capability, in.Resolution.Manifest.ModelAlias); e != nil {
+		return nil, e
+	}
+	if e = fixedSource(root); e != nil {
+		return nil, e
+	}
+	return env, nil
 }
