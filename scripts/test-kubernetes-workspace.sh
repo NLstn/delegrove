@@ -456,4 +456,27 @@ echo "Verified actual two-team private worker process and fourteen exact runsc c
 # credentials. The process never admits a shared task or calls an upstream.
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$tmp/workspace-control" ./cmd/workspace-control
 docker exec -i "$control" sh -ec 'umask 077; cat >/usr/local/bin/delegrove-fixture-workspace-control; chmod 700 /usr/local/bin/delegrove-fixture-workspace-control' < "$tmp/workspace-control"
-go test -v ./cmd/workspace-control -run '^TestControlLiveStandaloneProcess$' -count=1 -timeout=13m
+# Completely synthetic real Helm startup on the same unique kind CI node.
+# Build the actual platform Dockerfile, not a fixture-only substitute image.
+download https://get.helm.sh/helm-v3.19.2-linux-amd64.tar.gz \
+  2114c9dea2844dce6d0ee2d792a9aae846be8cf53d5b19dc2988b5a0e8fec26e "$tmp/helm.tgz"
+tar -xzf "$tmp/helm.tgz" -C "$tmp" linux-amd64/helm
+mv "$tmp/linux-amd64/helm" "$tmp/helm"
+chmod +x "$tmp/helm"
+platform_ref="$registry:5000/delegrove-platform:fixture"
+docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+  --output "type=docker,dest=$tmp/platform.tar" -f "$root/deploy/Dockerfile" -t "$platform_ref" "$root"
+docker exec -i "$control" ctr -n k8s.io images import --no-unpack - < "$tmp/platform.tar"
+docker exec "$control" ctr -n k8s.io images push --plain-http "$platform_ref"
+platform_digest="$(docker exec "$control" ctr -n k8s.io images list | awk -v ref="$platform_ref" '$1 == ref { print $3 }')"
+[[ "$platform_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+export DELEGROVE_WORKSPACE_LIVE_CHART_IMAGE="$registry:5000/delegrove-platform@$platform_digest"
+export DELEGROVE_WORKSPACE_LIVE_RELAY_IMAGE="$relay_digest"
+export DELEGROVE_WORKSPACE_LIVE_HELM="$tmp/helm" DELEGROVE_WORKSPACE_LIVE_KUBECTL="$tmp/kubectl"
+# The chart's trusted reader mounts a read-only local PV. The sole writer
+# remains the pre-existing CI host observer; the synthetic evidence is not
+# credential material. No untrusted workload gets this mount or write access.
+chmod 0755 "$tmp/host-evidence"
+chmod 0644 "$tmp/host-evidence/observations.jsonl"
+go test -v ./cmd/workspace-control -run '^TestControlLiveStandaloneProcess$' -count=1 -timeout=25m
+kill -0 "$pid_observer"
