@@ -579,6 +579,19 @@ func verifyInstalledPilotTasks(t *testing.T, ctx context.Context, admin *kuberne
 				}
 				if lease.Phase == "terminal" {
 					if lease.Result != model.Succeeded {
+						// Only bounded metadata from this exact synthetic execution.
+						// Do not log prompts, credential values, patches or provider bodies.
+						var phases []model.WorkspacePhase
+						combinedMust(t, f.f.db.Where("execution_id = ?", ref.ExecutionID).Order("phase").Find(&phases).Error)
+						var journal model.ExecutionWorkspace
+						combinedMust(t, f.f.db.Take(&journal, "execution_id = ?", ref.ExecutionID).Error)
+						for _, p := range phases {
+							var stop kube.WorkspacePhaseStopReceipt
+							if json.Unmarshal([]byte(p.ProviderStopJSON), &stop) == nil {
+								t.Logf("installed phase %s: stop=%s phase=%s exit=%d, success=%t, absent=%t", p.Phase, stop.Kind, stop.Phase, stop.ExitCode, p.TerminalSuccess, p.AbsentAt != nil)
+							}
+						}
+						t.Logf("installed failure: reason=%s staged=%t collected=%t artifact=%t reclaimed=%t, model calls=%d jira=%d", lease.EndReason, journal.StageSenderDigest != "" && journal.StageSenderDigest == journal.StageReceiverDigest, journal.CollectorDigest != "", journal.ArtifactID != nil, journal.ReclaimedAt != nil, x.chatCalls.Load(), m.aliceCalls.Load()+m.bobCalls.Load())
 						t.Fatalf("worker %s terminal outcome %s\n%s", c.GatewayTeam, lease.Result, "installed chart worker")
 					}
 					if isFirst && !queued {
