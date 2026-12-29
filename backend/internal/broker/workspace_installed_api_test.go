@@ -32,7 +32,9 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 	core "k8s.io/api/core/v1"
+	networking "k8s.io/api/networking/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	yaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -86,6 +88,152 @@ func installedAPIRole(t *testing.T, admin *gorm.DB, migrationDSN string) string 
 	return dsn.String()
 }
 
+// The private chart accepts explicit protocol rules. The public preview
+// chart has a different strict schema: CIDR/port only, with TCP rendered by
+// the chart. Adapt exactly those TCP host rules; never discard an unknown
+// protocol, broaden a CIDR or weaken the chart's schema to fit the fixture.
+type previewTCPEgress struct {
+	CIDR string `json:"cidr"`
+	Port int    `json:"port"`
+}
+
+func installedAPIChartValues(image, issuerURL, vaultURL, pgIP string, upstreamEgress []map[string]any) (map[string]any, error) {
+	hostRule := func(cidr string, port int) (previewTCPEgress, error) {
+		ip, network, e := net.ParseCIDR(cidr)
+		if e != nil || ip.To4() == nil || !ip.IsPrivate() || network.String() != cidr || !strings.HasSuffix(cidr, "/32") || port < 1 || port > 65535 {
+			return previewTCPEgress{}, fmt.Errorf("invalid synthetic preview TCP host rule")
+		}
+		return previewTCPEgress{CIDR: cidr, Port: port}, nil
+	}
+	apiEgress := make([]previewTCPEgress, 0, len(upstreamEgress)+1)
+	for _, rule := range upstreamEgress {
+		cidr, cidrOK := rule["cidr"].(string)
+		port, portOK := rule["port"].(int)
+		protocol, protocolOK := rule["protocol"].(string)
+		if len(rule) != 3 || !cidrOK || !portOK || !protocolOK || protocol != "TCP" {
+			return nil, fmt.Errorf("unsupported private fixture egress rule for preview")
+		}
+		tcp, e := hostRule(cidr, port)
+		if e != nil {
+			return nil, e
+		}
+		apiEgress = append(apiEgress, tcp)
+	}
+	issuer, e := url.Parse(issuerURL)
+	if e != nil || issuer.Scheme != "https" || issuer.User != nil || issuer.Path != "" || issuer.RawQuery != "" || issuer.Fragment != "" {
+		return nil, fmt.Errorf("invalid synthetic OIDC endpoint")
+	}
+	port, e := strconv.Atoi(issuer.Port())
+	if e != nil {
+		return nil, fmt.Errorf("invalid synthetic OIDC port")
+	}
+	oidcRule, e := hostRule(issuer.Hostname()+"/32", port)
+	if e != nil {
+		return nil, e
+	}
+	apiEgress = append(apiEgress, oidcRule)
+	dbRule, e := hostRule(pgIP+"/32", 5432)
+	if e != nil {
+		return nil, e
+	}
+	return map[string]any{
+		"image": image, "publicOrigin": installedPublicOrigin, "trustBundleConfigMap": "synthetic-trust", "nodeSelector": map[string]string{"delegrove.io/trusted-pool": "workspace-chart-fixture"},
+		"oidc":      map[string]any{"issuer": issuer.String(), "clientID": installedOIDCClient, "clientSecretRef": "oidc-client", "allowedEmails": "alice@example.test,bob@example.test"},
+		"database":  map[string]any{"migrationSecretRef": "migration-db", "apiSecretRef": "api-db", "egress": []previewTCPEgress{dbRule}},
+		"apiEgress": apiEgress,
+		"broker":    map[string]any{"enabled": true, "policyConfigMap": "broker-policy", "vaultOrigin": vaultURL, "vaultMount": "secret", "vaultTokenSecretRef": "vault-token"},
+		"results":   map[string]any{"enabled": true, "keyringSecretRef": "result-keyring"},
+		"worker":    map[string]any{"enabled": false},
+	}, nil
+}
+
+// Use the very same values generator as the live installation. The
+// checksum-verified Helm binary is supplied by the disposable CI script.
+func TestInstalledAPIChartValues(t *testing.T) {
+	image := "registry.example.test:5000/delegrove-platform@sha256:" + strings.Repeat("a", 64)
+	issuer, vault, pgIP := "https://172.18.0.1:12345", "https://172.18.0.1:8200", "172.18.0.2"
+	upstream := []map[string]any{
+		{"cidr": installedGitHubIP + "/32", "port": 443, "protocol": "TCP"},
+		{"cidr": "172.18.0.1/32", "port": 8200, "protocol": "TCP"},
+	}
+	values, e := installedAPIChartValues(image, issuer, vault, pgIP, upstream)
+	combinedMust(t, e)
+	for _, bad := range []map[string]any{
+		{"cidr": installedGitHubIP + "/32", "port": 443, "protocol": "UDP"},
+		{"cidr": "10.96.88.0/24", "port": 443, "protocol": "TCP"},
+		{"cidr": installedGitHubIP + "/32", "port": 0, "protocol": "TCP"},
+		{"cidr": installedGitHubIP + "/32", "port": 443},
+	} {
+		if _, e := installedAPIChartValues(image, issuer, vault, pgIP, []map[string]any{bad}); e == nil {
+			t.Fatal("invalid fixture rule accepted")
+		}
+	}
+	helm := os.Getenv("DELEGROVE_WORKSPACE_LIVE_HELM")
+	if helm == "" {
+		return // validation above still runs in the ordinary Go suite
+	}
+	if !filepath.IsAbs(helm) {
+		t.Fatal("absolute verified Helm required")
+	}
+	raw, e := json.Marshal(values)
+	combinedMust(t, e)
+	vfile := filepath.Join(t.TempDir(), "values.json")
+	combinedMust(t, os.WriteFile(vfile, raw, 0600))
+	chart, e := filepath.Abs("../../../deploy/helm/delegrove")
+	combinedMust(t, e)
+	for _, extra := range [][]string{{"--set", "api.enabled=false,results.enabled=false"}, nil} {
+		cmd := exec.CommandContext(t.Context(), helm, append([]string{"template", "installed-api", chart, "-f", vfile}, extra...)...)
+		out, e := cmd.CombinedOutput()
+		if e != nil {
+			t.Fatalf("fixture chart render failed: %v: %s", e, out)
+		}
+		dec := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(out), 4096)
+		found := false
+		for {
+			var doc json.RawMessage
+			e := dec.Decode(&doc)
+			if e == io.EOF {
+				break
+			}
+			combinedMust(t, e)
+			var kind struct{ Kind string }
+			combinedMust(t, json.Unmarshal(doc, &kind))
+			if kind.Kind != "NetworkPolicy" {
+				continue
+			}
+			var policy networking.NetworkPolicy
+			combinedMust(t, json.Unmarshal(doc, &policy))
+			if policy.Spec.PodSelector.MatchLabels["app.kubernetes.io/component"] != "api" {
+				continue
+			}
+			found = true
+			want := map[previewTCPEgress]bool{{CIDR: pgIP + "/32", Port: 5432}: true, {CIDR: installedGitHubIP + "/32", Port: 443}: true, {CIDR: "172.18.0.1/32", Port: 8200}: true, {CIDR: "172.18.0.1/32", Port: 12345}: true}
+			for _, rule := range policy.Spec.Egress {
+				for _, peer := range rule.To {
+					if peer.IPBlock == nil {
+						continue
+					} // chart's existing DNS selectors
+					if len(rule.Ports) != 1 || rule.Ports[0].Protocol == nil || *rule.Ports[0].Protocol != core.ProtocolTCP || rule.Ports[0].Port == nil {
+						t.Fatal("preview host rule was not restricted to TCP")
+					}
+					key := previewTCPEgress{CIDR: peer.IPBlock.CIDR, Port: rule.Ports[0].Port.IntValue()}
+					if !want[key] {
+						t.Fatal("unexpected preview host/port")
+					}
+					delete(want, key)
+				}
+			}
+			if len(want) != 0 {
+				t.Fatal("missing preview host/port")
+			}
+		}
+		if !found {
+			t.Fatal("API network policy missing")
+		}
+	}
+	t.Log("Exact installed API values render in migration-only and API modes with unchanged TCP host egress.")
+}
+
 func startInstalledAPI(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, trustedNS, kubeconfig, kubeContext, helm, image string, providers *installedProviders, f *githubBrokerFixture, key []byte, upstreamEgress []map[string]any) *installedAPI {
 	t.Helper()
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" || !strings.HasPrefix(trustedNS, "delegrove-trusted-installed-") || providers.oidc == nil || providers.migrationDSN == "" {
@@ -117,32 +265,32 @@ func startInstalledAPI(t *testing.T, ctx context.Context, admin *kubernetes.Clie
 	combinedMust(t, e)
 	_, e = admin.CoreV1().ConfigMaps(ns).Create(ctx, &core.ConfigMap{ObjectMeta: meta.ObjectMeta{Name: "synthetic-trust"}, Immutable: combinedPtr(true), Data: map[string]string{"ca-bundle.pem": string(installedPEMCert(providers.root.cert.Raw))}}, meta.CreateOptions{})
 	combinedMust(t, e)
-	issuer, e := url.Parse(providers.oidc.server.URL)
+	values, e := installedAPIChartValues(image, providers.oidc.server.URL, providers.vaultEndpoint.URL, os.Getenv("DELEGROVE_WORKSPACE_LIVE_PG_IP"), upstreamEgress)
 	combinedMust(t, e)
-	ip := net.ParseIP(issuer.Hostname())
-	port, e := strconv.Atoi(issuer.Port())
-	if e != nil || ip == nil || !ip.IsPrivate() || port < 1 || port > 65535 {
-		t.Fatal("wrong installed OIDC provider endpoint")
-	}
-	apiEgress := append(append([]map[string]any{}, upstreamEgress...), map[string]any{"cidr": ip.String() + "/32", "port": port, "protocol": "TCP"})
-	values := map[string]any{
-		"image": image, "publicOrigin": installedPublicOrigin, "trustBundleConfigMap": "synthetic-trust", "nodeSelector": map[string]string{"delegrove.io/trusted-pool": "workspace-chart-fixture"},
-		"oidc":      map[string]any{"issuer": issuer.String(), "clientID": installedOIDCClient, "clientSecretRef": "oidc-client", "allowedEmails": "alice@example.test,bob@example.test"},
-		"database":  map[string]any{"migrationSecretRef": "migration-db", "apiSecretRef": "api-db", "egress": []map[string]any{{"cidr": os.Getenv("DELEGROVE_WORKSPACE_LIVE_PG_IP") + "/32", "port": 5432, "protocol": "TCP"}}},
-		"apiEgress": apiEgress,
-		"broker":    map[string]any{"enabled": true, "policyConfigMap": "broker-policy", "vaultOrigin": providers.vaultEndpoint.URL, "vaultMount": "secret", "vaultTokenSecretRef": "vault-token"},
-		"results":   map[string]any{"enabled": true, "keyringSecretRef": "result-keyring"},
-		"worker":    map[string]any{"enabled": false},
-	}
 	raw, e := json.Marshal(values)
 	combinedMust(t, e)
 	vfile := filepath.Join(t.TempDir(), "values.json")
 	combinedMust(t, os.WriteFile(vfile, raw, 0600))
 	chart, e := filepath.Abs("../../../deploy/helm/delegrove")
 	combinedMust(t, e)
+	// Validate the exact dynamic values in both chart modes before installing.
+	for _, args := range [][]string{{"--set", "api.enabled=false,results.enabled=false"}, nil} {
+		cmd := exec.CommandContext(ctx, helm, append([]string{"template", "installed-api", chart, "-f", vfile}, args...)...)
+		if _, e := cmd.Output(); e != nil {
+			// Template values contain only synthetic destinations and Secret
+			// names. The chart does not contain any Secret values.
+			if failure, ok := e.(*exec.ExitError); ok {
+				t.Logf("installed chart schema diagnostic: %.2048s", failure.Stderr)
+			}
+			t.Fatal("installed API chart preflight failed:", e)
+		}
+	}
 	helmRun := func(c context.Context, args ...string) error {
 		cmd := exec.CommandContext(c, helm, append([]string{"--kubeconfig", kubeconfig, "--kube-context", kubeContext, "-n", ns}, args...)...)
-		return cmd.Run()
+		if e := cmd.Run(); e != nil {
+			return fmt.Errorf("installed API Helm %s: %w", args[0], e)
+		}
+		return nil
 	}
 	t.Cleanup(func() {
 		c, cancel := context.WithTimeout(context.Background(), 90*time.Second)
