@@ -3,8 +3,6 @@ package broker
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -26,32 +24,19 @@ func testActualInteractiveProcessLoop(t *testing.T, binary string, in runner.Wor
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Second)
 	defer cancel()
 	root, scratch := t.TempDir(), t.TempDir()
-	if e := os.Mkdir(filepath.Join(root, "source"), 0700); e != nil {
-		t.Fatal(e)
-	}
+	source := filepath.Join(root, "source", "nested")
+	combinedMust(t, os.MkdirAll(source, 0700))
+	file := filepath.Join(source, "source.txt")
+	marker := "Synthetic interactive process source"
+	edit := "INTERACTIVE_PROCESS_EDITED\n"
+	combinedMust(t, os.WriteFile(file, []byte(marker+"\n"), 0600))
 	_, digest, e := runner.EncodeWorkspaceAgentInput(in)
-	if e != nil {
-		t.Fatal(e)
-	}
-	hook := func(w http.ResponseWriter, input map[string]json.RawMessage, target string) {
-		// The actual process must send the original, exactly pinned owner
-		// submission, not a test-injected or locally inferred prompt.
-		if !bytes.Contains(input["messages"], []byte(in.Prompt)) {
-			w.WriteHeader(422)
-			return
-		}
-
-		w.Header().Set("Content-Type", "text/event-stream")
-		for _, part := range []map[string]any{{"index": 0, "delta": map[string]string{"role": "assistant", "content": "Synthetic process loop complete."}, "finish_reason": nil}, {"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}} {
-			raw, _ := json.Marshal(map[string]any{"id": "chatcmpl-fixture", "object": "chat.completion.chunk", "created": 1, "model": target, "choices": []map[string]any{part}})
-			fmt.Fprintf(w, "data: %s\n\n", raw)
-			w.(http.Flusher).Flush()
-		}
-		fmt.Fprint(w, "data: [DONE]\n\n")
-	}
+	combinedMust(t, e)
+	fixture := &interactivePilotModel{initial: in.Prompt, path: file, source: marker, edit: edit}
+	hook := fixture.hook
 	x.interactiveChat.Store(&hook)
 	defer x.interactiveChat.Store(nil)
-	owner := fixtureMessageOwner(scope)
+	ownerDrive := interactiveFixtureOwnerDrive{}
 	agentDone, bridgeDone := make(chan error, 1), make(chan error, 1)
 	go func() {
 		bridgeDone <- runner.RunPrivateInteractiveBridge(ctx, handler, control, digest, secrets.LocalCapability, secrets.ServerPassword, "small")
@@ -69,9 +54,8 @@ func testActualInteractiveProcessLoop(t *testing.T, binary string, in runner.Wor
 	go func() {
 		agentDone <- runner.RunPrivateInteractiveAgent(ctx, in, digest, root, scratch, binary, secrets.LocalCapability, secrets.ServerPassword)
 	}()
-	var requested uuid.UUID
 	var bound *wire.Client
-	for requested == uuid.Nil {
+	for ownerDrive.finish == uuid.Nil {
 		select {
 		case e := <-agentDone:
 			t.Fatal("agent stopped before explicit finish", e)
@@ -79,30 +63,18 @@ func testActualInteractiveProcessLoop(t *testing.T, binary string, in runner.Wor
 			t.Fatal("sidecar stopped before explicit finish", e)
 		default:
 		}
-		v, e := control.ReadNative(ctx)
-		if e == nil && v != nil {
-			bound, e = control.ForNativeSession(v.SessionID)
-			if e != nil {
-				t.Fatal(e)
-			}
-			probe, e := bound.ProbeFinish(ctx)
-			if e == nil && probe != nil && probe.Status != nil && probe.Status.State == "ready" {
-				id := uuid.New()
-				status, e := journal.RequestFinish(ctx, owner, probe.Status.ReadyID, id)
-				if e != nil || status.State != "requested" {
-					t.Fatal("process loop owner request", e)
-				}
-				requested = id
-			}
+		ownerDrive.step(t, ctx, x.f.db, journal, scope, secrets.Canaries(), x.f.bob)
+		if ctx.Err() != nil {
+			t.Fatal("process loop did not finish")
 		}
-		if requested == uuid.Nil {
-			select {
-			case <-ctx.Done():
-				t.Fatal("process loop did not become ready")
-			case <-time.After(300 * time.Millisecond):
-			}
-		}
+		time.Sleep(250 * time.Millisecond)
 	}
+	v, e := control.ReadNative(ctx)
+	if e != nil || v == nil {
+		t.Fatal("missing bound native view", e)
+	}
+	bound, e = control.ForNativeSession(v.SessionID)
+	combinedMust(t, e)
 	select {
 	case e := <-agentDone:
 		if e != nil {
@@ -112,7 +84,7 @@ func testActualInteractiveProcessLoop(t *testing.T, binary string, in runner.Wor
 		t.Fatal("agent did not stop after explicit finish")
 	}
 	probe, e := bound.ProbeFinish(ctx)
-	if e != nil || probe == nil || probe.Status == nil || probe.Status.State != "accepted" || probe.Status.RequestID == nil || *probe.Status.RequestID != requested {
+	if e != nil || probe == nil || probe.Status == nil || probe.Status.State != "accepted" || probe.Status.RequestID == nil || *probe.Status.RequestID != ownerDrive.finish {
 		t.Fatal("process loop has no durable accepted finish", e)
 	}
 	initial, e := bound.AdmitInitialMessage(ctx)
@@ -128,8 +100,10 @@ func testActualInteractiveProcessLoop(t *testing.T, binary string, in runner.Wor
 	case <-time.After(5 * time.Second):
 		t.Fatal("sidecar did not stop")
 	}
-	if x.chatCalls.Load() != 1 {
-		t.Fatal("process loop model call duplicated")
+	actual, e := os.ReadFile(file)
+	combinedMust(t, e)
+	if !bytes.Equal(actual, []byte(edit)) || fixture.initialCalls.Load() != 1 || fixture.reads.Load() != 1 || fixture.writes.Load() != 1 || fixture.followups.Load() != 1 || fixture.failures.Load() != 0 || x.chatCalls.Load() != 4 {
+		t.Fatalf("interactive native edit or owner sequence was not exact: initial=%d read=%d write=%d followup=%d failures=%d calls=%d", fixture.initialCalls.Load(), fixture.reads.Load(), fixture.writes.Load(), fixture.followups.Load(), fixture.failures.Load(), x.chatCalls.Load())
 	}
-	t.Log("Actual native agent and trusted sidecar loops: sidecar-before-agent readiness, exact owner prompt, authenticated model request, explicit finish, positive local termination and drained bridge.")
+	t.Log("Actual native agent and trusted sidecar loops: sidecar-before-agent readiness, exact original prompt, owner-approved native read, actual edit, follow-up, explicit finish, positive local termination and drained bridge.")
 }
