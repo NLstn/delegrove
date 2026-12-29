@@ -193,7 +193,12 @@ ports must match the approved artifact/broker gateway routes. Use dedicated
 transfer scratch directory with mode 0700. The optional upstream CA bundle
 contains only explicitly trusted private provider/vault roots, never a
 workload/client CA. The broker policy and result keyring use their existing
-documented formats, and no secret values belong in this example.
+documented formats, and no secret values belong in this example. Optional
+`WorkspaceTextCatalogDir` points to the independently provisioned owner-only
+[approved text catalog](environment-manifest.md#approved-text-content-catalog);
+empty means no text catalog. Selected text assets fail closed if the catalog
+or content is missing. Mount this catalog only into the trusted control
+process, not the browser API, queue worker or agent.
 
 With the reviewed config on a trusted host, run the no-network validation
 and print the proposed Kubernetes roles for inspection:
