@@ -174,7 +174,12 @@ func liveControlRequest(t *testing.T, c listenerConfig, cert *tls.Certificate, m
 	}}
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	body := "{}"
+	// GET probes must have no request body; otherwise the stage handler
+	// rejects the request shape before it can check the phase credential.
+	body := ""
+	if method == http.MethodPost {
+		body = "{}"
+	}
 	if len(payload) == 1 {
 		body = payload[0]
 	}
@@ -577,6 +582,9 @@ func TestControlLiveStandaloneProcess(t *testing.T) {
 	liveControlRequest(t, c.Controller, &good, http.MethodPost, "/internal/workspaces/agent-input", 403, fmt.Sprintf(`{"execution_id":"%s","session_id":"%s","fence":1}`, uuid.NewString(), uuid.NewString()))
 	liveControlRequest(t, c.Transfer, &work, http.MethodGet, "/workspace/v1/stage", 0)
 	liveControlRequest(t, c.Transfer, &phase, http.MethodGet, "/odata/Sessions", 404)
+	// Independently assert malformed request rejection and the bodyless
+	// request\'s phase-purpose authentication check.
+	liveControlRequest(t, c.Transfer, &phase, http.MethodGet, "/workspace/v1/stage", 400, "{}")
 	liveControlRequest(t, c.Transfer, &phase, http.MethodGet, "/workspace/v1/stage", 401)
 	liveControlRequest(t, c.Inference, &phase, http.MethodGet, "/v1/models", 0)
 	liveControlRequest(t, c.Inference, &work, http.MethodGet, "/v1/models", 401)
