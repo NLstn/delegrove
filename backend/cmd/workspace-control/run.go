@@ -46,7 +46,7 @@ func runControl(ctx context.Context, db *gorm.DB, c config, s startup) error {
 	github := artifact.NewGitHubMaterializer()
 	defer github.Close()
 	result, e := artifact.NewResultStore(db, s.keyring, github, b.GitHubCredentials(), artifact.DefaultResultConfig())
-	s.clearKeys()
+	defer s.clearKeys()
 	if e != nil {
 		return invalid
 	}
@@ -54,8 +54,13 @@ func runControl(ctx context.Context, db *gorm.DB, c config, s startup) error {
 	if e != nil {
 		return invalid
 	}
-	provisioner, e := broker.NewProvisioner(b, s.workloadCA, s.workloadKey, c.InferenceConnection)
-	if e != nil {
+	var provisioner *broker.Provisioner
+	if c.RuntimeImages.RunMode == "" {
+		provisioner, e = broker.NewProvisioner(b, s.workloadCA, s.workloadKey, c.InferenceConnection)
+		if e != nil {
+			return invalid
+		}
+	} else if c.RuntimeImages.RunMode != env.WorkspaceInteractiveV1 || s.runtimeKeys == nil || s.interactiveKey == nil || s.interactiveCA == nil {
 		return invalid
 	}
 	// Live startup verification is independent from the worker process. Static
@@ -114,7 +119,20 @@ func runControl(ctx context.Context, db *gorm.DB, c config, s startup) error {
 		}
 		defer catalog.Close()
 	}
-	cserver, e := broker.NewWorkspaceControlServer(c.Controller.Address, s.controllerTLS, broker.WorkspaceControlServices{Binding: c.ExpectedBinding, ControllerCA: s.controllerCA, PhaseAuthority: phase, Journal: j, Broker: b, ResultStore: result, WorkloadProvisioner: provisioner, Capabilities: authority, TextCatalog: catalog})
+	services := broker.WorkspaceControlServices{Binding: c.ExpectedBinding, ControllerCA: s.controllerCA, PhaseAuthority: phase, Journal: j, Broker: b, ResultStore: result, Capabilities: authority, WorkloadProvisioner: provisioner, TextCatalog: catalog}
+	if c.RuntimeImages.RunMode == env.WorkspaceInteractiveV1 {
+		servers, e := broker.NewPrivateInteractiveServers(services, broker.PrivateInteractiveInstallation{
+			Controller: broker.PrivateListener{Address: c.Controller.Address, TLS: s.controllerTLS}, Transfer: broker.PrivateListener{Address: c.Transfer.Address, TLS: s.transferTLS}, Runtime: broker.PrivateListener{Address: c.Inference.Address, TLS: s.inferenceTLS},
+			PhaseCA: s.phaseCA, LegacyWorkloadCA: s.workloadCA, InteractiveCA: s.interactiveCA, InteractiveKey: s.interactiveKey, RuntimeKeys: s.runtimeKeys, ResultKeys: s.keyring, ModelConnection: c.InferenceConnection, TransferParent: c.TransferParent,
+		})
+		s.clearKeys()
+		if e != nil {
+			return e
+		}
+		return servePrivate(ctx, servers, result)
+	}
+	s.clearKeys()
+	cserver, e := broker.NewWorkspaceControlServer(c.Controller.Address, s.controllerTLS, services)
 	if e != nil {
 		return e
 	}
