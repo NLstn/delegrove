@@ -50,7 +50,15 @@ for role, pod in pods.items():
     assert {m['name'] for m in check['volumeMounts']} == ({'runtime','observations','transfer'} if role=='control' else {'runtime','observations'})
     assert {m['name'] for m in runtime['volumeMounts']} == ({'runtime','observations','transfer'} if role=='control' else {'runtime','observations','ready'})
     assert all(m['readOnly'] is True for c in (check,runtime) for m in c['volumeMounts'] if m['name'] in ('runtime','observations'))
-    assert runtime['env'] == [{'name':'WORKSPACE_'+role.upper()+'_DATABASE_URL', 'valueFrom':{'secretKeyRef':{'name': role+'-database','key':'database-url'}}}]
+    expected_env = [{'name':'WORKSPACE_'+role.upper()+'_DATABASE_URL', 'valueFrom':{'secretKeyRef':{'name': role+'-database','key':'database-url'}}}]
+    if role == 'control':
+        scratch = {'name':'TMPDIR','value':'/package-transfer/private'}
+        expected_env.append(scratch)
+        assert check['env'] == [scratch]
+        assert vols['transfer']['emptyDir'] == {'sizeLimit':'1Gi'}
+    else:
+        assert 'env' not in check
+    assert runtime['env'] == expected_env
     assert not any('secretKeyRef' in str(c.get('env')) for c in (prepare,check))
     assert next(e['value'] for e in prepare['env'] if e['name']=='DELEGROVE_VERIFICATION_ENDPOINTS')=='10.0.0.2:9443,10.0.0.3:8443,10.0.0.4:8443'
     assert runtime['startupProbe'] and runtime['readinessProbe']
