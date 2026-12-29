@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/model"
 )
 
 const maximumInferenceTime = 2 * time.Minute
@@ -98,46 +99,115 @@ func authError(w http.ResponseWriter, e error) {
 	}
 }
 
-func (b *Broker) authorizedSecret(ctx context.Context, digest string, proof WorkloadProof, auth ticketAuthorization) (string, error) {
-	secret, e := b.vault.Read(ctx, auth.ticket.GenerationID)
+// A transport plan contains only independently authorized nonsecret
+// upstream attribution. The legacy ticket and interactive grant have
+// separate authorization paths; neither verifier accepts the other.
+type inferencePlan struct {
+	owner, team, session, execution uuid.UUID
+	connection, generation          uuid.UUID
+	revision                        int64
+	policyDigest, alias, target     string
+	expires, now                    time.Time
+	approved                        approved
+	canaries                        []string
+}
+
+func (p inferencePlan) same(q inferencePlan) bool {
+	return p.owner == q.owner && p.team == q.team && p.session == q.session && p.execution == q.execution &&
+		p.connection == q.connection && p.generation == q.generation && p.revision == q.revision &&
+		p.policyDigest == q.policyDigest && p.alias == q.alias && p.target == q.target && p.expires.Equal(q.expires) &&
+		p.approved.identity == q.approved.identity && p.approved.binding.Audience == q.approved.binding.Audience
+}
+func ticketPlan(a ticketAuthorization) inferencePlan {
+	t := a.ticket
+	return inferencePlan{owner: t.OwnerID, team: t.TeamID, session: t.SessionID, execution: t.ExecutionID, connection: t.ConnectionID, generation: t.GenerationID,
+		revision: t.ConnectionRevision, policyDigest: t.PolicyDigest, alias: t.ModelAlias, target: a.target, expires: t.ExpiresAt, now: a.now, approved: a.approved}
+}
+
+type inferenceAccess struct {
+	check             func(context.Context, string) (inferencePlan, error)
+	checkLocal        func(context.Context, string) (inferencePlan, error)
+	begin             func(context.Context, string) (inferencePlan, model.InferenceAttempt, error)
+	certificateExpiry time.Time
+	pollTimeout       time.Duration
+	discoveryTimeout  time.Duration
+	canaries          []string
+}
+
+func (b *Broker) ticketAccess(digest string, proof WorkloadProof, token string) inferenceAccess {
+	return inferenceAccess{
+		check: func(ctx context.Context, alias string) (inferencePlan, error) {
+			a, e := b.inferenceCheck(ctx, digest, proof, alias)
+			return ticketPlan(a), e
+		},
+		begin: func(ctx context.Context, alias string) (inferencePlan, model.InferenceAttempt, error) {
+			a, r, e := b.beginAttempt(ctx, digest, proof, alias)
+			return ticketPlan(a), r, e
+		},
+		certificateExpiry: proof.CertificateExpiresAt, pollTimeout: 2 * time.Second, canaries: []string{token},
+	}
+}
+func (b *Broker) authorizedPlanSecret(ctx context.Context, access inferenceAccess, auth inferencePlan) (string, error) {
+	secret, e := b.vault.Read(ctx, auth.generation)
 	if e != nil {
 		return "", ErrUnavailable
 	}
-	if _, e = b.inferenceCheck(ctx, digest, proof, auth.ticket.ModelAlias); e != nil {
+	check := func(fresh bool) error {
+		recheck := access.check
+		if !fresh && access.checkLocal != nil {
+			recheck = access.checkLocal
+		}
+		current, e := recheck(ctx, auth.alias)
+		if e != nil {
+			return e
+		}
+		if !auth.same(current) {
+			return ErrDenied
+		}
+		return nil
+	}
+	if e = check(false); e != nil {
 		return "", e
 	}
 	if e = verifyLiteLLMKey(ctx, b.http, auth.approved, secret); e != nil {
 		return "", e
 	}
-	if _, e = b.inferenceCheck(ctx, digest, proof, auth.ticket.ModelAlias); e != nil {
+	if e = check(false); e != nil {
 		return "", e
 	}
 	models, e := liteLLMModels(ctx, b.http, auth.approved, secret)
 	if e != nil {
 		return "", e
 	}
-	if models[auth.ticket.ModelAlias] != auth.target {
+	if models[auth.alias] != auth.target {
 		return "", ErrDenied
 	}
-	if _, e = b.inferenceCheck(ctx, digest, proof, auth.ticket.ModelAlias); e != nil {
+	if e = check(true); e != nil {
 		return "", e
 	}
 	return secret, nil
 }
 func (b *Broker) serveModels(w http.ResponseWriter, r *http.Request, digest string, proof WorkloadProof) {
-	auth, e := b.inferenceCheck(r.Context(), digest, proof, "")
+	b.servePlanModels(w, r, b.ticketAccess(digest, proof, ""))
+}
+func (b *Broker) servePlanModels(w http.ResponseWriter, r *http.Request, access inferenceAccess) {
+	limit := access.discoveryTimeout
+	if limit == 0 {
+		limit = 10 * time.Second
+	}
+	work, cancel := context.WithTimeout(r.Context(), limit)
+	defer cancel()
+	auth, e := access.check(work, "")
 	if e != nil {
 		authError(w, e)
 		return
 	}
-	work, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	defer cancel()
-	if _, e = b.authorizedSecret(work, digest, proof, auth); e != nil {
+	if _, e = b.authorizedPlanSecret(work, access, auth); e != nil {
 		authError(w, e)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": []map[string]any{{"id": auth.ticket.ModelAlias, "object": "model", "created": 0, "owned_by": "delegrove"}}})
+	_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": []map[string]any{{"id": auth.alias, "object": "model", "created": 0, "owned_by": "delegrove"}}})
 }
 
 type gatewayFailure struct {
@@ -173,7 +243,7 @@ func classifyGatewayFailure(r *http.Response) gatewayFailure {
 	}
 	return gatewayFailure{status: 503, code: "unavailable"}
 }
-func (b *Broker) gatewayChat(ctx context.Context, a ticketAuthorization, secret string, p chatRequest) (*http.Response, error) {
+func (b *Broker) gatewayChat(ctx context.Context, a inferencePlan, secret string, p chatRequest) (*http.Response, error) {
 	data, e := upstreamChat(p, a.target, a.approved.identity.Subject)
 	if e != nil {
 		return nil, e
@@ -188,7 +258,7 @@ func (b *Broker) gatewayChat(ctx context.Context, a ticketAuthorization, secret 
 	req.Header.Set("Cache-Control", "no-store")
 	// Attribution is derived from the verified virtual key and controlled
 	// receipt identities, never a request header/body supplied by OpenCode.
-	meta, _ := json.Marshal(map[string]string{"delegrove_execution": a.ticket.ExecutionID.String(), "delegrove_session": a.ticket.SessionID.String(), "delegrove_team": a.ticket.TeamID.String()})
+	meta, _ := json.Marshal(map[string]string{"delegrove_execution": a.execution.String(), "delegrove_session": a.session.String(), "delegrove_team": a.team.String()})
 	req.Header.Set("x-litellm-spend-logs-metadata", string(meta))
 	h := &http.Client{Transport: b.http.Transport, Timeout: maximumInferenceTime, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, e := h.Do(req)
@@ -198,7 +268,10 @@ func (b *Broker) gatewayChat(ctx context.Context, a ticketAuthorization, secret 
 	return res, nil
 }
 func (b *Broker) serveChat(w http.ResponseWriter, r *http.Request, digest string, proof WorkloadProof, token string, p chatRequest) {
-	auth, attempt, e := b.beginAttempt(r.Context(), digest, proof, p.Model)
+	b.servePlanChat(w, r, b.ticketAccess(digest, proof, token), p)
+}
+func (b *Broker) servePlanChat(w http.ResponseWriter, r *http.Request, access inferenceAccess, p chatRequest) {
+	auth, attempt, e := access.begin(r.Context(), p.Model)
 	if e != nil {
 		authError(w, e)
 		return
@@ -206,15 +279,15 @@ func (b *Broker) serveChat(w http.ResponseWriter, r *http.Request, digest string
 	state := "unavailable"
 	defer func() { b.finishAttempt(attempt.ID, state) }()
 	end := auth.now.Add(maximumInferenceTime)
-	if auth.ticket.ExpiresAt.Before(end) {
-		end = auth.ticket.ExpiresAt
+	if auth.expires.Before(end) {
+		end = auth.expires
 	}
-	if proof.CertificateExpiresAt.Before(end) {
-		end = proof.CertificateExpiresAt
+	if access.certificateExpiry.Before(end) {
+		end = access.certificateExpiry
 	}
 	work, cancel := context.WithDeadline(r.Context(), end)
 	defer cancel()
-	secret, e := b.authorizedSecret(work, digest, proof, auth)
+	secret, e := b.authorizedPlanSecret(work, access, auth)
 	if e != nil {
 		if errors.Is(e, ErrDenied) || errors.Is(e, ErrIdentity) {
 			state = "denied"
@@ -235,8 +308,11 @@ func (b *Broker) serveChat(w http.ResponseWriter, r *http.Request, digest string
 			case <-work.Done():
 				return
 			case <-ticker.C:
-				check, stop := context.WithTimeout(work, 2*time.Second)
-				_, err := b.inferenceCheck(check, digest, proof, p.Model)
+				check, stop := context.WithTimeout(work, access.pollTimeout)
+				current, err := access.check(check, p.Model)
+				if err == nil && !auth.same(current) {
+					err = ErrDenied
+				}
 				stop()
 				if err != nil {
 					revoked.Store(true)
@@ -279,7 +355,11 @@ func (b *Broker) serveChat(w http.ResponseWriter, r *http.Request, digest string
 		proxyError(w, 503, "unavailable", 0)
 		return
 	}
-	if _, e = b.inferenceCheck(work, digest, proof, p.Model); e != nil {
+	if current, checkErr := access.check(work, p.Model); checkErr != nil || !auth.same(current) {
+		e = checkErr
+		if e == nil {
+			e = ErrDenied
+		}
 		state = "cancelled"
 		authError(w, e)
 		return
@@ -295,8 +375,11 @@ func (b *Broker) serveChat(w http.ResponseWriter, r *http.Request, digest string
 			return work.Err()
 		}
 		if bytes.Equal(data, []byte("data: [DONE]\n\n")) {
-			if _, e := b.inferenceCheck(work, digest, proof, p.Model); e != nil {
-				return e
+			if current, e := access.check(work, p.Model); e != nil || !auth.same(current) {
+				if e != nil {
+					return e
+				}
+				return ErrDenied
 			}
 		}
 		_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Second))
@@ -304,7 +387,7 @@ func (b *Broker) serveChat(w http.ResponseWriter, r *http.Request, digest string
 			return e
 		}
 		return controller.Flush()
-	}, "chatcmpl-"+attempt.ID.String(), p.Model, attempt.StartedAt.Unix(), secret, token)
+	}, "chatcmpl-"+attempt.ID.String(), p.Model, attempt.StartedAt.Unix(), append(append([]string{secret}, access.canaries...), auth.canaries...)...)
 	if e == nil {
 		state = "completed"
 	} else if revoked.Load() || work.Err() != nil || errors.Is(e, ErrDenied) {
