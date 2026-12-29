@@ -42,6 +42,7 @@ sed -i -e 's|quay.io/calico/calico:v3.33.1|quay.io/calico/calico:v3.33.1@sha256:
   -e 's|quay.io/calico/node:v3.33.1|quay.io/calico/node:v3.33.1@sha256:1820b229f4aa6192bd2fc73930fcebd724387e6b8ff944c45061e81529bbd337|g' "$tmp/calico.yaml"
 if ! /usr/bin/python3 -c 'import yaml'; then sudo apt-get -q update; sudo apt-get -q install -y python3-yaml; fi
 HELM="$tmp/helm" /usr/bin/python3 "$root/scripts/test-helm-preview.py"
+HELM="$tmp/helm" /usr/bin/python3 "$root/scripts/test-helm-private.py"
 if kind get clusters | grep -Fxq "$cluster"; then echo 'Refusing to reuse a cluster' >&2; exit 1; fi
 cat > "$tmp/kind.yaml" <<'YAML'
 kind: Cluster
@@ -185,3 +186,6 @@ k -n preview rollout status deployment/preview-delegrove-api --timeout=90s
 # restored actual Pod directly instead of trusting the old forwarded socket.
 k -n preview exec deployment/preview-delegrove-api -- sh -ec 'test "$(stat -c "%a:%u" /run/results/keyring.json)" = 600:65532'
 echo 'Actual clean kind/Calico preview installed: migration, separate DB roles, OIDC discovery, UI, owner-only keyring mount, failed keyring rollback, readiness and network denials verified'
+
+# Separate, synthetic private process package mount qualification.
+bash "$root/scripts/test-kubernetes-private-package.sh" "$root" "$tmp" "$cluster" "$image"
