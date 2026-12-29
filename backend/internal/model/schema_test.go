@@ -290,6 +290,31 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	if err := db.Take(&keptGrant, "execution_id = ?", grant.ExecutionID).Error; err != nil || !reflect.DeepEqual(grant, keptGrant) || keptGrant.ModelPin().Valid() {
 		t.Fatal("migration fabricated inference authority", err)
 	}
+	// Revision 8 to 9 adds explicit private finish evidence and a
+	// nonsecret worker-visible proof. No past task becomes finished.
+	if err := db.Migrator().DropTable(&InteractiveFinish{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrator().DropTable(&InteractiveFinishProof{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE schema_revisions SET revision=8 WHERE id=1").Error; err != nil {
+		t.Fatal(err)
+	}
+	if RequireManagedSchema(db) == nil {
+		t.Fatal("revision 8 accepted before migration")
+	}
+	if err := MigrateManaged(db); err != nil {
+		t.Fatal(err)
+	}
+	var finishCount int64
+	if err := db.Model(&InteractiveFinish{}).Count(&finishCount).Error; err != nil || finishCount != 0 {
+		t.Fatal("migration fabricated owner finish", err)
+	}
+	var proofCount int64
+	if err := db.Model(&InteractiveFinishProof{}).Count(&proofCount).Error; err != nil || proofCount != 0 {
+		t.Fatal("legacy execution got positive finish proof", err)
+	}
 	if CheckManagedRuntimeRole(db) == nil {
 		t.Fatal("migration owner accepted as runtime")
 	}
