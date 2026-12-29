@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,7 +19,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/environment"
+	"github.com/nlstn/delegrove/backend/internal/interactive"
 )
 
 // TestPinnedOpenCodeServerContract exercises the actual 2.2 server, not a
@@ -455,8 +458,29 @@ func TestPinnedOpenCodeServerContract(t *testing.T) {
 		}
 	}
 	waitPrivate("server.connected")
-	if e = privateSession.prompt(ctx, "msg_client_first", "Read the marker using the versioned client."); e != nil {
+	// Join the actual pinned runtime to the real private journal in this
+	// local synthetic contract test. A successful POST is deliberately
+	// not used as the durable ACK, simulating a lost admission response.
+	journal := makePinnedJournal(t)
+	commandID := uuid.MustParse("11111111-1111-4111-8111-111111111111")
+	promptText := "Read the marker using the versioned client."
+	status, e := journal.j.AdmitMessage(ctx, journal.live, commandID, promptText)
+	if e != nil || status.Sequence != 1 || status.State != "queued" {
+		t.Fatal("durable synthetic admission", e)
+	}
+	delivery, e := journal.j.ClaimMessage(ctx, journal.live)
+	if e != nil || delivery == nil || delivery.ID != commandID || delivery.RuntimeMessageID != "msg_dg_11111111111141118111111111111111" || delivery.Text != promptText {
+		t.Fatal("durable claim", e)
+	}
+	if e = privateSession.prompt(ctx, delivery.RuntimeMessageID, delivery.Text); e != nil {
 		t.Fatal(e)
+	}
+	if second, e := journal.j.ClaimMessage(ctx, journal.live); second != nil || !errors.Is(e, interactive.ErrAmbiguous) {
+		t.Fatal("lost response allowed another prompt", e)
+	}
+	observedRef, e := journal.j.ClaimedMessage(ctx, journal.live)
+	if e != nil || observedRef == nil || observedRef.RuntimeMessageID != delivery.RuntimeMessageID {
+		t.Fatal("claimed source identity not recoverable", e)
 	}
 	permission := waitPrivate("permission.asked")
 	_ = privateStream.close()
@@ -481,6 +505,31 @@ func TestPinnedOpenCodeServerContract(t *testing.T) {
 		t.Fatal("private client final text mismatch")
 	}
 	waitPrivate("session.execution.succeeded")
+	// Positive source read of an exact already-assigned command reconciles a
+	// lost admission response without sending a second prompt. A missing
+	// or foreign result is not evidence that a retry is safe.
+	receipt, e := privateSession.readAdmittedPrompt(ctx, "msg_dg_11111111111141118111111111111111")
+	if e != nil || receipt == nil || receipt.id != "msg_dg_11111111111141118111111111111111" || receipt.text != "Read the marker using the versioned client." {
+		t.Fatal("actual exact command receipt unavailable", e)
+	}
+	foreignSession := &openCodeServerSession{client: privateClient, id: other}
+	if foreignReceipt, e := foreignSession.readAdmittedPrompt(ctx, receipt.id); e != nil || foreignReceipt != nil {
+		t.Fatal("foreign runtime command receipt accepted", e)
+	}
+	if missing, e := privateSession.readAdmittedPrompt(ctx, "msg_dg_33333333333343338333333333333333"); e != nil || missing != nil {
+		t.Fatal("missing source receipt did not remain unobserved", e)
+	}
+	ack, e := journal.j.ObserveMessageAdmission(ctx, journal.live, commandID, receipt.id, receipt.text)
+	if e != nil || ack.State != "acknowledged" || ack.Sequence != 1 {
+		t.Fatal("actual source receipt did not reconcile durable command", e)
+	}
+	if ref, e := journal.j.ClaimedMessage(ctx, journal.live); e != nil || ref != nil {
+		t.Fatal("acknowledged command remains ambiguous", e)
+	}
+	again, e := journal.j.AdmitMessage(ctx, journal.live, commandID, promptText)
+	if e != nil || again != ack {
+		t.Fatal("durable retry changed acknowledged command", e)
+	}
 	// Recover final text from the actual bounded runtime snapshot without
 	// forwarding the raw tool input/result, which contains filesystem paths.
 	messages, e := privateSession.recentMessages(ctx)
@@ -490,7 +539,7 @@ func TestPinnedOpenCodeServerContract(t *testing.T) {
 	foundText, foundUser, foundIdle := false, false, false
 	for _, m := range messages {
 		foundText = foundText || m.kind == "assistant" && len(m.finalText) == 1 && m.finalText[0] == "Synthetic read verified"
-		foundUser = foundUser || m.kind == "user" && m.id == "msg_client_first"
+		foundUser = foundUser || m.kind == "user" && m.id == "msg_dg_11111111111141118111111111111111"
 		foundIdle = foundIdle || m.kind == "idle" && m.outcome == "succeeded"
 		if strings.Contains(fmt.Sprintf("%+v", m), "DELEGROVE_INTERACTIVE_SYNTHETIC") || strings.Contains(fmt.Sprintf("%+v", m), work) {
 			t.Fatal("snapshot retained raw tool contents")
@@ -499,10 +548,44 @@ func TestPinnedOpenCodeServerContract(t *testing.T) {
 	if !foundText || !foundUser || !foundIdle {
 		t.Fatal("runtime snapshot omitted expected final state")
 	}
-	if e = privateSession.prompt(ctx, "msg_client_first", "Conflicting input"); e == nil {
+	// Publish only complete assistant messages from a known stable anchor;
+	// individual text.ended blocks cannot establish whole-message or replay
+	// identity. A lost journal ACK repeats exactly the same private source.
+	plan, e := planCompletedOpenCodeMessages("msg_dg_11111111111141118111111111111111", messages)
+	if e != nil || len(plan.messages) != 1 || strings.Join(plan.messages[0].parts, "") != "Synthetic read verified" || !strings.HasPrefix(plan.messages[0].source, "assistant-message:msg_") || plan.anchor == "msg_dg_11111111111141118111111111111111" {
+		t.Fatal("pinned completed-message reconciliation", e)
+	}
+	snapshotAgain, e := privateSession.recentMessages(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	retryPlan, e := planCompletedOpenCodeMessages("msg_dg_11111111111141118111111111111111", snapshotAgain)
+	if e != nil || len(retryPlan.messages) != 1 || retryPlan.messages[0].source != plan.messages[0].source || strings.Join(retryPlan.messages[0].parts, "") != "Synthetic read verified" || retryPlan.anchor != plan.anchor {
+		t.Fatal("lost ACK did not reproduce the exact completed message identity", e)
+	}
+	// A repeated reconciled source is also deduplicated by actual private
+	// encrypted event persistence, not just by this in-memory pure plan.
+	canaries := [][]byte{[]byte(pass), []byte("opencode:" + pass), []byte(capability)}
+	for i, attempt := range []openCodeReconcilePlan{plan, retryPlan} {
+		for _, msg := range attempt.messages {
+			saved, e := journal.j.AppendCompleted(ctx, journal.live, msg.source, msg.parts, canaries)
+			if e != nil || saved.Sequence != 1 || saved.Duplicate != (i == 1) {
+				t.Fatal("actual journal reconciliation mismatch", e)
+			}
+		}
+	}
+	replay, e := journal.j.Replay(ctx, journal.owner, journal.scope.SessionID, 0, journal.ownerRead)
+	if e != nil || replay.Gap || len(replay.Items) != 1 || replay.Items[0].Sequence != 1 || replay.Items[0].Event.Text != "Synthetic read verified" {
+		t.Fatal("durable completed-message replay", e)
+	}
+	acknowledged, e := planCompletedOpenCodeMessages(plan.anchor, snapshotAgain)
+	if e != nil || acknowledged.anchor != plan.anchor || len(acknowledged.messages) != 0 {
+		t.Fatal("acknowledged completed prefix replayed", e)
+	}
+	if e = privateSession.prompt(ctx, "msg_dg_11111111111141118111111111111111", "Conflicting input"); e == nil {
 		t.Fatal("private client accepted conflicting source admission")
 	}
-	if e = privateSession.prompt(ctx, "msg_client_second", "Read the marker again using the versioned client."); e != nil {
+	if e = privateSession.prompt(ctx, "msg_dg_22222222222242228222222222222222", "Read the marker again using the versioned client."); e != nil {
 		t.Fatal(e)
 	}
 	secondPermission := waitPrivate("permission.asked")
@@ -510,6 +593,17 @@ func TestPinnedOpenCodeServerContract(t *testing.T) {
 		t.Fatal("private client interrupt", e)
 	}
 	waitPrivate("session.execution.interrupted")
+	cancelledSnapshot, e := privateSession.recentMessages(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	cancelledPlan, e := planCompletedOpenCodeMessages(plan.anchor, cancelledSnapshot)
+	if e != nil && !errors.Is(e, errOpenCodeHistoryGap) {
+		t.Fatal("unexpected interrupted reconciliation error", e)
+	}
+	if len(cancelledPlan.messages) != 0 {
+		t.Fatal("cancelled pending read invented completed assistant text")
+	}
 	if e = privateSession.reply(ctx, secondPermission.permissionID, "once"); e == nil {
 		t.Fatal("private client accepted stale decision")
 	}
