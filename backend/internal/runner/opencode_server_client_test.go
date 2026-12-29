@@ -63,7 +63,7 @@ func TestPrivateOpenCodeEndpointAndRoutes(t *testing.T) {
 				w.WriteHeader(400)
 				return
 			}
-			fmt.Fprint(w, `{"data":[{"id":"msg_done","type":"idle","outcome":"succeeded"},{"id":"msg_agent","type":"assistant","model":{"id":"small","providerID":"delegrove"},"time":{"completed":1},"content":[{"type":"tool","state":{"input":{"token":"PRIVATE"},"content":[{"type":"text","text":"PRIVATE"}]}},{"type":"reasoning","text":"PRIVATE"},{"type":"text","text":"visible"}]},{"id":"msg_valid","type":"user","text":"PRIVATE"}]}`)
+			fmt.Fprint(w, `{"data":[{"id":"msg_partial","type":"assistant","model":{"id":"small","providerID":"delegrove"},"time":{"completed":0},"content":[{"type":"text","text":"PRIVATE"}]},{"id":"msg_unknown","type":"unrecognized","payload":"PRIVATE"},{"id":"msg_done","type":"idle","outcome":"succeeded"},{"id":"msg_agent","type":"assistant","model":{"id":"small","providerID":"delegrove"},"time":{"completed":1},"content":[{"type":"tool","state":{"input":{"token":"PRIVATE"},"content":[{"type":"text","text":"PRIVATE"}]}},{"type":"reasoning","text":"PRIVATE"},{"type":"text","text":"visible"}]},{"id":"msg_valid","type":"user","text":"PRIVATE"}]}`)
 		case "GET /api/session/ses_own/permission":
 			fmt.Fprint(w, `{"data":[{"id":"per_1","sessionID":"ses_own","action":"read","resources":["marker.txt"],"save":["*"],"metadata":{"private":"x"}}]}`)
 		case "POST /api/session/ses_own/permission/per_1/reply":
@@ -115,7 +115,7 @@ func TestPrivateOpenCodeEndpointAndRoutes(t *testing.T) {
 		t.Fatal("oversized prompt accepted")
 	}
 	messages, e := s.recentMessages(ctx)
-	if e != nil || len(messages) != 3 || messages[0].outcome != "succeeded" || len(messages[1].finalText) != 1 || messages[1].finalText[0] != "visible" || strings.Contains(fmt.Sprintf("%+v", messages), "PRIVATE") {
+	if e != nil || len(messages) != 5 || messages[0].kind != "incomplete" || messages[1].kind != "unknown" || messages[2].outcome != "succeeded" || len(messages[3].finalText) != 1 || messages[3].finalText[0] != "visible" || strings.Contains(fmt.Sprintf("%+v", messages), "PRIVATE") {
 		t.Fatal("unexpected message projection", e)
 	}
 	p, e := s.pending(ctx)
@@ -226,5 +226,58 @@ func TestPrivateOpenCodeEventProjection(t *testing.T) {
 		if _, e := s.next(); e == nil {
 			t.Fatal("malformed stream recovered without reconciling")
 		}
+	}
+}
+
+func TestPrivateOpenCodeCommandReceiptBounds(t *testing.T) {
+	id := "msg_dg_11111111111141118111111111111111"
+	pass := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{5}, 32))
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		want       bool
+	}{
+		{"exact", `{"data":{"id":"` + id + `","type":"user","text":"exact synthetic"}}`, 200, true},
+		{"foreign", `{"data":{"id":"msg_dg_22222222222242228222222222222222","type":"user","text":"foreign"}}`, 200, false},
+		{"assistant", `{"data":{"id":"` + id + `","type":"assistant","text":"private"}}`, 200, false},
+		{"missing-text", `{"data":{"id":"` + id + `","type":"user"}}`, 200, false},
+		{"oversize", `{"data":{"id":"` + id + `","type":"user","text":"` + strings.Repeat("x", openCodeTextLimit+1) + `"}}`, 200, false},
+		{"unobserved", "", 404, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" || r.URL.Path != "/api/session/ses_own/message/"+id || r.URL.RawQuery != "" {
+					t.Error("wrong receipt route")
+					w.WriteHeader(400)
+					return
+				}
+				user, pw, ok := r.BasicAuth()
+				if !ok || user != "opencode" || pw != pass {
+					w.WriteHeader(401)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = fmt.Fprint(w, tc.body)
+			}))
+			defer server.Close()
+			c, e := newOpenCodeServerClient(server.URL, pass, "small")
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer c.close()
+			s := &openCodeServerSession{client: c, id: "ses_own"}
+			if _, e := s.readAdmittedPrompt(t.Context(), "msg_/../../bad"); e == nil {
+				t.Fatal("invalid receipt ID")
+			}
+			receipt, e := s.readAdmittedPrompt(t.Context(), id)
+			if tc.want {
+				if e != nil || receipt == nil || receipt.id != id || receipt.text != "exact synthetic" {
+					t.Fatal("valid receipt rejected", e)
+				}
+			} else if receipt != nil || (tc.status != 404 && e == nil) || (tc.status == 404 && e != nil) {
+				t.Fatal("invalid/unobserved receipt accepted", e)
+			}
+		})
 	}
 }
