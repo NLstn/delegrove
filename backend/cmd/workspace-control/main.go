@@ -17,6 +17,7 @@ import (
 
 	"github.com/nlstn/delegrove/backend/internal/artifact"
 	"github.com/nlstn/delegrove/backend/internal/broker"
+	"github.com/nlstn/delegrove/backend/internal/pilotpackage"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -34,9 +35,10 @@ func main() {
 	storageNamespace := flag.String("storage-namespace", "", "explicit trusted static storage identity namespace")
 	storageAccount := flag.String("storage-account", "", "explicit trusted static storage service account")
 	check := flag.Bool("check-config", false, "validate explicit files and configuration without external I/O")
+	prepare := flag.Bool("prepare-package", false, "stage a disposable Helm input projection into the private runtime volume")
 	flag.Parse()
 	modes := 0
-	for _, mode := range []bool{*render, *renderAdmission, *renderStorage, *check} {
+	for _, mode := range []bool{*render, *renderAdmission, *renderStorage, *check, *prepare} {
 		if mode {
 			modes++
 		}
@@ -45,6 +47,22 @@ func main() {
 		(*renderStorage && (*storageNamespace == "" || *storageAccount == "")) ||
 		(!*renderStorage && (*storageNamespace != "" || *storageAccount != "")) {
 		log.Fatal("explicit --config and --confirm-disposable required")
+	}
+	if *prepare {
+		if *path != "" || os.Getenv("ALLOW_LOCAL_DEV") == "1" {
+			log.Fatal(invalid)
+		}
+		catalog := ""
+		if _, e := os.Stat(pilotpackage.CatalogInput); e == nil {
+			catalog = pilotpackage.CatalogInput
+		} else if !os.IsNotExist(e) {
+			log.Fatal(invalid)
+		}
+		if e := preparePackage(pilotpackage.Input, pilotpackage.Parent, catalog, os.Getenv("DELEGROVE_POD_IP"), pilotpackage.Observations, pilotpackage.TransferParent, os.Getenv("DELEGROVE_CONTROLLER_ORIGIN"), os.Getenv("DELEGROVE_GATEWAY_NAMESPACE"), os.Getenv("DELEGROVE_VERIFICATION_ENDPOINTS")); e != nil {
+			log.Fatal(invalid)
+		}
+		log.Print("Private disposable package files staged; live preflight still required")
+		return
 	}
 	c, e := readConfig(*path)
 	if e != nil {
