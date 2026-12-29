@@ -96,6 +96,32 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	if e := RequireManagedSchema(db); e != nil {
 		t.Fatal(e)
 	}
+	// Upgrade the previously qualified revision 2 without changing its
+	// durable authorization epoch or manufacturing journal rows.
+	if err := db.Migrator().DropTable(&InteractiveEvent{}, &InteractiveCursor{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE schema_revisions SET revision=2 WHERE id=1").Error; err != nil {
+		t.Fatal(err)
+	}
+	if RequireManagedSchema(db) == nil {
+		t.Fatal("revision 2 accepted before migration")
+	}
+	if err := MigrateManaged(db); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := scope.AccessEpoch(db); err != nil || got != 52 {
+		t.Fatalf("journal migration moved existing fence: %d %v", got, err)
+	}
+	for _, table := range []any{&InteractiveCursor{}, &InteractiveEvent{}} {
+		if !db.Migrator().HasTable(table) {
+			t.Fatal("private interactive journal table missing")
+		}
+		var count int64
+		if err := db.Model(table).Count(&count).Error; err != nil || count != 0 {
+			t.Fatal("migration manufactured private journal rows", err)
+		}
+	}
 	if CheckManagedRuntimeRole(db) == nil {
 		t.Fatal("migration owner accepted as runtime")
 	}
