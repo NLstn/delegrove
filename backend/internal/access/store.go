@@ -235,6 +235,8 @@ func (s *Store) change(ctx context.Context, apply func(*gorm.DB, model.AccessPol
 			return err
 		}
 		// Taking the write lock first also works on SQLite, where SELECT FOR UPDATE is unavailable.
+		// Revision allocates a strictly increasing sequence while serializing
+		// mutations. Only actual authorization changes stamp affected epochs.
 		if err := tx.Model(&policy).UpdateColumn("revision", gorm.Expr("revision + 1")).Error; err != nil {
 			return err
 		}
@@ -331,6 +333,22 @@ func notFound(err error) error {
 }
 
 func record(db *gorm.DB, actor string, user, team *uuid.UUID, kind, before, after string, revocation bool) error {
+	switch kind {
+	case "manual_role", "idp_role":
+		if user == nil || team == nil {
+			return ErrInvalid
+		}
+		if err := model.StampAccessEpoch(db, *user, *team); err != nil {
+			return err
+		}
+	case "account_status", "platform_role":
+		if user == nil {
+			return ErrInvalid
+		}
+		if err := model.StampAccessEpoch(db, *user, uuid.Nil); err != nil {
+			return err
+		}
+	}
 	return db.Create(&model.AccessEvent{
 		Actor: actor, UserID: user, TeamID: team, Kind: kind, Before: before, After: after, Revocation: revocation,
 	}).Error
