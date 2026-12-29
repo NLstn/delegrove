@@ -9,6 +9,9 @@ on:
       - 'backend/internal/leaseworker/workspace*.go'
       - 'backend/internal/runner/workspace*.go'
       - 'backend/cmd/workspace-*/**'
+      - 'backend/internal/pilotpackage/**'
+      - 'deploy/helm/delegrove-private/**'
+      - 'deploy/Dockerfile'
       - 'backend/cmd/inference-bridge/**'
       - 'backend/cmd/opencode-relay-fixture/**'
       - 'runner/Dockerfile.workspace-*'
@@ -36,6 +39,9 @@ on:
       - 'backend/internal/leaseworker/workspace*.go'
       - 'backend/internal/runner/workspace*.go'
       - 'backend/cmd/workspace-*/**'
+      - 'backend/internal/pilotpackage/**'
+      - 'deploy/helm/delegrove-private/**'
+      - 'deploy/Dockerfile'
       - 'backend/cmd/inference-bridge/**'
       - 'backend/cmd/opencode-relay-fixture/**'
       - 'runner/Dockerfile.workspace-*'
@@ -65,7 +71,7 @@ concurrency:
 jobs:
   rwop-csi:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 65
     services:
       postgres:
         image: postgres:17
