@@ -53,8 +53,10 @@ export function PreviewDetails({ preview }: { preview: EnvironmentPreview }) {
       <p role="status">
         <strong>Private workspace compatibility:</strong>{" "}
         {limitations.length
-          ? `${limitations.join(", ")} are not supported by the current isolated runner. They can be saved as approved references, but a private workspace attempt would be refused rather than silently dropping them.`
+          ? `Not runnable as selected: ${limitations.join(", ")}. The isolated runner refuses unsupported selections rather than silently dropping them.`
           : "No unsupported asset types detected by this preview."}{" "}
+        {(m.instructions.length > 0 || m.skills.length > 0) &&
+          " Selected instructions and skills require exact approved content in the private control catalog. Availability, text size, digest and current approval are checked before activation."}{" "}
         Only a single approved native Jira connection can be used; its
         binding and credentials are checked separately at activation.
         This is a compiler preview, not authorization to run; shared real
@@ -696,9 +698,10 @@ export function ProfileEditor({ team }: { team: string }) {
                 <small>
                   Only selected supported preferences and matching approved
                   asset references are saved. Authentication files, unapproved
-                  content, commands and local paths are never uploaded. Approved
-                  instructions, skills and plugins are currently saved as
-                  references only, not installed into isolated workspaces.
+                  content, commands and local paths are never uploaded. Only approved
+                  references are saved in profiles. A separately provisioned
+                  private catalog supplies instruction and text-only skill
+                  content; executable plugins remain unavailable.
                 </small>
               </fieldset>
               <fieldset className="quota-fieldset">
