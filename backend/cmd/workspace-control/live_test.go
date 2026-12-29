@@ -608,4 +608,7 @@ func TestControlLiveStandaloneProcess(t *testing.T) {
 		t.Fatal("startup probe pods were not reclaimed")
 	}
 	t.Log("Actual standalone private control process: restricted DB and independent K8s identities, rejected stale pins, six live probes, distinct TLS route boundaries, clean shutdown")
+	t.Run("private-helm", func(t *testing.T) {
+		testInstalledPrivateHelm(t, admin, c, controllerCA, controllerKey, workloadCA, workloadKey, phaseCA, phaseKey, node, nodeIP, dsn)
+	})
 }
