@@ -11,6 +11,7 @@ import (
 
 	"github.com/nlstn/delegrove/backend/internal/artifact"
 	"github.com/nlstn/delegrove/backend/internal/broker"
+	env "github.com/nlstn/delegrove/backend/internal/environment"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	"github.com/nlstn/delegrove/backend/internal/sandbox/verification"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
@@ -105,7 +106,15 @@ func runControl(ctx context.Context, db *gorm.DB, c config, s startup) error {
 	if e != nil {
 		return e
 	}
-	cserver, e := broker.NewWorkspaceControlServer(c.Controller.Address, s.controllerTLS, broker.WorkspaceControlServices{Binding: c.ExpectedBinding, ControllerCA: s.controllerCA, PhaseAuthority: phase, Journal: j, Broker: b, ResultStore: result, WorkloadProvisioner: provisioner, Capabilities: authority})
+	var catalog *env.WorkspaceTextCatalog
+	if c.WorkspaceTextCatalogDir != "" {
+		catalog, e = env.OpenWorkspaceTextCatalog(c.WorkspaceTextCatalogDir)
+		if e != nil {
+			return invalid
+		}
+		defer catalog.Close()
+	}
+	cserver, e := broker.NewWorkspaceControlServer(c.Controller.Address, s.controllerTLS, broker.WorkspaceControlServices{Binding: c.ExpectedBinding, ControllerCA: s.controllerCA, PhaseAuthority: phase, Journal: j, Broker: b, ResultStore: result, WorkloadProvisioner: provisioner, Capabilities: authority, TextCatalog: catalog})
 	if e != nil {
 		return e
 	}
