@@ -105,9 +105,11 @@ been installed or authenticated.
 ## Encrypted result storage and retrieval
 
 The trusted `ResultStore` is a private database-backed primitive and a
-separate HTTP handler, not an OData entity. The server does **not** mount it in
-a production deployment yet: the GitHub App user-token/vault resolver and
-stopped-workspace execution coordinator must first be implemented and tested.
+separate HTTP handler, not an OData entity. The OIDC API mounts the read
+handler only when explicitly configured with the operator's protected result
+keyring and the existing broker credential resolver. Otherwise the route
+returns no artifact. The synthetic preview does not mount these secrets
+or enable shared workspace admission.
 It will not accept a token, owner identity, repository URL, key, storage path
 or receipt from a browser or from an agent pod.
 
@@ -284,9 +286,11 @@ credential/result access, unsupported pins, policy revocation during tree
 reads, credential rotation before transfer, duplicate handoff, old
 reservation cleanup and modified proof/launch fence. All external evidence
 and terminal workspaces are disposable synthetic fixtures; the real
-GitHub OAuth exchange, authenticated cross-cluster transfer/receiver
-acknowledgment, stopped-workspace/PVC lifecycle and production workload
-dispatch are not yet wired.
+GitHub OAuth exchange and production shared workload dispatch are not yet
+wired. The isolated hosted tests now exercise the authenticated source/receiver
+handoff, staged OpenCode edit, stopped workspace/PVC reclamation, complete
+artifact authorization and revocation with synthetic credentials; they do not
+establish production readiness.
 
 For the future PVC collector, open the trusted mounted volume root, not an
 agent-supplied path, and pass that descriptor to `CaptureWorkspace`. It
@@ -337,3 +341,19 @@ transitions. The disposable hosted combined Kubernetes/CSI/OpenCode run and actu
 private worker process are verified: the pinned CLI edits synthetic source,
 returns an owner-only exact patch, revokes scoped grants and reclaims the
 volume. See #93. Production public dispatch and artifact UI remain gated.
+
+### Owner-facing retained result downloads
+
+In the trusted OIDC API service, set `ARTIFACT_RESULT_KEYRING_FILE` only when
+the operator has provisioned the credential broker and the same result keyring
+used by the private control service. Mount that keyring as a protected regular
+file (0600 or 0400), readable by the trusted API process UID, with only the required active and retention-period keys.
+Do not mount it into queue workers, execution Pods or the synthetic Helm
+preview. This opt-in enables the authenticated artifact read routes; it does
+not admit real execution. The API consults the existing broker's current GitHub
+credential mapping, rechecks upstream repository access, local membership,
+execution evidence and expiry for every metadata or patch request. No artifact
+is returned solely because a session is complete. An owner sees retained
+result details in the session UI on demand rather than repeatedly contacting
+GitHub during status polling. The patch download repeats authorization and
+uses a fixed binary attachment name.
