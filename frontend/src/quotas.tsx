@@ -524,6 +524,13 @@ export function QuotaAdmin({
                     label="Cross-team user ceiling"
                     onChange={(v) => setConfig({ ...c, userCeiling: v })}
                   />
+                  <p>
+                    For a maintenance drain, set the cross-team user ceiling's
+                    Queued jobs to 0 and save. Existing accepted jobs can finish;
+                    restore the previous limit to resume new submissions.
+                    {c.userCeiling.queued === 0 &&
+                      " New submissions will be paused when this policy is saved."}
+                  </p>
                   <LimitsFields
                     required
                     value={c.teamCeiling}
