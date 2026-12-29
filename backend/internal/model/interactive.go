@@ -75,3 +75,27 @@ type InteractivePermission struct {
 	Ciphertext        []byte     `gorm:"not null"`
 	DecisionID        *uuid.UUID `gorm:"type:uuid;uniqueIndex:idx_permission_command,priority:2"`
 }
+
+// InteractiveRuntimeGrant is distinct from inference tickets and stores
+// immutable scoped provisioning evidence only, not plaintext credentials.
+// One record per execution prevents automatic replacement after an
+// ambiguous delivery. Current phase/lease/access and expiry gate all use.
+type InteractiveRuntimeGrant struct {
+	ExecutionID       uuid.UUID `gorm:"type:uuid;primaryKey"`
+	SessionID         uuid.UUID `gorm:"type:uuid;not null;index"`
+	OwnerID           uuid.UUID `gorm:"type:uuid;not null"`
+	TeamID            uuid.UUID `gorm:"type:uuid;not null"`
+	HolderID          uuid.UUID `gorm:"type:uuid;not null"`
+	PodID             uuid.UUID `gorm:"type:uuid;not null"`
+	Fence             int64     `gorm:"not null;check:interactive_runtime_fence,fence > 0"`
+	Installation      string    `gorm:"size:71;not null"`
+	InputDigest       string    `gorm:"size:64;not null"`
+	PhasePlanDigest   string    `gorm:"size:64;not null"`
+	CertificateDigest string    `gorm:"size:64;not null"`
+	AccessEpoch       uint64    `gorm:"not null;check:interactive_runtime_epoch,access_epoch >= 0"`
+	Mode              string    `gorm:"size:32;not null;check:interactive_runtime_mode,mode = 'interactive-v1'"`
+	Generation        uuid.UUID `gorm:"type:uuid;not null;uniqueIndex"`
+	KeyID             string    `gorm:"size:64;not null"`
+	IssuedMillis      int64     `gorm:"not null;check:interactive_runtime_issued,issued_millis > 0"`
+	ExpiresMillis     int64     `gorm:"not null;index;check:interactive_runtime_expiry,expires_millis > issued_millis"`
+}
