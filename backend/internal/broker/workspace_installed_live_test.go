@@ -301,6 +301,205 @@ func installedPilotDiagnostics(t *testing.T, admin *kubernetes.Clientset, namesp
 	}
 }
 
+// The fixture can signal only the exact chart-created trusted worker of this
+// disposable kind run. It never uses exec into an agent or edits lease state.
+func installedReadyPod(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, ns, release, role string) *core.Pod {
+	t.Helper()
+	if !strings.HasPrefix(ns, "delegrove-trusted-installed-") || release != "installed-pilot" || (role != "worker" && role != "control") {
+		t.Fatal("wrong installed pod scope")
+	}
+	pods, e := admin.CoreV1().Pods(ns).List(ctx, meta.ListOptions{LabelSelector: "app.kubernetes.io/instance=" + release + ",app.kubernetes.io/component=" + role})
+	combinedMust(t, e)
+	if len(pods.Items) != 1 {
+		t.Fatal("expected exactly one installed pod")
+	}
+	pod := &pods.Items[0]
+	if pod.UID == "" || pod.DeletionTimestamp != nil || pod.Status.Phase != core.PodRunning {
+		t.Fatal("installed pod is not running")
+	}
+	for _, c := range pod.Status.Conditions {
+		if c.Type == core.PodReady && c.Status == core.ConditionTrue {
+			if len(pod.Status.ContainerStatuses) != 1 || pod.Status.ContainerStatuses[0].Name != role || pod.Status.ContainerStatuses[0].State.Running == nil || pod.Status.ContainerStatuses[0].RestartCount != 0 || !regexp.MustCompile(`^containerd://[a-f0-9]{64}$`).MatchString(pod.Status.ContainerStatuses[0].ContainerID) {
+				t.Fatal("installed role lacks exact running container identity")
+			}
+			return pod
+		}
+	}
+	t.Fatal("installed pod is not ready")
+	return nil
+}
+
+func installedWorkerPID(raw []byte, p *core.Pod, id string) (int, error) {
+	var runtime struct {
+		Status struct {
+			ID     string
+			Labels map[string]string
+			State  string
+		}
+		Info struct{ Pid int }
+	}
+	if e := json.Unmarshal(raw, &runtime); e != nil {
+		return 0, e
+	}
+	if runtime.Status.ID != id || runtime.Status.Labels["io.kubernetes.pod.uid"] != string(p.UID) || runtime.Status.Labels["io.kubernetes.pod.namespace"] != p.Namespace || runtime.Status.Labels["io.kubernetes.pod.name"] != p.Name || runtime.Status.Labels["io.kubernetes.container.name"] != "worker" || runtime.Status.State != "CONTAINER_RUNNING" || runtime.Info.Pid < 2 {
+		return 0, errors.New("CRI process did not match the exact installed worker")
+	}
+	return runtime.Info.Pid, nil
+}
+
+func TestInstalledWorkerPIDIdentity(t *testing.T) {
+	pod := &core.Pod{ObjectMeta: meta.ObjectMeta{UID: "synthetic-uid", Namespace: "delegrove-trusted-installed-fixture", Name: "synthetic-worker"}}
+	id := strings.Repeat("a", 64)
+	labels := map[string]string{"io.kubernetes.pod.uid": string(pod.UID), "io.kubernetes.pod.namespace": pod.Namespace, "io.kubernetes.pod.name": pod.Name, "io.kubernetes.container.name": "worker"}
+	raw := func(id, state string, pid int, labels map[string]string) []byte {
+		data, e := json.Marshal(map[string]any{"status": map[string]any{"id": id, "state": state, "labels": labels}, "info": map[string]any{"pid": pid}})
+		combinedMust(t, e)
+		return data
+	}
+	if pid, e := installedWorkerPID(raw(id, "CONTAINER_RUNNING", 4321, labels), pod, id); e != nil || pid != 4321 {
+		t.Fatal("exact synthetic CRI worker rejected", e)
+	}
+	for name, payload := range map[string][]byte{
+		"wrong-container": raw(strings.Repeat("b", 64), "CONTAINER_RUNNING", 4321, labels),
+		"stopped":         raw(id, "CONTAINER_EXITED", 4321, labels),
+		"namespace-init":  raw(id, "CONTAINER_RUNNING", 1, labels),
+		"missing-label":   raw(id, "CONTAINER_RUNNING", 4321, nil),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, e := installedWorkerPID(payload, pod, id); e == nil {
+				t.Fatal("unverified process accepted")
+			}
+		})
+	}
+	for _, field := range []string{"io.kubernetes.pod.uid", "io.kubernetes.pod.namespace", "io.kubernetes.pod.name", "io.kubernetes.container.name"} {
+		t.Run(field, func(t *testing.T) {
+			other := map[string]string{}
+			for k, v := range labels {
+				other[k] = v
+			}
+			other[field] = "other"
+			if _, e := installedWorkerPID(raw(id, "CONTAINER_RUNNING", 4321, other), pod, id); e == nil {
+				t.Fatal("foreign process accepted")
+			}
+		})
+	}
+}
+
+func stopInstalledWorker(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, node, ns, release string, original *core.Pod) {
+	t.Helper()
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" || node != "delegrove-workspace-ci-"+os.Getenv("GITHUB_RUN_ID")+"-"+os.Getenv("GITHUB_RUN_ATTEMPT")+"-control-plane" || os.Getenv("GITHUB_RUN_ID") == "" || os.Getenv("GITHUB_RUN_ATTEMPT") == "" {
+		t.Fatal("refusing to signal outside unique hosted fixture")
+	}
+	p := installedReadyPod(t, ctx, admin, ns, release, "worker")
+	if p.UID != original.UID || p.Status.ContainerStatuses[0].ContainerID != original.Status.ContainerStatuses[0].ContainerID || p.Spec.NodeName != node || len(p.Status.ContainerStatuses) != 1 || len(p.OwnerReferences) != 1 {
+		t.Fatal("installed worker identity changed before loss fixture")
+	}
+	status := p.Status.ContainerStatuses[0]
+	id := strings.TrimPrefix(status.ContainerID, "containerd://")
+	if status.Name != "worker" || status.State.Running == nil || status.RestartCount != 0 || !strings.HasPrefix(status.ContainerID, "containerd://") || !regexp.MustCompile("^[a-f0-9]{64}$").MatchString(id) {
+		t.Fatal("not the exact running installed worker container")
+	}
+	// Anchor the worker ReplicaSet to this release's Deployment UID.
+	d, e := admin.AppsV1().Deployments(ns).Get(ctx, release+"-private-worker", meta.GetOptions{})
+	combinedMust(t, e)
+	owner := p.OwnerReferences[0]
+	rs, e := admin.AppsV1().ReplicaSets(ns).Get(ctx, owner.Name, meta.GetOptions{})
+	combinedMust(t, e)
+	if owner.Kind != "ReplicaSet" || owner.Controller == nil || !*owner.Controller || owner.UID != rs.UID || len(rs.OwnerReferences) != 1 || rs.OwnerReferences[0].Kind != "Deployment" || rs.OwnerReferences[0].UID != d.UID || rs.OwnerReferences[0].Controller == nil || !*rs.OwnerReferences[0].Controller || d.Spec.Replicas == nil || *d.Spec.Replicas != 1 || d.Status.ReadyReplicas != 1 {
+		t.Fatal("installed worker is not owned by exact fixture deployment")
+	}
+
+	// Verify CRI identity independently of Kubernetes metadata before using
+	// the containerd task PID inside the dedicated kind node.
+	raw, e := exec.CommandContext(ctx, "docker", "exec", node, "crictl", "inspect", id).Output()
+	combinedMust(t, e)
+	pidValue, e := installedWorkerPID(raw, p, id)
+	combinedMust(t, e)
+	pid := strconv.Itoa(pidValue)
+	// All signal arguments are exact verified identifiers. Use proc start
+	// ticks plus executable and the task mapping to reject PID reuse.
+	const guard = `set -eu
+id="$1"; p="$2"
+test "$(ctr -n k8s.io tasks list | awk -v id="$id" '$1==id {print $2}')" = "$p"
+test "/proc/$p/exe" -ef "/proc/$p/root/usr/local/bin/delegrove-workspace-worker"
+start="$(awk '{print $22}' "/proc/$p/stat")"
+test -n "$start"
+`
+	raw, e = exec.CommandContext(ctx, "docker", "exec", node, "sh", "-ec", guard+`kill -STOP "$p"
+i=0
+while test "$(awk '{print $3}' "/proc/$p/stat")" != T; do
+  i=$((i+1)); test "$i" -lt 50; sleep 0.1
+done
+printf '%s' "$start"`, "fixture", id, pid).Output()
+	combinedMust(t, e)
+	ticks := string(raw)
+	if !regexp.MustCompile("^[0-9]+$").MatchString(ticks) {
+		t.Fatal("could not prove stopped worker process")
+	}
+
+	// Scale to zero before killing the stopped process to prevent kubelet
+	// restarting the same holder. Keep control and agent Pods untouched.
+	d.Spec.Replicas = combinedPtr(int32(0))
+	updated, e := admin.AppsV1().Deployments(ns).Update(ctx, d, meta.UpdateOptions{})
+	combinedMust(t, e)
+	if updated.UID != d.UID || updated.Spec.Replicas == nil || *updated.Spec.Replicas != 0 {
+		t.Fatal("fixture worker scale-down not observed")
+	}
+	// The ReplicaSet must observe scale-down and the original Pod must be
+	// deleting before sending KILL, not just before changing desired state.
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		current, e := admin.AppsV1().ReplicaSets(ns).Get(ctx, rs.Name, meta.GetOptions{})
+		combinedMust(t, e)
+		if current.UID != rs.UID {
+			t.Fatal("fixture ReplicaSet replaced during scale-down")
+		}
+		pending, e := admin.CoreV1().Pods(ns).Get(ctx, p.Name, meta.GetOptions{})
+		combinedMust(t, e)
+		if pending.UID != p.UID {
+			t.Fatal("fixture Pod replaced during scale-down")
+		}
+		if current.Spec.Replicas != nil && *current.Spec.Replicas == 0 && pending.DeletionTimestamp != nil {
+			break
+		}
+		if ctx.Err() != nil || time.Now().After(deadline) {
+			t.Fatal("scale-down did not mark exact Pod for deletion")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	combinedMust(t, exec.CommandContext(ctx, "docker", "exec", node, "sh", "-ec", guard+`test "$start" = "$3"
+test "$(awk '{print $3}' "/proc/$p/stat")" = T
+kill -KILL "$p"`, "fixture", id, pid, ticks).Run())
+	// Exact original Pod and task must disappear. No new old-holder Pod may
+	// be present before the independent successor is created.
+	for deadline := time.Now().Add(60 * time.Second); ; {
+		pods, e := admin.CoreV1().Pods(ns).List(ctx, meta.ListOptions{LabelSelector: "app.kubernetes.io/instance=" + release + ",app.kubernetes.io/component=worker"})
+		combinedMust(t, e)
+		for _, candidate := range pods.Items {
+			if candidate.UID != p.UID {
+				t.Fatal("unexpected old-holder replacement")
+			}
+		}
+		raw, e := exec.CommandContext(ctx, "docker", "exec", node, "ctr", "-n", "k8s.io", "tasks", "list").Output()
+		combinedMust(t, e)
+		taskPresent := false
+		for _, line := range strings.Split(string(raw), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) > 0 && fields[0] == id {
+				taskPresent = true
+			}
+		}
+		procGone := exec.CommandContext(ctx, "docker", "exec", node, "sh", "-ec", `p="$1"; ticks="$2"; if test -e "/proc/$p/stat"; then current="$(awk '{print $22}' "/proc/$p/stat")" && test -n "$current" && test "$current" != "$ticks"; fi`, "fixture", pid, ticks).Run() == nil
+		if len(pods.Items) == 0 && !taskPresent && procGone {
+			break
+		}
+		if ctx.Err() != nil || time.Now().After(deadline) {
+			t.Fatal("installed worker process or Pod did not disappear")
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	t.Log("Exact chart-installed worker stopped, SIGKILLed, and its original Pod and runtime task disappeared")
+}
+
 func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, allocation kube.WorkspacePlan, controlNS string, controlUID types.UID, actorNS, trustedNS, audience string, ref workspace.Ref, controllerCA, workloadCA, phaseCA workloadCA, key []byte, controlRole, controlDSN string, phaseIP, inferenceIP net.IP, transferImage, agentImage, bridgeImage string, f *githubBrokerFixture, m *mcpFixture, results *artifact.ResultStore, text *twoTeamTextFixture, upstreams *installedProviders, receiptsPath string, first, second liveTeamCase) {
 	t.Helper()
 	if actorNS != trustedNS || upstreams == nil || text == nil || !strings.HasPrefix(trustedNS, "delegrove-trusted-installed-") {
@@ -463,22 +662,80 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 			t.Error("installed synthetic chart cleanup failed")
 		}
 	})
-	install := func(enabled bool) {
-		out, e := helmRun(ctx, "upgrade", "--install", release, chart, "-f", vfile, "--set", fmt.Sprintf("worker.enabled=%t", enabled), "--wait", "--timeout", "5m")
+	install := func(enabled bool, bundle string, wait bool) {
+		args := []string{"upgrade", "--install", release, chart, "-f", vfile, "--set", fmt.Sprintf("worker.enabled=%t", enabled), "--set-string", "worker.bundleSecretRef=" + bundle, "--timeout", "5m"}
+		if wait {
+			args = append(args, "--wait")
+		}
+		out, e := helmRun(ctx, args...)
 		if e != nil {
 			t.Fatalf("actual installed chart startup failed: %v %s", e, out)
 		}
 	}
-	install(false)
-	install(true)
-	verifyInstalledPilotTasks(t, ctx, admin, policy, node, f, m, results, receiptsPath, first, second, func() {
-		d, e := admin.AppsV1().Deployments(trustedNS).Get(ctx, release+"-private-worker", meta.GetOptions{})
-		combinedMust(t, e)
-		if d.Status.ReadyReplicas != 1 {
-			t.Fatal("actual installed worker no longer Ready")
+	install(false, "worker-bundle", true)
+	install(true, "worker-bundle", true)
+	controlPod := installedReadyPod(t, ctx, admin, trustedNS, release, "control")
+	originalWorker := installedReadyPod(t, ctx, admin, trustedNS, release, "worker")
+	recoverWorker := func(lost liveTeamCase, before model.WorkerLease) (uuid.UUID, time.Time) {
+		stopInstalledWorker(t, ctx, admin, node, trustedNS, release, originalWorker)
+		var abandoned model.WorkerLease
+		combinedMust(t, f.f.db.Take(&abandoned, "execution_id = ?", lost.Ref.ExecutionID).Error)
+		if abandoned.HolderID != ref.HolderID || abandoned.Fence != before.Fence || abandoned.Phase != "executing" || abandoned.ExpiresAt.Before(before.ExpiresAt) {
+			t.Fatal("installed worker loss prematurely changed the live reservation")
 		}
-	})
-	install(false)
+		var prematureUsage int64
+		combinedMust(t, f.f.db.Model(&model.ExecutionUsage{}).Where("execution_id = ?", lost.Ref.ExecutionID).Count(&prematureUsage).Error)
+		if prematureUsage != 0 {
+			t.Fatal("installed worker death released capacity without cleanup")
+		}
+		// New immutable bundle, distinct holder and fresh static tokens,
+		// all issued only after exact original process and Pod death.
+		successor := uuid.New()
+		fresh := controllerCredential(t, controllerCA, ref.Binding, successor)
+		proof, e := VerifyWorkspaceControllerIdentity(fresh, controllerCA.cert)
+		combinedMust(t, e)
+		if proof.Binding != ref.Binding || proof.HolderID != successor || successor == ref.HolderID || !proof.ExpiresAt.After(time.Now().Add(13*time.Minute)) {
+			t.Fatal("invalid successor controller identity")
+		}
+		bundle := installedFiles{}
+		for name, content := range wfiles {
+			switch name {
+			case "config.json", "probe.yaml", "storage-token", "client-cert.pem", "client-key.pem":
+				continue
+			default:
+				bundle.put(t, name, content)
+			}
+		}
+		newConfig := make(map[string]any, len(worker))
+		for name, value := range worker {
+			newConfig[name] = value
+		}
+		newConfig["ProbeKubeconfig"] = bundle.put(t, "probe.yaml", probe())
+		newConfig["StorageTokenPath"] = bundle.put(t, "storage-token", []byte(token("provisioner")))
+		newConfig["ControllerCertPath"] = bundle.put(t, "client-cert.pem", installedPEMCert(fresh.Certificate[0]))
+		newConfig["ControllerKeyPath"] = bundle.signer(t, "client-key.pem", fresh.PrivateKey.(*ecdsa.PrivateKey))
+		raw, e := json.Marshal(newConfig)
+		combinedMust(t, e)
+		bundle.put(t, "config.json", raw)
+		installedFixtureSecret(t, ctx, admin, trustedNS, "successor-bundle", bundle)
+		// Do not wait for readiness before observing the old lease: the
+		// successor has to encounter the genuine, not rewritten, expiry.
+		install(true, "successor-bundle", false)
+		t.Log("Minted distinct installed successor controller credential after actual worker death")
+		return successor, abandoned.ExpiresAt
+	}
+	verifyInstalledPilotTasks(t, ctx, admin, policy, node, f, m, results, receiptsPath, first, second, func() {
+		p := installedReadyPod(t, ctx, admin, trustedNS, release, "worker")
+		if p.UID != originalWorker.UID || p.Status.ContainerStatuses[0].ContainerID != originalWorker.Status.ContainerStatuses[0].ContainerID {
+			t.Fatal("actual installed worker unexpectedly replaced")
+		}
+	}, recoverWorker)
+	replacement := installedReadyPod(t, ctx, admin, trustedNS, release, "worker")
+	unchangedControl := installedReadyPod(t, ctx, admin, trustedNS, release, "control")
+	if replacement.UID == originalWorker.UID || unchangedControl.UID != controlPod.UID || unchangedControl.Status.ContainerStatuses[0].ContainerID != controlPod.Status.ContainerStatuses[0].ContainerID {
+		t.Fatal("installed recovery must replace only the worker")
+	}
+	install(false, "successor-bundle", true)
 	for deadline := time.Now().Add(60 * time.Second); ; {
 		p, e := admin.CoreV1().Pods(trustedNS).List(ctx, meta.ListOptions{LabelSelector: "app.kubernetes.io/instance=" + release + ",app.kubernetes.io/component=worker"})
 		combinedMust(t, e)
@@ -493,10 +750,10 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 	if _, e = helmRun(ctx, "uninstall", release, "--wait", "--timeout", "75s"); e != nil {
 		t.Fatal("installed pilot chart cleanup failed")
 	}
-	t.Log("Actual installed private chart completed two isolated synthetic team tasks using real TLS OpenBao, fixed-host synthetic GitHub, model and Jira, own approved text, active revocation and exact cleanup")
+	t.Log("Actual installed private chart completed two isolated synthetic team tasks using real TLS OpenBao, fixed-host synthetic GitHub, model and Jira, own approved text, active revocation, actual installed worker loss and exact cleanup")
 }
 
-func verifyInstalledPilotTasks(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, node string, f *githubBrokerFixture, m *mcpFixture, results *artifact.ResultStore, receiptsPath string, first, second liveTeamCase, ready func()) {
+func verifyInstalledPilotTasks(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, node string, f *githubBrokerFixture, m *mcpFixture, results *artifact.ResultStore, receiptsPath string, first, second liveTeamCase, ready func(), recoverWorker func(liveTeamCase, model.WorkerLease) (uuid.UUID, time.Time)) {
 	t.Helper()
 	ref := first.Ref
 	x := m.inferenceFixture
@@ -647,13 +904,19 @@ func verifyInstalledPilotTasks(t *testing.T, ctx context.Context, admin *kuberne
 	joined := false
 	idsRevoked := verifyRevokedLiveCase(t, ctx, admin, policy, node, f, results, first, second, revoked, hold, nil, &joined, func() string { return "installed chart worker" })
 	ready()
+	lost := queueLiveTeamCase(t, f, second, ref.Binding, ref.HolderID)
+	lostHold := newHeldInferenceFixture(lost.Ref.ExecutionID)
+	x.hold.Store(lostHold)
+	lostBridge, leaseBefore := observeHeldLiveCase(t, ctx, admin, policy, f, lost, lostHold, nil, &joined, func() string { return "installed chart worker" })
+	successorHolder, originalExpiry := recoverWorker(lost, leaseBefore)
+	idsLost := verifyLostLiveCase(t, ctx, admin, policy, node, f, results, lost, lostHold, lostBridge, successorHolder, originalExpiry, nil, &joined, func() string { return "installed successor" })
 	var count int64
 	combinedMust(t, f.f.db.Model(&model.WorkerLease{}).Where("execution_id = ? OR phase <> ?", waiting.Ref.ExecutionID, "terminal").Count(&count).Error)
 	if count != 0 {
 		t.Fatal("unexpected live reservation or preclaim cancellation lease")
 	}
 	combinedMust(t, f.f.db.Model(&model.ExecutionUsage{}).Count(&count).Error)
-	if count != 4 {
+	if count != 5 {
 		t.Fatal("not exactly one compute receipt per submitted task")
 	}
 	combinedMust(t, f.f.db.Model(&model.ExecutionArtifact{}).Count(&count).Error)
@@ -667,7 +930,7 @@ func verifyInstalledPilotTasks(t *testing.T, ctx context.Context, admin *kuberne
 	if len(pods.Items) != 0 || len(secrets.Items) != 0 {
 		t.Fatal("worker retained pods or secrets")
 	}
-	ids := append(append(idsA, idsB...), idsRevoked...)
+	ids := append(append(append(idsA, idsB...), idsRevoked...), idsLost...)
 	seen := map[string]bool{}
 	for _, id := range ids {
 		if seen[id] {
@@ -675,14 +938,14 @@ func verifyInstalledPilotTasks(t *testing.T, ctx context.Context, admin *kuberne
 		}
 		seen[id] = true
 	}
-	if len(ids) != 11 || f.unexpected.Load() != 0 || m.unexpected.Load() != 0 || m.aliceCalls.Load() < 1 || m.bobCalls.Load() < 1 {
+	if len(ids) != 14 || f.unexpected.Load() != 0 || m.unexpected.Load() != 0 || m.aliceCalls.Load() < 1 || m.bobCalls.Load() < 1 {
 		t.Fatal("incorrect runtime evidence or unexpected upstream operation")
 	}
 	logLivePilotMeasurements(t, f.f.db, []struct {
 		label     string
 		execution uuid.UUID
 	}{
-		{"alpha-success", first.Ref.ExecutionID}, {"beta-success", second.Ref.ExecutionID}, {"preclaim-cancel", waiting.Ref.ExecutionID}, {"active-revoke", revoked.Ref.ExecutionID},
+		{"alpha-success", first.Ref.ExecutionID}, {"beta-success", second.Ref.ExecutionID}, {"preclaim-cancel", waiting.Ref.ExecutionID}, {"active-revoke", revoked.Ref.ExecutionID}, {"worker-lost", lost.Ref.ExecutionID},
 	})
 	combinedMust(t, os.WriteFile(receiptsPath, []byte(strings.Join(ids, "\n")+"\n"), 0600))
 }
