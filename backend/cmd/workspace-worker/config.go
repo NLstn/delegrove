@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -46,6 +48,7 @@ type config struct {
 	LeaseSeconds, RuntimeSeconds                                                    int
 	APIQPS                                                                          float32
 	APIBurst                                                                        int
+	RunMode, InteractiveIssuerPath, InteractiveIssuerDigest                         string
 }
 
 func readBounded(path string, limit int64, secret bool) ([]byte, error) {
@@ -121,6 +124,19 @@ func (c config) validate() error {
 		if !filepath.IsAbs(path) {
 			return errors.New("absolute explicit credential, CA and observation file paths required")
 		}
+	}
+	if c.RunMode == env.WorkspaceInteractiveV1 {
+		raw, e := hex.DecodeString(c.InteractiveIssuerDigest)
+		if e != nil || len(raw) != 32 || hex.EncodeToString(raw) != c.InteractiveIssuerDigest || !filepath.IsAbs(c.InteractiveIssuerPath) || filepath.Clean(c.InteractiveIssuerPath) != c.InteractiveIssuerPath {
+			return errConfig
+		}
+		for _, other := range []string{c.ControllerIssuerPath, c.WorkloadIssuerPath, c.PhaseIssuerPath, c.ControllerKeyPath, c.StorageTokenPath, c.ProbeKubeconfig, c.InferenceCAPath, c.ControllerServerCAPath, c.RunnerAPICAPath, c.TransferCAPath, c.ControllerCertPath} {
+			if c.InteractiveIssuerPath == other {
+				return errConfig
+			}
+		}
+	} else if c.RunMode != "" || c.InteractiveIssuerPath != "" || c.InteractiveIssuerDigest != "" {
+		return errConfig
 	}
 	if c.ProbeKubeconfig == c.StorageTokenPath || c.StorageTokenPath == c.ControllerKeyPath || c.ProbeKubeconfig == c.ControllerKeyPath {
 		return errors.New("separate verifier, storage and controller credentials required")
@@ -247,13 +263,36 @@ func (c config) loadStartup() (leaseworker.DisposableWorkspaceOptions, verificat
 	if bytes.Equal(controllerIssuer.Raw, workloadIssuer.Raw) || bytes.Equal(controllerIssuer.Raw, phaseIssuer.Raw) || bytes.Equal(workloadIssuer.Raw, phaseIssuer.Raw) {
 		return o, v, "", errConfig
 	}
+	var interactiveIssuer *x509.Certificate
+	if c.RunMode == env.WorkspaceInteractiveV1 {
+		interactiveIssuer, e = readIssuer(c.InteractiveIssuerPath)
+		if e != nil {
+			return o, v, "", errConfig
+		}
+		digest := sha256.Sum256(interactiveIssuer.Raw)
+		if hex.EncodeToString(digest[:]) != c.InteractiveIssuerDigest {
+			return o, v, "", errConfig
+		}
+		for _, issuer := range []*x509.Certificate{controllerIssuer, workloadIssuer, phaseIssuer} {
+			if bytes.Equal(issuer.RawSubjectPublicKeyInfo, interactiveIssuer.RawSubjectPublicKeyInfo) {
+				return o, v, "", errConfig
+			}
+		}
+		// Only public issuer material is accepted in worker configuration.
+		// Validate the same dedicated mTLS client construction before live checks.
+		private, e := broker.NewInteractiveIssuerClient(c.ControllerOrigin, controllerRoots, identity, controllerIssuer, interactiveIssuer, inferenceCA)
+		if e != nil {
+			return o, v, "", errConfig
+		}
+		private.Close()
+	}
 	budget, e := kube.NewWorkspaceAPIBudget(c.APIQPS, c.APIBurst)
 	if e != nil {
 		return o, v, "", errConfig
 	}
 	o = leaseworker.DisposableWorkspaceOptions{StorageTemplate: c.StorageTemplate, TransferPolicy: c.transferPolicy(), BridgeImage: c.BridgeImage, InferenceOrigin: c.InferenceOrigin,
 		TransferBrokerCA: transferCA, InferenceBrokerCA: inferenceCA, ControllerOrigin: c.ControllerOrigin, ControllerServerRoots: controllerRoots, ControllerCertificate: identity,
-		ControllerIssuer: controllerIssuer, WorkloadIssuer: workloadIssuer, PhaseIssuer: phaseIssuer, RunnerAPIOrigin: c.RunnerAPIOrigin, RunnerAPICA: runnerCA,
+		ControllerIssuer: controllerIssuer, WorkloadIssuer: workloadIssuer, PhaseIssuer: phaseIssuer, InteractiveIssuer: interactiveIssuer, RunnerAPIOrigin: c.RunnerAPIOrigin, RunnerAPICA: runnerCA,
 		ControlNamespace: c.ControlNamespace, ControlNamespaceUID: c.ControlNamespaceUID, APIBudget: budget, LeaseTTL: time.Duration(c.LeaseSeconds) * time.Second, RuntimeTimeout: time.Duration(c.RuntimeSeconds) * time.Second}
 	// Validate the private endpoint shape via the real mTLS transport
 	// constructor, without requesting an execution or doing any I/O.
