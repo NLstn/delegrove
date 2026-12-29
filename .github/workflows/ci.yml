@@ -64,7 +64,7 @@ jobs:
       - name: Test private encrypted interactive journal on PostgreSQL
         env:
           DELEGROVE_TEST_POSTGRES: postgres://delegrove_test:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/delegrove_test?sslmode=disable
-        run: go test -race ./internal/interactive ./internal/broker -run '^(TestCompletedText|TestKeyRotationAndCommandIdempotency|TestEnvelopeBoundsFailClosed|TestPrivateMessageEnvelope|TestPrivateReadPermissionEnvelope|TestPrivatePermissionDecisionEnvelope|TestBrokerInteractiveJournal|TestBrokerInteractiveCommand|TestBrokerInteractivePermission)' -count=1
+        run: go test -race ./internal/interactive ./internal/broker -run '^(TestCompletedText|TestKeyRotationAndCommandIdempotency|TestEnvelopeBoundsFailClosed|TestPrivateMessageEnvelope|TestPrivateReadPermissionEnvelope|TestPrivatePermissionDecisionEnvelope|TestBrokerInteractiveJournal|TestBrokerInteractiveCommand|TestBrokerInteractivePermission|TestPrivateInteractiveMTLSProof)' -count=1
       - name: Test encrypted result authorization and retention on PostgreSQL
         env:
           DELEGROVE_TEST_POSTGRES: postgres://delegrove_test:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/delegrove_test?sslmode=disable
@@ -76,7 +76,7 @@ jobs:
       - name: Test workspace fencing and atomic reclamation on PostgreSQL
         env:
           DELEGROVE_TEST_POSTGRES: postgres://delegrove_test:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/delegrove_test?sslmode=disable
-        run: go test -race ./internal/workspace ./internal/leaseworker -run '^(TestWorkspaceJournal|TestWorkspaceScheduler|TestWorkspaceRole|TestScopedWorkspaceDriverNormalPhaseRotationAndCancel|TestPrivateWorkspaceWorkerRunRecoversBeforeNewClaim|TestPrivateWorkspaceWorkerRunsScopedCancellationToTerminal)' -count=1
+        run: go test -race ./internal/workspace ./internal/leaseworker ./internal/runtimegrant -run '^(TestPrivateInteractiveAgentModePin|TestPrivateInteractiveRuntimeGrant|TestPrivateRuntimeCapabilityDomains|TestWorkspaceJournal|TestWorkspaceScheduler|TestWorkspaceRole|TestScopedWorkspaceDriverNormalPhaseRotationAndCancel|TestPrivateWorkspaceWorkerRunRecoversBeforeNewClaim|TestPrivateWorkspaceWorkerRunsScopedCancellationToTerminal)' -count=1
       - name: Test transactional managed migrations and packaged runtime role
         env:
           DELEGROVE_TEST_POSTGRES: postgres://delegrove_test:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/delegrove_test?sslmode=disable
