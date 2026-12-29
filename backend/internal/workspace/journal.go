@@ -471,6 +471,11 @@ func (l *locked) readyFor(phase string, all map[string]*model.WorkspacePhase) er
 }
 func (j *Journal) PlanPhase(ctx context.Context, r Ref, p PhasePlan) error {
 	return j.transaction(ctx, r, true, func(l *locked) error {
+		// The existing phase planner is one-shot. The reserved interactive
+		// mode needs its own capability-bound plan before it can create a pod.
+		if p.Phase == Agent && l.row.AgentRunMode != "" {
+			return ErrUncertain
+		}
 		if p.Name != phaseName(r.ExecutionID, l.row.LaunchFence, p.Phase) || p.Name == "" || !hashValid(p.Digest, 32) ||
 			p.RunSeconds < 1 || p.RunSeconds > 3600 || time.Duration(p.RunSeconds)*time.Second > l.lease.Deadline.Sub(l.now)+time.Second {
 			return ErrUncertain
@@ -500,6 +505,9 @@ func (j *Journal) PlanPhase(ctx context.Context, r Ref, p PhasePlan) error {
 }
 func (j *Journal) RequestPhaseCreate(ctx context.Context, r Ref, p PhasePlan) error {
 	return j.transaction(ctx, r, true, func(l *locked) error {
+		if p.Phase == Agent && l.row.AgentRunMode != "" {
+			return ErrUncertain
+		}
 		all, e := l.phases()
 		if e != nil {
 			return e
