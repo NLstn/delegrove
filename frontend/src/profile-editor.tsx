@@ -10,6 +10,8 @@ import {
   type PersonalProfile,
 } from "./api";
 
+import { workspacePreviewLimitations } from "./workspace-preview";
+
 const groups = [
   ["instructions", "instruction", "Instructions"],
   ["skills", "skill", "Skills"],
@@ -29,6 +31,7 @@ export function PreviewDetails({ preview }: { preview: EnvironmentPreview }) {
   const r = preview.resolution;
   if (!r) return null;
   const m = r.manifest;
+  const limitations = workspacePreviewLimitations(m);
   const field = (key: string, label: string, value: unknown) => (
     <div className="environment-field" key={key}>
       <span>{label}</span>
@@ -47,6 +50,16 @@ export function PreviewDetails({ preview }: { preview: EnvironmentPreview }) {
       {groups.map(([key, , label]) =>
         field(key, label, m[key].map((a) => a.ref.name).join(", ") || "None"),
       )}
+      <p role="status">
+        <strong>Private workspace compatibility:</strong>{" "}
+        {limitations.length
+          ? `${limitations.join(", ")} are not supported by the current isolated runner. They can be saved as approved references, but a private workspace attempt would be refused rather than silently dropping them.`
+          : "No unsupported asset types detected by this preview."}{" "}
+        Only a single approved native Jira connection can be used; its
+        binding and credentials are checked separately at activation.
+        This is a compiler preview, not authorization to run; shared real
+        workspace assignment remains disabled.
+      </p>
       <p>
         Required connections:{" "}
         {m.mcp
@@ -683,7 +696,9 @@ export function ProfileEditor({ team }: { team: string }) {
                 <small>
                   Only selected supported preferences and matching approved
                   asset references are saved. Authentication files, unapproved
-                  content, commands and local paths are never uploaded.
+                  content, commands and local paths are never uploaded. Approved
+                  instructions, skills and plugins are currently saved as
+                  references only, not installed into isolated workspaces.
                 </small>
               </fieldset>
               <fieldset className="quota-fieldset">
