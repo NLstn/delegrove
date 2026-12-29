@@ -11,6 +11,7 @@ capabilities: {drop: [ALL]}
 {{- define "private.validate" -}}
 {{- if or (gt (len .Release.Name) 37) (not (hasPrefix "delegrove-trusted-" .Release.Namespace)) }}{{ fail "use a distinct delegrove-trusted-* namespace and release name at most 37 characters" }}{{ end -}}
 {{- if or (ne .Values.mode "disposable-private") (not .Values.confirmDisposable) }}{{ fail "explicit disposable-private mode and confirmDisposable required" }}{{ end -}}
+{{- if and (eq .Values.agentRunMode "interactive-v1") .Values.control.textCatalogSecretRef }}{{ fail "reserved interactive mode does not admit a text catalog" }}{{ end -}}
 {{- if not (regexMatch "^[a-z0-9][a-z0-9.:/_-]*@sha256:[a-f0-9]{64}$" .Values.image) }}{{ fail "immutable image digest required" }}{{ end -}}
 {{- if or (not .Values.trustedNodePool) (not .Values.observationsClaim) (not .Values.gatewayNamespace) (eq .Release.Namespace .Values.gatewayNamespace) (hasPrefix "kube-" .Values.gatewayNamespace) (hasPrefix "delegrove-sandbox-" .Values.gatewayNamespace) (hasPrefix "delegrove-workspace-control-" .Values.gatewayNamespace) }}{{ fail "separate trusted pool, existing observation claim and distinct protected gateway namespace required" }}{{ end -}}
 {{- if not (regexMatch "^(10\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|192\\.168\\.)" .Values.control.serviceIP) }}{{ fail "reserved private IPv4 control Service IP required" }}{{ end -}}
