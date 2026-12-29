@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -143,6 +144,26 @@ func TestControlExplicitPrivateConfigAndCommand(t *testing.T) {
 		if e = exec.Command(bin, "--config", path, "--check-config").Run(); e == nil {
 			t.Fatal("implicit disposable confirmation accepted")
 		}
+		for _, args := range [][]string{
+			{"--render-storage-roles"},
+			{"--render-storage-roles", "--storage-namespace", c.ManagementAccount.Namespace, "--storage-account", c.ManagementAccount.Name},
+			{"--render-storage-roles", "--storage-namespace", c.ControlNamespace, "--storage-account", "provisioner"},
+			{"--render-storage-roles", "--storage-namespace", "trusted-workers", "--storage-account", "dg-cap-untrusted"},
+			{"--render-storage-roles", "--storage-namespace", "trusted-workers", "--storage-account", "provisioner", "--render-admission"},
+			{"--check-config", "--storage-account", "provisioner"},
+		} {
+			cmd := exec.Command(bin, append([]string{"--config", path, "--confirm-disposable"}, args...)...)
+			if e = cmd.Run(); e == nil {
+				t.Fatalf("invalid storage render options accepted: %v", args)
+			}
+		}
+		out, e := exec.Command(bin, "--config", path, "--confirm-disposable", "--render-storage-roles", "--storage-namespace", "trusted-workers", "--storage-account", "provisioner").CombinedOutput()
+		if e != nil {
+			t.Fatal("actual storage role render failed", e, string(out))
+		}
+		if !strings.Contains(string(out), "delegrove-workspace-provisioner") || !strings.Contains(string(out), "persistentvolumeclaims") || !strings.Contains(string(out), "trusted-workers") || strings.Contains(string(out), "synthetic-management-token") || strings.Contains(string(out), `"secrets"`) || strings.Contains(string(out), `"pods"`) {
+			t.Fatal("unexpected storage roles")
+		}
 		for _, mode := range []string{"--check-config", "--render-roles", "--render-admission"} {
 			out, e := exec.Command(bin, "--config", path, "--confirm-disposable", mode).CombinedOutput()
 			if e != nil {
@@ -157,6 +178,25 @@ func TestControlExplicitPrivateConfigAndCommand(t *testing.T) {
 			if mode == "--render-roles" && (!strings.Contains(string(out), "ClusterRoleBinding") || strings.Contains(string(out), "escalate") || strings.Contains(string(out), `"kind": "Namespace"`) || strings.Contains(string(out), `"kind": "NetworkPolicy"`)) {
 				t.Fatal("wrong static role render")
 			}
+		}
+	}
+}
+
+func TestControlStaticStorageRolesMatchRuntime(t *testing.T) {
+	c := fixtureConfig(t)
+	subject := account{"trusted-workers", "provisioner"}
+	actual, e := storageRoleObjects(c, subject)
+	must(t, e)
+	p := c.StorageTemplate
+	p.ExecutionID, p.LaunchFence, p.SizeMiB = uuid.New(), 7, 128
+	expected, e := kube.WorkspaceAccessObjects(p, subject.Namespace, subject.Name)
+	must(t, e)
+	if len(actual) != 4 || !reflect.DeepEqual(actual, expected) {
+		t.Fatal("operator storage renderer drifted from the live fixture's static role")
+	}
+	for _, bad := range []account{c.ManagementAccount, c.ProbeAccount, c.InspectionAccount, {c.ControlNamespace, "provisioner"}, {c.Sandbox.Namespace, "provisioner"}, {"default", "provisioner"}, {"trusted-workers", "dg-cap-transfer-unsafe"}} {
+		if _, e := storageRoleObjects(c, bad); e == nil {
+			t.Fatalf("unsafe static storage account accepted: %v", bad)
 		}
 	}
 }
