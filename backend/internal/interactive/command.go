@@ -491,3 +491,61 @@ func (j *Journal) GetMessageStatus(ctx context.Context, owner model.Scope, sessi
 	}
 	return out, nil
 }
+
+// CheckClaim is a read-only recheck immediately before the trusted bridge
+// invokes a single native action. It never issues another delivery,
+// renews an expiry, acknowledges a source, or infers whether it ran.
+func (j *Journal) CheckClaim(ctx context.Context, guard LiveGuard, id uuid.UUID, kind string) error {
+	if guard == nil || id == uuid.Nil || (kind != "message" && kind != "permission") {
+		return ErrDenied
+	}
+	return j.transaction(ctx, func(tx *gorm.DB) error {
+		scope, err := guard(tx)
+		if err != nil || !scope.valid() {
+			return ErrDenied
+		}
+		now, err := capacity.Now(tx)
+		if err != nil {
+			return ErrUnavailable
+		}
+		if err = checkLiveScope(tx, scope, now); err != nil {
+			return err
+		}
+		c, err := cursor(tx, scope.SessionID, model.Scope{Owner: scope.OwnerID, Team: scope.TeamID}, false)
+		if err != nil {
+			return err
+		}
+		var rows []model.InteractiveCommand
+		if tx.Where("session_id = ? AND execution_id = ? AND owner_id = ? AND team_id = ? AND state = ?", scope.SessionID, scope.ExecutionID, scope.OwnerID, scope.TeamID, "claimed").Limit(2).Find(&rows).Error != nil {
+			return ErrUnavailable
+		}
+		if len(rows) != 1 {
+			return ErrAmbiguous
+		}
+		row := rows[0]
+		if row.ID != id || commandScope(row) != scope || !validCommand(row) || row.Sequence > c.LastCommandSequence || now.UnixMilli() >= row.ExpiresMillis {
+			return ErrDenied
+		}
+		if kind == "message" && row.Kind != messageKind || kind == "permission" && row.Kind != permissionOnceKind && row.Kind != permissionRejectKind {
+			return ErrDenied
+		}
+		if kind == "permission" {
+			var pending []model.InteractivePermission
+			if tx.Where("session_id = ? AND execution_id = ? AND owner_id = ? AND team_id = ? AND fence = ? AND decision_id = ?", scope.SessionID, scope.ExecutionID, scope.OwnerID, scope.TeamID, scope.Fence, row.ID).Limit(2).Find(&pending).Error != nil || len(pending) != 1 {
+				return ErrDenied
+			}
+			p, err := permissionFromModel(pending[0])
+			if err != nil || now.UnixMilli() >= p.ExpiresMillis {
+				return ErrDenied
+			}
+			decision := "once"
+			if row.Kind == permissionRejectKind {
+				decision = "reject"
+			}
+			if !j.keys.matchesPermissionDecision(row, scope, p, decision) {
+				return ErrDenied
+			}
+		}
+		return nil
+	})
+}
