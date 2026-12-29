@@ -53,10 +53,14 @@ const processWorkerBin = "/usr/local/bin/delegrove-fixture-workspace-worker"
 
 func processControlIdentity(t *testing.T, ip net.IP) tls.Certificate {
 	t.Helper()
-	ca := makeWorkloadCA(t)
+	return processControlIdentityWithLifetime(t, ip, time.Hour, time.Hour)
+}
+func processControlIdentityWithLifetime(t *testing.T, ip net.IP, leafLifetime, caLifetime time.Duration) tls.Certificate {
+	t.Helper()
+	ca := makeWorkloadCAWithLifetime(t, caLifetime)
 	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	combinedMust(t, e)
-	leaf := &x509.Certificate{SerialNumber: big.NewInt(913), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), IPAddresses: []net.IP{ip}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, BasicConstraintsValid: true}
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(913), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(leafLifetime), IPAddresses: []net.IP{ip}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, BasicConstraintsValid: true}
 	der, e := x509.CreateCertificate(rand.Reader, leaf, ca.cert, &key.PublicKey, ca.key)
 	combinedMust(t, e)
 	return tls.Certificate{Certificate: [][]byte{der, ca.cert.Raw}, PrivateKey: key}
