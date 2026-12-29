@@ -171,6 +171,9 @@ func (j *Journal) RegisterReadPermission(ctx context.Context, guard LiveGuard, p
 			out, err = j.permissionView(tx, matches[0], r, now, canaries)
 			return err
 		}
+		if err = finishAllowsNewActivity(tx, scope); err != nil {
+			return err
+		}
 		var lease model.WorkerLease
 		if tx.Select("deadline").Take(&lease, "execution_id = ? AND session_id = ? AND fence = ?", scope.ExecutionID, scope.SessionID, scope.Fence).Error != nil {
 			return ErrDenied
@@ -283,6 +286,9 @@ func (j *Journal) AdmitPermissionDecision(ctx context.Context, guard MessageOwne
 		}
 		if pending.DecisionID != nil {
 			return ErrConflict
+		}
+		if err = finishAllowsNewActivity(tx, scope); err != nil {
+			return err
 		}
 		if c.LastCommandSequence == math.MaxInt64 {
 			return ErrUnavailable
