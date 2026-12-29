@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -29,9 +30,10 @@ var errWorkspaceAgent = errors.New("workspace agent could not complete its appro
 // resolution and exact session prompt, then mounted as an immutable private
 // per-execution Secret. No provider credential or caller-selected command.
 type WorkspaceAgentInput struct {
-	Resolution  environment.Resolution `json:"resolution"`
-	Prompt      string                 `json:"prompt"`
-	JiraEnabled bool                   `json:"jiraEnabled,omitempty"`
+	Resolution  environment.Resolution           `json:"resolution"`
+	Prompt      string                           `json:"prompt"`
+	JiraEnabled bool                             `json:"jiraEnabled,omitempty"`
+	TextAssets  []environment.WorkspaceTextAsset `json:"textAssets,omitempty"`
 }
 
 func agentInputDigest(raw []byte) string { d := sha256.Sum256(raw); return hex.EncodeToString(d[:]) }
@@ -42,7 +44,7 @@ func (in WorkspaceAgentInput) validate() error {
 	m := in.Resolution.Manifest
 	// Only the broker-validated, explicitly selected native Jira tool
 	// can be enabled. Never silently omit executable or selected assets.
-	if len(m.Instructions)+len(m.Skills)+len(m.Plugins) != 0 || len(m.MCP) > 1 || in.JiraEnabled != (len(m.MCP) == 1) {
+	if environment.ValidateWorkspaceTextAssets(m, in.TextAssets) != nil || len(m.MCP) > 1 || in.JiraEnabled != (len(m.MCP) == 1) {
 		return errWorkspaceAgent
 	}
 	if in.JiraEnabled {
@@ -68,7 +70,7 @@ func EncodeWorkspaceAgentInput(in WorkspaceAgentInput) ([]byte, string, error) {
 		return nil, "", e
 	}
 	raw, e := json.Marshal(in)
-	if e != nil || len(raw) > maxAgentInput {
+	if e != nil || len(raw) > maxAgentInput || len(in.TextAssets) > 0 && len(raw) > 512<<10 {
 		return nil, "", errWorkspaceAgent
 	}
 	return raw, agentInputDigest(raw), nil
@@ -94,8 +96,20 @@ func DecodeWorkspaceAgentInput(raw []byte, expected string) (WorkspaceAgentInput
 // routing the one approved model through the private loopback bridge. These
 // settings are defense in depth, NOT a sandbox security boundary.
 func RenderWorkspaceAgentConfig(in WorkspaceAgentInput, origin string) ([]byte, error) {
+	// An input containing approved text must never be rendered while silently
+	// omitting it. Only the live runner supplies the exact materialized root.
+	return renderWorkspaceAgentConfig(in, origin, "")
+}
+
+func renderWorkspaceAgentConfig(in WorkspaceAgentInput, origin, materialized string) ([]byte, error) {
 	if e := in.validate(); e != nil {
 		return nil, e
+	}
+	if len(in.TextAssets) > 0 && (!filepath.IsAbs(materialized) || filepath.Clean(materialized) != materialized) {
+		return nil, errWorkspaceAgent
+	}
+	if len(in.TextAssets) == 0 && materialized != "" {
+		return nil, errWorkspaceAgent
 	}
 	preview, e := environment.Preview(in.Resolution)
 	if e != nil {
@@ -111,13 +125,136 @@ func RenderWorkspaceAgentConfig(in WorkspaceAgentInput, origin string) ([]byte, 
 	}
 	config["providers"] = provider["providers"]
 	config["model"] = provider["model"]
-	config["policies"] = json.RawMessage(`[{"action":"provider.use","resource":"*","effect":"deny"},{"action":"provider.use","resource":"delegrove","effect":"allow"},{"action":"integration.use","resource":"*","effect":"deny"}]`)
+	type rule struct {
+		Action   string `json:"action"`
+		Resource string `json:"resource"`
+		Effect   string `json:"effect"`
+	}
+	policies := []rule{{"provider.use", "*", "deny"}, {"provider.use", "delegrove", "allow"}, {"integration.use", "*", "deny"}}
+	var permissions []rule
 	if in.JiraEnabled {
 		config["mcp"] = provider["mcp"]
-		config["permissions"] = provider["permissions"]
-		config["policies"] = json.RawMessage(`[{"action":"provider.use","resource":"*","effect":"deny"},{"action":"provider.use","resource":"delegrove","effect":"allow"},{"action":"integration.use","resource":"*","effect":"deny"},{"action":"integration.use","resource":"mcp:delegrove_jira","effect":"allow"}]`)
+		if json.Unmarshal(provider["permissions"], &permissions) != nil {
+			return nil, errWorkspaceAgent
+		}
+		policies = append(policies, rule{"integration.use", "mcp:delegrove_jira", "allow"})
+	}
+	instructions := []string{}
+	for i, a := range in.TextAssets {
+		if a.Ref.Kind == environment.Instruction {
+			instructions = append(instructions, filepath.Join(materialized, workspaceInstructionFilename(i)))
+		}
+		if a.Ref.Kind == environment.Skill {
+			// OpenCode 2.2.0 uses integration.use with the skill: prefix.
+			// Preserve the integration wildcard deny and permit exact selected IDs.
+			policies = append(policies, rule{"integration.use", "skill:" + a.Ref.Name, "allow"})
+			permissions = append(permissions, rule{"skill", a.Ref.Name, "allow"})
+		}
+	}
+	if len(instructions) > 0 {
+		config["instructions"], e = json.Marshal(instructions)
+		if e != nil {
+			return nil, errWorkspaceAgent
+		}
+	}
+	if len(in.Resolution.Manifest.Skills) > 0 {
+		config["skills"], e = json.Marshal([]string{filepath.Join(materialized, "skills")})
+		if e != nil {
+			return nil, errWorkspaceAgent
+		}
+	}
+	if len(permissions) > 0 {
+		config["permissions"], e = json.Marshal(permissions)
+		if e != nil {
+			return nil, errWorkspaceAgent
+		}
+	}
+	config["policies"], e = json.Marshal(policies)
+	if e != nil {
+		return nil, errWorkspaceAgent
 	}
 	return json.Marshal(config)
+}
+
+func workspaceInstructionFilename(i int) string { return fmt.Sprintf("instructions/%03d.md", i) }
+
+// materializeWorkspaceText writes only verified bounded text into a new
+// private scratch subtree. No checkout file is replaced, and no existing
+// target/path is reused. Permissions are defense in depth, not isolation
+// against the agent running under the same UID after launch.
+func materializeWorkspaceText(in WorkspaceAgentInput, root, scratch string) (string, error) {
+	if e := in.validate(); e != nil {
+		return "", e
+	}
+	if len(in.TextAssets) == 0 {
+		return "", nil
+	}
+	if !filepath.IsAbs(root) || !filepath.IsAbs(scratch) || filepath.Clean(root) != root || filepath.Clean(scratch) != scratch {
+		return "", errWorkspaceAgent
+	}
+	outside := func(a, b string) bool {
+		rel, e := filepath.Rel(a, b)
+		return e == nil && (rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
+	}
+	if !outside(root, scratch) || !outside(scratch, root) {
+		return "", errWorkspaceAgent
+	}
+	rootInfo, e := os.Lstat(root)
+	if e != nil || !rootInfo.IsDir() {
+		return "", errWorkspaceAgent
+	}
+	before, e := os.Lstat(scratch)
+	if e != nil || !before.IsDir() || os.SameFile(rootInfo, before) {
+		return "", errWorkspaceAgent
+	}
+	// Resolve trusted mount paths to reject a parent symlink aliasing source.
+	actualRoot, e := filepath.EvalSymlinks(root)
+	if e != nil {
+		return "", errWorkspaceAgent
+	}
+	actualScratch, e := filepath.EvalSymlinks(scratch)
+	if e != nil || !outside(actualRoot, actualScratch) || !outside(actualScratch, actualRoot) {
+		return "", errWorkspaceAgent
+	}
+	handle, e := os.OpenRoot(scratch)
+	if e != nil {
+		return "", errWorkspaceAgent
+	}
+	defer handle.Close()
+	info, e := handle.Stat(".")
+	if e != nil || !os.SameFile(before, info) {
+		return "", errWorkspaceAgent
+	}
+	const dir = "managed-text"
+	if e = handle.Mkdir(dir, 0700); e != nil {
+		return "", errWorkspaceAgent
+	}
+	assets, e := handle.OpenRoot(dir)
+	if e != nil {
+		return "", errWorkspaceAgent
+	}
+	defer assets.Close()
+	for _, sub := range []string{"instructions", "skills"} {
+		if e = assets.Mkdir(sub, 0700); e != nil {
+			return "", errWorkspaceAgent
+		}
+	}
+	for i, a := range in.TextAssets {
+		name := workspaceInstructionFilename(i)
+		if a.Ref.Kind == environment.Skill {
+			name = "skills/" + a.Ref.Name + ".md"
+		}
+		f, e := assets.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if e != nil {
+			return "", errWorkspaceAgent
+		}
+		n, e := f.WriteString(a.Content)
+		closeErr := f.Close()
+		if e != nil || closeErr != nil || n != len(a.Content) || assets.Chmod(name, 0400) != nil {
+			return "", errWorkspaceAgent
+		}
+	}
+	return filepath.Join(actualScratch, dir), nil
 }
 
 func fixedSource(root string) error {
@@ -184,8 +321,15 @@ func RunWorkspaceAgent(ctx context.Context, in WorkspaceAgentInput, root, scratc
 	return runWorkspaceAgent(ctx, in, root, scratch, binary, capability, "http://127.0.0.1:8081", output)
 }
 func runWorkspaceAgent(ctx context.Context, in WorkspaceAgentInput, root, scratch, binary, capability, origin string, output io.Writer) error {
-	config, e := RenderWorkspaceAgentConfig(in, origin)
-	if e != nil || output == nil || !filepath.IsAbs(root) || !filepath.IsAbs(scratch) || !filepath.IsAbs(binary) || !validCapability(capability) || fixedSource(root) != nil {
+	if output == nil || !filepath.IsAbs(root) || !filepath.IsAbs(scratch) || !filepath.IsAbs(binary) || !validCapability(capability) || fixedSource(root) != nil {
+		return errWorkspaceAgent
+	}
+	managed, e := materializeWorkspaceText(in, root, scratch)
+	if e != nil {
+		return errWorkspaceAgent
+	}
+	config, e := renderWorkspaceAgentConfig(in, origin, managed)
+	if e != nil {
 		return errWorkspaceAgent
 	}
 	home := filepath.Join(scratch, "home")
