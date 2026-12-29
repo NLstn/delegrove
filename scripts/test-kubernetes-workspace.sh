@@ -440,13 +440,13 @@ go test -v ./internal/broker -run '^TestWorkspaceLiveWorkerProcess$' -count=1 -t
 kill "$observer" 2>/dev/null || true
 wait "$observer" 2>/dev/null || true
 observer=
-test "$(sort -u "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS" | wc -l)" = 4
+test "$(sort -u "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS" | wc -l)" = 8
 while read -r container; do
   [[ "$container" =~ ^[0-9a-f]{64}$ ]]
   grep -Fxq "$container" "$tmp/process-runtime-observed"
 done < "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS"
 kill -0 "$pid_observer"
-echo "Verified actual private worker process and four exact runsc container IDs"
+echo "Verified actual two-team private worker process and eight exact runsc container IDs"
 
 # Qualify the separately compiled private controller, including failed startup
 # with stale installation pins and independent actual management/probe/inspection
