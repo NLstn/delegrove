@@ -1,6 +1,6 @@
 # Delegrove
 
-An initial, deliberately small scaffold for a self-hostable OpenCode coding-agent control plane. The API uses **github.com/nlstn/go-odata v1.2.0**, not a hand-written OData imitation.
+A self-hostable OpenCode task delegation platform in development. Delegrove combines a go-odata v1.2.0 management API, personal environments, IT-managed compute policies and isolated execution. The current shared installation is a synthetic preview; production real-user workspace dispatch is not enabled.
 
 ## What runs today
 
@@ -12,6 +12,7 @@ An initial, deliberately small scaffold for a self-hostable OpenCode coding-agen
 - OIDC sign-in, team membership, account suspension, and owner-scoped task API. Real shared agent execution is not yet enabled.
 - Optional experimental Docker/OpenCode adapter for public GitHub repositories with a development-provider key. No GitHub writes or automated PRs.
 - Optional vault-backed personal connection management, write-only credentials and fenced one-use broker grants; separate from OData. See [connection broker](docs/connections.md).
+- A separately installed private Kubernetes workspace path has passed disposable two-team qualification, including actual pinned OpenCode, TLS OpenBao, synthetic GitHub/Jira/model endpoints, owner-only encrypted patch downloads, revocation and worker-loss recovery. See [the qualification evidence](docs/pilot-qualification.md). It is not a public workspace assignment path.
 
 ## Local development
 
@@ -99,15 +100,15 @@ export OIDC_TEAM_GROUP_MAPPINGS='[{"group":"engineering-group-id","team":"engine
 
 Restart with the mapping. Users can select **Refresh team access** to start a new sign-in and pick up current group grants. Managed grants expire with the ID token that supplied them. A fresh token without a group removes that grant, and older sign-in attempts cannot restore it. Changing the mapping clears previous managed grants. Manual grants can coexist and remain effective independently. Use account suspension when access must end immediately without waiting for the identity provider.
 
-Access changes record the actor, target, time and role change in the database. Scheduler and broker integrations can consume the ordered revocation events to recheck affected access as those shared services are added.
+Access changes record the actor, target, time and role change in the database. The private synthetic scheduler/broker qualification rechecks affected access while work is running, and the owner artifact API denies revoked access.
 
 #### Shared task API
 
 Every shared OData request must carry the authenticated browser session cookie and `X-Delegrove-Team: <team-id>` for one current membership (read `GET /auth/session` to obtain the IDs). Mutations also require `Origin` matching `PUBLIC_ORIGIN`. A team administrator or platform administrator cannot access another member's tasks. The API scopes sessions, executions, events, and their counts and supported aggregations to the signed-in user and selected team. Access outside that scope returns no data, and a keyed request returns 404.
 
-Create a session with `POST /odata/Sessions`, including `TeamID` matching the selected team, `Title`, `Repository`, `Prompt`, and an available `ProfileID` from `GET /odata/Profiles`. The authenticated owner is assigned by the server, not the payload. Ownership and team cannot be changed through PATCH. Profiles are currently limited to the server's non-secret shared default and profiles explicitly assigned to that team. Local profiles and old sessions without ownership are never adopted or exposed to OIDC users. The loopback development mode only sees its own unowned records; its workers do not process shared sessions. Keep preview and development databases separate.
+Create a session with `POST /odata/Sessions`, including `TeamID` matching the selected team, `Title`, `Repository`, `Prompt`, and an available `ProfileID` from `GET /odata/Profiles`. The authenticated owner is assigned by the server, not the payload. Ownership and team cannot be changed through PATCH. Available profiles are scoped to the current user/team and approved shared defaults. The personal profile and environment compiler resolve and freeze the approved environment at submission. Local profiles and old sessions without ownership are never adopted or exposed to OIDC users. The loopback development mode only sees its own unowned records; its workers do not process shared sessions. Keep preview and development databases separate.
 
-`$batch`, `$all`, `$crossjoin`, arbitrary path aliases, asynchronous responses and unsupported navigation paths are disabled. Direct session navigation to `Profile`, `Executions`, and `Events`, supported filters, `$expand`, `$count`, and scoped aggregations are available. The dashboard scopes task lists and status filters to the selected team. Real shared OpenCode tasks await credential, source and runtime integration.
+`$batch`, `$all`, `$crossjoin`, arbitrary path aliases, asynchronous responses and unsupported navigation paths are disabled. Direct session navigation to `Profile`, `Executions`, and `Events`, supported filters, `$expand`, `$count`, and scoped aggregations are available. The dashboard scopes task lists and status filters to the selected team. Native shared submission remains demo-only. The separately guarded private Kubernetes path has been qualified with disposable synthetic identities and sources; ordinary real-user workspace assignment is not enabled.
 
 #### Compute quotas and admission
 
@@ -119,44 +120,19 @@ Authenticated read-only effective view: `GET /access/quotas/effective?team=<team
 
 #### Shared simulation worker (PostgreSQL only)
 
-The API never launches the shared worker. Start the API first to migrate the database, and provision a separate PostgreSQL login for the trusted worker process. Use a direct PostgreSQL connection or session pooling (transaction pooling cannot preserve advisory locks). For a preview database using the `public` schema, an administrator can adapt the following grants for the dedicated login. Set a password with your normal secret provisioning process; do not reuse the API's migration credentials.
-
-```sql
-CREATE ROLE delegrove_worker LOGIN;
--- Set its password securely, e.g. with psql's \password delegrove_worker.
-GRANT USAGE ON SCHEMA public TO delegrove_worker;
-GRANT SELECT (id, owner_id, team_id, status, runner_mode, execution_adapter, execution_binding, created_at,
-              runner_size, runner_size_revision, runner_weight_milli, cpu_milli, memory_mib, scratch_mib, processes, queue_reason),
-      UPDATE (status, updated_at, runner_size, runner_size_revision, runner_weight_milli, cpu_milli, memory_mib, scratch_mib, processes, queue_reason) ON sessions TO delegrove_worker;
-GRANT SELECT, UPDATE (status, started_at, finished_at, updated_at)
-      ON executions TO delegrove_worker;
-GRANT INSERT, SELECT (id) ON session_events TO delegrove_worker;
-GRANT INSERT, SELECT (execution_id) ON execution_usage TO delegrove_worker;
-GRANT SELECT, INSERT, UPDATE (holder_id, fence, phase, expires_at, result, output_count, work_started_at, end_reason) ON worker_leases TO delegrove_worker;
-GRANT SELECT, INSERT, UPDATE ON scheduling_cursors TO delegrove_worker;
-GRANT SELECT ON platform_quota, team_quota, user_quota, member_quota TO delegrove_worker;
-GRANT SELECT (id, suspended) ON users TO delegrove_worker;
-GRANT SELECT ON memberships TO delegrove_worker;
-GRANT SELECT (id, revision), UPDATE (revision) ON access_policies TO delegrove_worker;
-```
-
-Supply the dedicated role's authenticated PostgreSQL URL as `WORKER_DATABASE_URL` through secret configuration, then run from `backend`:
-
-```sh
-go run ./cmd/worker
-```
+The API never launches the shared worker. For the packaged synthetic preview, use the [managed migration and deployment guide](docs/deployment-preview.md) and its [restricted preview worker grants](scripts/preview-worker-grants.sql). Keep migration, API and worker database roles independent. Start the worker with its own authenticated PostgreSQL URL (`WORKER_DATABASE_URL`), supplied through secret configuration, and the matching managed schema. Never use a migration or administrative login as the worker. From `backend`, run `go run ./cmd/worker` after provisioning the matching preview role and schema.
 
 Stop previous shared workers before upgrading the API schema and worker together; an older active lease without a capacity snapshot blocks new claims until it reaches terminal state or reconciles.
 
-By default the process runs only the resource-free demo simulation. It does not read task prompts, credentials or browser session tokens, clone code, start subprocesses, or contact a model. Multiple demo workers can claim separate attempts. A persisted fencing generation, database-clock expiry and held advisory lock prevent duplicate active attempts and reject stale writes. On expiry, a live advisory lock prevents recovery; after it is released, an abandoned demo attempt is finalized as failed (or cancelled) exactly once, never automatically retried. Cancellation and access removal stop a running demo; repeated accepted cancellations are idempotent. The shared simulation scheduler rotates persisted turns across teams and then members. Jobs waiting at least two minutes get oldest-first preference; older feasible jobs awaiting busy capacity hold conflicting scopes from newer jobs until space drains. Shared real OpenCode workloads remain disabled; the isolated Kubernetes adapter executes only a fixed synthetic probe, with no private code or provider access. The old loopback-only Docker adapter is unchanged and does not receive these shared-worker guarantees.
+By default the process runs only the resource-free demo simulation. It does not read task prompts, credentials or browser session tokens, clone code, start subprocesses, or contact a model. Multiple demo workers can claim separate attempts. A persisted fencing generation, database-clock expiry and held advisory lock prevent duplicate active attempts and reject stale writes. On expiry, a live advisory lock prevents recovery; after it is released, an abandoned demo attempt is finalized as failed (or cancelled) exactly once, never automatically retried. Cancellation and access removal stop a running demo; repeated accepted cancellations are idempotent. The shared simulation scheduler rotates persisted turns across teams and then members. Jobs waiting at least two minutes get oldest-first preference; older feasible jobs awaiting busy capacity hold conflicting scopes from newer jobs until space drains. This simulation worker never assigns actual agent work. The separate private Kubernetes worker is qualified for a guarded, disposable synthetic workspace flow. The old loopback-only Docker adapter does not receive these shared-worker guarantees.
 
 ### Packaged control-plane preview
 
-See [Kubernetes control-plane preview](docs/deployment-preview.md) for a digest-pinned image, versioned Helm chart, explicit PostgreSQL migrations, restricted runtime roles and OIDC. This installs only the synthetic shared preview; production workspace admission remains disabled.
+See [Kubernetes control-plane preview](docs/deployment-preview.md) for a digest-pinned image, versioned Helm chart, explicit PostgreSQL migrations, restricted runtime roles and OIDC. This installs only the synthetic shared preview; production workspace admission remains disabled. The [operator checklist](docs/pilot-operations.md) and [frozen qualification evidence](docs/pilot-qualification.md) explain what has and has not been verified.
 
 ### Kubernetes isolation preview
 
-The [Kubernetes sandbox contract and verifier](docs/kubernetes-sandbox.md) render restricted, digest-pinned ephemeral Pods. An explicitly configured disposable synthetic Kubernetes worker performs actual runtime and network verification before claiming an installation-bound session, persists one-shot launch intent, exact namespace/Pod identity and terminal/cleanup receipts, and runs only a fixed harmless probe. No real OpenCode tasks or private data are loaded. No Kubernetes cluster is required for the default local/shared demo.
+The [Kubernetes sandbox contract and verifier](docs/kubernetes-sandbox.md) render restricted, digest-pinned ephemeral Pods. The [private worker/control Helm package](deploy/helm/delegrove-private/README.md) qualifies an isolated source stage, actual pinned OpenCode execution and read-only collector using only synthetic inputs. It records exact workload identity, one-shot launch intent, terminal/cleanup receipts and owner-scoped encrypted output. No live organization credentials or real user source are used by the fixture. No Kubernetes cluster is required for the default local/shared demo.
 
 ### API examples
 
@@ -209,7 +185,7 @@ ALLOW_LOCAL_DEV=1 RUNNER_MODE=docker SQLITE_PATH=runner.db \
   go run ./cmd/server
 ```
 
-The OpenCode image build and live model execution require your own runtime/credentials; see verification notes. Current adapter is a one-shot CLI integration, not the eventual interactive server API.
+This experimental local adapter requires a configured runtime and disposable test key. The separately qualified private Kubernetes path uses a pinned one-shot CLI and synthetic provider endpoints. Persistent interactive sessions remain roadmap work.
 
 ## Testing
 
@@ -220,7 +196,7 @@ cd ../frontend && npm ci && npm run build
 
 ## Next steps
 
-See [architecture and roadmap](docs/architecture.md). Priorities: multi-user OIDC authorization, real runner isolation, persistent interactive OpenCode sessions, versioned profile bundles, credential broker/LiteLLM virtual keys, GitHub App webhook ingestion and PR publishing. Do not deploy the current unauthenticated API in an enterprise environment.
+See [architecture and roadmap](docs/architecture.md) and the [pilot qualification report](docs/pilot-qualification.md). Next priorities are authorized interactive sessions, checkpoint/resume, reviewed draft PR publication and operational performance. The unauthenticated local development API is loopback-only. A production rollout requires separate qualification and explicit operator approval.
 
 ## Contributing
 
@@ -244,14 +220,10 @@ provider reports a corresponding final sample. Optional synthetic Kubernetes
 host measurement uses a separate protected Pod-level cgroup usage journal;
 see [sandbox verification](docs/kubernetes-sandbox.md).
 
-When upgrading previously provisioned worker roles, grant read access to
-`created_at, runner_size_revision, runner_weight_milli` on sessions (and the
-size snapshot update columns for legacy queued rows), update access to
-`work_started_at, end_reason` on worker leases, and insert plus key-only
-select on `execution_usage`. The external role additionally needs the
-restricted terminal measurement columns below. Do not grant UPDATE or DELETE
-on finalized usage receipts.
+For an upgrade, apply the matching reviewed [preview worker grants](scripts/preview-worker-grants.sql)
+and [managed schema procedure](docs/deployment-preview.md). Do not grant UPDATE
+or DELETE on finalized usage receipts.
 
 ### Personal connection broker
 
-In OIDC mode, **Connections** supports administrator-approved upstream identity mapping, write-only connect/test/rotate/disconnect and a private KV-v2 vault. See [operator setup and grant lifecycle](docs/connections.md). The broker has no sandbox-facing mint or arbitrary proxy endpoint. The optional [LiteLLM inference listener and pinned OpenCode bridge](docs/inference.md) are tested with a real isolated gateway; real shared runner provisioning remains disabled until its identity, workspace and egress boundary are validated.
+In OIDC mode, **Connections** supports administrator-approved upstream identity mapping, write-only connect/test/rotate/disconnect and a private KV-v2 vault. See [operator setup and grant lifecycle](docs/connections.md). The broker has no sandbox-facing mint or arbitrary proxy endpoint. The optional [LiteLLM inference listener and pinned OpenCode bridge](docs/inference.md) are tested with a real isolated gateway; the disposable private runner has been qualified against scoped synthetic sources, but real shared workspace assignment remains disabled.
