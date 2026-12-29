@@ -322,13 +322,16 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 		b = private
 	}
 	var first, second liveTeamCase
+	var textCatalog *twoTeamTextFixture
 	var r workspace.Ref
 	var session model.Session
 	deadline := time.Now().UTC().Add(7 * time.Minute).Truncate(time.Second)
 	if process {
-		aliceProfile, bobProfile := twoTeamProfiles(t, f.f, agentImage)
+		textCatalog = makeTwoTeamTextFixture(t)
+		aliceProfile, bobProfile := twoTeamProfiles(t, f.f, agentImage, textCatalog)
 		first, second = liveTeamCases(f, aliceProfile, bobProfile)
 		x.twoTeamPilot.Store(true)
+		x.textAssetPilot.Store(true)
 		binding, e := kube.InstallationBinding(policy, string(ns.UID), cfg.CAData)
 		combinedMust(t, e)
 		first = queueLiveTeamCase(t, f, first, binding, uuid.New())
@@ -613,7 +616,11 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 		controlIdentity = processControlIdentity(t, net.ParseIP(host))
 		controlAddr = net.JoinHostPort(host, "0")
 	}
-	controlServer, e := NewWorkspaceControlServer(controlAddr, controlIdentity, WorkspaceControlServices{Binding: r.Binding, ControllerCA: controllerCA.cert, PhaseAuthority: authority, Journal: j, Broker: b, ResultStore: resultStore, WorkloadProvisioner: provisioner, Capabilities: capAuthority})
+	var catalog *env.WorkspaceTextCatalog
+	if textCatalog != nil {
+		catalog = textCatalog.catalog
+	}
+	controlServer, e := NewWorkspaceControlServer(controlAddr, controlIdentity, WorkspaceControlServices{Binding: r.Binding, ControllerCA: controllerCA.cert, PhaseAuthority: authority, Journal: j, Broker: b, ResultStore: resultStore, WorkloadProvisioner: provisioner, Capabilities: capAuthority, TextCatalog: catalog})
 	combinedMust(t, e)
 	listener, e := net.Listen("tcp", controlServer.Addr)
 	combinedMust(t, e)
@@ -628,9 +635,10 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 	if process {
 		successorHolder := uuid.New()
 		runLiveWorkspaceProcess(t, ctx, admin, policy, allocation, controllerNS, controlNS.UID, apiAudience, r, controllerCredential(t, controllerCA, r.Binding, r.HolderID), func() tls.Certificate { return controllerCredential(t, controllerCA, r.Binding, successorHolder) }, successorHolder, controlIdentity.Certificate[1], controllerCA.cert.Raw, workloadCA.cert.Raw, phaseCA.cert.Raw, phaseServerCA, inferenceServerCA, "https://"+listener.Addr().String(), transferImage, bridgeImage, phaseIP, inferenceIP, f, x, resultStore, receiptsPath, first, second)
-		if m.calls.Load() != 2 || m.aliceCalls.Load() != 1 || m.bobCalls.Load() != 1 || m.unexpected.Load() != 0 {
-			t.Fatal("expected one authorized Jira read per team and no unexpected traffic")
+		if m.calls.Load() != 2 || m.aliceCalls.Load() != 1 || m.bobCalls.Load() != 1 || m.unexpected.Load() != 0 || !x.alphaTextSeen.Load() || !x.betaTextSeen.Load() {
+			t.Fatal("expected one authorized Jira read and the matching approved text assets per team, with no unexpected traffic")
 		}
+		t.Log("Actual two-team gVisor sessions received only their approved instruction and loaded their own approved skill")
 		return
 	}
 	controller, e := NewControllerClient("https://"+listener.Addr().String(), roots, workloadCA.pool, controllerCredential(t, controllerCA, r.Binding, r.HolderID))
