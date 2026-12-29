@@ -108,5 +108,6 @@
   "TrustedCAFile": "/etc/delegrove/workspace-control/upstream-ca.pem",
   "InferenceConnection": "litellm-personal",
   "ResultKeyringFile": "/etc/delegrove/workspace-control/result-keyring.json",
-  "TransferParent": "/var/lib/delegrove/private-transfer"
+  "TransferParent": "/var/lib/delegrove/private-transfer",
+  "WorkspaceTextCatalogDir": ""
 }
