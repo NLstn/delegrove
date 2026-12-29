@@ -8,11 +8,12 @@ import (
 )
 
 const (
-	NativeBeginPath   = "/internal/interactive/v1/native-begin"
-	NativeBindPath    = "/internal/interactive/v1/native-bind"
-	NativeReadPath    = "/internal/interactive/v1/native-read"
-	NativeAnchorPath  = "/internal/interactive/v1/native-anchor"
-	NativeAdvancePath = "/internal/interactive/v1/native-advance"
+	InitialMessagePath = "/internal/interactive/v1/initial-message"
+	NativeBeginPath    = "/internal/interactive/v1/native-begin"
+	NativeBindPath     = "/internal/interactive/v1/native-bind"
+	NativeReadPath     = "/internal/interactive/v1/native-read"
+	NativeAnchorPath   = "/internal/interactive/v1/native-anchor"
+	NativeAdvancePath  = "/internal/interactive/v1/native-advance"
 )
 
 var nativeSession = regexp.MustCompile("^ses_[a-zA-Z0-9_-]{1,124}$")
@@ -139,4 +140,23 @@ func (c *Client) AdvanceAnchor(ctx context.Context, p Advance) (NativeView, erro
 		return NativeView{}, interactive.ErrUnavailable
 	}
 	return out, nil
+}
+
+// AdmitInitialMessage has no input text or caller idempotency key. Only
+// current private control may derive the originally approved prompt.
+func (c *Client) AdmitInitialMessage(ctx context.Context) (Status, error) {
+	var out Status
+	e := c.call(ctx, InitialMessagePath, Empty{}, &out)
+	if e != nil {
+		return Status{}, e
+	}
+	if out.ID == uuid.Nil || out.Sequence != 1 || out.ExpiresMillis <= 0 {
+		return Status{}, interactive.ErrUnavailable
+	}
+	switch out.State {
+	case "queued", "claimed", "acknowledged", "indeterminate":
+		return out, nil
+	default:
+		return Status{}, interactive.ErrDenied
+	}
 }
