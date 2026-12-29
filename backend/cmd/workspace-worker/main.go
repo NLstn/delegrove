@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/nlstn/delegrove/backend/internal/leaseworker"
+	"github.com/nlstn/delegrove/backend/internal/pilotpackage"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -21,9 +22,34 @@ func main() {
 	path := flag.String("config", "", "absolute path to reviewed disposable workspace configuration")
 	confirm := flag.Bool("confirm-disposable", false, "confirm this is a dedicated disposable installation")
 	check := flag.Bool("check-config", false, "validate explicit worker files and controller identity without database or external I/O")
+	prepare := flag.Bool("prepare-package", false, "stage a disposable Helm input projection")
+	checkReady := flag.Bool("check-package-ready", false, "check current private worker preflight marker without network I/O")
+	packageReady := flag.Bool("package-ready", false, "write a private readiness marker after live worker preflight")
 	flag.Parse()
 	if !*confirm || flag.NArg() != 0 || os.Getenv("ALLOW_LOCAL_DEV") == "1" {
 		log.Fatal("explicit --config and --confirm-disposable required; local development is not supported")
+	}
+	if *checkReady {
+		if *prepare || *path != "" || *check || *packageReady || checkPackageReady(pilotpackage.ReadyFile, "/proc/1/stat") != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if *prepare {
+		if *path != "" || *check || *packageReady {
+			log.Fatal(errConfig)
+		}
+		if e := preparePackage(pilotpackage.Input, pilotpackage.Parent, pilotpackage.Observations, os.Getenv("DELEGROVE_CONTROLLER_ORIGIN"), os.Getenv("DELEGROVE_GATEWAY_NAMESPACE"), os.Getenv("DELEGROVE_VERIFICATION_ENDPOINTS")); e != nil {
+			log.Fatal(errConfig)
+		}
+		log.Print("Private disposable package files staged; live preflight still required")
+		return
+	}
+	if *packageReady {
+		if *path != pilotpackage.Config || *check || clearPackageReady() != nil {
+			log.Fatal(errConfig)
+		}
+		defer clearPackageReady()
 	}
 	cfg, err := readConfig(*path)
 	if err != nil {
@@ -58,7 +84,7 @@ func main() {
 	if err = leaseworker.CheckWorkspaceWorkerRole(ctx, db); err != nil {
 		log.Fatal(err)
 	}
-	if err = runWorkspace(ctx, db, cfg); err != nil {
+	if err = runWorkspace(ctx, db, cfg, *packageReady); err != nil {
 		log.Fatal(err)
 	}
 }
