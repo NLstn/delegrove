@@ -530,6 +530,12 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 	if len(ids) != 14 || f.unexpected.Load() != 0 {
 		t.Fatal("incorrect runtime evidence or unexpected upstream operation")
 	}
+	logLivePilotMeasurements(t, f.f.db, []struct {
+		label     string
+		execution uuid.UUID
+	}{
+		{"alpha-success", first.Ref.ExecutionID}, {"beta-success", second.Ref.ExecutionID}, {"preclaim-cancel", waiting.Ref.ExecutionID}, {"active-revoke", revoked.Ref.ExecutionID}, {"worker-lost", lost.Ref.ExecutionID},
+	})
 	combinedMust(t, os.WriteFile(receiptsPath, []byte(strings.Join(ids, "\n")+"\n"), 0600))
 	t.Log("Actual private worker completed both teams' distinct source/Jira/model tasks, fair turn, owner-only artifacts, queued cancellation, active membership revocation, actual worker-loss recovery, exactly-once usage and exact grant/storage cleanup")
 }
