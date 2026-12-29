@@ -476,6 +476,12 @@ export DELEGROVE_WORKSPACE_LIVE_HELM="$tmp/helm" DELEGROVE_WORKSPACE_LIVE_KUBECT
 # The chart's trusted reader mounts a read-only local PV. The sole writer
 # remains the pre-existing CI host observer; the synthetic evidence is not
 # credential material. No untrusted workload gets this mount or write access.
+# The standalone fixtures use observations.jsonl; the packaged config expects
+# host-observations.jsonl. Both names must refer to the SAME live protected
+# regular file. A copy would become stale, and a symlink is rejected by the
+# evidence reader. The sole existing observer remains the writer.
+ln "$tmp/host-evidence/observations.jsonl" "$tmp/host-evidence/host-observations.jsonl"
+[[ "$tmp/host-evidence/observations.jsonl" -ef "$tmp/host-evidence/host-observations.jsonl" && ! -L "$tmp/host-evidence/host-observations.jsonl" ]]
 chmod 0755 "$tmp/host-evidence"
 chmod 0644 "$tmp/host-evidence/observations.jsonl"
 go test -v ./cmd/workspace-control -run '^TestControlLiveStandaloneProcess$' -count=1 -timeout=25m
