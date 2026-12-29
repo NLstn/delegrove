@@ -33,6 +33,10 @@ GRANT SELECT, INSERT, DELETE, UPDATE (decision_id) ON interactive_permissions TO
 GRANT SELECT, INSERT ON interactive_runtime_grants TO delegrove_workspace_control;
 -- Native session identity/anchor stay encrypted; only checkpoint fields may change.
 GRANT SELECT, INSERT, DELETE, UPDATE (state, revision, last_event_sequence, key_id, payload_tag, advance_tag, cipher_bytes, ciphertext) ON interactive_native_sessions TO delegrove_workspace_control;
+-- Finish scope and retention are immutable; only qualified state transitions.
+GRANT SELECT, INSERT, DELETE, UPDATE (ready_id, request_id, state, native_revision, event_sequence, command_sequence, checkpoint_tag, ready_millis, expires_millis, requested_millis, accepted_millis, accept_digest) ON interactive_finishes TO delegrove_workspace_control;
+-- Immutable nonsecret positive finish proof, never authored by the worker.
+GRANT SELECT, INSERT ON interactive_finish_proofs TO delegrove_workspace_control;
 GRANT INSERT, SELECT (id) ON session_events TO delegrove_workspace_control;
 GRANT INSERT, SELECT (execution_id) ON execution_usage TO delegrove_workspace_control;
 COMMIT;
