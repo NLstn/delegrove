@@ -494,17 +494,10 @@ func TestPinnedOpenCodeServerContract(t *testing.T) {
 	if e != nil || len(pendingList) != 1 || pendingList[0].id != permission.permissionID || pendingList[0].action != "read" {
 		t.Fatal("private client did not recover exact pending request", e)
 	}
-	if e = privateSession.reply(ctx, permission.permissionID, "always"); e == nil {
-		t.Fatal("private client accepted persistent authorization")
+	projected, e := projectOpenCodeReadPermission(pendingList[0], [][]byte{[]byte(pass), []byte("opencode:" + pass), []byte(capability)})
+	if e != nil || projected.runtimeID != permission.permissionID || len(projected.resources) != 1 || projected.resources[0] != "marker.txt" {
+		t.Fatal("actual pinned read permission projection did not match", e)
 	}
-	if e = privateSession.reply(ctx, permission.permissionID, "once"); e != nil {
-		t.Fatal(e)
-	}
-	waitPrivate("permission.replied")
-	if final := waitPrivate("session.text.ended"); final.finalText != "Synthetic read verified" || final.sourceSeq < 1 {
-		t.Fatal("private client final text mismatch")
-	}
-	waitPrivate("session.execution.succeeded")
 	// Positive source read of an exact already-assigned command reconciles a
 	// lost admission response without sending a second prompt. A missing
 	// or foreign result is not evidence that a retry is safe.
@@ -530,6 +523,56 @@ func TestPinnedOpenCodeServerContract(t *testing.T) {
 	if e != nil || again != ack {
 		t.Fatal("durable retry changed acknowledged command", e)
 	}
+	// The native pending GET has recovered an exact held-read request.
+	// Use a real durable permission row and one ordered owner command.
+	permissionCanaries := [][]byte{[]byte(pass), []byte("opencode:" + pass), []byte(capability)}
+	exactPending := interactive.ReadPermission{RuntimeID: projected.runtimeID, Resources: projected.resources}
+	pendingView, e := journal.j.RegisterReadPermission(ctx, journal.live, exactPending, permissionCanaries)
+	if e != nil || pendingView.State != "pending" || len(pendingView.Resources) != 1 || pendingView.Resources[0] != "marker.txt" {
+		t.Fatal("durable pending permission", e)
+	}
+	decisionID := uuid.New()
+	choice, e := journal.j.AdmitPermissionDecision(ctx, journal.live, pendingView.ID, decisionID, "once", permissionCanaries)
+	if e != nil || choice.Sequence != 2 || choice.State != "queued" {
+		t.Fatal("durable owner choice", e)
+	}
+	claimed, e := journal.j.ClaimCommand(ctx, journal.live, permissionCanaries)
+	if e != nil || claimed.Permission == nil || claimed.Permission.ID != decisionID || claimed.Message != nil {
+		t.Fatal("durable permission claim", e)
+	}
+	if duplicate, e := journal.j.ClaimCommand(ctx, journal.live, permissionCanaries); duplicate != nil || !errors.Is(e, interactive.ErrAmbiguous) {
+		t.Fatal("permission claim repeated", e)
+	}
+	guard := func(context.Context) error { return nil } // synthetic fixture, not runtime authority
+	wrong := *claimed.Permission
+	wrong.Request.Resources = []string{"other.txt"}
+	if e = privateSession.replyQualifiedReadPermission(ctx, wrong, permissionCanaries, guard); e == nil {
+		t.Fatal("changed native read request accepted")
+	}
+	if e = foreignSession.replyQualifiedReadPermission(ctx, *claimed.Permission, permissionCanaries, guard); e == nil {
+		t.Fatal("foreign native request accepted")
+	}
+	if e = privateSession.replyQualifiedReadPermission(ctx, *claimed.Permission, permissionCanaries, func(context.Context) error { return interactive.ErrDenied }); e == nil {
+		t.Fatal("revoked guard accepted")
+	}
+	if e = privateSession.reply(ctx, permission.permissionID, "always"); e == nil {
+		t.Fatal("private client accepted persistent authorization")
+	}
+	if e = privateSession.replyQualifiedReadPermission(ctx, *claimed.Permission, permissionCanaries, guard); e != nil {
+		t.Fatal(e)
+	}
+	privateReplied := waitPrivate("permission.replied")
+	if privateReplied.permissionID != exactPending.RuntimeID || privateReplied.decision != "once" {
+		t.Fatal("wrong native reply witness")
+	}
+	permissionAck, e := journal.j.ObservePermissionAdmission(ctx, journal.live, decisionID, pendingView.ID, exactPending, "once")
+	if e != nil || permissionAck.State != "acknowledged" {
+		t.Fatal("durable permission admission witness", e)
+	}
+	if final := waitPrivate("session.text.ended"); final.finalText != "Synthetic read verified" || final.sourceSeq < 1 {
+		t.Fatal("private client final text mismatch")
+	}
+	waitPrivate("session.execution.succeeded")
 	// Recover final text from the actual bounded runtime snapshot without
 	// forwarding the raw tool input/result, which contains filesystem paths.
 	messages, e := privateSession.recentMessages(ctx)
@@ -589,6 +632,27 @@ func TestPinnedOpenCodeServerContract(t *testing.T) {
 		t.Fatal(e)
 	}
 	secondPermission := waitPrivate("permission.asked")
+	secondPending, e := privateSession.pending(ctx)
+	if e != nil || len(secondPending) != 1 || secondPending[0].id != secondPermission.permissionID {
+		t.Fatal("second pending missing", e)
+	}
+	secondProjection, e := projectOpenCodeReadPermission(secondPending[0], permissionCanaries)
+	if e != nil {
+		t.Fatal(e)
+	}
+	cancelRequest := interactive.ReadPermission{RuntimeID: secondProjection.runtimeID, Resources: secondProjection.resources}
+	cancelView, e := journal.j.RegisterReadPermission(ctx, journal.live, cancelRequest, permissionCanaries)
+	if e != nil {
+		t.Fatal(e)
+	}
+	cancelChoice, e := journal.j.AdmitPermissionDecision(ctx, journal.live, cancelView.ID, uuid.New(), "reject", permissionCanaries)
+	if e != nil {
+		t.Fatal(e)
+	}
+	cancelClaim, e := journal.j.ClaimCommand(ctx, journal.live, permissionCanaries)
+	if e != nil || cancelClaim.Permission == nil || cancelClaim.Permission.ID != cancelChoice.ID {
+		t.Fatal("cancel fixture claim", e)
+	}
 	if interrupted, e := privateSession.interrupt(ctx); e != nil || !interrupted {
 		t.Fatal("private client interrupt", e)
 	}
@@ -607,8 +671,86 @@ func TestPinnedOpenCodeServerContract(t *testing.T) {
 	if e = privateSession.reply(ctx, secondPermission.permissionID, "once"); e == nil {
 		t.Fatal("private client accepted stale decision")
 	}
+	if e = privateSession.replyQualifiedReadPermission(ctx, *cancelClaim.Permission, permissionCanaries, guard); e == nil {
+		t.Fatal("cancelled source accepted typed reply")
+	}
+	if next, e := journal.j.ClaimCommand(ctx, journal.live, permissionCanaries); next != nil || !errors.Is(e, interactive.ErrAmbiguous) {
+		t.Fatal("cancelled missing source falsely resolved", e)
+	}
 	if reads.Load() != 2 || turns.Load() != 6 {
 		t.Fatalf("private client repeated or leaked model/tool work: reads=%d turns=%d", reads.Load(), turns.Load())
 	}
-	t.Log("Pinned 2.2 private server: authenticated admission, source IDs, live events, one-shot read approval, foreign and stale decisions denied, duplicate admission, reconnect, follow-up, and interrupt verified.")
+	// Independently qualify the native reject endpoint on a fresh actual
+	// runtime session. A held synthetic file read is rejected exactly once.
+	privateStream.close()
+	rejectSession, e := privateClient.create(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	privateStream, e = rejectSession.events(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer privateStream.close()
+	waitPrivate("server.connected")
+	rejectJournal := makePinnedJournal(t)
+	rejectMessage := uuid.New()
+	_, e = rejectJournal.j.AdmitMessage(ctx, rejectJournal.live, rejectMessage, "Read the marker, then test a rejection.")
+	if e != nil {
+		t.Fatal(e)
+	}
+	rejectMessageDelivery, e := rejectJournal.j.ClaimMessage(ctx, rejectJournal.live)
+	if e != nil || rejectMessageDelivery == nil {
+		t.Fatal("reject prompt claim", e)
+	}
+	if e = rejectSession.prompt(ctx, rejectMessageDelivery.RuntimeMessageID, rejectMessageDelivery.Text); e != nil {
+		t.Fatal(e)
+	}
+	rejectAsked := waitPrivate("permission.asked")
+	positive, e := rejectSession.readAdmittedPrompt(ctx, rejectMessageDelivery.RuntimeMessageID)
+	if e != nil || positive == nil {
+		t.Fatal("reject prompt receipt", e)
+	}
+	if _, e = rejectJournal.j.ObserveMessageAdmission(ctx, rejectJournal.live, rejectMessage, positive.id, positive.text); e != nil {
+		t.Fatal(e)
+	}
+	rejectPending, e := rejectSession.pending(ctx)
+	if e != nil || len(rejectPending) != 1 || rejectPending[0].id != rejectAsked.permissionID {
+		t.Fatal("reject pending read", e)
+	}
+	rejectProjection, e := projectOpenCodeReadPermission(rejectPending[0], permissionCanaries)
+	if e != nil {
+		t.Fatal(e)
+	}
+	rejectRequest := interactive.ReadPermission{RuntimeID: rejectProjection.runtimeID, Resources: rejectProjection.resources}
+	rejectView, e := rejectJournal.j.RegisterReadPermission(ctx, rejectJournal.live, rejectRequest, permissionCanaries)
+	if e != nil {
+		t.Fatal(e)
+	}
+	rejectCommand, e := rejectJournal.j.AdmitPermissionDecision(ctx, rejectJournal.live, rejectView.ID, uuid.New(), "reject", permissionCanaries)
+	if e != nil {
+		t.Fatal(e)
+	}
+	rejectClaim, e := rejectJournal.j.ClaimCommand(ctx, rejectJournal.live, permissionCanaries)
+	if e != nil || rejectClaim.Permission == nil || rejectClaim.Permission.ID != rejectCommand.ID {
+		t.Fatal("reject decision claim", e)
+	}
+	if e = rejectSession.replyQualifiedReadPermission(ctx, *rejectClaim.Permission, permissionCanaries, guard); e != nil {
+		t.Fatal("native reject", e)
+	}
+	rejectEvent := waitPrivate("permission.replied")
+	if rejectEvent.permissionID != rejectRequest.RuntimeID || rejectEvent.decision != "reject" {
+		t.Fatal("native rejection witness mismatch")
+	}
+	rejectAck, e := rejectJournal.j.ObservePermissionAdmission(ctx, rejectJournal.live, rejectCommand.ID, rejectView.ID, rejectRequest, "reject")
+	if e != nil || rejectAck.State != "acknowledged" {
+		t.Fatal("durable reject evidence", e)
+	}
+	if e = rejectSession.replyQualifiedReadPermission(ctx, *rejectClaim.Permission, permissionCanaries, guard); e == nil {
+		t.Fatal("already replied native rejection accepted")
+	}
+	if reads.Load() != 2 {
+		t.Fatal("rejected file read unexpectedly succeeded")
+	}
+	t.Log("Pinned 2.2 private server: authenticated admission, source IDs, live events, durable once/reject decisions, foreign and stale decisions denied, duplicate admission, reconnect, follow-up, and interrupt verified.")
 }
