@@ -157,7 +157,7 @@ func processNodeFile(t *testing.T, ctx context.Context, node, path string, b []b
 
 func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, allocation kube.WorkspacePlan, controlNS string, controlUID types.UID, audience string,
 	ref workspace.Ref, client tls.Certificate, controlServerCA, controllerCA, workloadCA, phaseCA, transferCA, inferenceCA []byte,
-	controlOrigin, transferImage, bridgeImage string, phaseIP, inferenceIP net.IP, f *githubBrokerFixture, x *inferenceFixture, results *artifact.ResultStore, receiptsPath string) {
+	controlOrigin, transferImage, bridgeImage string, phaseIP, inferenceIP net.IP, f *githubBrokerFixture, x *inferenceFixture, results *artifact.ResultStore, receiptsPath string, first, second liveTeamCase) {
 	t.Helper()
 	node := os.Getenv("DELEGROVE_WORKSPACE_LIVE_PROCESS_NODE")
 	expected := "delegrove-workspace-ci-" + os.Getenv("GITHUB_RUN_ID") + "-" + os.Getenv("GITHUB_RUN_ATTEMPT") + "-control-plane"
@@ -275,69 +275,186 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 	}
 	defer stop()
 
-	// Wait for the worker itself to reserve, launch, observe, retire and
-	// finalize. The trusted fixture never writes a running lease or phase.
-	bridgeID := ""
-	agentPod := workspace.ExpectedPhaseName(ref.ExecutionID, ref.Fence, workspace.Agent)
-	bridgeName := "inference-bridge"
-	lastPhase := ""
-	for {
-		select {
-		case e := <-done:
-			joined = true
-			t.Fatalf("worker stopped before result: %v\n%s", e, logText())
-		case <-ctx.Done():
-			t.Fatalf("worker fixture timed out\n%s", logText())
-		default:
-		}
-		pod, e := admin.CoreV1().Pods(policy.Namespace).Get(ctx, agentPod, meta.GetOptions{})
-		if e == nil {
-			for _, status := range pod.Status.InitContainerStatuses {
-				if status.Name == bridgeName && status.ContainerID != "" {
-					bridgeID = strings.TrimPrefix(status.ContainerID, "containerd://")
+	// One actual private worker serves both teams in the same DB, namespace,
+	// runner partition and provider fixture. Queue the second team and an
+	// older additional Alice session late in the first collector phase so the
+	// fair scheduling rule (rather than the two-minute aging override) must
+	// give the unscheduled team its turn. Cancel the remaining queued session
+	// through native OData while Bob owns the only live reservation.
+	var waiting liveTeamCase
+	var queued, cancelled bool
+	poll := func(c liveTeamCase, isFirst bool) string {
+		t.Helper()
+		ref := c.Ref
+		bridgeID := ""
+		lastPhase := ""
+		for {
+			select {
+			case e := <-done:
+				joined = true
+				t.Fatalf("worker stopped before result: %v\n%s", e, logText())
+			case <-ctx.Done():
+				t.Fatalf("worker fixture timed out\n%s", logText())
+			default:
+			}
+			agentPod := workspace.ExpectedPhaseName(ref.ExecutionID, ref.Fence, workspace.Agent)
+			pod, e := admin.CoreV1().Pods(policy.Namespace).Get(ctx, agentPod, meta.GetOptions{})
+			if e == nil {
+				for _, status := range pod.Status.InitContainerStatuses {
+					if status.Name == "inference-bridge" && status.ContainerID != "" {
+						bridgeID = strings.TrimPrefix(status.ContainerID, "containerd://")
+					}
+				}
+			} else if !apierrors.IsNotFound(e) {
+				combinedMust(t, e)
+			}
+			if isFirst && !queued {
+				var collector model.WorkspacePhase
+				err := f.f.db.Take(&collector, "execution_id = ? AND phase = ?", ref.ExecutionID, workspace.Collector).Error
+				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+					combinedMust(t, err)
+				}
+				if err == nil && collector.ActivatedAt != nil {
+					waiting = queueLiveTeamCase(t, f, first, ref.Binding, ref.HolderID)
+					second = queueLiveTeamCase(t, f, second, ref.Binding, ref.HolderID)
+					if !waiting.CreatedAt.Before(second.CreatedAt) {
+						t.Fatal("fairness fixture needs older queued Alice task")
+					}
+					queued = true
+					t.Log("Two teams queued behind Alice's active collector; Alice's additional task is older")
 				}
 			}
-		} else if !apierrors.IsNotFound(e) {
-			combinedMust(t, e)
-		}
-		var lease model.WorkerLease
-		e = f.f.db.Take(&lease, "execution_id = ?", ref.ExecutionID).Error
-		if e == nil {
-			if lease.HolderID != ref.HolderID || lease.Fence != ref.Fence || lease.Binding != ref.Binding {
-				// Inspect only non-secret phase progress flags and the worker's fixed
-				// operational categories; never print credentials, input or raw DB rows.
-				var phases []model.WorkspacePhase
-				combinedMust(t, f.f.db.Where("execution_id = ?", ref.ExecutionID).Find(&phases).Error)
-				for _, p := range phases {
-					t.Logf("phase %s: planned=%ds bound=%t activateRequested=%t activated=%t credentialRequested=%t secretRequested=%t absent=%t", p.Phase, p.RunSeconds, p.BoundAt != nil, p.ActivationRequestedAt != nil, p.ActivatedAt != nil, p.AgentCredentialRequestedAt != nil, p.SecretCreateRequestedAt != nil, p.AbsentAt != nil)
+			var lease model.WorkerLease
+			e = f.f.db.Take(&lease, "execution_id = ?", ref.ExecutionID).Error
+			if e == nil {
+				if lease.HolderID != ref.HolderID || lease.Fence != ref.Fence || lease.Binding != ref.Binding || lease.OwnerID == nil || *lease.OwnerID != c.Scope.Owner || lease.TeamID == nil || *lease.TeamID != c.Scope.Team {
+					var phases []model.WorkspacePhase
+					combinedMust(t, f.f.db.Where("execution_id = ?", ref.ExecutionID).Find(&phases).Error)
+					for _, p := range phases {
+						t.Logf("phase %s: planned=%ds bound=%t activateRequested=%t activated=%t credentialRequested=%t secretRequested=%t absent=%t", p.Phase, p.RunSeconds, p.BoundAt != nil, p.ActivationRequestedAt != nil, p.ActivatedAt != nil, p.AgentCredentialRequestedAt != nil, p.SecretCreateRequestedAt != nil, p.AbsentAt != nil)
+					}
+					t.Fatalf("worker claim identity was not exact: holderMatch=%t fence=%d bindingMatch=%t\n%s", lease.HolderID == ref.HolderID, lease.Fence, lease.Binding == ref.Binding, logText())
 				}
-				t.Fatalf("worker claim identity was not exact: holderMatch=%t fence=%d bindingMatch=%t\n%s", lease.HolderID == ref.HolderID, lease.Fence, lease.Binding == ref.Binding, logText())
-			}
-			if lease.Phase != lastPhase {
-				t.Logf("Actual worker lease phase %s", lease.Phase)
-				lastPhase = lease.Phase
-			}
-			if lease.Phase == "terminal" {
-				if lease.Result != model.Succeeded {
-					t.Fatalf("worker terminal outcome %s\n%s", lease.Result, logText())
+				if lease.Phase != lastPhase {
+					t.Logf("Actual worker %s lease phase %s", c.GatewayTeam, lease.Phase)
+					lastPhase = lease.Phase
 				}
-				break
+				if !isFirst && !cancelled {
+					if !queued {
+						t.Fatal("second team claimed without fixture queue")
+					}
+					var pending model.Session
+					combinedMust(t, f.f.db.Take(&pending, "id = ?", waiting.Ref.SessionID).Error)
+					var waitingLeases int64
+					combinedMust(t, f.f.db.Model(&model.WorkerLease{}).Where("execution_id = ?", waiting.Ref.ExecutionID).Count(&waitingLeases).Error)
+					if pending.Status != model.Queued || waitingLeases != 0 {
+						t.Fatal("older already-served team took the unscheduled team's fair turn")
+					}
+					var execution model.Execution
+					combinedMust(t, f.f.db.Take(&execution, "id = ?", ref.ExecutionID).Error)
+					if execution.StartedAt == nil || execution.StartedAt.Before(waiting.CreatedAt) || execution.StartedAt.Sub(waiting.CreatedAt) >= 2*time.Minute {
+						t.Fatal("fairness fixture crossed the queue aging boundary")
+					}
+					f.f.request(t, second.Scope, "POST", "/odata/Sessions("+waiting.Ref.SessionID.String()+")/Delegrove.Cancel", "{}", 404)
+					f.f.request(t, waiting.Scope, "POST", "/odata/Sessions("+waiting.Ref.SessionID.String()+")/Delegrove.Cancel", "{}", 204)
+					cancelled = true
+					t.Log("Bob received the fair turn ahead of Alice's older queued task; Alice cancelled her own unclaimed task")
+				}
+				if lease.Phase == "terminal" {
+					if lease.Result != model.Succeeded {
+						t.Fatalf("worker %s terminal outcome %s\n%s", c.GatewayTeam, lease.Result, logText())
+					}
+					if isFirst && !queued {
+						t.Fatal("did not observe first collector before terminal completion")
+					}
+					return bridgeID
+				}
+			} else if !errors.Is(e, gorm.ErrRecordNotFound) {
+				combinedMust(t, e)
 			}
-		} else if !errors.Is(e, gorm.ErrRecordNotFound) {
-			combinedMust(t, e)
+			if queued {
+				var active int64
+				combinedMust(t, f.f.db.Model(&model.WorkerLease{}).Where("phase <> ?", "terminal").Count(&active).Error)
+				if active > 1 {
+					t.Fatal("single private worker overlapped reservations")
+				}
+				if !isFirst && !cancelled {
+					var count int64
+					combinedMust(t, f.f.db.Model(&model.WorkerLease{}).Where("execution_id = ?", waiting.Ref.ExecutionID).Count(&count).Error)
+					if count != 0 {
+						t.Fatal("older previously served team took fair turn")
+					}
+				}
+			}
+			time.Sleep(250 * time.Millisecond)
 		}
-		time.Sleep(250 * time.Millisecond)
 	}
+	firstBridge := poll(first, true)
+	secondBridge := poll(second, false)
 	stop()
 	if !strings.Contains(logText(), "Synthetic verification passed") || !strings.Contains(logText(), "Disposable private workspace worker started") {
 		t.Fatal("actual startup verification not observed")
 	}
-	if !x.workspaceWrite.Load() || !x.workspaceEdited.Load() || x.chatCalls.Load() < 4 {
-		t.Fatal("actual agent tool round trips not observed")
+	if !x.workspaceWrite.Load() || !x.workspaceEdited.Load() || x.chatCalls.Load() < 8 || !cancelled {
+		t.Fatal("actual two-team tool round trips or queued cancellation not observed")
 	}
+	idsA, usageA := verifyLiveTeamResult(t, ctx, admin, policy, node, f, results, first, second.Scope, firstBridge)
+	idsB, usageB := verifyLiveTeamResult(t, ctx, admin, policy, node, f, results, second, first.Scope, secondBridge)
+	if usageA.ReleasedAt.After(*usageB.ReservedAt) {
+		t.Fatal("worker reserved second task before first cleanup released capacity")
+	}
+	var cancelledUsage model.ExecutionUsage
+	combinedMust(t, f.f.db.Take(&cancelledUsage, "execution_id = ?", waiting.Ref.ExecutionID).Error)
+	if cancelledUsage.EndReason != model.UsageCancelledBeforeClaim || cancelledUsage.Outcome != model.Cancelled || cancelledUsage.ReservedAt != nil || cancelledUsage.AllocatedMicros == nil || *cancelledUsage.AllocatedMicros != 0 || cancelledUsage.OwnerID != waiting.Scope.Owner || cancelledUsage.TeamID != waiting.Scope.Team {
+		t.Fatal("queued cancellation charged compute or was attributed incorrectly")
+	}
+	var count int64
+	combinedMust(t, f.f.db.Model(&model.WorkerLease{}).Where("execution_id = ? OR phase <> ?", waiting.Ref.ExecutionID, "terminal").Count(&count).Error)
+	if count != 0 {
+		t.Fatal("unexpected live reservation or preclaim cancellation lease")
+	}
+	combinedMust(t, f.f.db.Model(&model.ExecutionUsage{}).Count(&count).Error)
+	if count != 3 {
+		t.Fatal("not exactly one compute receipt per submitted task")
+	}
+	combinedMust(t, f.f.db.Model(&model.ExecutionArtifact{}).Count(&count).Error)
+	if count != 2 {
+		t.Fatal("cancelled task retained an artifact or completed artifact missing")
+	}
+	var aliceCursor, bobCursor model.SchedulingCursor
+	combinedMust(t, f.f.db.Take(&aliceCursor, "team_id = ? AND owner_id = ?", first.Scope.Team, uuid.Nil).Error)
+	combinedMust(t, f.f.db.Take(&bobCursor, "team_id = ? AND owner_id = ?", second.Scope.Team, uuid.Nil).Error)
+	if !aliceCursor.LastClaimedAt.Before(bobCursor.LastClaimedAt) {
+		t.Fatal("durable fair scheduling cursors were not advanced in order")
+	}
+	pods, e := admin.CoreV1().Pods(policy.Namespace).List(ctx, meta.ListOptions{})
+	combinedMust(t, e)
+	secrets, e := admin.CoreV1().Secrets(policy.Namespace).List(ctx, meta.ListOptions{})
+	combinedMust(t, e)
+	if len(pods.Items) != 0 || len(secrets.Items) != 0 {
+		t.Fatal("worker retained pods or secrets")
+	}
+	ids := append(idsA, idsB...)
+	seen := map[string]bool{}
+	for _, id := range ids {
+		if seen[id] {
+			t.Fatal("two sessions reused container identity")
+		}
+		seen[id] = true
+	}
+	if len(ids) != 8 || f.unexpected.Load() != 0 {
+		t.Fatal("incorrect runtime evidence or unexpected upstream operation")
+	}
+	combinedMust(t, os.WriteFile(receiptsPath, []byte(strings.Join(ids, "\n")+"\n"), 0600))
+	t.Log("Actual private worker completed both teams' distinct source/Jira/model tasks, fair turn, owner-only artifacts, queued cancellation, exactly-once usage and exact grant/storage cleanup")
+}
+
+func verifyLiveTeamResult(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, node string, f *githubBrokerFixture, results *artifact.ResultStore, c liveTeamCase, foreign model.Scope, bridgeID string) ([]string, model.ExecutionUsage) {
+	t.Helper()
+	ref := c.Ref
 	var row model.ExecutionWorkspace
 	combinedMust(t, f.f.db.Take(&row, "execution_id = ?", ref.ExecutionID).Error)
-	if !row.AgentJiraEnabled || row.FinalizedAt == nil || row.ReclaimedAt == nil || row.ArtifactID == nil || row.ClaimUID == "" || row.PVUID == "" || row.OwnerID != f.f.alice.Owner || row.TeamID != f.f.alice.Team {
+	if !row.AgentJiraEnabled || row.FinalizedAt == nil || row.ReclaimedAt == nil || row.ArtifactID == nil || row.ClaimUID == "" || row.PVUID == "" || row.OwnerID != c.Scope.Owner || row.TeamID != c.Scope.Team || row.AgentModelAlias != c.ModelAlias {
 		t.Fatal("worker did not produce final durable allocation and artifact")
 	}
 	var phases []model.WorkspacePhase
@@ -369,12 +486,22 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 			t.Fatal("result published before exact capability revocation")
 		}
 	}
-	got, e := results.Get(ctx, f.f.alice, ref.ExecutionID)
+	got, e := results.Get(ctx, c.Scope, ref.ExecutionID)
 	combinedMust(t, e)
-	if got.BaseCommit != f.a.commit || got.BaseTree != f.a.tree || got.ResultTree == f.a.tree || !bytes.Contains(got.Patch, []byte("DELEGROVE_WORKSPACE_UPDATED")) || len(got.Changes) != 1 || got.Changes[0].Path != "nested/source.txt" || !strings.Contains(got.TestOutput, "Synthetic tool result verified") || !strings.Contains(got.TestOutput, "Synthetic Jira tool result verified") || !strings.Contains(got.TestOutput, "DELEGROVE_JIRA_SYNTHETIC") || strings.Contains(got.TestOutput, jiraAliceFixturePAT) || strings.Contains(got.TestOutput, jiraBobFixturePAT) {
+	foreignRepo, foreignIssue, expectedKey := f.b, "BETA-42", aliceKey
+	if c.Scope == f.f.bob {
+		foreignRepo, foreignIssue, expectedKey = f.a, "ALPHA-42", bobKey
+	}
+	ownSource := "private synthetic source " + c.Repo.binding.Owner
+	foreignSource := "private synthetic source " + foreignRepo.binding.Owner
+	if !bytes.Contains(got.Patch, []byte(ownSource)) || bytes.Contains(got.Patch, []byte(foreignSource)) || strings.Contains(got.TestOutput, foreignIssue) {
+		t.Fatal("cross-team source or Jira content in result")
+	}
+
+	if got.BaseCommit != c.Repo.commit || got.BaseTree != c.Repo.tree || got.ResultTree == c.Repo.tree || !bytes.Contains(got.Patch, []byte(c.Edit)) || len(got.Changes) != 1 || got.Changes[0].Path != "nested/source.txt" || !strings.Contains(got.TestOutput, "Synthetic tool result verified") || !strings.Contains(got.TestOutput, "Synthetic Jira tool result verified") || !strings.Contains(got.TestOutput, "DELEGROVE_JIRA_SYNTHETIC") || !strings.Contains(got.TestOutput, c.IssueKey) || strings.Contains(got.TestOutput, jiraAliceFixturePAT) || strings.Contains(got.TestOutput, jiraBobFixturePAT) {
 		t.Fatal("worker produced wrong candidate")
 	}
-	if _, e = results.Get(ctx, f.f.bob, ref.ExecutionID); e == nil {
+	if _, e = results.Get(ctx, foreign, ref.ExecutionID); e == nil {
 		t.Fatal("other team read worker artifact")
 	}
 	download := func(scope model.Scope, want int) []byte {
@@ -387,23 +514,23 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 		}
 		return w.Body.Bytes()
 	}
-	if !bytes.Equal(download(f.f.alice, http.StatusOK), got.Patch) {
+	if !bytes.Equal(download(c.Scope, http.StatusOK), got.Patch) {
 		t.Fatal("owner browser patch differs")
 	}
-	download(f.f.bob, http.StatusNotFound)
+	download(foreign, http.StatusNotFound)
 	patchFile := filepath.Join(t.TempDir(), "worker.patch")
 	combinedMust(t, os.WriteFile(patchFile, got.Patch, 0600))
-	fixtureGit(t, f.a.root, "apply", "--index", patchFile)
-	edited, e := os.ReadFile(filepath.Join(f.a.root, "nested", "source.txt"))
+	fixtureGit(t, c.Repo.root, "apply", "--index", patchFile)
+	edited, e := os.ReadFile(filepath.Join(c.Repo.root, "nested", "source.txt"))
 	combinedMust(t, e)
-	if string(edited) != "DELEGROVE_WORKSPACE_UPDATED\n" || f.unexpected.Load() != 0 {
+	if string(edited) != c.Edit || f.unexpected.Load() != 0 {
 		t.Fatal("incorrect patch apply or unexpected upstream operation")
 	}
 	var inferenceRows []model.InferenceAttempt
 	combinedMust(t, f.f.db.Where("execution_id = ?", ref.ExecutionID).Find(&inferenceRows).Error)
 	completed := 0
 	for _, a := range inferenceRows {
-		if a.OwnerID != f.f.alice.Owner || a.TeamID != f.f.alice.Team || a.SessionID != ref.SessionID || a.GatewayUser != "alice-upstream" || a.GatewayTeam != "alpha" {
+		if a.OwnerID != c.Scope.Owner || a.TeamID != c.Scope.Team || a.SessionID != ref.SessionID || a.GatewayUser != c.GatewayUser || a.GatewayTeam != c.GatewayTeam || a.ModelAlias != c.ModelAlias || a.GatewayTarget != c.GatewayTarget || a.GatewayKeyDigest != digestKey(expectedKey) {
 			t.Fatal("incorrect inference attribution")
 		}
 		if a.State == "completed" && a.GatewayCallID != nil {
@@ -419,13 +546,6 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 	if _, e = admin.CoreV1().PersistentVolumes().Get(ctx, row.PVName, meta.GetOptions{}); !apierrors.IsNotFound(e) {
 		t.Fatal("worker retained PV")
 	}
-	pods, e := admin.CoreV1().Pods(policy.Namespace).List(ctx, meta.ListOptions{})
-	combinedMust(t, e)
-	secrets, e := admin.CoreV1().Secrets(policy.Namespace).List(ctx, meta.ListOptions{})
-	combinedMust(t, e)
-	if len(pods.Items) != 0 || len(secrets.Items) != 0 {
-		t.Fatal("worker retained pods or secrets")
-	}
 	var mcp model.MCPBudget
 	combinedMust(t, f.f.db.Take(&mcp, "execution_id = ?", ref.ExecutionID).Error)
 	if mcp.Calls != 1 || mcp.ActiveID != nil {
@@ -433,17 +553,19 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 	}
 	var invocation model.MCPInvocation
 	combinedMust(t, f.f.db.Take(&invocation, "execution_id = ?", ref.ExecutionID).Error)
-	if invocation.OwnerID != f.f.alice.Owner || invocation.TeamID != f.f.alice.Team || invocation.SessionID != ref.SessionID || invocation.Fence != ref.Fence || invocation.Tool != JiraGetIssueTool || invocation.Outcome != "succeeded" || invocation.FinishedAt == nil {
+	if invocation.OwnerID != c.Scope.Owner || invocation.TeamID != c.Scope.Team || invocation.SessionID != ref.SessionID || invocation.Fence != ref.Fence || invocation.Tool != JiraGetIssueTool || invocation.Outcome != "succeeded" || invocation.FinishedAt == nil {
 		t.Fatal("missing scoped sanitized Jira audit receipt")
 	}
 
-	var count int64
-	combinedMust(t, f.f.db.Model(&model.ExecutionUsage{}).Where("execution_id = ?", ref.ExecutionID).Count(&count).Error)
-	if count != 1 {
-		t.Fatal("worker did not commit exactly one usage receipt")
+	var usage model.ExecutionUsage
+	combinedMust(t, f.f.db.Take(&usage, "execution_id = ?", ref.ExecutionID).Error)
+	if usage.OwnerID != c.Scope.Owner || usage.TeamID != c.Scope.Team || usage.SessionID != ref.SessionID || usage.EndReason != model.UsageCompleted || usage.Outcome != model.Succeeded || usage.ReservedAt == nil || usage.WorkStartedAt == nil || usage.AllocatedMicros == nil || *usage.AllocatedMicros <= 0 || usage.QueueWaitMicros == nil || *usage.QueueWaitMicros < 0 {
+		t.Fatal("missing or wrongly attributed compute usage receipt")
 	}
-	combinedMust(t, os.WriteFile(receiptsPath, []byte(strings.Join(ids, "\n")+"\n"), 0600))
-	t.Log("Actual private worker startup, queued claim, synthetic OpenCode Jira read and edit, owner-only artifact and exact grant/storage cleanup passed")
+	f.f.request(t, foreign, "GET", "/odata/Sessions("+ref.SessionID.String()+")", "", 404)
+	f.f.request(t, c.Scope, "GET", "/odata/Sessions("+ref.SessionID.String()+")", "", 200)
+	t.Logf("Actual %s result, scoped Jira/project and %s gateway receipts, exact patch and cap/storage cleanup verified", c.GatewayTeam, c.ModelAlias)
+	return ids, usage
 }
 
 func TestWorkspaceProcessRoleFixture(t *testing.T) {
