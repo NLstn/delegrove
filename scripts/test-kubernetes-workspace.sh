@@ -251,6 +251,9 @@ observer=$!
 go test -v ./internal/sandbox/kubernetes -run '^TestWorkspaceLiveCSI$' -count=1 -timeout=10m
 test -f "$tmp/runsc-observed"
 echo "Trusted node observed actual runsc runtime for the CSI workspace fixture"
+# Independently qualify fail-closed CEL against actual Kubernetes and
+# scoped service-account tokens; created Pods stay gated and no payload runs.
+go test -v ./internal/sandbox/kubernetes -run '^TestWorkspaceRuntimeAdmissionAPIServer$' -count=1 -timeout=4m
 
 
 # Full private stage -> actual pinned OpenCode edit -> collector test.
