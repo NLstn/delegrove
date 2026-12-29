@@ -154,6 +154,10 @@ skipped rows rather than modifying tables directly.
 
 ## Go/no-go and human security review
 
+The frozen [disposable pilot qualification report](pilot-qualification.md)
+indexes exact #116 hosted evidence, measurements, acceptance boundaries and
+review starting points. It does not check these boxes for another installation.
+
 Do not enable real-user or private-repository workspace assignment until
 all of the following are satisfied on the exact candidate build and
 installation:
@@ -179,10 +183,10 @@ installation:
 - [ ] Reproduce the synthetic two-team scenario: distinct source repositories,
   approved profiles/models, Jira project rights and owner/team usage; fair
   scheduling, owner-only patches, cancellation before claim and no upstream
-  writes. CI for [#103](https://github.com/NLstn/delegrove/pull/103) exercised
-  the actual guarded private worker for both tasks, with eight exact runsc
-  container identities. Qualification uses synthetic eligible fixture
-  assignment, not a public real task route.
+  writes. The frozen [#116](https://github.com/NLstn/delegrove/pull/116) qualification exercised the installed API and private worker for both teams,
+  including fourteen exact runsc container identities across the full scenario.
+  Qualification uses synthetic eligible fixture assignment, not a public real
+  task route.
 - [ ] Reproduce live authorization revocation and worker-loss recovery with
   actual positive stop, revoked grants, workspace reclamation and exactly
   one terminal usage receipt. Demonstrate another authorized team's task and
