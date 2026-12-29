@@ -212,12 +212,20 @@ privileges. Kubernetes RBAC cannot constrain dynamic ClusterRole creation
 and deletion to a name prefix. The separately rendered fail-closed Kubernetes
 admission policies constrain cluster-level creates and deletes to the exact
 installation-owned reclaim-reader role and binding shape. They limit the
-manager rather than granting authority. Inspect and install the two policies
-and denying bindings before the management roles; the private controller
-requires completed warning-free type checking and rechecks the exact specs
-with the independent read-only inspector at startup and capability allocation.
+manager rather than granting authority. Three additional policies restrict the
+probe and scoped phase identities to the exact named Pod/Secret authorization,
+isolated, gated phase shapes with the exact three distinct reviewed image
+digests in `RuntimeImages` and phase-specific local mounts.
+They deny Pod image mutation and arbitrary Secret creation. Set the sandbox
+namespace's `delegrove.io/workspace-runtime-uid` label to its actual UID
+during trusted provisioning; the independent inspector checks both the label
+and UID. CEL checks the pinned label, not the actual namespace UID.
+Inspect and install all five policies and denying bindings before the
+management roles; the private controller requires completed warning-free
+type checking and rechecks the exact specs at startup and capability allocation.
 The guard does not replace the dedicated runner cluster, per-execution journal,
-or remaining namespaced Pod admission qualification. Drain and positively
+resource quota or preactivation resource-quantity checks. The manager and
+cluster operators remain trusted; CEL does not enforce exact resource quantities. Drain and positively
 revoke existing capabilities before upgrading from older objects without
 installation labels; never hand-label an existing grant to bypass
 reconciliation. Inspect and provision the roles and identities explicitly. Run the managed migration,
