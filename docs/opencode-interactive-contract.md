@@ -86,14 +86,15 @@ overlap or a malformed/inconsistent settled prefix yields an explicit
 continuity gap. An initial prompt not yet delivered must not advance an
 anchor; delivery can be reconciled in a bounded wait.
 
-The plan has no side effects; the future private bridge must send all
+The plan has no side effects; the private bridge sends all
 completed messages under independently authenticated journal scope and
-durably acknowledge the next anchor only when their append has succeeded.
+durably acknowledges the next anchor only when their append has succeeded.
 If an ACK is lost, the same old anchor yields the same stable IDs and exact
 whole-message parts for encrypted journal deduplication. No volatile delta or
-source ID becomes a public SSE ID. Permission decisions, lifecycle outcomes
-and durable command admission still need separate typed, policy-checked
-transport and storage. This is not a trusted worker outcome or terminal
+source ID becomes a public SSE ID. Permission decisions and durable command admission use separate typed,
+policy-checked transport and storage. Native creation/anchor recovery
+is durably bound to the exact runtime generation. Lifecycle outcomes
+and owner finish still need an independent trusted witness. This is not a trusted worker outcome or terminal
 receipt.
 
 The actual pinned CLI fixture now verifies stable completed-message identity
