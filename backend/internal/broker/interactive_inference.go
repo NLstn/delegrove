@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/capacity"
+	"github.com/nlstn/delegrove/backend/internal/interactive"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	"github.com/nlstn/delegrove/backend/internal/runtimegrant"
 	"gorm.io/gorm"
@@ -54,6 +55,9 @@ func (b *Broker) interactiveInference(ctx context.Context, keys *runtimegrant.Ru
 			return ErrDenied
 		}
 		ref := current.auth.pin.Binding.Scope
+		if interactive.CheckInteractiveActivity(tx, interactive.Scope{SessionID: ref.SessionID, ExecutionID: ref.ExecutionID, OwnerID: ref.OwnerID, TeamID: ref.TeamID, Fence: ref.Fence}) != nil {
+			return ErrDenied
+		}
 		frozen, e := model.CheckSessionEnvironment(tx, ref.SessionID, scope)
 		if e != nil || frozen.Manifest.ModelAlias != pin.Alias {
 			return ErrDenied
