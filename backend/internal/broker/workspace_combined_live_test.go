@@ -141,16 +141,23 @@ func combinedFixtureServer(t *testing.T, target string, ip net.IP, factory func(
 // synthetic lease; this is not the public dispatcher or production worker
 // process. Every subsequent Kubernetes, TLS, journal and artifact receipt
 // is real. Only synthetic GitHub and model gateways are contacted.
-func TestWorkspaceLiveCombinedSession(t *testing.T) { testWorkspaceLiveSession(t, false) }
+func TestWorkspaceLiveCombinedSession(t *testing.T) { testWorkspaceLiveSession(t, false, false) }
 
 func TestWorkspaceLiveWorkerProcess(t *testing.T) {
 	if os.Getenv("DELEGROVE_WORKSPACE_LIVE_PROCESS_NODE") == "" {
 		t.Skip("requires disposable worker process fixture")
 	}
-	testWorkspaceLiveSession(t, true)
+	testWorkspaceLiveSession(t, true, false)
 }
 
-func testWorkspaceLiveSession(t *testing.T, process bool) {
+func TestWorkspaceLiveInstalledPilot(t *testing.T) {
+	if os.Getenv("DELEGROVE_WORKSPACE_LIVE_INSTALLED") != "1" {
+		t.Skip("requires disposable installed pilot fixture")
+	}
+	testWorkspaceLiveSession(t, true, true)
+}
+
+func testWorkspaceLiveSession(t *testing.T, process, installed bool) {
 	path := os.Getenv("DELEGROVE_WORKSPACE_FIXTURE_KUBECONFIG")
 	receiptsPath := os.Getenv("DELEGROVE_WORKSPACE_LIVE_RECEIPTS")
 	if receiptsPath == "" {
@@ -222,8 +229,13 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 		}
 		return ip
 	}
-	phaseIP := gatewayIP("artifact", os.Getenv("DELEGROVE_WORKSPACE_LIVE_PHASE_IP"))
-	inferenceIP := gatewayIP("broker", os.Getenv("DELEGROVE_WORKSPACE_LIVE_INFERENCE_IP"))
+	var phaseIP, inferenceIP net.IP
+	if installed {
+		phaseIP, inferenceIP = installedChartRelays(t, ctx, admin, gatewayNS, run)
+	} else {
+		phaseIP = gatewayIP("artifact", os.Getenv("DELEGROVE_WORKSPACE_LIVE_PHASE_IP"))
+		inferenceIP = gatewayIP("broker", os.Getenv("DELEGROVE_WORKSPACE_LIVE_INFERENCE_IP"))
+	}
 	if phaseIP.Equal(inferenceIP) {
 		t.Fatal("distinct gateway endpoints required")
 	}
@@ -260,14 +272,24 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 	combinedMust(t, e)
 	combinedMust(t, policy.ValidateRuntimeClass(rc))
 	controllerNS := "delegrove-workspace-control-" + suffix
+	trustedNS := "delegrove-workspace-manager-" + suffix
+	if installed {
+		trustedNS = "delegrove-trusted-installed-" + suffix
+		_, e = admin.CoreV1().Namespaces().Create(ctx, &core.Namespace{ObjectMeta: meta.ObjectMeta{Name: trustedNS, Labels: map[string]string{"pod-security.kubernetes.io/enforce": "restricted", "pod-security.kubernetes.io/enforce-version": "v1.35"}}}, meta.CreateOptions{})
+		combinedMust(t, e)
+	}
+	actorNS := controllerNS
+	if installed {
+		actorNS = trustedNS
+	}
 	controlNS, e := admin.CoreV1().Namespaces().Create(ctx, &core.Namespace{ObjectMeta: meta.ObjectMeta{Name: controllerNS, Labels: map[string]string{"delegrove.io/workspace-control": "true"}}}, meta.CreateOptions{})
 	combinedMust(t, e)
 	as := func(account string) *kubernetes.Clientset {
 		t.Helper()
-		_, e := admin.CoreV1().ServiceAccounts(controllerNS).Create(ctx, &core.ServiceAccount{ObjectMeta: meta.ObjectMeta{Name: account}}, meta.CreateOptions{})
+		_, e := admin.CoreV1().ServiceAccounts(actorNS).Create(ctx, &core.ServiceAccount{ObjectMeta: meta.ObjectMeta{Name: account}}, meta.CreateOptions{})
 		combinedMust(t, e)
 		c := rest.CopyConfig(cfg)
-		c.Impersonate = rest.ImpersonationConfig{UserName: "system:serviceaccount:" + controllerNS + ":" + account, Groups: []string{"system:serviceaccounts", "system:serviceaccounts:" + controllerNS, "system:authenticated"}}
+		c.Impersonate = rest.ImpersonationConfig{UserName: "system:serviceaccount:" + actorNS + ":" + account, Groups: []string{"system:serviceaccounts", "system:serviceaccounts:" + actorNS, "system:authenticated"}}
 		client, e := kubernetes.NewForConfig(c)
 		combinedMust(t, e)
 		return client
@@ -302,20 +324,33 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 	// Same database, scope and vault for the synthetic provider adapters.
 	var x *inferenceFixture
 	var m *mcpFixture
-	if process {
-		m = makeMCPFixture(t)
+	var f *githubBrokerFixture
+	var upstreams *installedProviders
+	if installed {
+		host, _, e := net.SplitHostPort(os.Getenv("DELEGROVE_WORKSPACE_LIVE_PHASE_TARGET"))
+		combinedMust(t, e)
+		if ip := net.ParseIP(host); ip == nil || !ip.IsPrivate() {
+			t.Fatal("wrong installed fixture bridge")
+		}
+		m, f, upstreams = makeInstalledProviders(t, host, os.Getenv("DELEGROVE_WORKSPACE_LIVE_BAO"))
 		x = m.inferenceFixture
 	} else {
-		x = makeInferenceFixture(t)
+		if process {
+			m = makeMCPFixture(t)
+			x = m.inferenceFixture
+		} else {
+			x = makeInferenceFixture(t)
+		}
+		x.f.b = x.broker
+		f = makeGitHubBrokerFixtureOn(t, x.f)
 	}
-	x.f.b = x.broker
-	f := makeGitHubBrokerFixtureOn(t, x.f)
 	b := f.f.b
 	f.put(t, f.f.alice, 0, githubAliceToken)
 	f.put(t, f.f.bob, 0, githubBobToken)
 	controlDB := f.f.db
+	var controlRole, controlDSN string
 	if process {
-		controlDB, _ = processControlDB(t, f.f.db)
+		controlDB, controlRole, controlDSN = processControlDBWithDSN(t, f.f.db)
 		private, e := newBroker(controlDB, b.vault, b.policy, b.http.Transport)
 		combinedMust(t, e)
 		private.github = b.github // same synthetic provider and TLS fixture only
@@ -361,7 +396,7 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 		combinedMust(t, j.PlanAllocation(ctx, r, allocation))
 	}
 	storageActor := as("provisioner")
-	roles, e := kube.WorkspaceAccessObjects(allocation, controllerNS, "provisioner")
+	roles, e := kube.WorkspaceAccessObjects(allocation, actorNS, "provisioner")
 	combinedMust(t, e)
 	for _, o := range roles {
 		createRole(o)
@@ -424,14 +459,17 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 	combinedMust(t, e)
 	resultStore, e := artifact.NewResultStore(controlDB, artifact.ResultKeyring{Active: "combined-fixture", Keys: map[string][]byte{"combined-fixture": key}}, b.github, b.GitHubCredentials(), artifact.DefaultResultConfig())
 	combinedMust(t, e)
-	phaseServerCA := combinedFixtureServer(t, os.Getenv("DELEGROVE_WORKSPACE_LIVE_PHASE_TARGET"), phaseIP,
-		func(addr string, identity tls.Certificate) (*http.Server, error) {
-			return NewWorkspaceTransferServer(addr, identity, phaseCA.cert, b, parent, resultStore)
-		})
-	inferenceServerCA := combinedFixtureServer(t, os.Getenv("DELEGROVE_WORKSPACE_LIVE_INFERENCE_TARGET"), inferenceIP,
-		func(addr string, identity tls.Certificate) (*http.Server, error) {
-			return NewPrivateInferenceServer(addr, identity, workloadCA.cert, b)
-		})
+	var phaseServerCA, inferenceServerCA []byte
+	if !installed {
+		phaseServerCA = combinedFixtureServer(t, os.Getenv("DELEGROVE_WORKSPACE_LIVE_PHASE_TARGET"), phaseIP,
+			func(addr string, identity tls.Certificate) (*http.Server, error) {
+				return NewWorkspaceTransferServer(addr, identity, phaseCA.cert, b, parent, resultStore)
+			})
+		inferenceServerCA = combinedFixtureServer(t, os.Getenv("DELEGROVE_WORKSPACE_LIVE_INFERENCE_TARGET"), inferenceIP,
+			func(addr string, identity tls.Certificate) (*http.Server, error) {
+				return NewPrivateInferenceServer(addr, identity, workloadCA.cert, b)
+			})
+	}
 	provisioner, e := NewProvisioner(b, workloadCA.cert, workloadCA.key, "litellm-personal")
 	combinedMust(t, e)
 	// The static provisioning reader above is separate. All actual phase
@@ -454,9 +492,10 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 	managerClient := admin
 	var verifyManagementAdmission func(context.Context) error
 	if process {
-		trustedNS := "delegrove-workspace-manager-" + suffix
-		_, e := admin.CoreV1().Namespaces().Create(ctx, &core.Namespace{ObjectMeta: meta.ObjectMeta{Name: trustedNS}}, meta.CreateOptions{})
-		combinedMust(t, e)
+		if !installed {
+			_, e = admin.CoreV1().Namespaces().Create(ctx, &core.Namespace{ObjectMeta: meta.ObjectMeta{Name: trustedNS}}, meta.CreateOptions{})
+			combinedMust(t, e)
+		}
 		template := allocation
 		template.ExecutionID, template.LaunchFence, template.SizeMiB = uuid.Nil, 0, 0
 		mgrObjects, e := kube.WorkspaceManagementAccessObjects(template, controllerNS, controlNS.UID, trustedNS, "manager")
@@ -529,7 +568,7 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 		markedNamespace.Labels[kube.WorkspaceRuntimeUIDLabel] = string(ns.UID)
 		_, e = admin.CoreV1().Namespaces().Update(ctx, markedNamespace, meta.UpdateOptions{})
 		combinedMust(t, e)
-		runtimeObjects, e := kube.WorkspaceRuntimeAdmissionObjects(policy, kube.WorkspaceRuntimeImages{Transfer: transferImage, Agent: agentImage, Bridge: bridgeImage}, template, controllerNS, controlNS.UID, controllerNS, "probe")
+		runtimeObjects, e := kube.WorkspaceRuntimeAdmissionObjects(policy, kube.WorkspaceRuntimeImages{Transfer: transferImage, Agent: agentImage, Bridge: bridgeImage}, template, controllerNS, controlNS.UID, actorNS, "probe")
 		combinedMust(t, e)
 		admissionObjects = append(admissionObjects, runtimeObjects...)
 		for _, o := range admissionObjects {
@@ -579,6 +618,10 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 			t.Fatal("unrelated role binding was not rejected by admission")
 		}
 		t.Log("Separate restricted control DB, actual manager and storage-inspection Kubernetes tokens and active fail-closed RBAC admission guard configured")
+	}
+	if installed {
+		runInstalledWorkspacePilot(t, ctx, admin, policy, allocation, controllerNS, controlNS.UID, actorNS, trustedNS, apiAudience, r, controllerCA, workloadCA, phaseCA, key, controlRole, controlDSN, phaseIP, inferenceIP, transferImage, agentImage, bridgeImage, f, m, resultStore, textCatalog, upstreams, receiptsPath, first, second)
+		return
 	}
 	manager := workspace.CapabilityManager{Journal: j, Provider: kube.WorkspaceCapabilityProvider{Core: managerClient.CoreV1(), RBAC: managerClient.RbacV1(), Authorization: managerClient.AuthorizationV1()}, Audience: apiAudience}
 	// The trusted authority serializes management operations in PostgreSQL
