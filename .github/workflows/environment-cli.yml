@@ -8,6 +8,9 @@ on:
       - 'runner/Dockerfile.workspace-agent'
       - 'backend/internal/runner/workspace_agent*.go'
       - 'backend/internal/runner/opencode_server*.go'
+      - 'backend/internal/runner/opencode_reconcile*.go'
+      - 'backend/internal/runner/opencode_journal_contract_test.go'
+      - 'backend/internal/interactive/**'
       - 'backend/cmd/workspace-agent/**'
       - '.github/workflows/environment-cli.yml'
   pull_request:
@@ -17,6 +20,9 @@ on:
       - 'runner/Dockerfile.workspace-agent'
       - 'backend/internal/runner/workspace_agent*.go'
       - 'backend/internal/runner/opencode_server*.go'
+      - 'backend/internal/runner/opencode_reconcile*.go'
+      - 'backend/internal/runner/opencode_journal_contract_test.go'
+      - 'backend/internal/interactive/**'
       - 'backend/cmd/workspace-agent/**'
       - '.github/workflows/environment-cli.yml'
 
