@@ -122,3 +122,32 @@ claim and positive read-only source reconciliation to real private journal
 persistence, then retries the completed-message snapshot against the
 encrypted journal and proves one retained event. The fixture's trusted
 scope callbacks are synthetic, not actual workload or OIDC authorization.
+
+### Narrow read permission projection
+
+The actual pinned pending read request describes one relative resource,
+`marker.txt`. A separate private projection accepts only the qualified
+`read` action, exact runtime permission ID and a bounded list of distinct
+safe relative file names. It rejects absolute paths, parent traversal,
+glob/wildcard syntax, URL and shell-like characters, control/format
+characters, overlong values, unknown actions, and resources that trusted
+credential sanitization would change. It never silently hides part of a
+resource while asking for approval. The projected runtime ID remains
+private; safe names are display data, **not** a proof of path confinement
+or authority. Runtime tool execution remains isolated and broker/provider
+policy independently enforced. The actual pinned pending read and negative
+synthetic projections are tested. Other actions require their own meaningful,
+qualified projection; no generic raw tool-argument relay or persistent
+wildcard decision is introduced.
+
+The revision 5 synthetic fixture persists the qualified native request with
+a server-assigned UUID, admits exactly one owner decision, and claims it
+through the same durable command sequence as messages. Before replying, the
+private client re-reads the exact pending request and compares the resource
+list, checks the trusted current guard and deadline, and accepts only an
+exact 204 reply as positive evidence. It rejects a changed resource,
+foreign session, revoked guard, and an interrupted/absent native request.
+The actual pinned hold/reconnect/approval path records the exact reply and
+continues the model turn. A cancelled request with an unresolved claim
+remains ambiguous rather than prompting another reply. Only synthetic
+callbacks are used here; production authentication and dispatch are disabled.
