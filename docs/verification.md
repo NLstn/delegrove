@@ -204,3 +204,28 @@ gateway spend rows via metadata.litellm_call_id. Actual owner/team and
 execution attribution are asserted, not inferred from HTTP success. The
 mock provider does not charge or contact any live model. Worker-role tests
 deny reads and mutations of the private inference ticket/attempt tables.
+
+### Two-team isolated workspace qualification
+
+The hosted private workspace worker fixture queues a first synthetic task for
+Alice, then an older additional Alice session and a Bob session while the
+first task's collector is active. Each owner has a separate personal profile,
+repository, Jira project and LiteLLM identity/model alias. The fixture
+requires the same actual worker to complete both owners' source-to-patch
+lifecycles and give Bob his fair scheduling turn ahead of the older
+already-served team's queued task before aging can override the fair order.
+Bob cannot cancel Alice's remaining queued session; Alice cancels it through
+the OData action while his execution is reserved. That cancellation must
+retain exactly one zero-compute receipt and no lease or artifact.
+
+The fixture verifies separate pinned input and upstream identities/targets,
+owner-only patch access and native OData ownership, exact patch application
+to each pinned repository, distinct Jira read/audit and inference receipts,
+no cross-team ticket/source content, exactly-once compute usage, no overlapping
+single-worker reservations, durable scheduling cursors, and eight distinct
+actual runsc container identities with positive grant revocation and storage
+reclamation. Local disposable PostgreSQL and native pinned OpenCode tests
+also exercise the distinct Bob model and project path. These are synthetic
+qualification tests, not an authorization to enable public shared workspace
+assignment or use real providers. Revocation of an active session and worker
+interruption remain separate pilot gates.
