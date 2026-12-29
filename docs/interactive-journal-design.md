@@ -1,9 +1,11 @@
 # Private interactive journal design
 
 Status: cryptographic envelope and transactional journal are private
-primitives. Managed schema revision 6 adds a reserved mode and private
-runtime grant to the revision 5 pending permissions, revision 4 command
-admission and revision 3 event journal tables. No public authorized SSE endpoint,
+primitives. Managed schema revision 8 pins the original model connection
+generation; revision 7 adds encrypted native session
+creation intent/checkpoint to the revision 6 mode and runtime grant,
+revision 5 pending permissions, revision 4 command admission and revision
+3 event journal tables. No public authorized SSE endpoint,
 runtime command dispatch or interactive admission is enabled.
 This is the next dependency of [#29](https://github.com/NLstn/delegrove/issues/29),
 not evidence that interactive sessions are ready for a live deployment.
@@ -190,7 +192,7 @@ licenses retry. Native permission UX is not a sandbox or provider security
 boundary. Pending rows can be pruned only after terminal/lease-free seven-day
 retention, in batches of 32; a linked command cannot be pruned first.
 
-All five private tables remain unavailable to the management API and workers.
+All six private tables remain unavailable to the management API and workers.
 The control role may update only the pending decision binding; source, scope,
 expiry and ciphertext are immutable. Real workload and owner authentication,
 trusted canary provisioning, live bridge dispatch, and owner SSE exposure
@@ -304,9 +306,9 @@ without positive evidence the claim remains ambiguous. The bridge
 publishes actual qualified pending reads and whole messages from an
 overlapping completed snapshot, retaining its previous anchor until
 all durable append responses arrive. A lost append ACK retries an
-identical stable source. The bridge's current anchor and selected
-native session are not yet durable across process recovery; a separate
-trusted binding/anchor and explicit finish mechanism remain required.
+identical stable source. The bridge recovers its current native session and settled anchor from
+the encrypted control checkpoint (below). A separate explicit finish
+mechanism remains required.
 
 Actual disposable qualification joins the checksum-pinned OpenCode CLI
 to this real typed TLS transport, independently restricted control
@@ -318,3 +320,127 @@ durable claim (no plaintext response or redispatch), and invalid/foreign
 protocol inputs before provider access. This is a private test listener
 and synthetic active phase receipt, not a chart-installed interactive
 workload or browser ingress. No production dispatch is enabled.
+
+
+### Durable native session creation and settled checkpoint
+
+The private journal admits one creation intent for the exact interactive
+runtime grant generation and current execution/fence before a native
+session can be created. A lost creation response remains ambiguous; it
+does not authorize a new session. A positive exact creation receipt binds
+the private native session ID once; an exact retry returns the existing
+binding, a conflicting native ID fails closed. The separate encrypted
+native binding uses an independent HKDF AEAD/content domain and immutable
+scope/generation/creation ID, retention and CAS revision. Both raw native
+session and source anchor IDs remain encrypted; only the same current
+authenticated bridge may recover them.
+
+The initial source anchor may be established only from the first durably
+acknowledged message command in this execution (positive exact native
+admission). It cannot skip a prior command or reset an existing anchor.
+An advance binds the exact previous revision and anchor to the new
+settled native idle identity and the complete ordered list of durable
+event acknowledgments. The control checks all event sequences after the
+previous watermark are present and contiguous, and each keyed source
+tag matches the exact scoped completed native message. Missing, foreign,
+expired or conflicting receipts fail closed. An exact lost advance ACK
+returns the current checkpoint using its keyed advance evidence. A
+settled native turn with no assistant text may advance without inventing
+an event. The trusted outbound bridge remains responsible for proving
+the complete native snapshot; source runtime output is not authoritative
+workload completion.
+
+Native creation/checkpoint state is separate from events, commands and
+runtime credentials. All six private tables remain unavailable to the
+management API and workers. Only the trusted control may mutate the
+native state/checkpoint ciphertext, never the scope, grant generation,
+creation intent or retention fields. Terminal lease-free retention
+removes at most 32 expired native records without decrypting them or
+resetting the monotonic event/command cursor.
+
+The fixed private transport now has separate creation-intent, positive
+bind, recover, initial anchor and exact advance operations. Every normal
+runtime request carries the exact native session ID inside its canonical
+private payload; the control compares it with the encrypted binding
+inside the journal transaction, independently of source/grant proof.
+A completed append establishes its initial anchor from the first
+acknowledged command in the same transaction if needed. No append before
+that witness is accepted. A restarted bridge reads its existing binding;
+a missing creation response or unbound creating record is ambiguous, not
+permission for another native POST. It derives initial anchor from
+durable first-command state and advances with all exact event receipts.
+The actual pinned CLI/TLS fixture restarts the bridge after message and
+completed append response loss, then after a durable advance ACK loss.
+Only one native create is observed when a positive creation response
+is deliberately lost. The owner/browser route, trusted explicit finish,
+installed interactive runtime and production dispatch remain disabled.
+
+### Reserved interactive Pod and credential issuance
+
+The separate reserved-mode Pod plan uses the existing gated admission,
+exclusive writable workspace claim, restricted container identities and
+budgeted runtime class. Its immutable digest includes the run mode,
+exact installation, private interactive issuer and approved control origin.
+The native agent sees its input plus the local inference capability and
+native Basic password. The separate trusted sidecar has only those local
+capabilities and its dedicated client key/certificate, server CA and
+interactive bearer; it cannot mount the task workspace, scratch or input.
+No ordinary inference ticket, reusable provider credential or service
+account token is projected. The initial plan reserves 150 millicores and
+96 MiB of memory for the trusted sidecar and requires at least 350
+millicores / 384 MiB total, within the original storage and 600-second
+budget. Both native and inference addresses are fixed numeric loopback.
+
+The private controller issuer requires the current directly authenticated
+controller certificate, exact original holder/fence and positively
+activated reserved phase. The independently restricted coordinator records
+a one-time credential request; the signer cannot fabricate that intent.
+The signer atomically commits the dedicated leaf digest/expiry and immutable runtime
+grant generation before returning the derived capabilities. The CSR
+must be empty-subject P256 without extensions; the server constructs the
+exact purpose-specific URI. The signing key is separate from controller,
+transfer and ordinary workload authorities. An uncertain issuance
+response cannot be repeated. The immutable Secret provider independently
+validates the exact leaf/issuer/Pod/execution/installation, input digest,
+distinct purpose capabilities and the exact plan before projection.
+Read-only recovery and deletion use the same receipt, not another issuance.
+
+The synthetic control fixture exercises actual mTLS issuance, CSR and
+holder rejection, duplicate issuance denial, native workload proof and
+restricted journal roles. Pod projection and cleanup are separately
+qualified against the strict fake Kubernetes API. The reserved executable,
+actual installed interactive Pod, production signer wiring and explicit
+finish are not enabled by these changes.
+
+### Dedicated model transport
+
+Every newly issued interactive runtime pins the exact approved LiteLLM
+connection ID, revision, vault generation, policy digest and frozen
+model alias in its immutable runtime grant, inside the issuance
+transaction. Older private grants have no model pin and cannot use
+inference. No ordinary inference ticket is created, repurposed or
+renewed. Model discovery may occur before native creation, but chat
+requires a positively bound native session for the exact current grant.
+The dedicated interactive mTLS listener accepts only model discovery
+and strict streaming chat completions in addition to the fixed typed
+journal protocol. No MCP or generic proxy route is allowed.
+
+Each model request independently checks the exact active scope, current
+original GitHub source entitlement, interactive proof and original
+model connection generation. Vault/provider verification, stream
+cancellation, model alias validation, redaction and exact spend
+attribution use the same narrow transport code as one-shot inference,
+not its authorization mechanism. A connection rotation, revocation,
+expired lease or source denial does not pick up a new provider key;
+the gateway stream is cancelled and no successful DONE is emitted.
+The loopback bridge exposes only the independent local capability,
+never the private mTLS credential or bearer.
+
+The disposable actual pinned native CLI now uses the real private
+loopback inference bridge, dedicated mTLS runtime handler, and
+synthetic TLS LiteLLM protocol fixture for its read tool and final
+text (not a local provider shortcut). Exact connection generation and
+call attribution, wrong model/purpose/MCP rejection, unbound chat
+denial, rotation during a held stream and zero one-shot tickets are
+also tested. No external model usage, live dispatch or installed
+interactive runtime is enabled.
