@@ -538,6 +538,7 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 		return map[string]any{"cidr": ip.String() + "/32", "port": port, "protocol": "TCP"}
 	}
 	upstreamEgress = append(upstreamEgress, endpointRule(upstreams.vaultEndpoint.URL), endpointRule(m.gateway.URL), endpointRule(m.jira.URL))
+	browserAPI := startInstalledAPI(t, ctx, admin, trustedNS, kubeconfig, kubeContext, helm, image, upstreams, f, key, upstreamEgress)
 	// The same reviewed probe identity is used by independently verified
 	// processes with independently issued short-lived tokens; static storage,
 	// manager and inspection identities stay separate.
@@ -724,7 +725,7 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 		t.Log("Minted distinct installed successor controller credential after actual worker death")
 		return successor, abandoned.ExpiresAt
 	}
-	verifyInstalledPilotTasks(t, ctx, admin, policy, node, f, m, results, receiptsPath, first, second, func() {
+	verifyInstalledPilotTasks(t, ctx, admin, policy, node, f, m, results, receiptsPath, first, second, browserAPI, func() {
 		p := installedReadyPod(t, ctx, admin, trustedNS, release, "worker")
 		if p.UID != originalWorker.UID || p.Status.ContainerStatuses[0].ContainerID != originalWorker.Status.ContainerStatuses[0].ContainerID {
 			t.Fatal("actual installed worker unexpectedly replaced")
@@ -753,10 +754,11 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 	t.Log("Actual installed private chart completed two isolated synthetic team tasks using real TLS OpenBao, fixed-host synthetic GitHub, model and Jira, own approved text, active revocation, actual installed worker loss and exact cleanup")
 }
 
-func verifyInstalledPilotTasks(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, node string, f *githubBrokerFixture, m *mcpFixture, results *artifact.ResultStore, receiptsPath string, first, second liveTeamCase, ready func(), recoverWorker func(liveTeamCase, model.WorkerLease) (uuid.UUID, time.Time)) {
+func verifyInstalledPilotTasks(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, node string, f *githubBrokerFixture, m *mcpFixture, results *artifact.ResultStore, receiptsPath string, first, second liveTeamCase, browserAPI *installedAPI, ready func(), recoverWorker func(liveTeamCase, model.WorkerLease) (uuid.UUID, time.Time)) {
 	t.Helper()
 	ref := first.Ref
 	x := m.inferenceFixture
+	admit := func(c liveTeamCase, body []byte) []byte { return browserAPI.admit(t, c, body) }
 	var waiting liveTeamCase
 	var queued, cancelled bool
 	poll := func(c liveTeamCase, isFirst bool) string {
@@ -789,8 +791,8 @@ func verifyInstalledPilotTasks(t *testing.T, ctx context.Context, admin *kuberne
 					combinedMust(t, err)
 				}
 				if err == nil && collector.ActivatedAt != nil {
-					waiting = queueLiveTeamCase(t, f, first, ref.Binding, ref.HolderID)
-					second = queueLiveTeamCase(t, f, second, ref.Binding, ref.HolderID)
+					waiting = queueLiveTeamCase(t, f, first, ref.Binding, ref.HolderID, admit)
+					second = queueLiveTeamCase(t, f, second, ref.Binding, ref.HolderID, admit)
 					if !waiting.CreatedAt.Before(second.CreatedAt) {
 						t.Fatal("fairness fixture needs older queued Alice task")
 					}
@@ -829,8 +831,8 @@ func verifyInstalledPilotTasks(t *testing.T, ctx context.Context, admin *kuberne
 					if execution.StartedAt == nil || execution.StartedAt.Before(waiting.CreatedAt) || execution.StartedAt.Sub(waiting.CreatedAt) >= 2*time.Minute {
 						t.Fatal("fairness fixture crossed the queue aging boundary")
 					}
-					f.f.request(t, second.Scope, "POST", "/odata/Sessions("+waiting.Ref.SessionID.String()+")/Delegrove.Cancel", "{}", 404)
-					f.f.request(t, waiting.Scope, "POST", "/odata/Sessions("+waiting.Ref.SessionID.String()+")/Delegrove.Cancel", "{}", 204)
+					browserAPI.requestBody(t, "POST", "/odata/Sessions("+waiting.Ref.SessionID.String()+")/Delegrove.Cancel", browserAPI.bob, second.Scope.Team, []byte("{}"), 404)
+					browserAPI.requestBody(t, "POST", "/odata/Sessions("+waiting.Ref.SessionID.String()+")/Delegrove.Cancel", browserAPI.alice, waiting.Scope.Team, []byte("{}"), 204)
 					cancelled = true
 					t.Log("Bob received the fair turn ahead of Alice's older queued task; Alice cancelled her own unclaimed task")
 				}
@@ -884,6 +886,7 @@ func verifyInstalledPilotTasks(t *testing.T, ctx context.Context, admin *kuberne
 	}
 	idsA, usageA := verifyLiveTeamResult(t, ctx, admin, policy, node, f, results, first, second.Scope, firstBridge)
 	idsB, usageB := verifyLiveTeamResult(t, ctx, admin, policy, node, f, results, second, first.Scope, secondBridge)
+	browserAPI.verifyCompleted(t, first, second, results, ctx)
 	if usageA.ReleasedAt.After(*usageB.ReservedAt) {
 		t.Fatal("worker reserved second task before first cleanup released capacity")
 	}
@@ -898,13 +901,14 @@ func verifyInstalledPilotTasks(t *testing.T, ctx context.Context, admin *kuberne
 	if !aliceCursor.LastClaimedAt.Before(bobCursor.LastClaimedAt) {
 		t.Fatal("durable fair scheduling cursors were not advanced in order")
 	}
-	revoked := queueLiveTeamCase(t, f, first, ref.Binding, ref.HolderID)
+	revoked := queueLiveTeamCase(t, f, first, ref.Binding, ref.HolderID, admit)
 	hold := newHeldInferenceFixture(revoked.Ref.ExecutionID)
 	x.hold.Store(hold)
 	joined := false
 	idsRevoked := verifyRevokedLiveCase(t, ctx, admin, policy, node, f, results, first, second, revoked, hold, nil, &joined, func() string { return "installed chart worker" })
+	browserAPI.verifyRevoked(t, first, second)
 	ready()
-	lost := queueLiveTeamCase(t, f, second, ref.Binding, ref.HolderID)
+	lost := queueLiveTeamCase(t, f, second, ref.Binding, ref.HolderID, admit)
 	lostHold := newHeldInferenceFixture(lost.Ref.ExecutionID)
 	x.hold.Store(lostHold)
 	lostBridge, leaseBefore := observeHeldLiveCase(t, ctx, admin, policy, f, lost, lostHold, nil, &joined, func() string { return "installed chart worker" })
@@ -947,5 +951,6 @@ func verifyInstalledPilotTasks(t *testing.T, ctx context.Context, admin *kuberne
 	}{
 		{"alpha-success", first.Ref.ExecutionID}, {"beta-success", second.Ref.ExecutionID}, {"preclaim-cancel", waiting.Ref.ExecutionID}, {"active-revoke", revoked.Ref.ExecutionID}, {"worker-lost", lost.Ref.ExecutionID},
 	})
+	browserAPI.logout(t, second)
 	combinedMust(t, os.WriteFile(receiptsPath, []byte(strings.Join(ids, "\n")+"\n"), 0600))
 }
