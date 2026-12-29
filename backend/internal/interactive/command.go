@@ -181,10 +181,29 @@ func (j *Journal) AdmitMessage(ctx context.Context, guard MessageOwnerGuard, id 
 // prompts for this execution remain blocked until the source admission can
 // be independently reconciled or the execution is terminated.
 func (j *Journal) ClaimMessage(ctx context.Context, guard LiveGuard) (*MessageDelivery, error) {
+	delivery, err := j.claimCommand(ctx, guard, nil, false)
+	if err != nil || delivery == nil {
+		return nil, err
+	}
+	return delivery.Message, nil
+}
+
+// ClaimCommand is the single ordered claim operation for both messages and
+// qualified once/reject decisions. Never skip a queued command by kind.
+func (j *Journal) ClaimCommand(ctx context.Context, guard LiveGuard, canaries [][]byte) (*CommandDelivery, error) {
+	return j.claimCommand(ctx, guard, canaries, true)
+}
+
+type CommandDelivery struct {
+	Message    *MessageDelivery
+	Permission *PermissionDelivery
+}
+
+func (j *Journal) claimCommand(ctx context.Context, guard LiveGuard, canaries [][]byte, allowPermission bool) (*CommandDelivery, error) {
 	if guard == nil {
 		return nil, ErrDenied
 	}
-	var out *MessageDelivery
+	var out *CommandDelivery
 	err := j.transaction(ctx, func(tx *gorm.DB) error {
 		scope, err := guard(tx)
 		if err != nil || !scope.valid() {
@@ -224,15 +243,31 @@ func (j *Journal) ClaimMessage(ctx context.Context, guard LiveGuard) (*MessageDe
 		if row.State == "claimed" {
 			return ErrAmbiguous
 		}
-		text, err := j.keys.openMessage(row, scope, now)
-		if err != nil {
-			return err
+		var delivery CommandDelivery
+		switch row.Kind {
+		case messageKind:
+			text, err := j.keys.openMessage(row, scope, now)
+			if err != nil {
+				return err
+			}
+			delivery.Message = &MessageDelivery{row.ID, row.Sequence, runtimeMessageID(row.ID), text, row.ExpiresMillis}
+		case permissionOnceKind, permissionRejectKind:
+			if !allowPermission {
+				return ErrUnavailable
+			}
+			d, err := j.permissionDelivery(tx, scope, row, now, canaries)
+			if err != nil {
+				return err
+			}
+			delivery.Permission = d
+		default:
+			return ErrUnavailable
 		}
 		res := tx.Model(&model.InteractiveCommand{}).Where("session_id = ? AND id = ? AND execution_id = ? AND owner_id = ? AND team_id = ? AND fence = ? AND state = ? AND claimed_millis = 0 AND acknowledged_millis = 0 AND expires_millis > ?", row.SessionID, row.ID, row.ExecutionID, row.OwnerID, row.TeamID, row.Fence, "queued", now.UnixMilli()).Updates(map[string]any{"state": "claimed", "claimed_millis": now.UnixMilli()})
 		if res.Error != nil || res.RowsAffected != 1 {
 			return ErrUnavailable
 		}
-		out = &MessageDelivery{row.ID, row.Sequence, runtimeMessageID(row.ID), text, row.ExpiresMillis}
+		out = &delivery
 		return nil
 	})
 	if err != nil {
@@ -284,7 +319,7 @@ func (j *Journal) ClaimedMessage(ctx context.Context, guard LiveGuard) (*Claimed
 			return ErrUnavailable
 		}
 		row := rows[0]
-		if commandScope(row) != scope {
+		if commandScope(row) != scope || row.Kind != messageKind {
 			return ErrAmbiguous
 		}
 		if !validCommand(row) || row.Sequence > c.LastCommandSequence || now.UnixMilli() >= row.RetainUntilMillis {
@@ -390,7 +425,7 @@ func (j *Journal) PruneCommands(ctx context.Context, owner model.Scope, sessionI
 			return ErrUnavailable
 		}
 		var rows []model.InteractiveCommand
-		if tx.Select("id", "sequence").Where("session_id = ? AND owner_id = ? AND team_id = ? AND retain_until_millis <= ?", sessionID, owner.Owner, owner.Team, now.UnixMilli()).Order("sequence").Limit(32).Find(&rows).Error != nil {
+		if tx.Select("id", "sequence").Where("session_id = ? AND owner_id = ? AND team_id = ? AND retain_until_millis <= ?", sessionID, owner.Owner, owner.Team, now.UnixMilli()).Where("NOT EXISTS (SELECT 1 FROM interactive_permissions p WHERE p.session_id = interactive_commands.session_id AND p.decision_id = interactive_commands.id)").Order("sequence").Limit(32).Find(&rows).Error != nil {
 			return ErrUnavailable
 		}
 		if len(rows) == 0 {
@@ -438,7 +473,7 @@ func (j *Journal) GetMessageStatus(ctx context.Context, owner model.Scope, sessi
 		}
 		var row model.InteractiveCommand
 		if tx.Take(&row, "session_id = ? AND id = ? AND owner_id = ? AND team_id = ?", sessionID, id, owner.Owner, owner.Team).Error != nil ||
-			!validCommand(row) || row.Sequence > c.LastCommandSequence {
+			!validCommand(row) || row.Kind != messageKind || row.Sequence > c.LastCommandSequence {
 			return ErrDenied
 		}
 		now, err := capacity.Now(tx)
