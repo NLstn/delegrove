@@ -532,6 +532,18 @@ func TestWorkerRoleBoundary(t *testing.T) {
 	if err := db.Exec("REVOKE SELECT (prompt) ON sessions FROM " + role).Error; err != nil {
 		t.Fatal(err)
 	}
+	if err := db.Exec("GRANT UPDATE ON access_epochs TO " + role).Error; err != nil {
+		t.Fatal(err)
+	}
+	if CheckPreviewWorkerRole(workerDB) == nil {
+		t.Fatal("preview worker accepted authorization epoch mutation")
+	}
+	if err := db.Exec("REVOKE UPDATE ON access_epochs FROM " + role).Error; err != nil {
+		t.Fatal(err)
+	}
+	if CheckPreviewWorkerRole(workerDB) != nil {
+		t.Fatal("preview role remained rejected after exact grant removal")
+	}
 	if !workerDB.Migrator().HasTable("worker_leases") {
 		t.Fatal("worker role cannot check schema")
 	}
