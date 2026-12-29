@@ -1,0 +1,24 @@
+confirmDisposable: true
+image: registry.example.test/delegrove/platform@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+trustedNodePool: fixture-trusted
+gatewayNamespace: delegrove-gateways-fixture
+observationsClaim: fixture-observations
+databaseEgress:
+- {cidr: 10.10.1.1/32, port: 5432, protocol: TCP}
+runnerAPIEgress:
+- {cidr: 10.10.1.2/32, port: 6443, protocol: TCP}
+verificationEgress:
+- {cidr: 10.0.0.2/32, port: 9443, protocol: TCP}
+- {cidr: 10.0.0.3/32, port: 8443, protocol: TCP}
+- {cidr: 10.0.0.4/32, port: 8443, protocol: TCP}
+control:
+  serviceIP: 10.96.1.40
+  bundleSecretRef: control-config
+  databaseSecretRef: control-database
+  textCatalogSecretRef: control-catalog
+  upstreamEgress:
+  - {cidr: 10.10.1.3/32, port: 443, protocol: TCP}
+worker:
+  enabled: true
+  bundleSecretRef: worker-config
+  databaseSecretRef: worker-database
