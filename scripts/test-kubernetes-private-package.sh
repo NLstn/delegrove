@@ -68,6 +68,9 @@ for dep in [x for x in docs if x['kind']=='Deployment']:
     '''
     if role=='control': script+=f'''test "$(stat -c '%a:%u' /package-transfer/private)" = 700:65532
        test "$(stat -c '%a:%u' /package-runtime/files/catalog/{asset})" = 400:65532
+       test "$TMPDIR" = /package-transfer/private
+       command -v git >/dev/null
+       test -z "$(ls -A "$TMPDIR")"
     '''
     else: script+='''test ! -e /package-runtime/files/catalog
        test ! -e /package-transfer
@@ -92,7 +95,7 @@ for role in control worker; do
   k -n "$ns" logs "job/$role-package-smoke" | grep -F 'Private package mount checks passed'
   k -n "$ns" logs "job/$role-package-smoke" -c prepare-package | grep -F 'Private disposable package files staged'
   if [[ "$role" == control ]]; then
-    k -n "$ns" logs "job/$role-package-smoke" -c check-package | grep -F 'configuration files validated'
+    k -n "$ns" logs "job/$role-package-smoke" -c check-package | grep -F 'configuration files and patch runtime validated'
   else
     k -n "$ns" logs "job/$role-package-smoke" -c check-package | grep -F 'files and controller identity validated'
   fi
