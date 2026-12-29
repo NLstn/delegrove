@@ -73,8 +73,12 @@ spec:
         command: [/usr/local/bin/delegrove-workspace-{{ $role }}]
         args: [--confirm-disposable, --config, /package-runtime/files/config.json, --check-config]
         securityContext: {{- include "private.security" $root | nindent 10 }}
-        {{- if and $control $root.Values.control.systemTrustBundleConfigMap }}
-        env: [{name: SSL_CERT_FILE, value: /package-system-trust/ca-bundle.pem}]
+        {{- if $control }}
+        env:
+        - {name: TMPDIR, value: /package-transfer/private}
+        {{- if $root.Values.control.systemTrustBundleConfigMap }}
+        - {name: SSL_CERT_FILE, value: /package-system-trust/ca-bundle.pem}
+        {{- end }}
         {{- end }}
         resources: {{- toYaml $root.Values.resources.init | nindent 10 }}
         volumeMounts: {{- include "private.packageMount" $root | nindent 8 }}
@@ -94,8 +98,11 @@ spec:
         - name: WORKSPACE_{{ upper $role }}_DATABASE_URL
           valueFrom:
             secretKeyRef: {name: {{ $roleValues.databaseSecretRef | quote }}, key: database-url}
-        {{- if and $control $root.Values.control.systemTrustBundleConfigMap }}
+        {{- if $control }}
+        - {name: TMPDIR, value: /package-transfer/private}
+        {{- if $root.Values.control.systemTrustBundleConfigMap }}
         - {name: SSL_CERT_FILE, value: /package-system-trust/ca-bundle.pem}
+        {{- end }}
         {{- end }}
         resources: {{- toYaml (index $root.Values.resources $role) | nindent 10 }}
         {{- if $control }}
