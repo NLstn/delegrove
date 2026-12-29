@@ -534,3 +534,29 @@ finish generation. Disposable tests use actual mTLS, native CLI, scoped
 database operations and a synthetic stopped-provider/collector receipt to
 verify rejection, redaction and owner-only final result. This is not yet a
 live installed interactive Pod or browser session.
+
+### Explicit disposable installation
+
+The private control and worker now have mutually exclusive one-shot and
+reserved-mode startup paths. The latter requires a separate interactive
+client issuer and independent control-only runtime keyring; it does not
+load an ordinary workload signing key. Controller, transfer and runtime
+listeners use distinct direct client trust. The reserved controller omits
+ordinary input and issuance; the runtime port combines only the qualified
+typed command and inference routes. The worker stores only the public
+interactive issuer pin and obtains each leaf key locally.
+
+The mode and exact installation/issuer digest are also pinned in Kubernetes
+admission. The reserved agent and bridge commands, five and two exact
+volume mounts, and seven-key Secret replace, rather than broaden, the
+one-shot definitions. Ordinary credentials, alternate mode/issuer pins,
+foreign secret references and Secret-backed injected environment values
+are denied. The actual disposable node-free Kubernetes API server and its
+policy status controller checked both variants (including exact positive
+gated Pod/Secret requests, dry-run activation and negative authorization).
+This is an admission qualification, not an installed interactive execution.
+
+The Helm package requires an explicit matching mode in both immutable
+configuration bundles and refuses a text catalog in reserved mode. It
+preserves the existing network and credential boundaries, with no public
+admission, production dispatch, provider access or additional privilege.
