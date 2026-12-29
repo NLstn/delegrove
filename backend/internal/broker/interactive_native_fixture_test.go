@@ -30,7 +30,7 @@ import (
 // The model gateway, active agent receipt and owner callback are synthetic;
 // no paid inference, real provider credentials, installed runner or
 // production dispatch is involved.
-func testActualTypedNativeBridge(t *testing.T, binary string, in runner.WorkspaceAgentInput, control *wire.Client, journal *interactive.Journal, scope interactive.Scope, secrets runtimegrant.RuntimeGrantSecrets, dropMessage, dropPermission, dropCompleted, dropAdvance *atomic.Bool, lostCreate bool, x *inferenceFixture, inferenceOrigin string) {
+func testActualTypedNativeBridge(t *testing.T, binary string, in runner.WorkspaceAgentInput, control *wire.Client, journal *interactive.Journal, scope interactive.Scope, secrets runtimegrant.RuntimeGrantSecrets, dropMessage, dropPermission, dropCompleted, dropAdvance, dropFinish *atomic.Bool, lostCreate, finishCase bool, x *inferenceFixture, inferenceOrigin string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
 	defer cancel()
@@ -44,6 +44,8 @@ func testActualTypedNativeBridge(t *testing.T, binary string, in runner.Workspac
 		t.Fatal(e)
 	}
 	var turns, reads atomic.Int32
+	var rejectExpected atomic.Bool
+	var plainFollowUp atomic.Bool
 	// The actual PINNED broker contract is exercised, not a local
 	// shortcut around its provider identity and request validation.
 	hook := func(w http.ResponseWriter, doc map[string]json.RawMessage, target string) {
@@ -62,7 +64,7 @@ func testActualTypedNativeBridge(t *testing.T, binary string, in runner.Workspac
 			return
 		}
 		turns.Add(1)
-		read := false
+		read, rejected := false, false
 		for i := len(req.Messages) - 1; i >= 0; i-- {
 			m := req.Messages[i]
 			if m.Role == "user" {
@@ -70,15 +72,23 @@ func testActualTypedNativeBridge(t *testing.T, binary string, in runner.Workspac
 			}
 			if m.Role == "tool" {
 				if !strings.Contains(string(m.Content), marker) {
-					w.WriteHeader(400)
-					return
+					if !rejectExpected.Load() {
+						w.WriteHeader(400)
+						return
+					}
+					rejected = true
+				} else {
+					read = true
 				}
-				read = true
 			}
 		}
 		delta := map[string]any{"role": "assistant", "content": "Synthetic typed bridge read verified"}
 		finish := "stop"
-		if read {
+		if plainFollowUp.Load() {
+			delta = map[string]any{"role": "assistant", "content": "Synthetic final status, no more tools."}
+		} else if rejected {
+			delta = map[string]any{"role": "assistant", "content": "Synthetic read was declined; no file content read."}
+		} else if read {
 			reads.Add(1)
 		} else {
 			hasRead := false
@@ -105,11 +115,33 @@ func testActualTypedNativeBridge(t *testing.T, binary string, in runner.Workspac
 	}
 	x.interactiveChat.Store(&hook)
 	defer x.interactiveChat.Store(nil)
+	_, inputDigest, e := runner.EncodeWorkspaceAgentInput(in)
+	if e != nil {
+		t.Fatal(e)
+	}
+	gate, e := runner.StartNativeReadyGate("127.0.0.1:0", inputDigest, secrets.LocalCapability)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer gate.Close()
+	// The init sidecar starts ahead of the actual native agent. Its
+	// readiness probe must not allow creation intent before launcher proof.
+	ready := make(chan error, 1)
+	go func() { ready <- runner.WaitNativeReady(ctx, gate.Origin(), inputDigest, secrets.LocalCapability) }()
+	select {
+	case <-ready:
+		t.Fatal("sidecar authorized before launch")
+	case <-time.After(150 * time.Millisecond):
+	}
 	native, e := runner.StartReservedWorkspaceRuntime(ctx, in, root, scratch, binary, inferenceOrigin, secrets.LocalCapability, secrets.ServerPassword, 0)
 	if e != nil {
 		t.Fatal("actual reserved native startup", e)
 	}
 	defer native.Stop()
+	gate.MarkReady()
+	if e = <-ready; e != nil {
+		t.Fatal("launcher readiness", e)
+	}
 	if lostCreate {
 		// The disposable proxy loses only the positive native POST
 		// response, after actual pinned CLI creation. It is not the
@@ -279,42 +311,140 @@ func testActualTypedNativeBridge(t *testing.T, binary string, in runner.Workspac
 	if reads.Load() != 1 || turns.Load() != 2 {
 		t.Fatalf("native model/tool repeated: reads=%d turns=%d", reads.Load(), turns.Load())
 	}
-	// A second native read is held and rejected. The exact once/reject
-	// types traverse the real authenticated protocol, not a local mock.
-	rejectMessage := uuid.New()
-	if _, e = journal.AdmitMessage(ctx, fixtureMessageOwner(scope), rejectMessage, "Read the synthetic marker again."); e != nil {
-		t.Fatal(e)
+	waitReady := func() *wire.FinishStatus {
+		t.Helper()
+		for {
+			status, e := bridge.ReviewFinish(ctx)
+			if e != nil && !errors.Is(e, interactive.ErrConflict) {
+				t.Fatal("finish readiness", e)
+			}
+			if status != nil && status.State == "ready" {
+				return status
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("native idle readiness not observed")
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
 	}
-	if worked, e := bridge.PollCommand(ctx); !worked || e != nil {
-		t.Fatal("native reject prompt", e)
+	firstReady := waitReady()
+	if _, e = journal.RequestFinish(ctx, fixtureMessageOwner(scope), uuid.New(), uuid.New()); !errors.Is(e, interactive.ErrConflict) {
+		t.Fatal("unknown readiness accepted", e)
 	}
-	var rejectPending wire.Registered
-	for {
-		requests, e := bridge.PublishPending(ctx)
-		if e != nil {
+	// Reporting an idle turn cannot automatically finish the task;
+	// another owner message invalidates this exact readiness receipt.
+	if !finishCase {
+		// A second native read is held and rejected. The exact once/reject
+		// types traverse the real authenticated protocol, not a local mock.
+		rejectMessage := uuid.New()
+		if _, e = journal.AdmitMessage(ctx, fixtureMessageOwner(scope), rejectMessage, "Read the synthetic marker again."); e != nil {
 			t.Fatal(e)
 		}
-		if len(requests) == 1 {
-			rejectPending = requests[0]
-			break
+		if _, e = journal.RequestFinish(ctx, fixtureMessageOwner(scope), firstReady.ReadyID, uuid.New()); !errors.Is(e, interactive.ErrConflict) {
+			t.Fatal("stale idle accepted after new command", e)
 		}
-		if len(requests) > 1 {
-			t.Fatal("unexpected reject pending")
+		if worked, e := bridge.PollCommand(ctx); !worked || e != nil {
+			t.Fatal("native reject prompt", e)
+		}
+		var rejectPending wire.Registered
+		for {
+			requests, e := bridge.PublishPending(ctx)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if len(requests) == 1 {
+				rejectPending = requests[0]
+				break
+			}
+			if len(requests) > 1 {
+				t.Fatal("unexpected reject pending")
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("reject pending read not observed")
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		if status, e := bridge.ReviewFinish(ctx); e != nil || status != nil {
+			t.Fatal("pending native permission passed finish readiness", e)
+		}
+		rejectExpected.Store(true)
+		if _, e = journal.AdmitPermissionDecision(ctx, fixtureMessageOwner(scope), rejectPending.ID, uuid.New(), "reject", secrets.Canaries()); e != nil {
+			t.Fatal(e)
+		}
+		if worked, e := bridge.PollCommand(ctx); !worked || e != nil {
+			t.Fatal("native reject decision", e)
+		}
+		if reads.Load() != 1 {
+			t.Fatal("rejected native read succeeded")
+		}
+		// Native rejection does not itself establish a positive latest
+		// idle checkpoint. This case deliberately makes no finish claim.
+		native.Stop()
+		return
+	}
+	// A plain follow-up invalidates the first observed idle, then settles
+	// as an actual additional native turn without a new tool request.
+	plainFollowUp.Store(true)
+	followUp := uuid.New()
+	if _, e = journal.AdmitMessage(ctx, fixtureMessageOwner(scope), followUp, "Return a short synthetic final status without tools."); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = journal.RequestFinish(ctx, fixtureMessageOwner(scope), firstReady.ReadyID, uuid.New()); !errors.Is(e, interactive.ErrConflict) {
+		t.Fatal("stale readiness accepted after follow-up", e)
+	}
+	if worked, e := bridge.PollCommand(ctx); !worked || e != nil {
+		t.Fatal("native plain follow-up", e)
+	}
+
+	for {
+		_, _, e := bridge.ReconcileCompleted(ctx)
+		if e != nil {
+			t.Fatal("reconcile final native turn", e)
+		}
+		status, e := bridge.ReviewFinish(ctx)
+		if e != nil && !errors.Is(e, interactive.ErrConflict) {
+			t.Fatal("final ready", e)
+		}
+		if status != nil && status.State == "ready" {
+			if status.ReadyID == firstReady.ReadyID {
+				t.Fatal("stale readiness reused")
+			}
+			id := uuid.New()
+			req, e := journal.RequestFinish(ctx, fixtureMessageOwner(scope), status.ReadyID, id)
+			if e != nil || req.State != "requested" {
+				t.Fatal("explicit owner finish", e)
+			}
+			if _, e = journal.AdmitMessage(ctx, fixtureMessageOwner(scope), uuid.New(), "after finish"); !errors.Is(e, interactive.ErrDenied) {
+				t.Fatal("new prompt after finish accepted", e)
+			}
+			// Native readiness must be reobserved after the owner
+			// request. Commit positive finish, lose the response.
+			dropFinish.Store(true)
+			if v, e := bridge.ReviewFinish(ctx); v != nil || !errors.Is(e, interactive.ErrUnavailable) {
+				t.Fatal("lost finish ACK not witnessed", e)
+			}
+			bridge.Close()
+			bridge, e = runner.NewPrivateInteractiveBridge(ctx, control, native.Origin(), secrets.ServerPassword, secrets.LocalCapability, "small")
+			if e != nil {
+				t.Fatal("restart after finish ACK loss", e)
+			}
+			accepted, e := bridge.ReviewFinish(ctx)
+			if e != nil || accepted == nil || accepted.State != "accepted" || accepted.RequestID == nil || *accepted.RequestID != id {
+				t.Fatal("durable finish recovery", e)
+			}
+			retry, e := journal.RequestFinish(ctx, fixtureMessageOwner(scope), status.ReadyID, id)
+			if e != nil || retry.State != "accepted" {
+				t.Fatal("idempotent finish", e)
+			}
+			break
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatal("reject pending read not observed")
+			t.Fatalf("final native idle not observed (model turns=%d, successful reads=%d)", turns.Load(), reads.Load())
 		case <-time.After(100 * time.Millisecond):
 		}
-	}
-	if _, e = journal.AdmitPermissionDecision(ctx, fixtureMessageOwner(scope), rejectPending.ID, uuid.New(), "reject", secrets.Canaries()); e != nil {
-		t.Fatal(e)
-	}
-	if worked, e := bridge.PollCommand(ctx); !worked || e != nil {
-		t.Fatal("native reject decision", e)
-	}
-	if reads.Load() != 1 {
-		t.Fatal("rejected native read succeeded")
 	}
 	native.Stop()
 	select {
