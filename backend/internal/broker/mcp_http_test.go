@@ -23,6 +23,7 @@ const jiraBobFixturePAT = "SYNTHETIC_NATIVE_JIRA_BOB_NOT_REAL"
 type mcpFixture struct {
 	*inferenceFixture
 	jira                          *httptest.Server
+	jiraTrust                     *x509.Certificate
 	calls, identities, unexpected atomic.Int64
 	aliceCalls, bobCalls          atomic.Int64
 	onIssue                       atomic.Pointer[func()]
@@ -30,9 +31,13 @@ type mcpFixture struct {
 }
 
 func makeMCPFixture(t *testing.T) *mcpFixture {
+	return makeMCPFixtureOn(t, makeInferenceFixture(t), localhostProviderFixture)
+}
+
+func makeMCPFixtureOn(t *testing.T, inference *inferenceFixture, serve providerTLSFixture) *mcpFixture {
 	t.Helper()
-	x := &mcpFixture{inferenceFixture: makeInferenceFixture(t)}
-	x.jira = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	x := &mcpFixture{inferenceFixture: inference}
+	x.jira, x.jiraTrust = serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method != "GET" {
 			x.unexpected.Add(1)
@@ -79,15 +84,15 @@ func makeMCPFixture(t *testing.T) *mcpFixture {
 	}))
 	t.Cleanup(x.jira.Close)
 	roots := x509.NewCertPool()
-	roots.AddCert(x.gateway.Certificate())
-	roots.AddCert(x.jira.Certificate())
+	roots.AddCert(x.gatewayTrust)
+	roots.AddCert(x.jiraTrust)
 	policy := x.broker.policy
 	policy.Bindings = append(policy.Bindings, Binding{Provider: "jira-dc", Name: "jira-personal", Label: "Synthetic Jira", MCPBinding: "jira-broker", Audience: x.jira.URL, Mappings: []Mapping{
 		{OwnerID: x.f.alice.Owner, TeamID: x.f.alice.Team, Subject: "jira-alice", JiraProjects: map[string]string{"ALPHA": "10001"}},
 		{OwnerID: x.f.bob.Owner, TeamID: x.f.bob.Team, Subject: "jira-bob", JiraProjects: map[string]string{"BETA": "10002"}},
 	}})
 	var e error
-	x.broker, e = NewWithRoots(x.f.db, x.f.v, policy, roots)
+	x.broker, e = NewWithRoots(x.f.db, x.f.secretStore(), policy, roots)
 	if e != nil {
 		t.Fatal(e)
 	}
