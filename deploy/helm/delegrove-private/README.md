@@ -75,6 +75,15 @@ actual **disposable** pins and certificates. For this chart only:
   the config's `WorkspaceTextCatalogDir` to `/package-runtime/files/catalog`
   only when the chart catalog reference is set. Exact digest checks and
   scoped asset approval still apply; arbitrary plugins remain unsupported.
+- Optional `control.systemTrustBundleConfigMap` is a separate operator-
+  reviewed complete PEM system trust bundle (`ca-bundle.pem`, including
+  ordinary public roots if needed), mounted read-only into control only.
+  This is explicit trust for system-TLS clients such as the fixed official
+  GitHub API origin, not a way to set arbitrary provider URLs. Do not copy
+  the private controller, phase or workload signing roots into this bundle.
+  It is distinct from the optional `TrustedCAFile` used by the private
+  credential broker. Without this setting the platform's default system roots
+  remain unchanged. No worker/agent receives this operator trust mount.
 - The DB references are separate Secrets containing only `database-url`.
   The private control bundle contains its protected result keyring; the
   separate API preview's reader keyring must hold the same independently
@@ -151,6 +160,9 @@ the Kubernetes API and runs the **actual init-only preparation/check commands**
 from both rendered Pod templates with disposable keys and read-only mounts.
 It also requires malformed config to fail before the test main container can
 start. This is file/mount qualification, not a fully installed live control
-and worker end-to-end session. The real CSI/gVisor fixture qualifies the
-worker path independently. Full installed synthetic pilot qualification is a
-separate remaining release gate.
+and worker end-to-end session. The real CSI/gVisor workflow additionally exercises installed private chart
+startup, independent restricted roles, live verification egress, protected
+relay mTLS, CNI route separation, failed pin and same-schema rollback. It
+also qualifies actual worker task execution independently. Combining actual
+installed chart processes with the full synthetic two-team task flow remains
+a separate release gate.
