@@ -671,7 +671,7 @@ func TestWorkspaceJournalTakeoverAndRevocation(t *testing.T) {
 		p := proof(stage)
 		ok(t, f.recordTransfer(ctx, r, SenderProof, p, f.verifyTransfer))
 		ok(t, db.Model(&model.User{}).Where("id = ?", f.scope.Owner).Update("suspended", true).Error)
-		ok(t, db.Model(&model.AccessPolicy{}).Where("id = 1").UpdateColumn("revision", gorm.Expr("revision+1")).Error)
+		ok(t, model.AdvanceGlobalAccessEpoch(db))
 		denied(t, f.recordTransfer(ctx, r, ReceiverProof, p, f.verifyTransfer))
 		f.stop(stage, true)
 		pAgent, _ := f.phase(Agent)
@@ -799,7 +799,7 @@ func TestWorkspaceJournalRevokedDuringReclaim(t *testing.T) {
 		ok(t, j.ObserveResult(ctx, r, result, f.artifact(result)))
 		ok(t, j.RequestReclaim(ctx, r, f.reclaimProof(f.bound)))
 		ok(t, db.Model(&model.User{}).Where("id = ?", f.scope.Owner).Update("suspended", true).Error)
-		ok(t, db.Model(&model.AccessPolicy{}).Where("id = 1").UpdateColumn("revision", gorm.Expr("revision+1")).Error)
+		ok(t, model.AdvanceGlobalAccessEpoch(db))
 		// Revocation doesn't strand the storage allocation; it overrides
 		// the successful outcome and cannot authorize new source access.
 		ok(t, j.ObserveReclaimed(ctx, r, f.reclaimProof(f.bound)))
