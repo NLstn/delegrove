@@ -157,7 +157,18 @@ func TestWorkspaceLiveInstalledPilot(t *testing.T) {
 	testWorkspaceLiveSession(t, true, true)
 }
 
-func testWorkspaceLiveSession(t *testing.T, process, installed bool) {
+func TestWorkspaceLiveInstalledInteractive(t *testing.T) {
+	if os.Getenv("DELEGROVE_WORKSPACE_LIVE_INSTALLED") != "1" || os.Getenv("DELEGROVE_WORKSPACE_LIVE_INTERACTIVE") != "1" {
+		t.Skip("requires disposable installed interactive pilot fixture")
+	}
+	testWorkspaceLiveSession(t, true, true, true)
+}
+func testWorkspaceLiveSession(t *testing.T, process, installed bool, options ...bool) {
+	private := len(options) == 1 && options[0]
+	if len(options) > 1 || private && (!process || !installed) {
+		t.Fatal("illegal private qualification mode")
+	}
+
 	path := os.Getenv("DELEGROVE_WORKSPACE_FIXTURE_KUBECONFIG")
 	receiptsPath := os.Getenv("DELEGROVE_WORKSPACE_LIVE_RECEIPTS")
 	if receiptsPath == "" {
@@ -362,16 +373,26 @@ func testWorkspaceLiveSession(t *testing.T, process, installed bool) {
 	var session model.Session
 	deadline := time.Now().UTC().Add(7 * time.Minute).Truncate(time.Second)
 	if process {
-		textCatalog = makeTwoTeamTextFixture(t)
-		aliceProfile, bobProfile := twoTeamProfiles(t, f.f, agentImage, textCatalog)
+		var aliceProfile, bobProfile uuid.UUID
+		if private {
+			aliceProfile, bobProfile = interactiveTeamProfiles(t, f.f, agentImage)
+		} else {
+			textCatalog = makeTwoTeamTextFixture(t)
+			aliceProfile, bobProfile = twoTeamProfiles(t, f.f, agentImage, textCatalog)
+			x.textAssetPilot.Store(true)
+		}
 		first, second = liveTeamCases(f, aliceProfile, bobProfile)
 		x.twoTeamPilot.Store(true)
-		x.textAssetPilot.Store(true)
 		binding, e := kube.InstallationBinding(policy, string(ns.UID), cfg.CAData)
 		combinedMust(t, e)
-		first = queueLiveTeamCase(t, f, first, binding, uuid.New())
+		if private {
+			first = queueInteractiveLiveTeamCase(t, f, first, binding, uuid.New())
+		} else {
+			first = queueLiveTeamCase(t, f, first, binding, uuid.New())
+		}
 		r = first.Ref
 		combinedMust(t, f.f.db.Take(&session, "id = ?", r.SessionID).Error)
+
 	} else {
 		small := "small"
 		platform := env.PlatformPolicy{ID: "platform", Version: 2, Image: agentImage, CLI: env.OpenCodeVersion, AllowedModels: []string{small}, Defaults: env.Preferences{Model: &small}}
@@ -464,6 +485,14 @@ func testWorkspaceLiveSession(t *testing.T, process, installed bool) {
 	key := make([]byte, 32)
 	_, e = rand.Read(key)
 	combinedMust(t, e)
+	var reserved *installedInteractiveQualification
+	if private {
+		runtimeRoot := make([]byte, 32)
+		_, e = rand.Read(runtimeRoot)
+		combinedMust(t, e)
+		defer clear(runtimeRoot)
+		reserved = &installedInteractiveQualification{issuer: makeWorkloadCAWithLifetime(t, issuerLifetime), runtimeRoot: runtimeRoot, controlDB: controlDB}
+	}
 	resultStore, e := artifact.NewResultStore(controlDB, artifact.ResultKeyring{Active: "combined-fixture", Keys: map[string][]byte{"combined-fixture": key}}, b.github, b.GitHubCredentials(), artifact.DefaultResultConfig())
 	combinedMust(t, e)
 	var phaseServerCA, inferenceServerCA []byte
@@ -575,7 +604,14 @@ func testWorkspaceLiveSession(t *testing.T, process, installed bool) {
 		markedNamespace.Labels[kube.WorkspaceRuntimeUIDLabel] = string(ns.UID)
 		_, e = admin.CoreV1().Namespaces().Update(ctx, markedNamespace, meta.UpdateOptions{})
 		combinedMust(t, e)
-		runtimeObjects, e := kube.WorkspaceRuntimeAdmissionObjects(policy, kube.WorkspaceRuntimeImages{Transfer: transferImage, Agent: agentImage, Bridge: bridgeImage}, template, controllerNS, controlNS.UID, actorNS, "probe")
+		runtimeImages := kube.WorkspaceRuntimeImages{Transfer: transferImage, Agent: agentImage, Bridge: bridgeImage}
+		if reserved != nil {
+			runtimeImages.RunMode = env.WorkspaceInteractiveV1
+			runtimeImages.InteractiveInstallation = r.Binding
+			runtimeImages.InteractiveIssuerDigest = reserved.issuerDigest()
+		}
+		runtimeObjects, e := kube.WorkspaceRuntimeAdmissionObjects(policy, runtimeImages, template, controllerNS, controlNS.UID, actorNS, "probe")
+
 		combinedMust(t, e)
 		admissionObjects = append(admissionObjects, runtimeObjects...)
 		for _, o := range admissionObjects {
@@ -627,7 +663,7 @@ func testWorkspaceLiveSession(t *testing.T, process, installed bool) {
 		t.Log("Separate restricted control DB, actual manager and storage-inspection Kubernetes tokens and active fail-closed RBAC admission guard configured")
 	}
 	if installed {
-		runInstalledWorkspacePilot(t, ctx, admin, policy, allocation, controllerNS, controlNS.UID, actorNS, trustedNS, apiAudience, r, controllerCA, workloadCA, phaseCA, key, controlRole, controlDSN, phaseIP, inferenceIP, transferImage, agentImage, bridgeImage, f, m, resultStore, textCatalog, upstreams, receiptsPath, first, second)
+		runInstalledWorkspacePilot(t, ctx, admin, policy, allocation, controllerNS, controlNS.UID, actorNS, trustedNS, apiAudience, r, controllerCA, workloadCA, phaseCA, key, controlRole, controlDSN, phaseIP, inferenceIP, transferImage, agentImage, bridgeImage, f, m, resultStore, textCatalog, upstreams, receiptsPath, first, second, reserved)
 		return
 	}
 	manager := workspace.CapabilityManager{Journal: j, Provider: kube.WorkspaceCapabilityProvider{Core: managerClient.CoreV1(), RBAC: managerClient.RbacV1(), Authorization: managerClient.AuthorizationV1()}, Audience: apiAudience}
