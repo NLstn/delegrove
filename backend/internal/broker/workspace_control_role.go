@@ -50,15 +50,24 @@ func CheckWorkspaceControlRole(db *gorm.DB, expectedRole string) error {
 			return denied
 		}
 	}
+	// Command identity, expiry, prompt and keyed digest are immutable.
+	for _, column := range []string{"session_id", "id", "sequence", "execution_id", "owner_id", "team_id", "fence", "kind", "key_id", "payload_tag", "created_millis", "expires_millis", "retain_until_millis", "cipher_bytes", "ciphertext"} {
+		var allowed bool
+		if e := db.Raw("SELECT has_column_privilege(current_user, 'interactive_commands', ?, 'UPDATE')", column).Scan(&allowed).Error; e != nil || allowed {
+			return denied
+		}
+	}
 	var broad bool
 	if e := db.Raw(`SELECT has_any_column_privilege(current_user, 'interactive_events', 'UPDATE,REFERENCES')
        OR has_table_privilege(current_user, 'interactive_events', 'TRUNCATE,TRIGGER')
        OR has_any_column_privilege(current_user, 'interactive_cursors', 'REFERENCES')
-       OR has_table_privilege(current_user, 'interactive_cursors', 'DELETE,TRUNCATE,TRIGGER')`).Scan(&broad).Error; e != nil || broad {
+       OR has_table_privilege(current_user, 'interactive_cursors', 'DELETE,TRUNCATE,TRIGGER')
+       OR has_any_column_privilege(current_user, 'interactive_commands', 'REFERENCES')
+       OR has_table_privilege(current_user, 'interactive_commands', 'TRUNCATE,TRIGGER')`).Scan(&broad).Error; e != nil || broad {
 		return denied
 	}
 	// Catch obviously incomplete roles before performing expensive runtime probes.
-	for _, p := range []struct{ table, column, verb string }{{"access_epochs", "revision", "SELECT"}, {"sessions", "prompt", "SELECT"}, {"sessions", "status", "UPDATE"}, {"access_policies", "revision", "UPDATE"}, {"execution_workspaces", "agent_input_digest", "UPDATE"}, {"workspace_phases", "credential_digest", "UPDATE"}, {"workspace_capability_grants", "digest", "INSERT"}, {"inference_tickets", "digest", "INSERT"}, {"mcp_invocations", "id", "INSERT"}, {"execution_artifacts", "execution_id", "INSERT"}, {"interactive_cursors", "session_id", "INSERT"}, {"interactive_cursors", "last_sequence", "UPDATE"}, {"interactive_cursors", "replay_floor", "UPDATE"}, {"interactive_events", "ciphertext", "INSERT"}, {"interactive_events", "ciphertext", "SELECT"}, {"execution_usage", "execution_id", "INSERT"}} {
+	for _, p := range []struct{ table, column, verb string }{{"access_epochs", "revision", "SELECT"}, {"sessions", "prompt", "SELECT"}, {"sessions", "status", "UPDATE"}, {"access_policies", "revision", "UPDATE"}, {"execution_workspaces", "agent_input_digest", "UPDATE"}, {"workspace_phases", "credential_digest", "UPDATE"}, {"workspace_capability_grants", "digest", "INSERT"}, {"inference_tickets", "digest", "INSERT"}, {"mcp_invocations", "id", "INSERT"}, {"execution_artifacts", "execution_id", "INSERT"}, {"interactive_cursors", "session_id", "INSERT"}, {"interactive_cursors", "last_sequence", "UPDATE"}, {"interactive_cursors", "replay_floor", "UPDATE"}, {"interactive_cursors", "last_command_sequence", "UPDATE"}, {"interactive_commands", "ciphertext", "INSERT"}, {"interactive_commands", "ciphertext", "SELECT"}, {"interactive_commands", "state", "UPDATE"}, {"interactive_commands", "claimed_millis", "UPDATE"}, {"interactive_commands", "acknowledged_millis", "UPDATE"}, {"interactive_events", "ciphertext", "INSERT"}, {"interactive_events", "ciphertext", "SELECT"}, {"execution_usage", "execution_id", "INSERT"}} {
 		var allowed bool
 		if e := db.Raw("SELECT has_column_privilege(current_user, ?, ?, ?)", p.table, p.column, p.verb).Scan(&allowed).Error; e != nil || !allowed {
 			return denied
