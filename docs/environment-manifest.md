@@ -120,8 +120,9 @@ runtime and asset approvals under the access-policy lock before launch.
 Changed defaults do not rewrite accepted sessions; revoking or replacing an
 approval blocks the affected snapshot. This is a prerequisite, not a fully
 enabled execution path. The personal profile editor, credential broker and pinned source checkout
-now have synthetic qualification; approved instruction/skill content
-materialization and executable plugin delivery remain separate work.
+now have synthetic qualification; approved instruction and text-only skill content can be materialized through
+an explicitly configured private control catalog. Executable plugin delivery
+remains separate work.
 
 ## Personal profile editor
 
@@ -143,12 +144,55 @@ never uploaded. A local Markdown skill can match an already approved exact
 file digest; unapproved material is not uploaded or installed. The user can
 select a remote approved plugin/MCP/skill in the editor instead. This feature
 does not transfer a home directory or materialize executable assets. The
-preview explicitly distinguishes a successful policy compilation from private
-workspace compatibility. The current isolated agent rejects selected
-instructions, skills, plugins or multiple MCP connections; it never silently
-omits them. A single native Jira MCP still requires current broker approval
-and authorization. [Issue #105](https://github.com/NLstn/delegrove/issues/105)
-tracks controlled materialization; executable plugins remain disabled.
+preview explicitly distinguishes successful policy compilation from private
+workspace compatibility. Selected instruction and text-only skill references
+need the exact approved content in the private control catalog. The current
+isolated agent rejects plugins, multiple MCP connections, unsupported skill
+IDs and over-limit asset sets; it never silently omits them. A single native
+Jira MCP still requires current broker approval and authorization.
+
+### Approved text content catalog
+
+The optional private control setting `WorkspaceTextCatalogDir` names an
+explicit owner-only mounted local directory, reviewed by the trusted operator.
+Keep the directory private (0700/0500) and regular files owner-only
+(0400/0600), readable by the trusted control process. Do not mount
+Kubernetes projected symlink entries directly into this catalog; use a
+trusted owner-only copy of reviewed bytes on a dedicated read-only mount.
+Keep each selected immutable Markdown file as
+`instruction-<64 lowercase hex SHA-256>.md` or
+`skill-<64 lowercase hex SHA-256>.md`. The catalog reads only the exact
+digests selected in the currently authorized frozen manifest, with bounded
+regular-file reads and SHA validation. No arbitrary path, URL, symlink,
+credential upload, script or executable loader is accepted. Skill IDs must
+be lowercase kebab-case, with at most 63 characters; at most 16 combined text
+assets, 16 KiB per file and 64 KiB total. These are plain text fixtures and
+operator-approved local content, not an arbitrary skill-directory importer.
+The digest in the platform approval is the SHA-256 of the exact file bytes,
+including line endings, not a digest of a directory or normalized Markdown.
+The operator must never put reusable credentials in asset text; this is not
+a general-purpose secret detector. This is presently an IT-provisioned
+catalog, not a private user content upload service. A personal profile
+selection alone does not make the approved asset private; set explicit
+team allowed-asset lists for proprietary content rather than leaving
+teams to inherit the whole platform catalog. A missing catalog/content, changed digest
+or revoked approval refuses the private attempt before activation.
+
+The trusted controller embeds only selected text in the exact hashed agent
+input. The worker and agent independently validate the canonical envelope
+and every digest. A fresh private scratch directory stores the selected
+instructions and flat skill Markdown files (no supporting files) before CLI
+launch; the staged source is not overwritten. The pinned OpenCode 2.2.0
+config retains provider/integration deny defaults, adds only exact
+`integration.use: skill:<approved-id>` allowances, and disables implicit
+project configuration. This differs from later OpenCode versions; upgrades
+must re-test the policy semantics (see [2.2.3 release notes](https://opencode.ai/changelog/v2.2.3)).
+The per-execution input mount is immutable; local scratch files are owned
+by the agent UID. File modes and generated configuration are defense in
+depth, not a sandbox boundary or a guarantee against agent modifications
+within its own running sandbox. The existing external network, provider
+and credential isolation remains authoritative. No real workspace assignment
+is enabled.
 
 The protected `/environments/` endpoints use the same verified browser session,
 active team and exact mutation Origin as native OData session submission.
