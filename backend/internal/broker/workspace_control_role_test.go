@@ -17,6 +17,11 @@ import (
 // The actual hosted combined process and local role checks use precisely the
 // operator grant script on an independently generated disposable schema.
 func processControlDB(t *testing.T, admin *gorm.DB) (*gorm.DB, string) {
+	db, role, _ := processControlDBWithDSN(t, admin)
+	return db, role
+}
+
+func processControlDBWithDSN(t *testing.T, admin *gorm.DB) (*gorm.DB, string, string) {
 	t.Helper()
 	var schema string
 	combinedMust(t, admin.Raw("SELECT current_schema()").Scan(&schema).Error)
@@ -66,7 +71,7 @@ func processControlDB(t *testing.T, admin *gorm.DB) (*gorm.DB, string) {
 	pool.SetMaxIdleConns(6)
 	t.Cleanup(func() { _ = pool.Close() })
 	combinedMust(t, CheckWorkspaceControlRole(control, role))
-	return control, role
+	return control, role, dsn.String()
 }
 
 func TestBrokerWorkspaceControlRole(t *testing.T) {
