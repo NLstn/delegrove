@@ -53,15 +53,19 @@ func (b *Broker) newInteractiveWorkloadHandler(verifier *interactiveWorkloadVeri
 		}
 		var payload any
 		switch r.URL.Path {
-		case wire.NativeBeginPath, wire.NativeReadPath, wire.NativeAnchorPath:
+		case wire.NativeBeginPath, wire.NativeReadPath, wire.NativeAnchorPath, wire.FinishProbePath:
 			payload = &wire.Empty{}
 		case wire.NativeBindPath:
 			payload = &wire.Binding{}
 		case wire.NativeAdvancePath:
 			payload = &wire.Advance{}
+		case wire.FinishIdlePath:
+			payload = &wire.FinishChallenge{}
+		case wire.FinishAcceptPath:
+			payload = &wire.FinishAcceptance{}
 		case wire.CompletedPath:
 			payload = &wire.Completed{}
-		case wire.ClaimPath, wire.ClaimedMessagePath:
+		case wire.InitialMessagePath, wire.ClaimPath, wire.ClaimedMessagePath:
 			payload = &wire.Empty{}
 		case wire.CheckClaimPath:
 			payload = &wire.ClaimCheck{}
@@ -150,6 +154,18 @@ func (b *Broker) newInteractiveWorkloadHandler(verifier *interactiveWorkloadVeri
 			if e == nil {
 				result = wire.ProjectNative(v)
 			}
+		case *wire.FinishChallenge:
+			var v interactive.FinishStatus
+			v, e = journal.ObserveIdle(ctx, ng, runtimeID, p.Journal())
+			if e == nil {
+				result = wire.ProjectFinishStatus(v)
+			}
+		case *wire.FinishAcceptance:
+			var v interactive.FinishStatus
+			v, e = journal.AcceptFinish(ctx, ng, runtimeID, p.Challenge.Journal(), p.ReadyID, p.RequestID)
+			if e == nil {
+				result = wire.ProjectFinishStatus(v)
+			}
 		case *wire.Advance:
 			var v interactive.NativeSessionView
 			v, e = journal.AdvanceBoundNativeAnchor(ctx, ng, runtimeID, p.Journal())
@@ -170,11 +186,23 @@ func (b *Broker) newInteractiveWorkloadHandler(verifier *interactiveWorkloadVeri
 					state.Session = &projected
 				}
 				result = state
+			} else if r.URL.Path == wire.FinishProbePath {
+				var v *interactive.FinishProbe
+				v, e = journal.ProbeFinish(ctx, ng, runtimeID)
+				if e == nil {
+					result = wire.ProjectFinishProbe(v)
+				}
 			} else if r.URL.Path == wire.NativeAnchorPath {
 				var v interactive.NativeSessionView
 				v, e = journal.EnsureNativeAnchor(ctx, ng, runtimeID)
 				if e == nil {
 					result = wire.ProjectNative(v)
+				}
+			} else if r.URL.Path == wire.InitialMessagePath {
+				var status interactive.MessageStatus
+				status, e = journal.AdmitInitialMessage(ctx, interactiveInitialGuard(guard, authorized.auth))
+				if e == nil {
+					result = wire.ProjectStatus(status)
 				}
 			} else if r.URL.Path == wire.ClaimPath {
 				var command *interactive.CommandDelivery
@@ -259,6 +287,10 @@ func (b *Broker) newInteractiveWorkloadHandler(verifier *interactiveWorkloadVeri
 func validInteractivePayload(p any) bool {
 	switch v := p.(type) {
 	case *wire.Binding:
+		return v.Valid()
+	case *wire.FinishChallenge:
+		return v.Valid()
+	case *wire.FinishAcceptance:
 		return v.Valid()
 	case *wire.Advance:
 		return v.Revision >= 2 && len(v.Receipts) <= 32
