@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"math/big"
@@ -42,13 +43,15 @@ import (
 // grant persistence, real native GitHub fixture and encrypted journal. Its
 // synthetic reserved agent receipt is NOT an installed runtime attestation.
 func TestPrivateInteractiveSourceAuthorization(t *testing.T) {
-	t.Run("typed", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, "", false) })
+	t.Run("typed", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, "", false, false, false) })
 	if binary := os.Getenv("DELEGROVE_TEST_OPENCODE"); binary != "" {
-		t.Run("native", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, binary, false) })
-		t.Run("lost-native-create", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, binary, true) })
+		t.Run("native", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, binary, false, false, false) })
+		t.Run("lost-native-create", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, binary, true, false, false) })
+		t.Run("native-finish", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, binary, false, true, false) })
+		t.Run("native-process-loop", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, binary, false, true, true) })
 	}
 }
-func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lostCreate bool) {
+func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lostCreate, finishCase, processCase bool) {
 	x := makeInferenceFixture(t)
 	x.f.b = x.broker
 	f := makeGitHubBrokerFixtureOn(t, x.f)
@@ -95,7 +98,7 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 	}
 	transfer, e := decodeWorkspaceStageProof(response.Header.Values(workspaceProofHeader))
 	must(e)
-	_, e = io.Copy(io.Discard, response.Body)
+	stageBytes, e := io.ReadAll(response.Body)
 	response.Body.Close()
 	must(e)
 	ack, e := http.NewRequestWithContext(ctx, "POST", stageServer.URL+workspaceStageAckPath, nil)
@@ -117,13 +120,63 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 	must(j.RequestPhaseSecretRemoval(ctx, ref, stage, stop, stageSecret))
 	must(j.ObservePhaseSecretRemoved(ctx, ref, stage, stop, stageSecret))
 	must(j.ObserveAbsent(ctx, ref, stage, digest))
-	input, e := j.PrepareInteractiveAgentInput(ctx, ref, func(frozen env.Resolution, prompt string) ([]byte, string, error) {
-		return runner.EncodeWorkspaceAgentInput(runner.WorkspaceAgentInput{Resolution: frozen, Prompt: prompt, RunMode: env.WorkspaceInteractiveV1})
-	}, func(*gorm.DB, model.Scope, env.Resolution) error { return nil })
+	interactiveCA, legacyCA, controllerCA := makeWorkloadCA(t), makeWorkloadCA(t), makeWorkloadCA(t)
+	controlDB := admin
+	if os.Getenv("DELEGROVE_TEST_POSTGRES") != "" {
+		controlDB, _ = processControlDB(t, admin)
+		private, e := newBroker(controlDB, b.vault, b.policy, b.http.Transport)
+		must(e)
+		private.github = b.github
+		b = private
+	}
+	keys, e := runtimegrant.NewRuntimeCapabilityKeyring("control", map[string][]byte{"control": bytes.Repeat([]byte{92}, 32)})
 	must(e)
+	authority, e := newInteractiveWorkloadAuthority(interactiveCA.cert, controllerCA.cert, legacyCA.cert, phaseCA.cert, interactiveCA.key, ref.Binding)
+	must(e)
+	if _, e = newInteractiveWorkloadAuthority(interactiveCA.cert, controllerCA.cert, legacyCA.cert, interactiveCA.cert, interactiveCA.key, ref.Binding); e == nil {
+		t.Fatal("transfer CA reused as private interactive issuer")
+	}
+	handler, e := authority.handler(b, "litellm-personal", keys)
+	must(e)
+	inputHandler, e := b.privateInteractiveInputHandler(controllerCA.cert, ref.Binding, "litellm-personal")
+	must(e)
+	issueServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == privateInteractiveInputPath {
+			inputHandler.ServeHTTP(w, r)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	issueServer.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: controllerCA.pool}
+	issueServer.StartTLS()
+	defer issueServer.Close()
+	issueRoots := x509.NewCertPool()
+	issueRoots.AddCert(issueServer.Certificate())
+	controller := controllerCredential(t, controllerCA, ref.Binding, ref.HolderID)
+	provisioner, e := NewInteractiveIssuerClient(issueServer.URL, issueRoots, controller, controllerCA.cert, interactiveCA.cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issueServer.Certificate().Raw}))
+	must(e)
+	defer provisioner.Close()
+	wrongInput := ref
+	wrongInput.HolderID = uuid.New()
+	if _, e = provisioner.WorkspaceInteractiveInput(ctx, wrongInput); e == nil {
+		t.Fatal("foreign holder input accepted")
+	}
+	rawInput, e := provisioner.WorkspaceInteractiveInput(ctx, ref)
+	must(e)
+	defer clear(rawInput)
+	repeatedInput, e := provisioner.WorkspaceInteractiveInput(ctx, ref)
+	must(e)
+	if !bytes.Equal(rawInput, repeatedInput) {
+		t.Fatal("input recovery changed bytes")
+	}
+	clear(repeatedInput)
+	var pinnedWorkspace model.ExecutionWorkspace
+	must(admin.Take(&pinnedWorkspace, "execution_id = ?", ref.ExecutionID).Error)
+	inputPin, e := workspace.PinnedAgentInput(pinnedWorkspace)
+	must(e)
+	input := workspace.PreparedAgentInput{Pin: inputPin, Data: rawInput}
 	// Reserved mode is intentionally not dispatchable. Only test admin
 	// creates the synthetic active receipt for authentication qualification.
-	interactiveCA, legacyCA, controllerCA := makeWorkloadCA(t), makeWorkloadCA(t), makeWorkloadCA(t)
 	pod := uuid.New()
 	uri, e := url.Parse("spiffe://delegrove/installation/" + strings.TrimPrefix(ref.Binding, "sha256:") + "/pod/" + pod.String() + "/execution/" + ref.ExecutionID.String() + "/interactive/v1")
 	must(e)
@@ -152,27 +205,9 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 	must(admin.Create(&phase).Error)
 	must(admin.Create(&receipt).Error)
 	must(admin.Model(&model.WorkerLease{}).Where("execution_id = ?", ref.ExecutionID).Updates(map[string]any{"phase": workspace.Executing, "work_started_at": prior}).Error)
-	controlDB := admin
-	if os.Getenv("DELEGROVE_TEST_POSTGRES") != "" {
-		controlDB, _ = processControlDB(t, admin)
-		private, e := newBroker(controlDB, b.vault, b.policy, b.http.Transport)
-		must(e)
-		private.github = b.github
-		b = private
+	if _, e = provisioner.WorkspaceInteractiveInput(ctx, ref); e == nil {
+		t.Fatal("postactivation input disclosed")
 	}
-	keys, e := runtimegrant.NewRuntimeCapabilityKeyring("control", map[string][]byte{"control": bytes.Repeat([]byte{92}, 32)})
-	must(e)
-	authority, e := newInteractiveWorkloadAuthority(interactiveCA.cert, controllerCA.cert, legacyCA.cert, phaseCA.cert, interactiveCA.key, ref.Binding)
-	must(e)
-	if _, e = newInteractiveWorkloadAuthority(interactiveCA.cert, controllerCA.cert, legacyCA.cert, interactiveCA.cert, interactiveCA.key, ref.Binding); e == nil {
-		t.Fatal("transfer CA reused as private interactive issuer")
-	}
-	handler, e := authority.handler(b, "litellm-personal", keys)
-	must(e)
-	issueServer := httptest.NewUnstartedServer(handler)
-	issueServer.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: controllerCA.pool}
-	issueServer.StartTLS()
-	defer issueServer.Close()
 	requestKey, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	must(e)
 	csr, e := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, requestKey)
@@ -224,25 +259,46 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 	if e = workspace.New(workerDB).RequestInteractiveCredential(ctx, ref, id); e == nil {
 		t.Fatal("worker repeated issuance intent")
 	}
-	issued := sendIssue(issuerClient, issueReq, 200)
-	// Retry resembles a lost issuance response and must never return
-	// plaintext, nor mint a second generation.
+	// Exercise the trusted worker client against the real private issuer
+	// and its independently restricted DB role. The key never crosses TLS.
+	refClient := ExecutionRef{ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, HolderID: ref.HolderID, Fence: ref.Fence, PodUID: pod.String(), Binding: ref.Binding}
+	issuerHash := sha256.Sum256(interactiveCA.cert.Raw)
+	policy := kube.WorkspaceInteractivePolicy{WorkspaceAgentPolicy: kube.WorkspaceAgentPolicy{
+		Sandbox:    kube.Policy{Namespace: allocation.Namespace, RuntimeClass: "runsc", Handler: "runsc", Pool: "fixture", ProbeImage: "registry.example.test/probe@sha256:" + strings.Repeat("a", 64), PIDLimit: 16, Routes: []kube.Route{{Name: "broker", Namespace: "delegrove-control", Port: 8443}}},
+		AgentImage: input.Pin.Image, BridgeImage: "registry.example.test/bridge@sha256:" + strings.Repeat("e", 64), BrokerOrigin: "https://10.42.0.4:8443", ModelAlias: input.Pin.ModelAlias, ManifestDigest: w.EnvironmentDigest, InputDigest: input.Pin.Digest, RunMode: input.Pin.RunMode},
+		Installation: ref.Binding, InteractiveIssuerDigest: hex.EncodeToString(issuerHash[:])}
+	var issuanceLease model.WorkerLease
+	must(admin.Take(&issuanceLease, "execution_id = ?", ref.ExecutionID).Error)
+	incorrect := policy
+	incorrect.InteractiveIssuerDigest = strings.Repeat("0", 64)
+	if _, e = provisioner.Provision(ctx, refClient, incorrect, input.Data, issuanceLease.Deadline); e == nil {
+		t.Fatal("unapproved issuer accepted")
+	}
+	if _, e = provisioner.Provision(ctx, refClient, policy, []byte("wrong input"), issuanceLease.Deadline); e == nil {
+		t.Fatal("unapproved input accepted")
+	}
+	issued, e := provisioner.Provision(ctx, refClient, policy, input.Data, issuanceLease.Deadline)
+	must(e)
+	if _, e = provisioner.Provision(ctx, refClient, policy, input.Data, issuanceLease.Deadline); e == nil {
+		t.Fatal("ambiguous request minted more credentials")
+	}
 	sendIssue(issuerClient, issueReq, 403)
-	leaf, e := x509.ParseCertificate(issued.Certificate)
+	credential, e := tls.X509KeyPair(issued.Material.Certificate, issued.Material.PrivateKey)
+	must(e)
+	leaf, e := x509.ParseCertificate(credential.Certificate[0])
 	must(e)
 	certificateExpiry = leaf.NotAfter.UTC()
 	fp := sha256.Sum256(leaf.Raw)
 	leafDigest := hex.EncodeToString(fp[:])
-	if !requestKey.PublicKey.Equal(leaf.PublicKey) || leaf.CheckSignatureFrom(interactiveCA.cert) != nil || !bytes.Equal(issued.Issuer, interactiveCA.cert.Raw) || issued.ExpiresMillis != leaf.NotAfter.UnixMilli() {
+	if leaf.CheckSignatureFrom(interactiveCA.cert) != nil || !bytes.Equal(credential.Certificate[1], interactiveCA.cert.Raw) || issued.ExpiresAt != certificateExpiry || issued.Fingerprint != leafDigest {
 		t.Fatal("issuer exact CSR and expiry witness")
 	}
-	credential := tls.Certificate{Certificate: [][]byte{issued.Certificate, issued.Issuer}, PrivateKey: requestKey}
 	var persisted model.InteractiveRuntimeGrant
 	must(admin.Take(&persisted, "execution_id = ?", ref.ExecutionID).Error)
-	if persisted.Generation != issued.Generation || persisted.CertificateDigest != leafDigest || persisted.PodID != pod || persisted.ExpiresMillis != issued.ExpiresMillis || !persisted.ModelPin().Valid() {
+	if persisted.Generation != issued.Generation || persisted.CertificateDigest != leafDigest || persisted.PodID != pod || persisted.ExpiresMillis != issued.ExpiresAt.UnixMilli() || !persisted.ModelPin().Valid() {
 		t.Fatal("issued material not pinned before delivery")
 	}
-	secrets := runtimegrant.RuntimeGrantSecrets{LocalCapability: issued.LocalCapability, ServerPassword: issued.NativePassword, InteractiveBearer: issued.Bearer}
+	secrets := runtimegrant.RuntimeGrantSecrets{LocalCapability: issued.Material.LocalCapability, ServerPassword: issued.Material.NativePassword, InteractiveBearer: issued.Material.Bearer}
 	// The phase remains synthetic. Actual worker-role journal transitions
 	// are used for its one-time Secret request and observed receipt, but
 	// no installed interactive Pod is being claimed.
@@ -258,7 +314,8 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 	if e = authBefore(); e == nil {
 		t.Fatal("mere Secret intent accepted")
 	}
-	must(workspace.New(workerDB).ObservePhaseSecret(ctx, ref, id, kube.WorkspacePhaseSecretReceipt{Name: name + "-agent", UID: types.UID(uuid.NewString()), CertificateDigest: leafDigest, DataDigest: strings.Repeat("a", 64)}))
+	agentSecret := kube.WorkspacePhaseSecretReceipt{Name: name + "-agent", UID: types.UID(uuid.NewString()), CertificateDigest: leafDigest, DataDigest: strings.Repeat("a", 64)}
+	must(workspace.New(workerDB).ObservePhaseSecret(ctx, ref, id, agentSecret))
 	verifier, e := newInteractiveWorkloadVerifier(interactiveCA.cert, controllerCA.cert, legacyCA.cert, ref.Binding)
 	must(e)
 	journalKeys, e := interactive.NewKeyring(artifact.ResultKeyring{Active: "result", Keys: map[string][]byte{"result": bytes.Repeat([]byte{39}, 32)}})
@@ -348,14 +405,14 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 	must(e)
 	// Synthetic one-response loss hooks. Real typed handler is otherwise
 	// used unchanged. A lost receipt may be retried, never the native action.
-	var dropMessageReceipt, dropPermissionReceipt, dropCompletedReceipt, dropAdvanceReceipt atomic.Bool
+	var dropMessageReceipt, dropPermissionReceipt, dropCompletedReceipt, dropAdvanceReceipt, dropFinishReceipt atomic.Bool
 	typedServer := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == wire.MessageReceiptPath && dropMessageReceipt.Swap(false) {
 			privateInteractiveFailure(rw, 503, "unavailable")
 			return
 		}
 		if r.URL.Path == wire.PermissionReceiptPath && dropPermissionReceipt.Swap(false) ||
-			r.URL.Path == wire.CompletedPath && dropCompletedReceipt.Swap(false) || r.URL.Path == wire.NativeAdvancePath && dropAdvanceReceipt.Swap(false) {
+			r.URL.Path == wire.CompletedPath && dropCompletedReceipt.Swap(false) || r.URL.Path == wire.NativeAdvancePath && dropAdvanceReceipt.Swap(false) || r.URL.Path == wire.FinishAcceptPath && dropFinishReceipt.Swap(false) {
 			// Commit the actual journal write, but lose only its response.
 			rec := httptest.NewRecorder()
 			actual.ServeHTTP(rec, r)
@@ -438,12 +495,49 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 		defer tr.CloseIdleConnections()
 		localInference, e := runner.InteractiveInferenceBridge(inferenceServer.URL, tr, secrets.LocalCapability, secrets.InteractiveBearer)
 		must(e)
-		loopback := httptest.NewServer(localInference)
-		defer loopback.Close()
-		testActualTypedNativeBridge(t, binary, actualInput, bridge, journal, scope, secrets, &dropMessageReceipt, &dropPermissionReceipt, &dropCompletedReceipt, &dropAdvanceReceipt, lostCreate, x, loopback.URL)
+		if processCase {
+			testActualInteractiveProcessLoop(t, binary, actualInput, bridge, journal, scope, secrets, x, localInference)
+		} else {
+			loopback := httptest.NewServer(localInference)
+			defer loopback.Close()
+			testActualTypedNativeBridge(t, binary, actualInput, bridge, journal, scope, secrets, &dropMessageReceipt, &dropPermissionReceipt, &dropCompletedReceipt, &dropAdvanceReceipt, &dropFinishReceipt, lostCreate, finishCase, x, loopback.URL)
+		}
+		if finishCase {
+			var finished model.InteractiveFinish
+			must(admin.Take(&finished, "execution_id = ?", ref.ExecutionID).Error)
+			var proof model.InteractiveFinishProof
+			must(admin.Take(&proof, "execution_id = ?", ref.ExecutionID).Error)
+			if finished.State != "accepted" || finished.AcceptDigest == "" || proof.Digest != finished.AcceptDigest || proof.AcceptedMillis != finished.AcceptedMillis {
+				t.Fatal("owner finish proof was not committed to scoped workspace")
+			}
+			terminalNow := time.Now().UTC().Truncate(time.Microsecond)
+			stop := kube.WorkspacePhaseStopReceipt{Handle: kube.Handle{Name: name, UID: types.UID(pod.String())}, PlanDigest: planDigest, Kind: kube.WorkspacePhaseTerminated, NodeName: "fixture-node", ContainerID: "synthetic-agent", SidecarDigest: strings.Repeat("b", 64), StartedAt: prior, FinishedAt: terminalNow, Phase: "Succeeded", Reason: "Completed"}
+			raw, _ := json.Marshal(stop)
+			sum := sha256.Sum256(raw)
+			stop.Digest = hex.EncodeToString(sum[:])
+			stopDigest, e := workspace.New(workerDB).ObserveProviderStop(ctx, ref, id, stop)
+			must(e)
+			var lease model.WorkerLease
+			must(admin.Take(&lease, "execution_id = ?", ref.ExecutionID).Error)
+			if lease.Result != model.Succeeded || lease.Phase != workspace.Cleaning {
+				t.Fatal("explicit owner finish refused positive stopped evidence")
+			}
+			if processCase {
+				workerJournal := workspace.New(workerDB)
+				must(workerJournal.RequestPhaseSecretRemoval(ctx, ref, id, stop, agentSecret))
+				must(workerJournal.ObservePhaseSecretRemoved(ctx, ref, id, stop, agentSecret))
+				must(workerJournal.ObserveAbsent(ctx, ref, id, stopDigest))
+				testInteractiveStoppedCollector(t, b, admin, workerJournal, ref, stage, stageBytes, transfer, phaseCA, phaseAuthority, keys, issued.Material.LocalCapability, issued.Material.NativePassword, issued.Material.Bearer, f.f.alice, f.f.bob)
+			}
+
+		}
 		if !lostCreate {
 			var attempts int64
-			if e = admin.Model(&model.InferenceAttempt{}).Where("execution_id = ? AND state = ? AND generation_id = ?", ref.ExecutionID, "completed", persisted.ModelGenerationID).Count(&attempts).Error; e != nil || attempts < 2 {
+			minAttempts := int64(2)
+			if processCase {
+				minAttempts = 1
+			}
+			if e = admin.Model(&model.InferenceAttempt{}).Where("execution_id = ? AND state = ? AND generation_id = ?", ref.ExecutionID, "completed", persisted.ModelGenerationID).Count(&attempts).Error; e != nil || attempts < minAttempts {
 				t.Fatal("actual native model calls not attributed", e)
 			}
 		}
@@ -594,4 +688,19 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 	if _, e = bridge.Claim(ctx); !errors.Is(e, interactive.ErrAmbiguous) {
 		t.Fatal("lost response redelivered", e)
 	}
+	// Physical zero exit alone is not interactive success. Preserve
+	// positive stop proof for cleanup but mark lease failed.
+	terminalNow := time.Now().UTC().Truncate(time.Microsecond)
+	terminal := kube.WorkspacePhaseStopReceipt{Handle: kube.Handle{Name: name, UID: types.UID(pod.String())}, PlanDigest: planDigest, Kind: kube.WorkspacePhaseTerminated, NodeName: "fixture-node", ContainerID: "synthetic-agent", SidecarDigest: strings.Repeat("b", 64), StartedAt: prior, FinishedAt: terminalNow, Phase: "Succeeded", Reason: "Completed"}
+	raw, _ = json.Marshal(terminal)
+	sum = sha256.Sum256(raw)
+	terminal.Digest = hex.EncodeToString(sum[:])
+	_, e = workspace.New(workerDB).ObserveProviderStop(ctx, ref, id, terminal)
+	must(e)
+	var lease model.WorkerLease
+	must(admin.Take(&lease, "execution_id = ?", ref.ExecutionID).Error)
+	if lease.Result != model.Failed || lease.Phase != workspace.Cleaning {
+		t.Fatal("unwitnessed native idle/zero exit released successful result")
+	}
+
 }
