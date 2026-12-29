@@ -336,12 +336,20 @@ Pod scheduling provides an isolation boundary. The actual generated worker
 bundle is also checked with the compiled executable, and its independent DB
 role is verified on PostgreSQL.
 
-This qualification **does not execute a task through both installed chart
-processes**; the actual multi-team source/model/Jira/patch/cleanup scenario
-continues to be independently tested by the disposable workspace process
-fixture. Combining those into a single installed synthetic end-to-end pilot
-and making an explicit go/no-go decision remain required before enabling
-real dispatch.
+The independent startup/rollback qualification does not itself execute a
+task. The subsequent `TestWorkspaceLiveInstalledPilot` extends the hosted
+workspace CSI workflow: install the actual chart and compiled controller
+and worker, then execute two distinct synthetic teams' source/model/Jira
+tasks with approved text, a queued cancellation and a live membership
+revocation. The fixture uses checksum-pinned OpenBao dev TLS, a scoped KV-v2
+token, private model/Jira fixtures and the fixed official GitHub hostname
+mapped only inside the disposable cluster to a synthetic TLS endpoint.
+It requires eleven distinct runsc container identities, owner-only patch
+access, fair scheduling, actual upstream cancellation, exactly-once usage
+and positive grant and storage cleanup. The earlier standalone process
+test independently covers actual worker loss and recovery; installed worker
+loss remains a separate qualification. The new installed scenario must pass
+hosted CI and the exact installation's go/no-go review before real dispatch.
 
 The private chart's optional control-only system trust ConfigMap is separate
 from provider-specific broker trust and never mounts in an agent or worker.
@@ -351,6 +359,5 @@ fixed-origin GitHub materializer with only a test dialer restricted to the
 explicit loopback TLS fixture. Its official DNS hostname and certificate
 verification stay intact: the approved root and hostname succeed, an
 unapproved root or wrong hostname fails. No public GitHub request or actual
-credential is used. This enables future disposable installed-source testing
-via explicit private fixture DNS and operator trust without a production
-provider URL override.
+credential is used. The separate installed fixture uses explicit private fixture DNS and operator
+trust without a production provider URL override.
