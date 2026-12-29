@@ -5,6 +5,7 @@ package main
 // controller, using three separately issued service-account tokens and the
 // reviewed PostgreSQL role. No upstream or reusable user credential is used.
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -15,6 +16,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"math/big"
 	"net"
 	"net/http"
@@ -193,6 +196,86 @@ func liveControlRequest(t *testing.T, c listenerConfig, cert *tls.Certificate, m
 	}
 }
 
+// The archive contains only bounded, explicitly generated fixture files,
+// all relative to its private directory. Preserve restrictive permissions
+// and use the root identity of the disposable kind node.
+func protectedControlFixtureArchive(t *testing.T, dir string) []byte {
+	t.Helper()
+	var combined bytes.Buffer
+	archive := tar.NewWriter(&combined)
+	must(t, filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if path == dir {
+			return nil
+		}
+		info, e := d.Info()
+		if e != nil {
+			return e
+		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			return errors.New("unexpected fixture file type")
+		}
+		rel, e := filepath.Rel(dir, path)
+		if e != nil {
+			return e
+		}
+		if filepath.IsAbs(rel) || strings.HasPrefix(rel, "..") || info.Size() > 1<<20 || combined.Len() > 2<<20 {
+			return errors.New("invalid fixture path or size")
+		}
+		header, e := tar.FileInfoHeader(info, "")
+		if e != nil {
+			return e
+		}
+		header.Name = filepath.ToSlash(rel)
+		header.Mode = int64(info.Mode().Perm())
+		header.Uid, header.Gid, header.Uname, header.Gname = 0, 0, "", ""
+		if e = archive.WriteHeader(header); e != nil {
+			return e
+		}
+		if info.Mode().IsRegular() {
+			data, e := os.ReadFile(path)
+			if e != nil {
+				return e
+			}
+			defer clear(data)
+			_, e = archive.Write(data)
+			return e
+		}
+		return nil
+	}))
+	must(t, archive.Close())
+	return combined.Bytes()
+}
+
+func TestControlFixtureArchivePreservesPrivateModes(t *testing.T) {
+	dir := t.TempDir()
+	put(t, filepath.Join(dir, "fixture-key"), []byte("synthetic"), 0600)
+	must(t, os.Mkdir(filepath.Join(dir, "transfer"), 0700))
+	raw := protectedControlFixtureArchive(t, dir)
+	defer clear(raw)
+	r := tar.NewReader(bytes.NewReader(raw))
+	h, e := r.Next()
+	must(t, e)
+	if h.Name != "fixture-key" || h.Mode != 0600 || h.Uid != 0 || h.Gid != 0 {
+		t.Fatal("fixture key archive mode/identity mismatch")
+	}
+	b, e := io.ReadAll(r)
+	must(t, e)
+	if string(b) != "synthetic" {
+		t.Fatal("fixture key content mismatch")
+	}
+	h, e = r.Next()
+	must(t, e)
+	if h.Name != "transfer" || h.Typeflag != tar.TypeDir || h.Mode != 0700 {
+		t.Fatal("fixture transfer directory is not private")
+	}
+	if _, e = r.Next(); e != io.EOF {
+		t.Fatal("unexpected archive object")
+	}
+}
+
 func TestControlLiveStandaloneProcess(t *testing.T) {
 	node := os.Getenv("DELEGROVE_WORKSPACE_LIVE_PROCESS_NODE")
 	if node == "" {
@@ -356,7 +439,16 @@ func TestControlLiveStandaloneProcess(t *testing.T) {
 		defer stop()
 		_ = exec.CommandContext(cleanup, "docker", "exec", node, "rm", "-rf", "--", dir).Run()
 	}()
-	must(t, exec.CommandContext(ctx, "docker", "cp", dir+"/.", node+":"+dir+"/").Run())
+	// Stream the generated fixture rather than relying on docker cp to
+	// resolve the host test directory. No host admin kubeconfig is included.
+	rawArchive := protectedControlFixtureArchive(t, dir)
+	defer clear(rawArchive)
+	copyFiles := exec.CommandContext(ctx, "docker", "exec", "-i", node, "sh", "-ec", `umask 077; chmod 700 "$1"; tar -xf - -C "$1"`, "fixture", dir)
+	copyFiles.Stdin = bytes.NewReader(rawArchive)
+	if output, e := copyFiles.CombinedOutput(); e != nil {
+		t.Fatalf("protected fixture transfer failed: %v (%s)", e, output)
+	}
+
 	const binary = "/usr/local/bin/delegrove-fixture-workspace-control"
 	closed := func() {
 		for _, l := range []listenerConfig{c.Controller, c.Transfer, c.Inference} {
