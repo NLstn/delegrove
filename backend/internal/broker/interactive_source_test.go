@@ -535,7 +535,7 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 			var attempts int64
 			minAttempts := int64(2)
 			if processCase {
-				minAttempts = 1
+				minAttempts = 4
 			}
 			if e = admin.Model(&model.InferenceAttempt{}).Where("execution_id = ? AND state = ? AND generation_id = ?", ref.ExecutionID, "completed", persisted.ModelGenerationID).Count(&attempts).Error; e != nil || attempts < minAttempts {
 				t.Fatal("actual native model calls not attributed", e)
