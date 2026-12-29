@@ -305,7 +305,7 @@ func TestWorkspaceSchedulerRevokesOnPolicyChange(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer g.Close()
-	if e = db.Model(&model.AccessPolicy{}).Where("id = ?", 1).Update("revision", gorm.Expr("revision + 1")).Error; e != nil {
+	if e = model.AdvanceGlobalAccessEpoch(db); e != nil {
 		t.Fatal(e)
 	}
 	if cleaning, e := a.heartbeatWorkspace(t.Context(), c, g); !cleaning || e != nil {
