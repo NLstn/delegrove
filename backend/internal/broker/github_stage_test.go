@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/access"
 	"github.com/nlstn/delegrove/backend/internal/artifact"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	"gorm.io/gorm"
@@ -582,6 +583,40 @@ func TestBrokerGitHubStageRevocationAndClaimBoundaries(t *testing.T) {
 		t.Fatal("post-create stage handoff accepted", e)
 	}
 	noWorkspace()
+}
+
+func TestBrokerGitHubStageScopedEpoch(t *testing.T) {
+	f := makeGitHubBrokerFixture(t)
+	b := f.f.b
+	f.put(t, f.f.alice, 0, githubAliceToken)
+	f.put(t, f.f.bob, 0, githubBobToken)
+	operator := model.User{ID: uuid.New(), Issuer: "https://identity.example.test", Subject: "source-epoch-admin", Email: "source-epoch-admin@example.test", PlatformAdmin: true}
+	combinedMust(t, f.f.db.Create(&operator).Error)
+	accessStore := access.New(f.f.db)
+	parent := t.TempDir()
+	claim := f.claim(t, f.f.alice, f.a, f.a.commit)
+	stage, e := b.StageGitHubSource(t.Context(), claim, parent, artifact.DefaultLimits(), nil)
+	combinedMust(t, e)
+	defer stage.Close()
+	combinedMust(t, accessStore.SetManualRole(t.Context(), operator.ID, f.f.bob.Team, f.f.bob.Owner, model.TeamAdmin))
+	var wire bytes.Buffer
+	got, e := b.WriteStagedSource(t.Context(), claim, stage, &wire, nil)
+	if e != nil || got != stage.Proof() || wire.Len() == 0 {
+		t.Fatal("unrelated role change invalidated authorized source", e)
+	}
+	// A genuine remove/re-add between staging and handoff invalidates the
+	// previous receipt even though current membership is valid again.
+	replay := f.claim(t, f.f.alice, f.a, f.a.commit)
+	oldStage, e := b.StageGitHubSource(t.Context(), replay, parent, artifact.DefaultLimits(), nil)
+	combinedMust(t, e)
+	defer oldStage.Close()
+	combinedMust(t, accessStore.SetManualRole(t.Context(), operator.ID, f.f.alice.Team, f.f.alice.Owner, ""))
+	combinedMust(t, accessStore.SetManualRole(t.Context(), operator.ID, f.f.alice.Team, f.f.alice.Owner, model.TeamMember))
+	before := f.f.v.readCount()
+	var denied bytes.Buffer
+	if _, e = b.WriteStagedSource(t.Context(), replay, oldStage, &denied, nil); !errors.Is(e, ErrDenied) || denied.Len() != 0 || f.f.v.readCount() != before {
+		t.Fatal("old staged source revived after re-grant", e)
+	}
 }
 
 func TestBrokerGitHubPolicyRequiresExactNativeMapping(t *testing.T) {
