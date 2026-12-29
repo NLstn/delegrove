@@ -1,57 +1,170 @@
 # Architecture and implementation roadmap
 
-## Control plane
+Delegrove separates an authenticated management plane from trusted execution
+coordination and isolated agent workloads. See the [milestones](https://github.com/NLstn/delegrove/milestones)
+for the current work rather than treating this architecture as a release claim.
 
-The public management API is OData via go-odata. Session creation and title updates use native entity CRUD; cancellation uses a bound action. Profiles, executions and events are read-only to API clients. The loopback demo remains local-only. Shared users authenticate via OIDC and select a verified team membership; immutable owner/team scoping applies to all task access. The shared API and optional PostgreSQL simulation worker are separate processes. The experimental Docker adapter is still local development only.
+There are three deliberately different execution paths:
+
+| Path | Current status |
+| --- | --- |
+| Local development | Loopback-only simulation or experimental Docker; not a hardened isolation boundary. |
+| Shared management preview | OIDC, PostgreSQL, OData and an optional independent resource-free simulation worker. |
+| Private Kubernetes workspace | Real, one-shot OpenCode execution qualified in disposable hosted Kubernetes with synthetic identities, sources and provider endpoints. Public real workspace assignment is still disabled. |
+
+## Management plane
+
+The React dashboard uses go-odata for scoped session reads and navigation. Native
+POST to Sessions admits a task, resolves quota and an immutable environment
+snapshot, and creates the initial execution and event in one transaction.
+The API owns lifecycle and scope fields; callers cannot select an execution
+adapter, owner, lease holder or installation. Cancellation uses a bound
+action. OIDC determines the user and team membership on every scoped request.
+
+Personal environments can be edited, cloned and rolled forward or back to an
+approved immutable revision. The compiler resolves personal preferences,
+team and platform approval, and commit-specific repository preferences, then
+freezes the model, settings, asset digests and credential references at
+submission. It never imports raw credentials into a profile. Actual workspace
+execution supports approved text instructions, skills and native Jira MCP.
+Unimplemented asset types (including arbitrary plugins) fail closed. See
+[environment manifests](environment-manifest.md).
+
+## Private workspace lifecycle
+
+The following diagram describes the **disposable private qualification**
+topology. It is not a public dispatch path. The preview API still admits
+demo work only; the hosted qualification fixture assigns only its own known
+synthetic queued records to the private workspace partition.
 
 ```mermaid
 flowchart TD
- UI[React dashboard] --> OData[go-odata management API]
- OData --> DB[(PostgreSQL / SQLite)]
- Worker[Separate shared demo worker] --> DB
- Worker --> Demo[Resource-free simulated runner]
- Local[Loopback-only local worker] --> DB
- Local --> Docker[Experimental Docker runner]
- Docker --> OC[OpenCode CLI]
+ Browser[OIDC browser] --> API[Management API and owner artifact reader]
+ API --> DB[(PostgreSQL: scoped sessions, snapshots, usage and journals)]
+ API --> Vault[OpenBao KV-v2: reusable owner credentials]
+ API --> GitHub[Approved GitHub API: read entitlement]
+ Worker[Restricted trusted workspace worker] --> DB
+ Worker <-->|Private mTLS, fenced authority| Control[Independent trusted workspace control]
+ Control --> DB
+ Control --> Vault
+ Control --> GitHub
+ Control --> Gateway[Approved LiteLLM gateway and Jira endpoints]
+ Control <-->|Scoped named operations| Kube[Kubernetes API and CSI]
+ Kube --> Stage[1. Isolated source-staging Pod]
+ Kube --> Agent[2. Isolated OpenCode agent and inference sidecar]
+ Kube --> Collect[3. Read-only result collector Pod]
+ Stage --> Volume[(Single-execution RWOP CSI workspace)]
+ Agent --> Volume
+ Volume --> Collect
+ Stage <-->|Phase identity via private relay| Control
+ Agent <-->|Workload identity via inference relay| Control
+ Collect -->|Scoped transfer, no upstream write| Control
+ Control -->|Verified encrypted result| DB
 ```
 
-Session persists logical ownership and task metadata; Execution records a worker attempt; SessionEvent records output and state. Currently each session has one execution. The native POST to Sessions uses GORM callbacks within the go-odata transaction to snapshot the profile and enqueue the initial execution and event atomically. Navigation properties connect sessions to Profile, Executions and Events. The server owns all lifecycle fields. The profile model snapshots the profile model name and version into the session. Profiles are seeded, not edited through the current UI.
+The scheduler reserves capacity transactionally using team, member and user
+ceilings. Claims and recovery are partitioned by a verified installation
+binding. A small trusted worker obtains only the scoped Kubernetes privileges
+necessary for the current phase; neither the worker nor the agent receives
+reusable user provider credentials.
 
-## State machine
+The independent control process owns phase signing, current authorization,
+source/collector transfer, inference/MCP brokering and encrypted result
+construction. The stage, agent and collector have separate immutable Pod
+identities; only the approved phase accesses the workspace at any moment.
+The agent runs pinned OpenCode CLI, receives no GitHub/PAT/model key or general
+Kubernetes token, and reaches approved provider operations through fixed
+private mTLS relays. The collector reads the exact workspace and the trusted
+control process builds and encrypts the patch. There is no upstream write
+in this path. Owner downloads recheck current repository and team access.
 
+See [workspace storage](workspace-storage.md), [sandbox qualification](kubernetes-sandbox.md),
+[connections](connections.md), [inference](inference.md) and [artifacts](artifacts.md).
+For the qualified topology and installation prerequisites, follow the
+[separate private package](../deploy/helm/delegrove-private/README.md) and
+[API preview deployment](deployment-preview.md). A small internal pilot can
+use dedicated trusted and isolated runner nodes/namespaces; a broader
+enterprise deployment should use distinct trusted platform and runner clusters.
+
+## State and recovery
+
+A Session is the logical user task, Execution is a worker attempt, and
+SessionEvent stores scoped state/output records. Currently the one-shot
+workspace path creates one execution; interactive resume is not implemented.
+
+```text
 queued -> running -> succeeded / failed
 queued -> cancelled
 running -> cancel_requested -> cancelled
+```
 
-The shared demo worker claims by conditional state transition inside a PostgreSQL transaction, with an internal `WorkerLease` row per execution (startup, executing, cleaning, terminal). Mutations require the matching worker identity, fencing generation and unexpired database-clock lease. A dedicated PostgreSQL session advisory lock blocks reconciliation while the claim is still guarded. Cancellation and membership removal stop the simulation. An expired abandoned simulation with a released guard is finalized once, never retried. The simulation owns no external workload or workspace; these guarantees are not sufficient for real containers or VMs. The internal external probe coordinator persists the original launch fence, namespace and Pod identity, one-shot create/activation intent, and terminal and cleanup receipts. A takeover cannot re-create or activate the prior attempt. A separately provisioned worker has verified the synthetic probe lifecycle in a real disposable cluster; real shared OpenCode remains disabled. External runners must prove execution-ID-specific cleanup before capacity release or retry. The old loopback-only Docker adapter is unchanged and may need manual cleanup on host crashes.
+An internal WorkerLease progresses through startup, executing, cleaning and
+terminal. Mutations require the matching worker, fence and valid
+database-clock lease. The workspace journal records original launch identity
+and exact namespace, claim, PV, Pod and credentials, one-shot creation and
+activation intents, positive stop and storage reclaim evidence.
 
-The initial [Kubernetes sandbox contract](kubernetes-sandbox.md) uses one standalone Pod per execution ID/fence rather than Job-controller retries, checks the admitted spec before scheduling, and keeps a finalizer until positive termination evidence. It is connected to the explicitly configured synthetic worker only, not a production agent runner.
+A lost worker cannot be replaced by replaying the launch. The distinct
+successor waits for genuine lease expiry, obtains a new cleanup-only fence
+and must positively reconcile the original workload. An absent Pod or expired
+lease alone is not proof of safe completion. Capacity stays reserved until the
+stop, credential retirement, exact storage reclamation and terminal usage
+receipt are committed. The older local Docker prototype does not provide
+these guarantees.
 
-## Target security design
+## Review boundaries
 
-- Authenticate using OIDC; derive organization/user identity from validated token claims, never request bodies.
-- Enforce query-level scoping across entity sets, navigation, counts, aggregations and actions. Verify denied cross-tenant access with tests before enabling batch or new navigation.
-- Store secrets outside the OData service. The [connection broker](connections.md) uses a KV-v2 vault adapter and execution-scoped grants. Keep long-lived keys off runners; add other vault adapters when required.
-- The [LiteLLM inference broker and sidecar transport](inference.md) use existing owner/team virtual keys, exact approved model routing, workload mTLS and short-lived ticket checks instead of requiring gateway administration. The separately operated gateway retains authority for model spend/budget. For an enterprise deployment, prefer separate control-plane and runner clusters; for a small pilot use dedicated trusted and isolated runner nodes/namespaces.
-- Jira OAuth/PAT: centralized MCP proxy authorizes each operation; the runner never receives the actual PAT. Prevent SSRF and proxy bypass with allowed destinations and egress rules.
-- Install OpenCode plugins from approved, pinned sources. Profiles are versioned asset manifests (organization/team/user/repository); secret references are resolved separately from assets. User-provided content is untrusted.
-- Use isolated workload identity and sandboxed workloads (VM/sandbox runtime for untrusted workloads), no Docker socket, no host mounts, no ambient production credentials.
-- Logs/snapshots may include source code and secrets; protect access, retention, encryption, export and redaction.
+- **API trust:** OIDC/session authentication, immutable owner/team scope,
+  current membership and authorization epochs; verify denied navigations,
+  collections, counts, mutations and result URLs.
+- **Trusted services:** PostgreSQL, the control/API processes and approved
+  infrastructure are in the trusted boundary. Use independent DB roles,
+  controller/phase/workload signing material, protected artifact keys and a
+  credential vault. The worker's static and execution-specific permissions
+  remain narrower than control/API permissions.
+- **Workloads:** dedicated gVisor runtime, enforcing CNI and exact egress,
+  restricted admission and scoped RBAC, pinned images, isolated storage,
+  memory/CPU/process limits. No ambient host tools, socket, shared user keys
+  or general work-to-control access.
+- **Results:** bounded output and encrypted owner-scoped artifacts; approval
+  of downloads is not authorization to publish or merge upstream changes.
+- **Operational trust:** actual deployment pins, backup, retention, key
+  rotation and incident recovery are operator responsibilities. Green
+  disposable CI is not evidence that a different installation is secure.
 
-## Roadmap
+For current evidence, see [pilot qualification](pilot-qualification.md)
+and [verification](verification.md); use the [operator go/no-go checklist](pilot-operations.md)
+before any rollout. Real-user execution and production dispatch require a
+separate reviewed implementation and explicit sign-off.
 
-1. **Identity & profiles**: OIDC, organization/user entities, policy scoping, immutable profile revisions, approved skill/plugin storage and config generation. No raw secrets in profile JSON.
-2. **Runner protocol**: separate host agent, lease/heartbeat and cancellation, cleanup/reconciliation, image pinning, resource quotas, workspace volume; replace one-shot CLI with versioned OpenCode server client.
-3. **Interactive sessions**: persist workspace and OpenCode state securely; introduce bound Resume and SendMessage actions when supported by the runtime, resume with fresh grants, event replay with sequence numbers and authenticated SSE.
-4. **Credentials & MCP**: vault provider interface, TTL grants, LiteLLM integration, Jira OAuth/PAT proxy, service identity for automations.
-5. **GitHub App**: verified webhooks, idempotency, authorize actor and installation, fetch trusted issue context, branch & draft PR publishing outside workload; no auto-merge.
-6. **GitLab/Jira**: additional adapters, issue mappings, review comments and follow-up instructions.
-7. **Production**: distributed queue/leases, transactional outbox, Kubernetes runners, audit, retention, quotas, observability and end-to-end security tests.
+## Next milestones
 
-## Decisions
+1. **Interactive sessions ([#29](https://github.com/NLstn/delegrove/issues/29))**:
+   versioned private OpenCode server client, authorized durable event replay,
+   SSE and bounded owner follow-ups/permission decisions. The existing
+   one-shot adapter remains the noninteractive fallback.
+2. **Suspend and resume ([#30](https://github.com/NLstn/delegrove/issues/30))**:
+   encrypted bounded workspace/state checkpoint, release capacity while
+   suspended, then reacquire fresh authorization and a new execution lease.
+3. **Draft PR publishing ([#31](https://github.com/NLstn/delegrove/issues/31))**:
+   separate trusted GitHub App publisher, exact reviewed diff/destination,
+   idempotent reconciliation; no agent write privilege and no auto-merge.
+4. **Operations and capacity ([M6](https://github.com/NLstn/delegrove/milestone/6))**:
+   operator dashboards, audit export, restore drills, measured budget decisions
+   and multi-worker scale. Short-task orchestration overhead is tracked in
+   [#114](https://github.com/NLstn/delegrove/issues/114).
+5. **Optional runner backends ([#45](https://github.com/NLstn/delegrove/issues/45))**:
+   evaluate standalone Docker only for trusted, dedicated small deployments,
+   managed container/microVM options and their measured isolation/lifecycle.
+   Kubernetes remains first.
 
-- Pin go-odata v1.2.0 and toolchain Go 1.26.12, using the documented action registration and custom base path API.
-- Single tenant, local-only defaults, demo mode first. No fake production auth or claims of strong container isolation.
-- Use OData CRUD, navigation and bound lifecycle actions; internal worker protocol need not be OData.
-- UI polls rather than implementing a misleading event-stream stub.
+## Implementation decisions
+
+- Use go-odata v1.2.0 and Go 1.26.12; management CRUD, navigation and bound
+  lifecycle actions are OData, private coordination protocols are not.
+- Local development is explicit and loopback-only; shared admission remains
+  synthetic until reviewed. Do not equate ordinary containers with a strong
+  untrusted-workload security boundary.
+- The current frontend polls scoped state. Do not expose a stub SSE endpoint
+  as interactive support before #29's replay and revocation tests pass.
 - Project: Delegrove; Go module: `github.com/nlstn/delegrove/backend`.
