@@ -82,3 +82,8 @@
 .model-usage-filter select { max-width: 100%; }
 
 .usage-attempt-guidance{display:block;max-width:230px;margin-top:4px;line-height:1.45}
+
+.retained-result { margin-block: 1rem; border-top: 1px solid var(--border, #30363d); padding-top: .75rem; }
+.result-files { max-height: 12rem; overflow: auto; overflow-wrap: anywhere; }
+.result-files li { margin-block: .2rem; }
+.result-output { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow: auto; }
