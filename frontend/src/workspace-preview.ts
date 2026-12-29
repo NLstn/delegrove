@@ -10,9 +10,11 @@ type Assets = Pick<
 // the private workspace runtime cannot materialize yet.
 export function workspacePreviewLimitations(manifest: Assets): string[] {
   const limits: string[] = [];
-  if (manifest.instructions.length) limits.push("Instructions");
-  if (manifest.skills.length) limits.push("Skills");
-  if (manifest.plugins.length) limits.push("Plugins");
+  if (manifest.plugins.length) limits.push("Executable plugins");
   if (manifest.mcp.length > 1) limits.push("Multiple MCP connections");
+  if (manifest.instructions.length + manifest.skills.length > 16)
+    limits.push("More than 16 instruction or skill selections");
+  if (manifest.skills.some(({ ref }) => !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(ref.name) || ref.name.length>63))
+    limits.push("Skill IDs outside lowercase kebab-case");
   return limits;
 }
