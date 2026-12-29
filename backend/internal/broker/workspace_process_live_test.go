@@ -157,12 +157,12 @@ func processNodeFile(t *testing.T, ctx context.Context, node, path string, b []b
 }
 
 func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, allocation kube.WorkspacePlan, controlNS string, controlUID types.UID, audience string,
-	ref workspace.Ref, client, successorClient tls.Certificate, successorHolder uuid.UUID, controlServerCA, controllerCA, workloadCA, phaseCA, transferCA, inferenceCA []byte,
+	ref workspace.Ref, client tls.Certificate, successorCredential func() tls.Certificate, successorHolder uuid.UUID, controlServerCA, controllerCA, workloadCA, phaseCA, transferCA, inferenceCA []byte,
 	controlOrigin, transferImage, bridgeImage string, phaseIP, inferenceIP net.IP, f *githubBrokerFixture, x *inferenceFixture, results *artifact.ResultStore, receiptsPath string, first, second liveTeamCase) {
 	t.Helper()
 	node := os.Getenv("DELEGROVE_WORKSPACE_LIVE_PROCESS_NODE")
 	expected := "delegrove-workspace-ci-" + os.Getenv("GITHUB_RUN_ID") + "-" + os.Getenv("GITHUB_RUN_ATTEMPT") + "-control-plane"
-	if successorHolder == uuid.Nil || successorHolder == ref.HolderID || node != expected || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" {
+	if successorCredential == nil || successorHolder == uuid.Nil || successorHolder == ref.HolderID || node != expected || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" {
 		t.Fatal("unexpected disposable node")
 	}
 	processProbeRoles(t, ctx, admin, policy, controlNS)
@@ -474,6 +474,20 @@ func runLiveWorkspaceProcess(t *testing.T, ctx context.Context, admin *kubernete
 	combinedMust(t, e)
 	write("probe.yaml", newProbe)
 	write("storage-token", []byte(token("provisioner")))
+	// Mint the successor's short-lived certificate only after the original
+	// coordinator has actually exited. The earlier team tasks consumed much
+	// of a certificate's 20-minute validity; the independent startup must
+	// still have the full configured runtime+cleanup window. Never extend or
+	// resurrect the old holder's credentials.
+	successorClient := successorCredential()
+	issuer, e := x509.ParseCertificate(controllerCA)
+	combinedMust(t, e)
+	proof, e := VerifyWorkspaceControllerIdentity(successorClient, issuer)
+	combinedMust(t, e)
+	if proof.Binding != ref.Binding || proof.HolderID != successorHolder || !proof.ExpiresAt.After(time.Now().Add(13*time.Minute)) {
+		t.Fatal("fresh successor controller certificate lacks distinct holder or runtime window")
+	}
+	t.Log("Minted distinct successor controller credential after actual worker exit")
 	newKey, e := x509.MarshalPKCS8PrivateKey(successorClient.PrivateKey)
 	combinedMust(t, e)
 	defer clear(newKey)
