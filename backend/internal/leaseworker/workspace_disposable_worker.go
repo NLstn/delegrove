@@ -3,8 +3,10 @@ package leaseworker
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"github.com/google/uuid"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"strings"
@@ -42,11 +44,14 @@ type DisposableWorkspaceOptions struct {
 	ControlNamespaceUID                           types.UID
 	APIBudget                                     *kube.WorkspaceAPIBudget
 	LeaseTTL, RuntimeTimeout                      time.Duration
+	// Optional distinct public issuer selects only the disposable reserved mode.
+	InteractiveIssuer *x509.Certificate
 }
 
 type DisposableWorkspaceWorker struct {
 	worker          *workspaceWorker
 	controller      *broker.ControllerClient
+	interactive     *broker.InteractiveIssuerClient
 	capability      *broker.WorkspaceCapabilityControllerClient
 	mu              sync.Mutex
 	running, closed bool
@@ -69,6 +74,16 @@ func NewDisposableWorkspaceWorker(ctx context.Context, db *gorm.DB, o Disposable
 		!strings.HasPrefix(o.ControlNamespace, "delegrove-workspace-control-") || len(validation.IsDNS1123Label(o.ControlNamespace)) != 0 || o.ControlNamespaceUID == o.StorageTemplate.NamespaceUID ||
 		o.LeaseTTL < minimumScopedWorkspaceLease || o.RuntimeTimeout <= 0 || o.RuntimeTimeout > workspaceMaxRuntime {
 		return nil, workspace.ErrUncertain
+	}
+	if o.InteractiveIssuer != nil {
+		if len(o.InteractiveIssuer.Raw) == 0 || !o.InteractiveIssuer.IsCA || o.InteractiveIssuer.KeyUsage&x509.KeyUsageCertSign == 0 {
+			return nil, workspace.ErrUncertain
+		}
+		for _, other := range []*x509.Certificate{o.ControllerIssuer, o.WorkloadIssuer, o.PhaseIssuer} {
+			if bytes.Equal(o.InteractiveIssuer.RawSubjectPublicKeyInfo, other.RawSubjectPublicKeyInfo) {
+				return nil, workspace.ErrUncertain
+			}
+		}
 	}
 	id, e := uuid.Parse(string(o.ControlNamespaceUID))
 	if e != nil || id == uuid.Nil || id.String() != string(o.ControlNamespaceUID) {
@@ -121,14 +136,29 @@ func NewDisposableWorkspaceWorker(ctx context.Context, db *gorm.DB, o Disposable
 	runtime := o.RuntimeClass.DeepCopy()
 	transfer := phaseProviderConfig{Policy: policy, Runtime: runtime}
 	agent := agentProviderConfig{Sandbox: policy.Sandbox, Runtime: runtime.DeepCopy(), BridgeImage: o.BridgeImage, BrokerOrigin: o.InferenceOrigin, BrokerCA: bytes.Clone(o.InferenceBrokerCA), Provisioner: controller, InputSource: controller}
+	var interactiveClient *broker.InteractiveIssuerClient
+	if o.InteractiveIssuer != nil {
+		interactiveClient, e = broker.NewInteractiveIssuerClient(o.ControllerOrigin, o.ControllerServerRoots, o.ControllerCertificate, o.ControllerIssuer, o.InteractiveIssuer, o.InferenceBrokerCA)
+		if e != nil {
+			capability.Close()
+			controller.Close()
+			return nil, e
+		}
+		issuerHash := sha256.Sum256(o.InteractiveIssuer.Raw)
+		agent.Interactive = &interactiveAgentConfig{IssuerDigest: hex.EncodeToString(issuerHash[:]), Provisioner: interactiveClient}
+		agent.InputSource, agent.Provisioner, agent.BrokerCA = nil, nil, nil
+	}
 	base := workspaceDriver{store: store, storage: o.StorageAPI, stage: transfer, collector: transfer, agent: agent, issuer: phase, transferCA: bytes.Clone(o.TransferBrokerCA), result: controller}
 	worker, e := newWorkspaceWorker(ctx, base, capability, o.Verification)
 	if e != nil {
 		capability.Close()
 		controller.Close()
+		if interactiveClient != nil {
+			interactiveClient.Close()
+		}
 		return nil, e
 	}
-	return &DisposableWorkspaceWorker{worker: worker, controller: controller, capability: capability}, nil
+	return &DisposableWorkspaceWorker{worker: worker, controller: controller, capability: capability, interactive: interactiveClient}, nil
 }
 
 // Run executes at most one loop for this holder. Context cancellation
@@ -164,6 +194,9 @@ func (w *DisposableWorkspaceWorker) Close() error {
 	w.closed = true
 	if w.capability != nil {
 		w.capability.Close()
+	}
+	if w.interactive != nil {
+		w.interactive.Close()
 	}
 	if w.controller != nil {
 		w.controller.Close()
