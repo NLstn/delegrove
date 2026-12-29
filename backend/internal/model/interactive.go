@@ -163,3 +163,46 @@ type InteractiveNativeSession struct {
 	CreatedMillis     int64 `gorm:"not null;check:interactive_native_created,created_millis > 0"`
 	RetainUntilMillis int64 `gorm:"not null;index;check:interactive_native_retention,retain_until_millis > created_millis"`
 }
+
+// InteractiveFinish is private trusted readiness, explicit owner request
+// and positive settled completion evidence for one exact runtime. It
+// contains no raw native ID/anchor, prompt, source content or provider key.
+// Scope and retention are immutable; ready evidence can be refreshed only
+// before an explicit request; requested/accepted evidence cannot requeue.
+type InteractiveFinish struct {
+	ExecutionID       uuid.UUID  `gorm:"type:uuid;primaryKey"`
+	SessionID         uuid.UUID  `gorm:"type:uuid;not null;index"`
+	OwnerID           uuid.UUID  `gorm:"type:uuid;not null"`
+	TeamID            uuid.UUID  `gorm:"type:uuid;not null"`
+	Fence             int64      `gorm:"not null;check:interactive_finish_fence,fence > 0"`
+	GrantGeneration   uuid.UUID  `gorm:"type:uuid;not null"`
+	ReadyID           uuid.UUID  `gorm:"type:uuid;not null"`
+	RequestID         *uuid.UUID `gorm:"type:uuid"`
+	State             string     `gorm:"size:16;not null;check:interactive_finish_state,state IN ('ready','requested','accepted')"`
+	NativeRevision    int64      `gorm:"not null;check:interactive_finish_revision,native_revision >= 3"`
+	EventSequence     int64      `gorm:"not null;check:interactive_finish_event,event_sequence >= 0"`
+	CommandSequence   int64      `gorm:"not null;check:interactive_finish_command,command_sequence > 0"`
+	CheckpointTag     string     `gorm:"size:64;not null"`
+	ReadyMillis       int64      `gorm:"not null"`
+	ExpiresMillis     int64      `gorm:"not null"`
+	RequestedMillis   int64      `gorm:"not null;default:0"`
+	AcceptedMillis    int64      `gorm:"not null;default:0"`
+	AcceptDigest      string     `gorm:"size:64;not null;default:''"`
+	RetainUntilMillis int64      `gorm:"not null;index"`
+}
+
+// InteractiveFinishProof is a nonsecret, immutable control-to-worker
+// receipt. The coordinator may SELECT it but can neither INSERT nor
+// UPDATE. Keeping it separate prevents the worker's legitimate
+// workspace-plan INSERT from manufacturing positive finish evidence.
+type InteractiveFinishProof struct {
+	ExecutionID     uuid.UUID `gorm:"type:uuid;primaryKey"`
+	SessionID       uuid.UUID `gorm:"type:uuid;not null;index"`
+	OwnerID         uuid.UUID `gorm:"type:uuid;not null"`
+	TeamID          uuid.UUID `gorm:"type:uuid;not null"`
+	Fence           int64     `gorm:"not null;check:interactive_finish_proof_fence,fence > 0"`
+	GrantGeneration uuid.UUID `gorm:"type:uuid;not null"`
+	Installation    string    `gorm:"size:71;not null"`
+	Digest          string    `gorm:"size:64;not null"`
+	AcceptedMillis  int64     `gorm:"not null;check:interactive_finish_proof_accepted,accepted_millis > 0"`
+}
