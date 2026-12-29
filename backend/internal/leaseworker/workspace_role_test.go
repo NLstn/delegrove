@@ -101,7 +101,7 @@ func restrictedWorkspaceDB(t *testing.T, admin *gorm.DB, dsn string) *gorm.DB {
 		"SELECT prompt FROM sessions LIMIT 1", "SELECT title FROM sessions LIMIT 1",
 		"SELECT secret_ref FROM credentials LIMIT 1", "SELECT token_digest FROM browser_sessions LIMIT 1",
 		"UPDATE sessions SET execution_binding = '' WHERE FALSE",
-		"SELECT group_policy FROM access_policies LIMIT 1", "UPDATE users SET suspended = FALSE WHERE FALSE",
+		"SELECT group_policy FROM access_policies LIMIT 1", "UPDATE access_epochs SET revision = 0 WHERE FALSE", "DELETE FROM access_epochs WHERE FALSE", "INSERT INTO access_epochs(key,revision) SELECT 'fixture',0 WHERE FALSE", "UPDATE users SET suspended = FALSE WHERE FALSE",
 		"UPDATE worker_leases SET binding = '' WHERE FALSE",
 		"UPDATE external_workloads SET binding = '' WHERE FALSE",
 		"UPDATE execution_workspaces SET plan_digest = '' WHERE FALSE",
@@ -168,6 +168,8 @@ func TestWorkspaceRoleRejectsAccidentalBroadGrant(t *testing.T) {
 		"UPDATE (agent_jira_enabled) ON execution_workspaces",
 		"SELECT (message) ON session_events",
 		"UPDATE (manual_role) ON memberships",
+		"UPDATE (revision) ON access_epochs",
+		"DELETE ON access_epochs",
 		"SELECT (email) ON users",
 	} {
 		if err := db.Exec("GRANT " + grant + " TO " + role).Error; err != nil {
