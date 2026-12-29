@@ -14,7 +14,7 @@ GRANT SELECT, UPDATE (phase, result, work_started_at, end_reason) ON worker_leas
 -- planned_at is never used as authorization or terminal evidence; no launch,
 -- Pod, stop or cleanup proof column is writable by the control process.
 GRANT SELECT, UPDATE (planned_at) ON external_workloads TO delegrove_workspace_control;
-GRANT SELECT, UPDATE (agent_input_digest, agent_image, agent_model_alias, agent_jira_enabled,
+GRANT SELECT, UPDATE (agent_input_digest, agent_image, agent_model_alias, agent_jira_enabled, agent_run_mode,
  stage_sender_digest, stage_receiver_digest, collector_digest, artifact_id, artifact_digest, aborted_at, finalized_at, updated_at)
  ON execution_workspaces TO delegrove_workspace_control;
 GRANT SELECT, UPDATE (credential_issued_at, credential_expires_at, credential_digest, updated_at) ON workspace_phases TO delegrove_workspace_control;
@@ -29,6 +29,8 @@ GRANT SELECT, INSERT, DELETE ON interactive_events TO delegrove_workspace_contro
 GRANT SELECT, INSERT, DELETE, UPDATE (state, claimed_millis, acknowledged_millis) ON interactive_commands TO delegrove_workspace_control;
 -- Permission rows cannot change source, scope, or encrypted data.
 GRANT SELECT, INSERT, DELETE, UPDATE (decision_id) ON interactive_permissions TO delegrove_workspace_control;
+-- Never update/delete an issued runtime grant or expose it to API/worker.
+GRANT SELECT, INSERT ON interactive_runtime_grants TO delegrove_workspace_control;
 GRANT INSERT, SELECT (id) ON session_events TO delegrove_workspace_control;
 GRANT INSERT, SELECT (execution_id) ON execution_usage TO delegrove_workspace_control;
 COMMIT;
