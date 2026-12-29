@@ -73,10 +73,16 @@ spec:
         command: [/usr/local/bin/delegrove-workspace-{{ $role }}]
         args: [--confirm-disposable, --config, /package-runtime/files/config.json, --check-config]
         securityContext: {{- include "private.security" $root | nindent 10 }}
+        {{- if and $control $root.Values.control.systemTrustBundleConfigMap }}
+        env: [{name: SSL_CERT_FILE, value: /package-system-trust/ca-bundle.pem}]
+        {{- end }}
         resources: {{- toYaml $root.Values.resources.init | nindent 10 }}
         volumeMounts: {{- include "private.packageMount" $root | nindent 8 }}
         {{- if $control }}
         - {name: transfer, mountPath: /package-transfer}
+        {{- if $root.Values.control.systemTrustBundleConfigMap }}
+        - {name: system-trust, mountPath: /package-system-trust, readOnly: true}
+        {{- end }}
         {{- end }}
       containers:
       - name: {{ $role }}
@@ -88,6 +94,9 @@ spec:
         - name: WORKSPACE_{{ upper $role }}_DATABASE_URL
           valueFrom:
             secretKeyRef: {name: {{ $roleValues.databaseSecretRef | quote }}, key: database-url}
+        {{- if and $control $root.Values.control.systemTrustBundleConfigMap }}
+        - {name: SSL_CERT_FILE, value: /package-system-trust/ca-bundle.pem}
+        {{- end }}
         resources: {{- toYaml (index $root.Values.resources $role) | nindent 10 }}
         {{- if $control }}
         ports:
@@ -103,6 +112,9 @@ spec:
         volumeMounts: {{- include "private.packageMount" $root | nindent 8 }}
         {{- if $control }}
         - {name: transfer, mountPath: /package-transfer}
+        {{- if $root.Values.control.systemTrustBundleConfigMap }}
+        - {name: system-trust, mountPath: /package-system-trust, readOnly: true}
+        {{- end }}
         {{- else }}
         - {name: ready, mountPath: /package-ready}
         {{- end }}
@@ -118,6 +130,12 @@ spec:
       {{- if $control }}
       - name: transfer
         emptyDir: {sizeLimit: 1Gi}
+      {{- if $root.Values.control.systemTrustBundleConfigMap }}
+      - name: system-trust
+        configMap:
+          name: {{ $root.Values.control.systemTrustBundleConfigMap | quote }}
+          items: [{key: ca-bundle.pem, path: ca-bundle.pem}]
+      {{- end }}
       {{- if $root.Values.control.textCatalogSecretRef }}
       - name: catalog
         secret: {secretName: {{ $root.Values.control.textCatalogSecretRef | quote }}, defaultMode: 292}
