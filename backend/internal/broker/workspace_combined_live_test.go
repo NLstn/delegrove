@@ -11,7 +11,6 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -272,41 +271,24 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 		private.github = b.github // same synthetic provider and TLS fixture only
 		b = private
 	}
-	small := "small"
-	platform := env.PlatformPolicy{ID: "platform", Version: 2, Image: agentImage, CLI: env.OpenCodeVersion, AllowedModels: []string{small}, Defaults: env.Preferences{Model: &small}}
-	teams := []model.TeamEnvironment{{TeamID: f.f.alice.Team, Version: 2, AllowedModels: []string{small}}, {TeamID: f.f.bob.Team, Version: 2, AllowedModels: []string{small}}}
-	if process {
-		asset := env.AssetRef{Kind: env.MCP, Name: "test-jira", Digest: "sha256:" + strings.Repeat("b", 64)}
-		platform.Assets = []env.Approval{{Ref: asset, Binding: "jira-broker", CredentialName: "jira-personal"}}
-		platform.Defaults.MCP = []env.AssetRef{asset}
-	}
-	combinedMust(t, model.InstallEnvironmentBundle(f.f.db, model.EnvironmentBundle{Platform: &platform, Teams: teams}))
+	var first, second liveTeamCase
 	var r workspace.Ref
 	var session model.Session
 	deadline := time.Now().UTC().Add(7 * time.Minute).Truncate(time.Second)
 	if process {
+		aliceProfile, bobProfile := twoTeamProfiles(t, f.f, agentImage)
+		first, second = liveTeamCases(f, aliceProfile, bobProfile)
+		x.twoTeamPilot.Store(true)
 		binding, e := kube.InstallationBinding(policy, string(ns.UID), cfg.CAData)
 		combinedMust(t, e)
-		// The API still refuses workspace assignment. The trusted disposable
-		// fixture marks only this synthetic queued session for the private worker.
-		body, _ := json.Marshal(map[string]string{"Title": "Synthetic source", "Prompt": "Read synthetic Jira issue ALPHA-42 using the approved tool, then read nested/source.txt, replace its contents with DELEGROVE_WORKSPACE_UPDATED followed by a newline, and report both results.", "Repository": "https://github.com/" + f.a.binding.Owner + "/" + f.a.binding.Repository, "RepositoryCommit": f.a.commit, "TeamID": f.f.alice.Team.String(), "ProfileID": f.f.profile.ID.String()})
-		combinedMust(t, json.Unmarshal(f.f.request(t, f.f.alice, "POST", "/odata/Sessions", string(body), 201), &session))
-		if session.Status != model.Queued || session.EnvironmentDigest == "" {
-			t.Fatal("fixture session not queued")
-		}
-		var execution model.Execution
-		combinedMust(t, f.f.db.Take(&execution, "session_id = ?", session.ID).Error)
-		if execution.Status != model.Queued {
-			t.Fatal("execution not queued")
-		}
-		combinedMust(t, f.f.db.Model(&model.Session{}).Where("id = ? AND status = ?", session.ID, model.Queued).Updates(map[string]any{"execution_adapter": model.WorkspaceAdapter, "execution_binding": binding}).Error)
-		r = workspace.Ref{ExecutionID: execution.ID, SessionID: session.ID, HolderID: uuid.New(), Fence: 1, Binding: binding}
-		var n int64
-		combinedMust(t, f.f.db.Model(&model.WorkerLease{}).Where("execution_id = ?", r.ExecutionID).Count(&n).Error)
-		if n != 0 {
-			t.Fatal("fixture precreated worker lease")
-		}
+		first = queueLiveTeamCase(t, f, first, binding, uuid.New())
+		r = first.Ref
+		combinedMust(t, f.f.db.Take(&session, "id = ?", r.SessionID).Error)
 	} else {
+		small := "small"
+		platform := env.PlatformPolicy{ID: "platform", Version: 2, Image: agentImage, CLI: env.OpenCodeVersion, AllowedModels: []string{small}, Defaults: env.Preferences{Model: &small}}
+		teams := []model.TeamEnvironment{{TeamID: f.f.alice.Team, Version: 2, AllowedModels: []string{small}}, {TeamID: f.f.bob.Team, Version: 2, AllowedModels: []string{small}}}
+		combinedMust(t, model.InstallEnvironmentBundle(f.f.db, model.EnvironmentBundle{Platform: &platform, Teams: teams}))
 		sourceRef := f.claimPrompt(t, f.f.alice, f.a, f.a.commit, "Read nested/source.txt, replace its contents with DELEGROVE_WORKSPACE_UPDATED followed by a newline, then report the edit.")
 		r = workspace.Ref{ExecutionID: sourceRef.ExecutionID, SessionID: sourceRef.SessionID, HolderID: sourceRef.HolderID, Fence: sourceRef.Fence, Binding: sourceRef.Binding}
 		combinedMust(t, f.f.db.Take(&session, "id = ?", r.SessionID).Error)
@@ -561,9 +543,9 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 		}
 	}()
 	if process {
-		runLiveWorkspaceProcess(t, ctx, admin, policy, allocation, controllerNS, controlNS.UID, apiAudience, r, controllerCredential(t, controllerCA, r.Binding, r.HolderID), controlIdentity.Certificate[1], controllerCA.cert.Raw, workloadCA.cert.Raw, phaseCA.cert.Raw, phaseServerCA, inferenceServerCA, "https://"+listener.Addr().String(), transferImage, bridgeImage, phaseIP, inferenceIP, f, x, resultStore, receiptsPath)
-		if m.calls.Load() != 1 || m.unexpected.Load() != 0 {
-			t.Fatal("expected exactly one authorized Jira read and no unexpected traffic")
+		runLiveWorkspaceProcess(t, ctx, admin, policy, allocation, controllerNS, controlNS.UID, apiAudience, r, controllerCredential(t, controllerCA, r.Binding, r.HolderID), controlIdentity.Certificate[1], controllerCA.cert.Raw, workloadCA.cert.Raw, phaseCA.cert.Raw, phaseServerCA, inferenceServerCA, "https://"+listener.Addr().String(), transferImage, bridgeImage, phaseIP, inferenceIP, f, x, resultStore, receiptsPath, first, second)
+		if m.calls.Load() != 2 || m.aliceCalls.Load() != 1 || m.bobCalls.Load() != 1 || m.unexpected.Load() != 0 {
+			t.Fatal("expected one authorized Jira read per team and no unexpected traffic")
 		}
 		return
 	}
