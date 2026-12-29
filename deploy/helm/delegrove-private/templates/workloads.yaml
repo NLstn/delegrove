@@ -1,0 +1,146 @@
+{{- include "private.validate" . -}}
+{{- $root := . -}}
+{{- range $role := list "control" "worker" -}}
+{{- if or (eq $role "control") $root.Values.worker.enabled -}}
+{{- $roleValues := index $root.Values $role -}}
+{{- $control := eq $role "control" -}}
+{{ printf "\n---\n" }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "private.name" $root }}-{{ $role }}
+  labels:
+    {{- include "private.labels" $root | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "private.name" $root }}-{{ $role }}
+  labels:
+    {{- include "private.labels" $root | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels:
+      {{- include "private.labels" $root | nindent 6 }}
+      app.kubernetes.io/component: {{ $role }}
+  template:
+    metadata:
+      labels:
+        {{- include "private.labels" $root | nindent 8 }}
+        app.kubernetes.io/component: {{ $role }}
+    spec:
+      serviceAccountName: {{ include "private.name" $root }}-{{ $role }}
+      automountServiceAccountToken: false
+      nodeSelector:
+        delegrove.io/trusted-pool: {{ $root.Values.trustedNodePool | quote }}
+        kubernetes.io/os: linux
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      terminationGracePeriodSeconds: 30
+      enableServiceLinks: false
+      initContainers:
+      - name: prepare-package
+        image: {{ $root.Values.image | quote }}
+        command: [/usr/local/bin/delegrove-workspace-{{ $role }}]
+        args: [--confirm-disposable, --prepare-package]
+        securityContext: {{- include "private.security" $root | nindent 10 }}
+        env:
+        - {name: DELEGROVE_CONTROLLER_ORIGIN, value: {{ printf "https://%s:9444" $root.Values.control.serviceIP | quote }}}
+        - {name: DELEGROVE_GATEWAY_NAMESPACE, value: {{ $root.Values.gatewayNamespace | quote }}}
+        - {name: DELEGROVE_VERIFICATION_ENDPOINTS, value: {{ include "private.verificationEndpoints" $root | quote }}}
+        {{- if $control }}
+        - name: DELEGROVE_POD_IP
+          valueFrom: {fieldRef: {fieldPath: status.podIP}}
+        {{- end }}
+        resources: {{- toYaml $root.Values.resources.init | nindent 10 }}
+        volumeMounts:
+        - {name: input, mountPath: /package-input, readOnly: true}
+        - {name: runtime, mountPath: /package-runtime}
+        {{- if $control }}
+        - {name: transfer, mountPath: /package-transfer}
+        {{- if $root.Values.control.textCatalogSecretRef }}
+        - {name: catalog, mountPath: /package-catalog, readOnly: true}
+        {{- end }}
+        {{- end }}
+      - name: check-package
+        image: {{ $root.Values.image | quote }}
+        command: [/usr/local/bin/delegrove-workspace-{{ $role }}]
+        args: [--confirm-disposable, --config, /package-runtime/files/config.json, --check-config]
+        securityContext: {{- include "private.security" $root | nindent 10 }}
+        resources: {{- toYaml $root.Values.resources.init | nindent 10 }}
+        volumeMounts: {{- include "private.packageMount" $root | nindent 8 }}
+        {{- if $control }}
+        - {name: transfer, mountPath: /package-transfer}
+        {{- end }}
+      containers:
+      - name: {{ $role }}
+        image: {{ $root.Values.image | quote }}
+        command: [/usr/local/bin/delegrove-workspace-{{ $role }}]
+        args: [--confirm-disposable, --config, /package-runtime/files/config.json{{ if not $control }}, --package-ready{{ end }}]
+        securityContext: {{- include "private.security" $root | nindent 10 }}
+        env:
+        - name: WORKSPACE_{{ upper $role }}_DATABASE_URL
+          valueFrom:
+            secretKeyRef: {name: {{ $roleValues.databaseSecretRef | quote }}, key: database-url}
+        resources: {{- toYaml (index $root.Values.resources $role) | nindent 10 }}
+        {{- if $control }}
+        ports:
+        - {name: control, containerPort: 9444}
+        - {name: transfer, containerPort: 9443}
+        - {name: inference, containerPort: 8443}
+        startupProbe: {tcpSocket: {port: control}, periodSeconds: 10, failureThreshold: 75}
+        readinessProbe: {tcpSocket: {port: control}, periodSeconds: 5}
+        {{- else }}
+        startupProbe: {exec: {command: [/usr/local/bin/delegrove-workspace-worker, --confirm-disposable, --check-package-ready]}, periodSeconds: 10, failureThreshold: 75}
+        readinessProbe: {exec: {command: [/usr/local/bin/delegrove-workspace-worker, --confirm-disposable, --check-package-ready]}, periodSeconds: 5}
+        {{- end }}
+        volumeMounts: {{- include "private.packageMount" $root | nindent 8 }}
+        {{- if $control }}
+        - {name: transfer, mountPath: /package-transfer}
+        {{- else }}
+        - {name: ready, mountPath: /package-ready}
+        {{- end }}
+      volumes:
+      # Only the prepare init container mounts raw projected bundle keys. They
+      # are root-readable inside that container until copied into 0400 files.
+      - name: input
+        secret: {secretName: {{ $roleValues.bundleSecretRef | quote }}, defaultMode: 292}
+      - name: runtime
+        emptyDir: {medium: Memory, sizeLimit: 4Mi}
+      - name: observations
+        persistentVolumeClaim: {claimName: {{ $root.Values.observationsClaim | quote }}, readOnly: true}
+      {{- if $control }}
+      - name: transfer
+        emptyDir: {sizeLimit: 1Gi}
+      {{- if $root.Values.control.textCatalogSecretRef }}
+      - name: catalog
+        secret: {secretName: {{ $root.Values.control.textCatalogSecretRef | quote }}, defaultMode: 292}
+      {{- end }}
+      {{- else }}
+      - name: ready
+        emptyDir: {medium: Memory, sizeLimit: 1Mi}
+      {{- end }}
+{{- end }}
+{{- end }}
+{{ printf "\n---\n" }}apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "private.name" . }}-control
+  labels:
+    {{- include "private.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  clusterIP: {{ .Values.control.serviceIP | quote }}
+  selector:
+    {{- include "private.labels" . | nindent 4 }}
+    app.kubernetes.io/component: control
+  ports:
+  - {name: control, port: 9444, targetPort: control}
+  - {name: transfer, port: 9443, targetPort: transfer}
+  - {name: inference, port: 8443, targetPort: inference}
