@@ -94,12 +94,17 @@ Keep the preview service private and do not add a public LoadBalancer.
    advances the global floor past the former authorization counter, so prior
    tickets cannot become newly valid and prior private workspace allocations
    may only be reconciled/cleaned up. Repeated migration does not advance it.
+   Schema revision 3 adds two private encrypted interactive journal tables,
+   with no enabled interactive admission or public read route. Reapply the
+   narrower role grants before restarting.
    Do not delete epoch rows when a membership is removed; they are durable
    fences, not disposable audit records.
 2. As the database owner, grant the API role schema `USAGE`, table SELECT,
    INSERT, UPDATE, DELETE and required sequences within the dedicated schema;
    grant marker-table `schema_revisions` SELECT **only** (revoke all write
-   grants). Do not grant CREATE on the database/schema or role memberships.
+   grants). Revoke **all** privileges on `interactive_cursors` and
+   `interactive_events` from the API role (including inherited or column
+   grants). The API refuses to start if either table is accessible. Do not grant CREATE on the database/schema or role memberships.
    If enabling the demo worker, grant its role schema `USAGE` and run
    `scripts/preview-worker-grants.sql` as schema owner with the intended
    `search_path`. Both runtime executables refuse broad administrative roles;
