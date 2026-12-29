@@ -85,7 +85,7 @@ func testLiveWorkerCommand(t *testing.T, ctx context.Context, f fixture, dsn, bi
 			t.Fatal("restricted role has forbidden private read")
 		}
 	}
-	for _, table := range []string{"connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "execution_artifacts", "interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "source_stage_receipts", "execution_workspaces", "workspace_phases", "workspace_capability_grants"} {
+	for _, table := range []string{"connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "execution_artifacts", "interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "source_stage_receipts", "execution_workspaces", "workspace_phases", "workspace_capability_grants"} {
 		if err = restricted.Raw("SELECT 1 FROM " + table + " LIMIT 1").Scan(&value).Error; err == nil {
 			t.Fatal("restricted worker role can read private broker table")
 		}
