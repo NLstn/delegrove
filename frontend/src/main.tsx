@@ -11,6 +11,7 @@ import {
 } from "./api";
 import { PreviewDetails } from "./profile-editor";
 import { SignInGate } from "./sign-in";
+import { SessionResult } from "./session-result";
 import "./style.css";
 
 const label = (s: string) => s.replaceAll("_", " ");
@@ -506,6 +507,9 @@ function App({ team }: { team?: string }) {
                     </>
                   )}
                 </div>
+                {team && current.ExecutionAdapter === "kubernetes-workspace" && current.Status === "succeeded" && (
+                  <SessionResult key={team + ":" + current.ID} session={current.ID} team={team} />
+                )}
                 <h4>Execution log</h4>
                 <div className="terminal" role="log" aria-live="polite">
                   {events.length === 0
