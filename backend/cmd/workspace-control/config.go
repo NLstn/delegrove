@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -25,6 +27,7 @@ import (
 	"github.com/nlstn/delegrove/backend/internal/broker"
 	env "github.com/nlstn/delegrove/backend/internal/environment"
 	"github.com/nlstn/delegrove/backend/internal/model"
+	"github.com/nlstn/delegrove/backend/internal/runtimegrant"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	"github.com/nlstn/delegrove/backend/internal/sandbox/verification"
 	"k8s.io/apimachinery/pkg/types"
@@ -71,6 +74,7 @@ type config struct {
 	InferenceConnection                                                          string
 	ResultKeyringFile, TransferParent                                            string
 	WorkspaceTextCatalogDir                                                      string
+	InteractiveCAFile, InteractiveKeyFile, InteractiveRuntimeKeyringFile         string
 }
 
 func boundedFile(path string, limit int64, secret bool) ([]byte, error) {
@@ -180,7 +184,19 @@ func (c config) validate() error {
 		return invalid
 	}
 
-	required := []string{c.RunnerAPICAFile, c.ManagementTokenFile, c.InspectionTokenFile, c.ProbeKubeconfig, c.HostObservations, c.ControllerCAFile, c.WorkloadCAFile, c.WorkloadKeyFile, c.PhaseCAFile, c.PhaseKeyFile, c.Controller.CertificateFile, c.Controller.KeyFile, c.Controller.CAFile, c.Transfer.CertificateFile, c.Transfer.KeyFile, c.Transfer.CAFile, c.Inference.CertificateFile, c.Inference.KeyFile, c.Inference.CAFile, c.BrokerPolicyFile, c.VaultTokenFile, c.ResultKeyringFile, c.TransferParent}
+	required := []string{c.RunnerAPICAFile, c.ManagementTokenFile, c.InspectionTokenFile, c.ProbeKubeconfig, c.HostObservations, c.ControllerCAFile, c.WorkloadCAFile, c.PhaseCAFile, c.PhaseKeyFile, c.Controller.CertificateFile, c.Controller.KeyFile, c.Controller.CAFile, c.Transfer.CertificateFile, c.Transfer.KeyFile, c.Transfer.CAFile, c.Inference.CertificateFile, c.Inference.KeyFile, c.Inference.CAFile, c.BrokerPolicyFile, c.VaultTokenFile, c.ResultKeyringFile, c.TransferParent}
+	if c.RuntimeImages.RunMode == env.WorkspaceInteractiveV1 {
+		if c.RuntimeImages.InteractiveInstallation != c.ExpectedBinding || c.WorkloadKeyFile != "" || c.WorkspaceTextCatalogDir != "" {
+			return invalid
+		}
+		required = append(required, c.InteractiveCAFile, c.InteractiveKeyFile, c.InteractiveRuntimeKeyringFile)
+	} else {
+		if c.InteractiveCAFile != "" || c.InteractiveKeyFile != "" || c.InteractiveRuntimeKeyringFile != "" {
+			return invalid
+		}
+		required = append(required, c.WorkloadKeyFile)
+	}
+
 	seen := map[string]bool{}
 	for _, p := range required {
 		if !filepath.IsAbs(p) || filepath.Clean(p) != p || seen[p] {
@@ -337,6 +353,9 @@ type startup struct {
 	runnerCA                                 []byte
 	management, inspection, probe            *rest.Config
 	verifier                                 verification.Options
+	interactiveCA                            *x509.Certificate
+	interactiveKey                           *ecdsa.PrivateKey
+	runtimeKeys                              *runtimegrant.RuntimeCapabilityKeyring
 }
 
 func (s *startup) clearKeys() {
@@ -422,9 +441,24 @@ func (c config) load() (out startup, err error) {
 	if e != nil {
 		return out, e
 	}
-	out.workloadKey, e = readSigner(out.workloadCA, c.WorkloadKeyFile)
-	if e != nil {
-		return out, e
+	if c.RuntimeImages.RunMode == env.WorkspaceInteractiveV1 {
+		out.interactiveCA, e = readIssuer(c.InteractiveCAFile)
+		if e != nil {
+			return out, e
+		}
+		digest := sha256.Sum256(out.interactiveCA.Raw)
+		if hex.EncodeToString(digest[:]) != c.RuntimeImages.InteractiveIssuerDigest {
+			return out, invalid
+		}
+		out.interactiveKey, e = readSigner(out.interactiveCA, c.InteractiveKeyFile)
+		if e != nil {
+			return out, e
+		}
+	} else {
+		out.workloadKey, e = readSigner(out.workloadCA, c.WorkloadKeyFile)
+		if e != nil {
+			return out, e
+		}
 	}
 	out.phaseKey, e = readSigner(out.phaseCA, c.PhaseKeyFile)
 	if e != nil {
@@ -444,10 +478,14 @@ func (c config) load() (out startup, err error) {
 	if e != nil {
 		return out, e
 	}
+	clientCAs := []*x509.Certificate{out.controllerCA, out.workloadCA, out.phaseCA}
+	if out.interactiveCA != nil {
+		clientCAs = append(clientCAs, out.interactiveCA)
+	}
 	// Comparing public keys also rejects differently issued certs with one reused
 	// key. Separate client CAs and all server keys are mandatory.
 	for _, leaf := range []*x509.Certificate{controllerLeaf, transferLeaf, inferenceLeaf} {
-		for _, issuer := range []*x509.Certificate{out.controllerCA, out.workloadCA, out.phaseCA} {
+		for _, issuer := range clientCAs {
 			if leaf.CheckSignatureFrom(issuer) == nil {
 				return out, invalid
 			}
@@ -458,7 +496,7 @@ func (c config) load() (out startup, err error) {
 		return out, e
 	}
 	for _, root := range append(append(append(controllerRoots, transferRoots...), inferenceRoots...), runnerRoots...) {
-		for _, issuer := range []*x509.Certificate{out.controllerCA, out.workloadCA, out.phaseCA} {
+		for _, issuer := range clientCAs {
 			a, _ := x509.MarshalPKIXPublicKey(root.PublicKey)
 			b, _ := x509.MarshalPKIXPublicKey(issuer.PublicKey)
 			if bytes.Equal(a, b) {
@@ -468,7 +506,7 @@ func (c config) load() (out startup, err error) {
 	}
 
 	pub := map[string]bool{}
-	for _, leaf := range []*x509.Certificate{out.controllerCA, out.workloadCA, out.phaseCA, controllerLeaf, transferLeaf, inferenceLeaf} {
+	for _, leaf := range append(append([]*x509.Certificate(nil), clientCAs...), controllerLeaf, transferLeaf, inferenceLeaf) {
 		der, e := x509.MarshalPKIXPublicKey(leaf.PublicKey)
 		if e != nil || pub[string(der)] {
 			return out, invalid
@@ -522,6 +560,26 @@ func (c config) load() (out startup, err error) {
 	clear(rawKeys)
 	if e != nil {
 		return out, invalid
+	}
+	if c.RuntimeImages.RunMode == env.WorkspaceInteractiveV1 {
+		rawRuntime, e := boundedFile(c.InteractiveRuntimeKeyringFile, 16<<10, true)
+		if e != nil {
+			return out, e
+		}
+		roots, e := env.DecodeStrict[artifact.ResultKeyring](bytes.NewReader(rawRuntime))
+		clear(rawRuntime)
+		defer func() {
+			for _, v := range roots.Keys {
+				clear(v)
+			}
+		}()
+		if e != nil {
+			return out, invalid
+		}
+		out.runtimeKeys, e = runtimegrant.NewRuntimeCapabilityKeyring(roots.Active, roots.Keys)
+		if e != nil || out.runtimeKeys.CheckDistinctRoots(out.keyring.Keys) != nil {
+			return out, invalid
+		}
 	}
 	st, e := os.Lstat(c.TransferParent)
 	if e != nil || !st.IsDir() || st.Mode().Perm() != 0700 {
