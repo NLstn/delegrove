@@ -66,7 +66,7 @@ func CheckWorkspaceWorkerRole(ctx context.Context, db *gorm.DB) error {
 			return denied
 		}
 	}
-	for _, table := range []string{"users", "memberships", "profiles", "environment_revisions", "session_environments", "platform_quota", "team_quota", "user_quota", "member_quota"} {
+	for _, table := range []string{"users", "memberships", "access_epochs", "profiles", "environment_revisions", "session_environments", "platform_quota", "team_quota", "user_quota", "member_quota"} {
 		var broad bool
 		if e := tx.Raw(`SELECT has_any_column_privilege(current_user, ?, 'INSERT, UPDATE, REFERENCES') OR
             has_table_privilege(current_user, ?, 'DELETE, TRUNCATE, TRIGGER')`, table, table).Scan(&broad).Error; e != nil || broad {
@@ -76,7 +76,7 @@ func CheckWorkspaceWorkerRole(ctx context.Context, db *gorm.DB) error {
 	// Catch a login missing the role's distinguishing grants before it
 	// establishes expensive live verification or silently sits idle.
 	for _, p := range []struct{ table, column, privilege string }{
-		{"sessions", "repository_commit", "SELECT"}, {"sessions", "status", "UPDATE"},
+		{"access_epochs", "revision", "SELECT"}, {"sessions", "repository_commit", "SELECT"}, {"sessions", "status", "UPDATE"},
 		{"environment_revisions", "payload", "SELECT"}, {"session_environments", "payload", "SELECT"},
 		{"execution_workspaces", "claim_create_requested_at", "UPDATE"}, {"workspace_phases", "pod_uid", "UPDATE"},
 		{"worker_leases", "fence", "UPDATE"}, {"external_workloads", "pod_uid", "UPDATE"},
