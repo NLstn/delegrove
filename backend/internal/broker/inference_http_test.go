@@ -105,6 +105,9 @@ type inferenceFixture struct {
 	workspaceWrite  atomic.Bool
 	workspaceEdited atomic.Bool
 	twoTeamPilot    atomic.Bool
+	textAssetPilot  atomic.Bool
+	alphaTextSeen   atomic.Bool
+	betaTextSeen    atomic.Bool
 	hold            atomic.Pointer[heldInferenceFixture]
 }
 
@@ -219,6 +222,13 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 				_ = json.Unmarshal(doc["tools"], &tools)
 				toolResult, marker, wantJira := false, false, false
 				jiraMarker := false
+				skillMarker := false
+				textPilot := mode == 8 && x.textAssetPilot.Load()
+				textTeam, otherTextTeam := "ALPHA", "BETA"
+				if user == "bob-upstream" {
+					textTeam, otherTextTeam = "BETA", "ALPHA"
+				}
+				ownInstruction, ownDescription, ownBody := "DG_"+textTeam+"_APPROVED_INSTRUCTION", "DG_"+textTeam+"_APPROVED_SKILL_DESCRIPTION", "DG_"+textTeam+"_APPROVED_SKILL_BODY"
 				toolCount := 0
 				for _, msg := range msgs {
 					if msg.Role == "user" && strings.Contains(string(msg.Content), "synthetic Jira issue "+issueKey) {
@@ -240,14 +250,39 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 						jiraMarker = jiraMarker || (strings.Contains(string(msg.Content), "DELEGROVE_JIRA_SYNTHETIC") && (!x.twoTeamPilot.Load() || strings.Contains(string(msg.Content), issueKey)))
 					}
 				}
-				if toolResult && !marker && !(mode == 8 && jiraMarker) {
+				if textPilot {
+					// Require the active team's exact managed instruction and skill
+					// description on the actual task requests (title calls have no tools).
+					rawMessages := string(doc["messages"])
+					if strings.Contains(rawMessages, "DG_"+otherTextTeam+"_APPROVED_") {
+						w.WriteHeader(403)
+						return
+					}
+					if wantJira && len(tools) > 0 && (!strings.Contains(rawMessages, ownInstruction) || !strings.Contains(rawMessages, ownDescription)) {
+						w.WriteHeader(403)
+						return
+					}
+					for _, msg := range msgs {
+						if msg.Role == "tool" && strings.Contains(string(msg.Content), ownBody) {
+							skillMarker = true
+						}
+					}
+					if skillMarker && strings.Contains(rawMessages, ownInstruction) {
+						if user == "bob-upstream" {
+							x.betaTextSeen.Store(true)
+						} else {
+							x.alphaTextSeen.Store(true)
+						}
+					}
+				}
+				if toolResult && !marker && !(mode == 8 && jiraMarker) && !(textPilot && skillMarker) {
 					w.WriteHeader(400)
 					return
 				}
 				finish := "stop"
 				content := "Synthetic title"
 				delta := chunkDelta{Role: "assistant", Content: &content}
-				finished := toolResult && (mode != 7 || toolCount >= 2) && (mode != 8 || toolCount >= 3 && jiraMarker && marker)
+				finished := toolResult && (mode != 7 || toolCount >= 2) && (mode != 8 || toolCount >= 3 && jiraMarker && marker) && (!textPilot || skillMarker && toolCount >= 4)
 				if finished {
 					if mode == 7 || mode == 8 {
 						x.workspaceEdited.Store(true)
@@ -261,6 +296,15 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 					}
 				} else {
 					for _, tool := range tools {
+						if textPilot && wantJira && !skillMarker {
+							if tool.Function.Name == "skill" {
+								arg := fmt.Sprintf(`{"id":%q}`, strings.ToLower(textTeam)+"-review")
+								delta = chunkDelta{Role: "assistant", ToolCalls: []chunkTool{{Index: 0, ID: "call_skill_fixture", Type: "function", Function: &chunkFunction{Name: "skill", Arguments: &arg}}}}
+								finish = "tool_calls"
+								break
+							}
+							continue
+						}
 						if wantJira && (mode != 8 || !jiraMarker) {
 							if _, ok := tool.Function.Parameters.Properties["key"]; ok && strings.Contains(tool.Function.Name, "jira") {
 								arg := fmt.Sprintf(`{"key":%q}`, issueKey)
