@@ -72,6 +72,7 @@ func installedAPIRole(t *testing.T, admin *gorm.DB, migrationDSN string) string 
 	for _, stmt := range []string{"GRANT USAGE ON SCHEMA " + schema + " TO " + role,
 		"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA " + schema + " TO " + role,
 		"REVOKE INSERT, UPDATE, DELETE ON schema_revisions FROM " + role,
+		"REVOKE ALL ON interactive_cursors, interactive_events FROM " + role,
 		"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA " + schema + " TO " + role} {
 		combinedMust(t, admin.Exec(stmt).Error)
 	}
@@ -84,7 +85,7 @@ func installedAPIRole(t *testing.T, admin *gorm.DB, migrationDSN string) string 
 	pool, e := db.DB()
 	combinedMust(t, e)
 	defer pool.Close()
-	combinedMust(t, model.CheckManagedRuntimeRole(db))
+	combinedMust(t, model.CheckManagedManagementRole(db))
 	return dsn.String()
 }
 
