@@ -126,11 +126,12 @@ func TestEnvironmentSubmission(t *testing.T) {
 		t.Fatal("revision replay duplicated records")
 	}
 	metadata := request(alice, a.ID, "GET", "/odata/$metadata", "", 200).Body.String()
-	for _, forbidden := range []string{"SessionEnvironments", "EnvironmentRevisions", "environmentSnapshot", "CredentialName"} {
+	for _, forbidden := range []string{"SessionEnvironments", "EnvironmentRevisions", "AccessEpochs", "AccessEpoch", "environmentSnapshot", "CredentialName"} {
 		if strings.Contains(metadata, forbidden) {
 			t.Fatal("private environment metadata exposed")
 		}
 	}
+	request(alice, a.ID, "GET", "/odata/AccessEpochs", "", 405)
 	profiles := request(bob, a.ID, "GET", "/odata/Profiles", "", 200).Body.String()
 	if strings.Contains(profiles, profileID.String()) || strings.Contains(profiles, "Alice personal") {
 		t.Fatal("personal profile leaked to team admin")
