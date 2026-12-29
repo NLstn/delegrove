@@ -4,15 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -35,12 +34,19 @@ func TestPinnedOpenCodeServerContract(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 65*time.Second)
 	defer cancel()
-	work, home := t.TempDir(), t.TempDir()
+	mount, scratch := t.TempDir(), t.TempDir()
+	work := filepath.Join(mount, "source")
+	if e := os.Mkdir(work, 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(filepath.Join(work, "opencode.json"), []byte(`{"model":"unapproved/synthetic","plugins":["unapproved-synthetic@1.2.3"]}`), 0600); e != nil {
+		t.Fatal(e)
+	}
 	marker := "DELEGROVE_INTERACTIVE_SYNTHETIC"
 	if err := os.WriteFile(filepath.Join(work, "marker.txt"), []byte(marker), 0600); err != nil {
 		t.Fatal(err)
 	}
-	const capability = "synthetic-loopback-only"
+	capability := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32))
 	var reads, turns atomic.Int32
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+capability {
@@ -122,78 +128,21 @@ func TestPinnedOpenCodeServerContract(t *testing.T) {
 	}))
 	defer mock.Close()
 
-	raw, err := RenderOpenCodeInferenceConfig("small", mock.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cfg map[string]any
-	if err = json.Unmarshal(raw, &cfg); err != nil {
-		t.Fatal(err)
-	}
-	// The production policy is unchanged. Intentionally request approval for
-	// this fixture read so the actual server's pending decision is observable.
-	cfg["permissions"] = []map[string]string{{"action": "read", "resource": "*", "effect": "ask"}}
-	raw, err = json.Marshal(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	config := filepath.Join(home, "opencode.json")
-	if err = os.WriteFile(config, raw, 0600); err != nil {
-		t.Fatal(err)
-	}
-	for _, dir := range []string{"config", "data", "cache", "state", "tmp"} {
-		if err = os.Mkdir(filepath.Join(home, dir), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
+	// Use the reusable reserved-mode launcher, not a bespoke test process.
+	// Exact frozen configuration, distinct control-known synthetic secrets,
+	// no prompt during startup and private numeric loopback only.
+	in := agentInputFixture(t)
+	in.RunMode = environment.WorkspaceInteractiveV1
 	const pass = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"
-	env := []string{"HOME=" + home, "PATH=/usr/bin:/bin", "TMPDIR=" + filepath.Join(home, "tmp"), "XDG_CONFIG_HOME=" + filepath.Join(home, "config"), "XDG_DATA_HOME=" + filepath.Join(home, "data"), "XDG_CACHE_HOME=" + filepath.Join(home, "cache"), "XDG_STATE_HOME=" + filepath.Join(home, "state"), "OPENCODE_CONFIG_DIR=" + filepath.Join(home, "config"), "OPENCODE_CONFIG=" + config, "OPENCODE_DISABLE_AUTOUPDATE=true", "OPENCODE_DISABLE_MODELS_FETCH=true", "OPENCODE_DISABLE_DEFAULT_PLUGINS=true", "OPENCODE_DISABLE_PROJECT_CONFIG=true", "OPENCODE_CONFIG_PROJECT_DISABLE=1", "OPENCODE_DISABLE_CLAUDE_CODE=1", "OPENCODE_DISABLE_FILEWATCHER=1", "OPENCODE_DISABLE_FFF=1", "DELEGROVE_INFERENCE_TOKEN=" + capability, "OPENCODE_SERVER_USERNAME=opencode", "OPENCODE_SERVER_PASSWORD=" + pass, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "CI=true"}
-	command := func(args ...string) *exec.Cmd {
-		c := exec.CommandContext(ctx, binary, args...)
-		c.Dir, c.Env = work, env
-		return c
+	runtime, e := startWorkspaceInteractive(ctx, in, mount, scratch, binary, mock.URL, capability, pass, 0)
+	if e != nil {
+		t.Fatal("pinned interactive launcher failed", e)
 	}
-	version, err := command("--version").Output()
-	if err != nil || strings.TrimSpace(string(version)) != "opencode v"+environment.OpenCodeVersion {
-		t.Fatal("wrong pinned version", err)
+	defer runtime.stop()
+	if turns.Load() != 0 || reads.Load() != 0 {
+		t.Fatal("startup started model work")
 	}
-	cmd := command("serve", "--hostname", "127.0.0.1", "--port", "0")
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd.Stderr = io.Discard
-	if err = cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	address := make(chan string, 1)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		sc := bufio.NewScanner(stdout)
-		sc.Buffer(make([]byte, 4096), 64<<10)
-		for sc.Scan() {
-			if v, ok := strings.CutPrefix(sc.Text(), "server listening on "); ok {
-				u, e := url.Parse(strings.TrimSpace(v))
-				if e == nil && u.Scheme == "http" && u.Hostname() == "127.0.0.1" && u.Port() != "" && u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == "" {
-					select {
-					case address <- u.String():
-					default:
-					}
-				}
-			}
-		}
-		_ = cmd.Wait()
-	}()
-	defer func() { cancel(); <-done }()
-	var root string
-	select {
-	case root = <-address:
-	case <-done:
-		t.Fatal("pinned server exited")
-	case <-ctx.Done():
-		t.Fatal("pinned server startup timeout")
-	}
+	root := runtime.client.origin
 	client := &http.Client{Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer client.CloseIdleConnections()
 	call := func(c context.Context, method, path string, body any, auth bool, last string) *http.Response {
@@ -752,5 +701,18 @@ func TestPinnedOpenCodeServerContract(t *testing.T) {
 	if reads.Load() != 2 {
 		t.Fatal("rejected file read unexpectedly succeeded")
 	}
-	t.Log("Pinned 2.2 private server: authenticated admission, source IDs, live events, durable once/reject decisions, foreign and stale decisions denied, duplicate admission, reconnect, follow-up, and interrupt verified.")
+	cancel()
+	runtime.stop()
+	runtime.stop() // idempotent, exact process exit observed
+	select {
+	case <-runtime.done:
+	default:
+		t.Fatal("private runtime did not stop")
+	}
+	probe, stopProbe := context.WithTimeout(context.Background(), time.Second)
+	defer stopProbe()
+	if _, e = runtime.client.create(probe); e == nil {
+		t.Fatal("stopped runtime accepted another session")
+	}
+	t.Log("Pinned 2.2 reserved-mode launcher: exact config, private authenticated start/stop, durable once/reject, reconnect, follow-up and cancellation verified.")
 }
