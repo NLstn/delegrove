@@ -1,0 +1,4 @@
+FROM scratch
+COPY interactive-bridge /interactive-bridge
+USER 10002:10002
+ENTRYPOINT ["/interactive-bridge"]
