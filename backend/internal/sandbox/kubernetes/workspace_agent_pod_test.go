@@ -64,6 +64,25 @@ func TestWorkspaceAgentProviderIsolation(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	interactivePolicy := p
+	interactivePolicy.RunMode = "interactive-v1"
+	if _, e = BuildWorkspaceAgentPod(interactivePolicy, a, allocation, b); e == nil {
+		t.Fatal("reserved mode passed one-shot template")
+	}
+	// New omitempty pin must not change existing one-shot policy bytes.
+	legacyPolicy := struct {
+		Sandbox                                                                        Policy
+		AgentImage, BridgeImage, BrokerOrigin, ModelAlias, ManifestDigest, InputDigest string
+		JiraEnabled                                                                    bool `json:",omitempty"`
+	}{p.Sandbox, p.AgentImage, p.BridgeImage, p.BrokerOrigin, p.ModelAlias, p.ManifestDigest, p.InputDigest, p.JiraEnabled}
+	oldBytes, e := json.Marshal(legacyPolicy)
+	if e != nil {
+		t.Fatal(e)
+	}
+	newBytes, e := json.Marshal(p)
+	if e != nil || !bytes.Equal(oldBytes, newBytes) {
+		t.Fatal("legacy policy encoding changed", e)
+	}
 	var bridgeEnabled bool
 	for _, env := range jiraPod.Spec.InitContainers[0].Env {
 		if env.Name == "INFERENCE_JIRA_FIXTURE" && env.Value == "1" {
