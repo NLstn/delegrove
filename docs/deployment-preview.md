@@ -103,13 +103,17 @@ Keep the preview service private and do not add a public LoadBalancer.
    Schema revision 5 adds private encrypted pending permission records.
    Existing command IDs, event cursors and authorization epochs are preserved;
    only the trusted control may bind an exact once/reject decision.
+   Schema revision 6 adds a reserved immutable interactive mode pin and
+   a separate private runtime grant. Legacy one-shot input/Pod encodings
+   remain unchanged; no normal admission or interactive dispatch is enabled.
    Do not delete epoch rows when a membership is removed; they are durable
    fences, not disposable audit records.
 2. As the database owner, grant the API role schema `USAGE`, table SELECT,
    INSERT, UPDATE, DELETE and required sequences within the dedicated schema;
    grant marker-table `schema_revisions` SELECT **only** (revoke all write
    grants). Revoke **all** privileges on `interactive_cursors`,
-   `interactive_events`, `interactive_commands` and `interactive_permissions` from the API role (including
+   `interactive_events`, `interactive_commands`, `interactive_permissions`
+   and `interactive_runtime_grants` from the API role (including
    inherited or column grants). The API refuses to start if any of those
    tables is accessible. Do not grant CREATE on the database/schema or role
    memberships.
