@@ -14,7 +14,7 @@ func CheckPreviewWorkerRole(db *gorm.DB) error {
 	if model.CheckManagedRuntimeRole(db) != nil {
 		return denied
 	}
-	for _, table := range []string{"credentials", "browser_sessions", "login_attempts", "access_events", "access_epochs", "connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "mcp_invocations", "execution_artifacts", "source_stage_receipts", "workspace_capability_grants", "execution_workspaces", "workspace_phases", "external_workloads", "profiles", "session_environments", "environment_revisions"} {
+	for _, table := range []string{"credentials", "browser_sessions", "login_attempts", "access_events", "access_epochs", "connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "mcp_invocations", "execution_artifacts", "interactive_cursors", "interactive_events", "source_stage_receipts", "workspace_capability_grants", "execution_workspaces", "workspace_phases", "external_workloads", "profiles", "session_environments", "environment_revisions"} {
 		var broad bool
 		if e := db.Raw(`SELECT has_any_column_privilege(current_user, ?, 'SELECT,INSERT,UPDATE,REFERENCES') OR has_table_privilege(current_user, ?, 'DELETE,TRUNCATE,TRIGGER')`, table, table).Scan(&broad).Error; e != nil || broad {
 			return denied
