@@ -102,11 +102,10 @@ func (b *Broker) liveChecked(tx *gorm.DB, ref ExecutionRef, inference bool) (liv
 			return l, ErrDenied
 		}
 	}
-	var p model.AccessPolicy
-	if e = tx.Select("id", "revision").Take(&p, "id = ?", 1).Error; e != nil {
+	l.revision, e = l.scope.AccessEpoch(tx)
+	if e != nil {
 		return l, ErrUnavailable
 	}
-	l.revision = p.Revision
 	return l, nil
 }
 func approvedForExecution(tx *gorm.DB, ref ExecutionRef, live liveExecution, a approved) error {
