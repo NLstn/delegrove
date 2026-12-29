@@ -8,6 +8,9 @@ on:
       - 'runner/Dockerfile.workspace-agent'
       - 'backend/internal/runner/workspace_agent*.go'
       - 'backend/internal/runner/workspace_interactive*.go'
+      - 'backend/internal/runner/interactive_bridge*.go'
+      - 'backend/internal/interactivewire/**'
+      - 'backend/internal/broker/interactive_*go'
       - 'backend/internal/runner/opencode_server*.go'
       - 'backend/internal/runner/opencode_reconcile*.go'
       - 'backend/internal/runner/opencode_permission_projection*.go'
@@ -22,6 +25,9 @@ on:
       - 'runner/Dockerfile.workspace-agent'
       - 'backend/internal/runner/workspace_agent*.go'
       - 'backend/internal/runner/workspace_interactive*.go'
+      - 'backend/internal/runner/interactive_bridge*.go'
+      - 'backend/internal/interactivewire/**'
+      - 'backend/internal/broker/interactive_*go'
       - 'backend/internal/runner/opencode_server*.go'
       - 'backend/internal/runner/opencode_reconcile*.go'
       - 'backend/internal/runner/opencode_permission_projection*.go'
@@ -67,4 +73,4 @@ jobs:
           tar -xzf "$fixture/cli.tgz" -C "$fixture" package/bin/opencode
           chmod 755 "$fixture/package/bin/opencode"
           DELEGROVE_TEST_OPENCODE="$fixture/package/bin/opencode" \
-            go test ./internal/environment ./internal/runner -run '^(TestPinnedOpenCodePreview|TestWorkspaceAgentPinnedCLI|TestWorkspaceAgentMode.*|TestPrivateWorkspaceInteractive.*|TestPinnedOpenCodeServerContract|TestPrivateOpenCode.*)$' -count=1
+            go test ./internal/environment ./internal/runner ./internal/broker -run '^(TestPinnedOpenCodePreview|TestWorkspaceAgentPinnedCLI|TestWorkspaceAgentMode.*|TestPrivateWorkspaceInteractive.*|TestPinnedOpenCodeServerContract|TestPrivateOpenCode.*|TestPrivateInteractiveSourceAuthorization)$' -count=1
