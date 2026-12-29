@@ -39,7 +39,11 @@ func main() {
 	}
 	if *renderAdmission {
 		items, e := kube.WorkspaceManagementAdmissionObjects(c.StorageTemplate, c.ControlNamespace, c.ControlNamespaceUID, c.ManagementAccount.Namespace, c.ManagementAccount.Name)
-		if e != nil || renderObjectList(items) != nil {
+		if e != nil {
+			log.Fatal(invalid)
+		}
+		runtimeItems, e := kube.WorkspaceRuntimeAdmissionObjects(c.Sandbox, c.RuntimeImages, c.StorageTemplate, c.ControlNamespace, c.ControlNamespaceUID, c.ProbeAccount.Namespace, c.ProbeAccount.Name)
+		if e != nil || renderObjectList(append(items, runtimeItems...)) != nil {
 			log.Fatal(invalid)
 		}
 		return
