@@ -137,7 +137,9 @@ Keep the preview service private and do not add a public LoadBalancer.
 ## Change and rollback
 
 The chart deliberately uses one API replica and a Recreate strategy in preview.
-Before an upgrade, stop new admissions, allow all synthetic work to finish,
+Follow the [pilot operations and review gates](pilot-operations.md) for the
+platform-wide pause, drain, retention and rollback procedure. Before an
+upgrade, stop new admissions, allow all synthetic work to finish,
 then scale API and worker to zero and take a tested PostgreSQL backup. Apply
 new images, migrations and grants together; check `/readyz`, worker startup
 and the synthetic scenario. The API refuses a missing or mismatched managed
@@ -245,7 +247,76 @@ probes, distinct TLS route boundaries and clean shutdown. The complete
 two-team preview deployment remains a qualification gate. Do not expose
 these listeners publicly or use real provider credentials before that review.
 
+### Private workspace worker configuration
+
+Use [the worker configuration shape](examples/disposable-workspace-worker.json)
+with the same independently verified installation binding, sandbox policy,
+control namespace UID and storage template as the control process. Do not
+copy a cluster administrator kubeconfig. Provision a separate static
+storage-provisioner service account in a reviewed trusted namespace. It may
+create/get PVCs in the dedicated runner namespace and read the pinned
+storage class, CSI driver and namespace, plus GET of PV names assigned by the
+provisioner (no list/watch/mutation or Pod/Secret access). Use a dedicated
+runner cluster because the PV GET is cluster-scoped.
+
+For an already-created trusted storage account, render the existing narrow
+provisioner roles from the reviewed control config:
+
+```sh
+delegrove-workspace-control --config /etc/delegrove/workspace-control/config.json \
+  --confirm-disposable --render-storage-roles \
+  --storage-namespace delegrove-trusted-workers --storage-account provisioner \
+  > reviewed-storage-roles.json
+```
+
+This does not create the account, apply a grant or run preflight. The identity
+must be separate from the manager, inspection and probe identities and
+outside the dynamically managed capability namespace. Review the objects
+before applying them. Issue short-lived, explicitly audience-bound tokens
+through the trusted installation process. The worker's probe kubeconfig must
+have the matching runner API CA and a different token from its restricted
+storage credential. Neither token is a workload credential.
+
+Mount the dedicated controller client certificate and key. Its direct
+controller issuer must be distinct from the workload and phase issuers;
+the leaf URI is `spiffe://delegrove/controller/<64-hex-installation-binding>/<holder-uuid>`
+with client-auth usage only and adequate expiry for the runtime window.
+Every independent worker holder uses its own certificate/key. The worker
+receives only public issuer/CA certificates and its own client key, not the
+control, workload or phase signing keys, reusable provider credentials or
+artifact encryption keys. Ensure the private controller, transfer and
+inference origins, exact pinned helper/bridge images and TLS server CAs
+match the actual control configuration. Keep all private credential files
+owner-only.
+
+Provision a separate PostgreSQL LOGIN with no inherited/admin grants, and
+as schema owner run `scripts/workspace-worker-grants.sql` on the intended
+schema. The worker checks that it cannot access prompts, repository details,
+raw environment payloads or credentials. Start only after the control
+service's live preflight succeeds. Run the file-only check first:
+
+```sh
+delegrove-workspace-worker --config /etc/delegrove/disposable/config.json \
+  --confirm-disposable --check-config
+
+# Supply WORKSPACE_WORKER_DATABASE_URL through the approved secret injection
+# mechanism, separately from WORKSPACE_CONTROL_DATABASE_URL.
+delegrove-workspace-worker --config /etc/delegrove/disposable/config.json \
+  --confirm-disposable
+```
+
+The check validates the exact local configuration and TLS/controller identity
+without a database connection, listener, external API request or allocation.
+The live command independently performs the actual storage-role and sandbox
+verification and opens its private claim loop only after success. It rejects
+local development mode. Do not use shared real task assignment or copy
+the synthetic fixture's direct database enqueue operation into production.
+The private processes still require operator-provisioned addresses, secrets,
+RBAC and installation pins; they are not automatically deployed by the Helm
+preview chart. Do not bind these listeners to wildcard/public interfaces.
+
 For retained result reads in a separately configured OIDC API, follow the
 [protected result keyring and owner access instructions](artifacts.md#owner-facing-retained-result-downloads).
-The synthetic chart intentionally does not mount the broker credentials or
-result keys and cannot admit a real workspace session.
+The synthetic Helm chart can optionally mount its own broker credentials and
+protected result keyring for authorized reads; it cannot admit a real
+workspace session.
