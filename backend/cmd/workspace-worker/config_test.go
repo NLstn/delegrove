@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -135,5 +136,37 @@ func TestDisposableWorkspaceConfiguration(t *testing.T) {
 		if _, e = readConfig(path); e == nil {
 			t.Fatal("non-strict JSON accepted")
 		}
+	}
+}
+
+func TestDisposableWorkspaceCheckConfigCommand(t *testing.T) {
+	bin := os.Getenv("DELEGROVE_WORKSPACE_WORKER_BINARY")
+	if bin == "" {
+		t.Skip("requires compiled private worker binary")
+	}
+	c := fixtureConfig(t)
+	raw, e := json.Marshal(c)
+	must(t, e)
+	path := put(t, filepath.Join(t.TempDir(), "config.json"), raw, 0600)
+	run := func(extraEnv []string, args ...string) ([]byte, error) {
+		cmd := exec.Command(bin, append([]string{"--config", path}, args...)...)
+		// No DB URL, no ambient credentials. A live path must not be used by
+		// check-config even when a bogus URL is present.
+		cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "WORKSPACE_WORKER_DATABASE_URL=postgres://127.0.0.1:1/never?connect_timeout=1"}, extraEnv...)
+		return cmd.CombinedOutput()
+	}
+	out, e := run(nil, "--confirm-disposable", "--check-config")
+	if e != nil || !strings.Contains(string(out), "no live installation or database verified") || strings.Contains(string(out), "synthetic-storage-token") || strings.Contains(string(out), "synthetic-probe-token") {
+		t.Fatal("unsafe or failed local worker check", e, string(out))
+	}
+	if _, e = run(nil, "--check-config"); e == nil {
+		t.Fatal("implicit disposable confirmation accepted")
+	}
+	if _, e = run([]string{"ALLOW_LOCAL_DEV=1"}, "--confirm-disposable", "--check-config"); e == nil {
+		t.Fatal("local development accepted")
+	}
+	must(t, os.Chmod(c.StorageTokenPath, 0644))
+	if _, e = run(nil, "--confirm-disposable", "--check-config"); e == nil {
+		t.Fatal("insecure token accepted")
 	}
 }
