@@ -441,6 +441,18 @@ func completed(p *model.WorkspacePhase) bool {
 	return p != nil && p.CreateRequestedAt != nil && p.BoundAt != nil && p.ActivationRequestedAt != nil && p.ActivatedAt != nil && p.PodUID != "" &&
 		p.TerminalObservedAt != nil && p.TerminalFinishedAt != nil && hashValid(p.TerminalDigest, 32) && p.TerminalSuccess && p.AbsentAt != nil
 }
+
+// The separate immutable proof table is SELECT-only for the worker.
+// Even its legitimate workspace/phase INSERT privileges cannot forge it.
+func (l *locked) interactiveFinishProven(before time.Time) bool {
+	if l.row == nil || l.row.AgentRunMode != env.WorkspaceInteractiveV1 {
+		return false
+	}
+	var proof model.InteractiveFinishProof
+	e := l.tx.Take(&proof, "execution_id = ?", l.row.ExecutionID).Error
+	return e == nil && proof.SessionID == l.row.SessionID && proof.OwnerID == l.row.OwnerID && proof.TeamID == l.row.TeamID && proof.Fence == l.row.LaunchFence && proof.Installation == l.row.Binding && proof.GrantGeneration != uuid.Nil && hashValid(proof.Digest, 32) && proof.AcceptedMillis > 0 && proof.AcceptedMillis <= before.UnixMilli()
+}
+
 func (l *locked) readyFor(phase string, all map[string]*model.WorkspacePhase) error {
 	if e := l.authorize(); e != nil {
 		return e
@@ -460,6 +472,9 @@ func (l *locked) readyFor(phase string, all map[string]*model.WorkspacePhase) er
 			return ErrUncertain
 		}
 	case Collector:
+		if w.AgentRunMode == env.WorkspaceInteractiveV1 && !l.interactiveFinishProven(l.now) {
+			return ErrUncertain
+		}
 		if l.lease.Phase != Cleaning || l.lease.Result != model.Succeeded || !completed(all[Stage]) || !completed(all[Agent]) ||
 			!hashValid(w.StageSenderDigest, 32) || w.StageSenderDigest != w.StageReceiverDigest {
 			return ErrUncertain
@@ -846,6 +861,9 @@ func (j *Journal) ObserveTerminal(ctx context.Context, r Ref, evidence TerminalE
 			advance = advance && l.lease.Phase == Starting && hashValid(w.StageSenderDigest, 32) && w.StageSenderDigest == w.StageReceiverDigest
 		case Agent:
 			advance = advance && l.lease.Phase == Executing
+			if w.AgentRunMode == env.WorkspaceInteractiveV1 {
+				advance = advance && l.interactiveFinishProven(evidence.FinishedAt)
+			}
 		case Collector:
 			advance = advance && l.lease.Phase == Cleaning && l.lease.Result == model.Succeeded && hashValid(w.CollectorDigest, 32)
 		default:
