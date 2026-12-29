@@ -114,6 +114,7 @@ type inferenceFixture struct {
 	alphaTextSeen   atomic.Bool
 	betaTextSeen    atomic.Bool
 	hold            atomic.Pointer[heldInferenceFixture]
+	interactiveChat atomic.Pointer[func(http.ResponseWriter, map[string]json.RawMessage, string)]
 }
 
 // Hold an exact synthetic execution's gateway stream until the proxy closes
@@ -190,6 +191,11 @@ func makeInferenceFixtureOn(t *testing.T, f *brokerFixture, serve providerTLSFix
 			var meta map[string]string
 			if json.Unmarshal([]byte(r.Header.Get("x-litellm-spend-logs-metadata")), &meta) != nil || meta["delegrove_execution"] == "" || meta["delegrove_team"] == "" || meta["delegrove_session"] == "" || meta["forged"] != "" {
 				w.WriteHeader(400)
+				return
+			}
+			if hook := x.interactiveChat.Load(); hook != nil {
+				w.Header().Set("x-litellm-call-id", uuid.NewString())
+				(*hook)(w, doc, target)
 				return
 			}
 			if hold := x.hold.Load(); hold != nil && meta["delegrove_execution"] == hold.execution.String() {
