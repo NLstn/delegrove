@@ -244,3 +244,30 @@ func (k *RuntimeCapabilityKeyring) CheckInteractiveBearer(p RuntimeGrantPin, cur
 	}
 	return nil
 }
+
+// StoppedArtifactCanaries is a control-only redaction operation for an
+// independently verified stopped artifact grant. It is intentionally not
+// a bearer authorizer, renewal or lease extension: the immutable historical
+// key must remain available until collection has been qualified. Never
+// expose the returned bytes to the worker, collector, browser or logs.
+func (k *RuntimeCapabilityKeyring) StoppedArtifactCanaries(p RuntimeGrantPin) ([][]byte, error) {
+	if k == nil || !p.Valid() {
+		return nil, ErrDenied
+	}
+	local, e := k.derive(p, "local-inference")
+	if e != nil {
+		return nil, e
+	}
+	basic, e := k.derive(p, "native-basic")
+	if e != nil {
+		return nil, e
+	}
+	bearer, e := k.derive(p, "interactive-command")
+	if e != nil {
+		return nil, e
+	}
+	if local == basic || basic == bearer || local == bearer {
+		return nil, ErrUnavailable
+	}
+	return (RuntimeGrantSecrets{local, basic, bearer}).Canaries(), nil
+}
