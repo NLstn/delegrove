@@ -219,7 +219,7 @@ func makeGitHubBrokerFixtureOn(t *testing.T, base *brokerFixture) *githubBrokerF
 		{OwnerID: f.f.alice.Owner, TeamID: f.f.alice.Team, Subject: "1", GitHubRepositories: []artifact.GitHubBinding{f.a.binding}},
 		{OwnerID: f.f.bob.Owner, TeamID: f.f.bob.Team, Subject: "2", GitHubRepositories: []artifact.GitHubBinding{f.b.binding}},
 	}})
-	broker, e := newBroker(f.f.db, f.f.v, f.policy, f.f.b.http.Transport)
+	broker, e := newBroker(f.f.db, f.f.secretStore(), f.policy, f.f.b.http.Transport)
 	if e != nil {
 		t.Fatal(e)
 	}
