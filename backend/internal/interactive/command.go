@@ -3,6 +3,7 @@ package interactive
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"time"
@@ -97,13 +98,40 @@ func commandCapacity(tx *gorm.DB, scope Scope, size int64) error {
 // action. Only SendMessage is implemented here; permission decisions require
 // distinct pending request state and may not be represented as text commands.
 func (j *Journal) AdmitMessage(ctx context.Context, guard MessageOwnerGuard, id uuid.UUID, text string) (MessageStatus, error) {
-	var out MessageStatus
 	if guard == nil || id == uuid.Nil || !validMessage(text) {
-		return out, ErrDenied
+		return MessageStatus{}, ErrDenied
 	}
+	return j.admitMessage(ctx, func(tx *gorm.DB) (Scope, string, error) { scope, e := guard(tx); return scope, text, e }, id, false)
+}
+
+// InitialMessageGuard derives the immutable originally submitted prompt
+// under the same current authorization transaction. It is not a request
+// field, and a workload does not get to select text or idempotency ID.
+type InitialMessageGuard func(*gorm.DB) (Scope, string, error)
+
+// InitialMessageID is reserved for the exact originally submitted prompt
+// for this execution generation. A browser cannot claim this identifier
+// as its own follow-up. A lost response only allows idempotent readback.
+func InitialMessageID(scope Scope) uuid.UUID {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("delegrove/initial-message/v1/"+scope.SessionID.String()+"/"+scope.ExecutionID.String()+"/"+scope.OwnerID.String()+"/"+scope.TeamID.String()+"/"+fmt.Sprint(scope.Fence)))
+}
+func (j *Journal) AdmitInitialMessage(ctx context.Context, guard InitialMessageGuard) (MessageStatus, error) {
+	if guard == nil {
+		return MessageStatus{}, ErrDenied
+	}
+	return j.admitMessage(ctx, guard, uuid.Nil, true)
+}
+
+func (j *Journal) admitMessage(ctx context.Context, guard InitialMessageGuard, id uuid.UUID, initial bool) (MessageStatus, error) {
+	var out MessageStatus
 	err := j.transaction(ctx, func(tx *gorm.DB) error {
-		scope, err := guard(tx)
-		if err != nil || !scope.valid() {
+		scope, text, err := guard(tx)
+		if err != nil || !scope.valid() || !validMessage(text) {
+			return ErrDenied
+		}
+		if initial {
+			id = InitialMessageID(scope)
+		} else if id == InitialMessageID(scope) {
 			return ErrDenied
 		}
 		now, err := capacity.Now(tx)
@@ -120,7 +148,7 @@ func (j *Journal) AdmitMessage(ctx context.Context, guard MessageOwnerGuard, id 
 		}
 		prior, err := commandLookup(tx, scope, id)
 		if err == nil {
-			if prior.Sequence > c.LastCommandSequence || now.UnixMilli() >= prior.RetainUntilMillis {
+			if prior.Sequence > c.LastCommandSequence || initial && prior.Sequence != 1 || now.UnixMilli() >= prior.RetainUntilMillis {
 				return ErrUnavailable
 			}
 			if !j.keys.matchesMessage(prior, scope, text) {
@@ -138,6 +166,14 @@ func (j *Journal) AdmitMessage(ctx context.Context, guard MessageOwnerGuard, id 
 			return nil
 		}
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		// Initial submission must be the first command. Never insert an
+		// original prompt after another command or infer that it already ran.
+		if initial && c.LastCommandSequence != 0 {
+			return ErrConflict
+		}
+		if err = finishAllowsNewActivity(tx, scope); err != nil {
 			return err
 		}
 		if c.LastCommandSequence == math.MaxInt64 {
@@ -218,6 +254,9 @@ func (j *Journal) claimCommand(ctx context.Context, guard LiveGuard, canaries []
 		}
 		c, err := cursor(tx, scope.SessionID, model.Scope{Owner: scope.OwnerID, Team: scope.TeamID}, false)
 		if err != nil {
+			return err
+		}
+		if err = finishAllowsNewActivity(tx, scope); err != nil {
 			return err
 		}
 		// A changed fence cannot make an earlier ambiguous claim vanish
