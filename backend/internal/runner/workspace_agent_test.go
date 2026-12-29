@@ -230,3 +230,45 @@ func TestWorkspaceAgentApprovedJiraConfig(t *testing.T) {
 		t.Fatal("unselected MCP enabled")
 	}
 }
+
+func TestWorkspaceAgentModeCanonicalAndOneShotFence(t *testing.T) {
+	in := agentInputFixture(t)
+	legacy, d, e := EncodeWorkspaceAgentInput(in)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if bytes.Contains(legacy, []byte("runMode")) {
+		t.Fatal("legacy canonical input changed")
+	}
+	in.RunMode = environment.WorkspaceInteractiveV1
+	raw, pin, e := EncodeWorkspaceAgentInput(in)
+	if e != nil || pin == d {
+		t.Fatal("mode not bound to digest", e)
+	}
+	parsed, e := DecodeWorkspaceAgentInput(raw, pin)
+	if e != nil || parsed.RunMode != environment.WorkspaceInteractiveV1 {
+		t.Fatal("mode lost", e)
+	}
+	if _, e = DecodeWorkspaceAgentInput(raw, d); e == nil {
+		t.Fatal("mode change accepted with old digest")
+	}
+	if _, e = RenderWorkspaceAgentConfig(in, "http://127.0.0.1:8081"); e == nil {
+		t.Fatal("interactive used one-shot config")
+	}
+	root, scratch := t.TempDir(), t.TempDir()
+	if e = os.Mkdir(filepath.Join(root, "source"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	var out bytes.Buffer
+	if e = RunWorkspaceAgent(t.Context(), in, root, scratch, "/does/not/exist", base64.RawURLEncoding.EncodeToString(make([]byte, 32)), &out); e == nil {
+		t.Fatal("interactive used one-shot runner")
+	}
+	entries, e := os.ReadDir(scratch)
+	if e != nil || len(entries) != 0 {
+		t.Fatal("one-shot fenced mode touched scratch")
+	}
+	in.RunMode = "interactive-v2"
+	if _, _, e = EncodeWorkspaceAgentInput(in); e == nil {
+		t.Fatal("unknown mode accepted")
+	}
+}
