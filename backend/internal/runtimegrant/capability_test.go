@@ -105,6 +105,27 @@ func TestPrivateRuntimeCapabilityDomains(t *testing.T) {
 	if keys.CheckInteractiveBearer(pin, b, now.Add(MaxLife), s.InteractiveBearer) == nil {
 		t.Fatal("expired bearer")
 	}
+	// The same historical canaries remain available exclusively for
+	// stopped artifact redaction, even though the bearer is expired.
+	if _, e := keys.SecretsForPin(pin, b, now.Add(MaxLife)); e == nil {
+		t.Fatal("expired runtime material served")
+	}
+	retained, e := keys.StoppedArtifactCanaries(pin)
+	if e != nil || len(retained) != 4 {
+		t.Fatal("historical canaries unavailable", e)
+	}
+	for i, c := range s.Canaries() {
+		if !bytes.Equal(c, retained[i]) {
+			t.Fatal("historical canary changed")
+		}
+	}
+	historicalRetired, e := NewRuntimeCapabilityKeyring("other", map[string][]byte{"other": bytes.Repeat([]byte{92}, 32)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = historicalRetired.StoppedArtifactCanaries(pin); e == nil {
+		t.Fatal("retired historical key accepted")
+	}
 	if keys.CheckInteractiveBearer(pin, b, now.Add(-time.Millisecond), s.InteractiveBearer) == nil {
 		t.Fatal("premature bearer")
 	}
