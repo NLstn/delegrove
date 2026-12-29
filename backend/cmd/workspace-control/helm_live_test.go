@@ -326,6 +326,52 @@ func helmRouteNetworkWitness(t *testing.T, ctx context.Context, admin *kubernete
 	}
 }
 
+// Preserve bounded startup diagnostics for the exact synthetic Helm release
+// before cleanup. No Secrets or unrelated workload logs are requested.
+func helmStartupDiagnostics(t *testing.T, admin *kubernetes.Clientset, namespace, release string) {
+	t.Helper()
+	if !strings.HasPrefix(namespace, "delegrove-trusted-control-") || release != "private-live" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	pods, e := admin.CoreV1().Pods(namespace).List(ctx, meta.ListOptions{LabelSelector: "app.kubernetes.io/name=delegrove-private,app.kubernetes.io/instance=" + release})
+	if e != nil {
+		t.Log("Private chart diagnostics unavailable")
+		return
+	}
+	for _, pod := range pods.Items {
+		role := pod.Labels["app.kubernetes.io/component"]
+		if role != "control" && role != "worker" {
+			continue
+		}
+		statuses := append(append([]core.ContainerStatus(nil), pod.Status.InitContainerStatuses...), pod.Status.ContainerStatuses...)
+		for _, status := range statuses {
+			if status.Name != "prepare-package" && status.Name != "check-package" && status.Name != role {
+				continue
+			}
+			if status.State.Waiting != nil {
+				t.Logf("Private chart %s/%s waiting: %s", role, status.Name, status.State.Waiting.Reason)
+			}
+			if status.State.Terminated != nil {
+				t.Logf("Private chart %s/%s exited: %s (%d)", role, status.Name, status.State.Terminated.Reason, status.State.Terminated.ExitCode)
+			}
+			if last := status.LastTerminationState.Terminated; last != nil {
+				t.Logf("Private chart %s/%s previous exit: %s (%d)", role, status.Name, last.Reason, last.ExitCode)
+			}
+			for _, previous := range []bool{false, true} {
+				if previous && status.RestartCount == 0 {
+					continue
+				}
+				log, e := admin.CoreV1().Pods(namespace).GetLogs(pod.Name, &core.PodLogOptions{Container: status.Name, Previous: previous, TailLines: livePtr(int64(30)), LimitBytes: livePtr(int64(4096))}).DoRaw(ctx)
+				if e == nil && len(log) > 0 {
+					t.Logf("Private chart synthetic %s/%s (previous=%t): %q", role, status.Name, previous, log)
+				}
+			}
+		}
+	}
+}
+
 func testInstalledPrivateHelm(t *testing.T, admin *kubernetes.Clientset, c config, controllerCA *x509.Certificate, controllerKey *ecdsa.PrivateKey, workloadCA *x509.Certificate, workloadKey *ecdsa.PrivateKey, phaseCA *x509.Certificate, phaseKey *ecdsa.PrivateKey, node, nodeIP, controlDSN string) {
 	t.Helper()
 	image := os.Getenv("DELEGROVE_WORKSPACE_LIVE_CHART_IMAGE")
@@ -503,6 +549,11 @@ func testInstalledPrivateHelm(t *testing.T, admin *kubernetes.Clientset, c confi
 	chart, e := filepath.Abs("../../../deploy/helm/delegrove-private")
 	must(t, e)
 	release := "private-live"
+	defer func() {
+		if t.Failed() {
+			helmStartupDiagnostics(t, admin, ns, release)
+		}
+	}()
 	helmRun := func(c context.Context, args ...string) (string, error) {
 		flags := []string{"--kubeconfig", kubeconfig, "--kube-context", kubeContext, "-n", ns}
 		cmd := exec.CommandContext(c, helm, append(flags, args...)...)
