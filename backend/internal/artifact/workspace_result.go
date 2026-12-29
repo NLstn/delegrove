@@ -9,7 +9,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/capacity"
+	env "github.com/nlstn/delegrove/backend/internal/environment"
 	"github.com/nlstn/delegrove/backend/internal/model"
+	"github.com/nlstn/delegrove/backend/internal/runtimegrant"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
 	"gorm.io/gorm"
 )
@@ -19,18 +21,40 @@ import (
 // artifact digest is accepted. It can only be persisted by the authenticated
 // collector transaction before acknowledgement; it is not publicly readable.
 type WorkspaceCandidate struct {
-	payload      sealedResult
-	base, result TransferProof
-	ref          RepositoryCredentialRef
-	output       WorkspaceOutputProof
+	payload               sealedResult
+	base, result          TransferProof
+	ref                   RepositoryCredentialRef
+	output                WorkspaceOutputProof
+	interactiveGeneration uuid.UUID
 }
 
 func (s *ResultStore) PrepareWorkspaceCandidate(ctx context.Context, source *GitHubSource, stopped Snapshot, proof TransferProof, output []byte, reference RepositoryCredentialRef, token string) (*WorkspaceCandidate, error) {
+	return s.prepareWorkspaceCandidate(ctx, source, stopped, proof, output, reference, token, nil, uuid.Nil)
+}
+
+// PrepareInteractiveWorkspaceCandidate adds the exact stopped runtime's
+// independently retained canaries, even after expiry. They are never
+// accepted from a collector and never persisted. The resulting private
+// candidate is bound to the exact immutable finish grant generation.
+func (s *ResultStore) PrepareInteractiveWorkspaceCandidate(ctx context.Context, source *GitHubSource, stopped Snapshot, proof TransferProof, output []byte, reference RepositoryCredentialRef, token string, pin runtimegrant.RuntimeGrantPin, keys *runtimegrant.RuntimeCapabilityKeyring) (*WorkspaceCandidate, error) {
+	canaries, e := keys.StoppedArtifactCanaries(pin)
+	if e != nil {
+		return nil, ErrArtifactDenied
+	}
+	defer func() {
+		for _, c := range canaries {
+			clear(c)
+		}
+	}()
+	return s.prepareWorkspaceCandidate(ctx, source, stopped, proof, output, reference, token, canaries, pin.Generation)
+}
+
+func (s *ResultStore) prepareWorkspaceCandidate(ctx context.Context, source *GitHubSource, stopped Snapshot, proof TransferProof, output []byte, reference RepositoryCredentialRef, token string, extra [][]byte, generation uuid.UUID) (*WorkspaceCandidate, error) {
 	if s == nil || source == nil || !reference.valid() || !validGithubToken(token) {
 		return nil, ErrArtifactDenied
 	}
 	a := source.Authorization()
-	canaries := [][]byte{[]byte(token)}
+	canaries := append(append([][]byte(nil), extra...), []byte(token))
 	base, err := EncodeSnapshotTransfer(ctx, io.Discard, source.Base(), a.tree, s.config.Limits, canaries)
 	if err != nil {
 		return nil, err
@@ -57,7 +81,7 @@ func (s *ResultStore) PrepareWorkspaceCandidate(ctx context.Context, source *Git
 	if err != nil {
 		return nil, err
 	}
-	return &WorkspaceCandidate{payload: sealedResult{Binding: a.binding, BaseCommit: patch.BaseCommit, BaseTree: patch.BaseTree, ResultTree: patch.ResultTree, Changes: patch.Changes, Patch: patch.Data, TestOutput: log, TestOutputRedacted: redacted}, base: base, result: actual, ref: reference, output: outProof}, nil
+	return &WorkspaceCandidate{payload: sealedResult{Binding: a.binding, BaseCommit: patch.BaseCommit, BaseTree: patch.BaseTree, ResultTree: patch.ResultTree, Changes: patch.Changes, Patch: patch.Data, TestOutput: log, TestOutputRedacted: redacted}, base: base, result: actual, ref: reference, output: outProof, interactiveGeneration: generation}, nil
 }
 
 func phaseIdentity(w model.ExecutionWorkspace, p model.WorkspacePhase) workspace.PhaseIdentity {
@@ -135,6 +159,14 @@ func (s *ResultStore) PersistWorkspaceCandidate(tx *gorm.DB, scope model.Scope, 
 	if err != nil || w.FinalizedAt != nil || w.ReclaimRequestedAt != nil || w.ArtifactID != nil ||
 		candidate.base != (TransferProof{GitTree: source.GitTree, WireSHA256: source.WireSHA256, Files: source.Files, ContentBytes: source.ContentBytes}) ||
 		candidate.result != (TransferProof{GitTree: ev.GitTree, WireSHA256: ev.WireSHA256, Files: ev.Files, ContentBytes: ev.ContentBytes}) || candidate.output != (WorkspaceOutputProof{SHA256: ev.OutputSHA256, Bytes: ev.OutputBytes}) {
+		return ErrArtifactDenied
+	}
+	if w.AgentRunMode == env.WorkspaceInteractiveV1 {
+		var finish model.InteractiveFinishProof
+		if candidate.interactiveGeneration == uuid.Nil || tx.Take(&finish, "execution_id = ?", id).Error != nil || finish.GrantGeneration != candidate.interactiveGeneration || finish.SessionID != session || finish.OwnerID != scope.Owner || finish.TeamID != scope.Team || finish.Fence != w.LaunchFence || finish.Installation != w.Binding || !validSHA256Digest(finish.Digest) || finish.AcceptedMillis <= 0 || finish.AcceptedMillis > finished.finishedMillis {
+			return ErrArtifactDenied
+		}
+	} else if w.AgentRunMode != "" || candidate.interactiveGeneration != uuid.Nil {
 		return ErrArtifactDenied
 	}
 	var collector model.WorkspacePhase
