@@ -171,7 +171,11 @@ installation:
   same-schema rollback; the subsequent installed two-team test must also
   pass on the same candidate, with scoped real TLS OpenBao and synthetic
   provider endpoints, including exact installed worker interruption, distinct
-  successor and cleanup-only recovery after genuine lease expiry.
+  successor and cleanup-only recovery after genuine lease expiry. The actual
+  separate preview API must also complete synthetic signed OIDC login,
+  demo-only native admission/cancellation, owner-only patch and usage reads,
+  cross-team denials, membership revocation and logout. No real workload
+  admission is enabled by this test.
 - [ ] Reproduce the synthetic two-team scenario: distinct source repositories,
   approved profiles/models, Jira project rights and owner/team usage; fair
   scheduling, owner-only patches, cancellation before claim and no upstream
