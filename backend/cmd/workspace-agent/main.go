@@ -28,6 +28,7 @@ func run() error {
 	if e != nil {
 		return e
 	}
+	defer clear(raw)
 	in, e := runner.DecodeWorkspaceAgentInput(raw, os.Getenv("DELEGROVE_AGENT_INPUT_DIGEST"))
 	if e != nil {
 		return e
