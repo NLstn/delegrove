@@ -206,7 +206,15 @@ func (p *WorkspacePhaseProvider) secretReceipt(s *core.Secret, h Handle, fingerp
 		if len(s.Data) != 7 || p.agentPolicy != nil {
 			return out, ErrUncertain
 		}
-		data, e = interactiveCredentialData(WorkspaceInteractiveCredentials{BrokerCA: s.Data["broker-ca.pem"], Certificate: s.Data["workload-cert.pem"], PrivateKey: s.Data["workload-key.pem"], Bearer: string(s.Data["interactive-bearer"]), LocalCapability: string(s.Data["local-capability"]), NativePassword: string(s.Data["native-password"]), Input: s.Data["input.json"]}, fingerprint, *p.interactivePolicy, p.allocation.ExecutionID, h)
+		interactiveData, e := interactiveCredentialData(WorkspaceInteractiveCredentials{BrokerCA: s.Data["broker-ca.pem"], Certificate: s.Data["workload-cert.pem"], PrivateKey: s.Data["workload-key.pem"], Bearer: string(s.Data["interactive-bearer"]), LocalCapability: string(s.Data["local-capability"]), NativePassword: string(s.Data["native-password"]), Input: s.Data["input.json"]}, fingerprint, *p.interactivePolicy, p.allocation.ExecutionID, h)
+		if e != nil || !reflect.DeepEqual(interactiveData, s.Data) {
+			return out, ErrUncertain
+		}
+		d, e := interactiveCredentialDigest(interactiveData)
+		if e != nil {
+			return out, e
+		}
+		return WorkspacePhaseSecretReceipt{Name: s.Name, UID: s.UID, CertificateDigest: fingerprint, DataDigest: d}, nil
 	} else if p.phase == "agent" {
 		if len(s.Data) != 6 || p.agentPolicy == nil {
 			return out, ErrUncertain
