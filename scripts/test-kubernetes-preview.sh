@@ -134,6 +134,7 @@ for _ in $(seq 1 40); do if curl -fsS --max-time 3 http://127.0.0.1:18080/readyz
 [[ $(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/readyz) == 204 ]]
 [[ $(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/healthz) == 204 ]]
 [[ $(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/odata/Sessions) == 401 ]]
+[[ $(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/artifacts/00000000-0000-4000-8000-000000000001/patch) == 401 ]]
 curl -fsS http://127.0.0.1:18080/ | grep -q '<script'
 [[ $(curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'Origin: https://delegrove.example.test' http://127.0.0.1:18080/auth/login) == 303 ]]
 # Direct external network denials on the actual CNI. First prove the same
