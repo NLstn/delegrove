@@ -203,6 +203,8 @@ type installedProviders struct {
 	vaultTokenPath string
 	vaultEndpoint  *httptest.Server
 	githubEndpoint *httptest.Server
+	oidc           *installedOIDC
+	migrationDSN   string
 }
 
 // The current broker's fixture-only localhost materializer still verifies
@@ -216,7 +218,9 @@ func makeInstalledProviders(t *testing.T, host, binary string) (*mcpFixture, *gi
 	factory := func(t *testing.T, h http.Handler) (*httptest.Server, *x509.Certificate) {
 		return installedProviderServer(t, host, "", root, h)
 	}
-	base := makeBrokerFixtureWithStore(t, vault)
+	oidc := makeInstalledOIDC(t, host, root)
+	db, migrationDSN := brokerDBWithOwner(t, os.Getenv("DELEGROVE_WORKSPACE_LIVE_INSTALLED") == "1")
+	base := makeBrokerFixtureWithDB(t, vault, db, oidc.server.URL)
 	x := makeInferenceFixtureOn(t, base, factory)
 	m := makeMCPFixtureOn(t, x, factory)
 	m.f.b = m.broker
@@ -230,7 +234,7 @@ func makeInstalledProviders(t *testing.T, host, binary string) (*mcpFixture, *gi
 		}
 		handler.ServeHTTP(w, r)
 	}))
-	return m, f, &installedProviders{root: root, vault: vault, vaultTokenPath: tokenPath, vaultEndpoint: vaultEndpoint, githubEndpoint: github}
+	return m, f, &installedProviders{root: root, vault: vault, vaultTokenPath: tokenPath, vaultEndpoint: vaultEndpoint, githubEndpoint: github, oidc: oidc, migrationDSN: migrationDSN}
 }
 
 func TestInstalledProviderFactoryWithRealOpenBao(t *testing.T) {
