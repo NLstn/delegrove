@@ -198,6 +198,47 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	if err := db.Model(&InteractivePermission{}).Count(&permissionCount).Error; err != nil || permissionCount != 0 {
 		t.Fatal("permission migration fabricated rows", err)
 	}
+	// Emulate revision 5, with a legacy work allocation that has no
+	// run-mode column and a retained private permission row. The mode
+	// migration must not authorize interactive execution or mint grants.
+	legacyWorkspace := ExecutionWorkspace{ExecutionID: uuid.New(), SessionID: sid, OwnerID: scope.Owner, TeamID: scope.Team, LaunchHolderID: uuid.New(), LaunchFence: 1, Binding: "sha256:" + strings.Repeat("a", 64), AccessRevision: 52, RepositoryCommit: strings.Repeat("b", 40), EnvironmentDigest: "sha256:" + strings.Repeat("c", 64), ResolutionDigest: "sha256:" + strings.Repeat("d", 64), AgentInputDigest: strings.Repeat("e", 64), AgentImage: "registry.example.test/runner@sha256:" + strings.Repeat("f", 64), AgentModelAlias: "fixture", PlanJSON: "{}", PlanDigest: strings.Repeat("a", 64), NamespaceUID: uuid.NewString(), ClaimName: "fixture"}
+	if err := db.Create(&legacyWorkspace).Error; err != nil {
+		t.Fatal(err)
+	}
+	permission := InteractivePermission{SessionID: sid, ID: uuid.New(), ExecutionID: event.ExecutionID, OwnerID: scope.Owner, TeamID: scope.Team, Fence: 1, KeyID: "fixture", SourceTag: strings.Repeat("e", 64), ContentTag: strings.Repeat("f", 64), CreatedMillis: 1, ExpiresMillis: 2, RetainUntilMillis: 3, CipherBytes: 3, Ciphertext: []byte{7, 8, 9}}
+	if err := db.Create(&permission).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrator().DropTable(&InteractiveRuntimeGrant{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("ALTER TABLE execution_workspaces DROP COLUMN agent_run_mode").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE schema_revisions SET revision=5 WHERE id=1").Error; err != nil {
+		t.Fatal(err)
+	}
+	if RequireManagedSchema(db) == nil {
+		t.Fatal("revision 5 accepted before migration")
+	}
+	if err := MigrateManaged(db); err != nil {
+		t.Fatal(err)
+	}
+	var keptWorkspace ExecutionWorkspace
+	if err := db.Take(&keptWorkspace, "execution_id = ?", legacyWorkspace.ExecutionID).Error; err != nil || keptWorkspace.AgentRunMode != "" || keptWorkspace.AgentInputDigest != legacyWorkspace.AgentInputDigest || keptWorkspace.AgentImage != legacyWorkspace.AgentImage || keptWorkspace.LaunchFence != legacyWorkspace.LaunchFence {
+		t.Fatal("legacy workspace mode or input changed", err)
+	}
+	var keptPermission InteractivePermission
+	if err := db.Take(&keptPermission, "session_id = ? AND id = ?", sid, permission.ID).Error; err != nil || !reflect.DeepEqual(permission, keptPermission) {
+		t.Fatal("mode migration altered permission ciphertext", err)
+	}
+	var grantCount int64
+	if err := db.Model(&InteractiveRuntimeGrant{}).Count(&grantCount).Error; err != nil || grantCount != 0 {
+		t.Fatal("mode migration fabricated runtime grants", err)
+	}
+	if got, err := scope.AccessEpoch(db); err != nil || got != 52 {
+		t.Fatal("mode migration moved access epoch", err)
+	}
 	if CheckManagedRuntimeRole(db) == nil {
 		t.Fatal("migration owner accepted as runtime")
 	}
