@@ -154,6 +154,23 @@
         "reconcileUsage"
       ]
     },
+    "results": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "keyringSecretRef": {
+          "type": "string",
+          "pattern": "^([a-z0-9]([a-z0-9.-]*[a-z0-9])?)?$"
+        }
+      },
+      "required": [
+        "enabled",
+        "keyringSecretRef"
+      ]
+    },
     "worker": {
       "type": "object",
       "additionalProperties": false,
@@ -376,6 +393,7 @@
     "trustBundleConfigMap",
     "apiEgress",
     "broker",
+    "results",
     "worker",
     "ingress",
     "nodeSelector",
