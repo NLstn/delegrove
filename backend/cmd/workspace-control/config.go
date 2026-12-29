@@ -70,6 +70,7 @@ type config struct {
 	BrokerPolicyFile, VaultOrigin, VaultMount, VaultTokenFile, TrustedCAFile     string
 	InferenceConnection                                                          string
 	ResultKeyringFile, TransferParent                                            string
+	WorkspaceTextCatalogDir                                                      string
 }
 
 func boundedFile(path string, limit int64, secret bool) ([]byte, error) {
@@ -188,6 +189,9 @@ func (c config) validate() error {
 		seen[p] = true
 	}
 	if c.TrustedCAFile != "" && (!filepath.IsAbs(c.TrustedCAFile) || filepath.Clean(c.TrustedCAFile) != c.TrustedCAFile || seen[c.TrustedCAFile]) {
+		return invalid
+	}
+	if c.WorkspaceTextCatalogDir != "" && (!filepath.IsAbs(c.WorkspaceTextCatalogDir) || filepath.Clean(c.WorkspaceTextCatalogDir) != c.WorkspaceTextCatalogDir || seen[c.WorkspaceTextCatalogDir]) {
 		return invalid
 	}
 	// The broker itself will perform strict HTTPS origin and policy checks.
@@ -350,6 +354,15 @@ func (c config) load() (out startup, err error) {
 	}()
 	if e := c.validate(); e != nil {
 		return out, e
+	}
+	if c.WorkspaceTextCatalogDir != "" {
+		catalog, e := env.OpenWorkspaceTextCatalog(c.WorkspaceTextCatalogDir)
+		if e != nil {
+			return out, invalid
+		}
+		if e = catalog.Close(); e != nil {
+			return out, invalid
+		}
 	}
 	ca, e := boundedFile(c.RunnerAPICAFile, 64<<10, false)
 	if e != nil || kube.ValidateWorkspaceCapabilityEndpoint(c.RunnerAPIOrigin, ca) != nil {
