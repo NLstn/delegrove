@@ -400,6 +400,9 @@ func (j *Journal) advanceNativeAnchor(ctx context.Context, guard NativeGuard, ru
 			out = nativeView(r, p)
 			return nil
 		}
+		if e = finishAllowsNewActivity(tx, scope.Scope); e != nil {
+			return e
+		}
 		if r.Revision != a.Revision || r.Revision == math.MaxInt64 || p.Anchor != a.OldAnchor || r.LastEventSequence < c.ReplayFloor ||
 			c.LastSequence-r.LastEventSequence != int64(len(a.Receipts)) {
 			return ErrConflict
