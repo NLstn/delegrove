@@ -36,7 +36,7 @@ import (
 // handler tests. This exercises the real controller and agent TLS inference
 // boundary over the exact durable workspace agent receipt.
 func TestBrokerWorkspaceInferenceAgentBoundary(t *testing.T) {
-	for _, mode := range []string{"plain", "jira-alice", "jira-bob", "disconnected"} {
+	for _, mode := range []string{"plain", "jira-alice", "jira-bob", "jira-bob-large", "disconnected"} {
 		t.Run(mode, func(t *testing.T) { testBrokerWorkspaceAgentBoundary(t, mode) })
 	}
 }
@@ -56,7 +56,7 @@ func testBrokerWorkspaceAgentBoundary(t *testing.T, mode string) {
 		}
 	}
 	scope, project, otherProject, credential := x.f.alice, "ALPHA", "BETA", jiraAliceFixturePAT
-	if mode == "jira-bob" {
+	if mode == "jira-bob" || mode == "jira-bob-large" {
 		scope, project, otherProject, credential = x.f.bob, "BETA", "ALPHA", jiraBobFixturePAT
 	}
 	if mode == "disconnected" {
@@ -64,10 +64,22 @@ func testBrokerWorkspaceAgentBoundary(t *testing.T, mode string) {
 			t.Fatal(e)
 		}
 	}
-	f := &githubBrokerFixture{f: x.f, a: makeSourceRepo(t, artifact.GitHubBinding{UserID: 1, AppID: 9, InstallationID: 101, OwnerID: 10, RepositoryID: 1001, Owner: "alice", Repository: "project", Branch: "main"})}
+	sourceBinding := artifact.GitHubBinding{UserID: 1, AppID: 9, InstallationID: 101, OwnerID: 10, RepositoryID: 1001, Owner: "alice", Repository: "project", Branch: "main"}
+	modelAlias, sourceText, editedSource := "small", "private synthetic source alice\n", "DELEGROVE_WORKSPACE_UPDATED\n"
+	if mode == "jira-bob-large" {
+		_, profile := twoTeamProfiles(t, x.f, "registry.example.test/runner@sha256:"+strings.Repeat("c", 64))
+		x.f.profile = model.Profile{}
+		if e := x.f.db.Take(&x.f.profile, "id = ?", profile).Error; e != nil {
+			t.Fatal(e)
+		}
+		x.twoTeamPilot.Store(true)
+		sourceBinding = artifact.GitHubBinding{UserID: 2, AppID: 9, InstallationID: 202, OwnerID: 20, RepositoryID: 2002, Owner: "bob", Repository: "project", Branch: "main"}
+		modelAlias, sourceText, editedSource = "large", "private synthetic source bob\n", "DELEGROVE_WORKSPACE_UPDATED_BOB\n"
+	}
+	f := &githubBrokerFixture{f: x.f, a: makeSourceRepo(t, sourceBinding)}
 	prompt := "Fixed disposable source task"
-	if mode == "jira-alice" {
-		prompt = "Read synthetic Jira issue ALPHA-42 using the approved tool, then report it."
+	if mode == "jira-alice" || mode == "jira-bob-large" {
+		prompt = "Read synthetic Jira issue " + project + "-42 using the approved tool, then report it."
 	}
 	ref := f.claimPrompt(t, scope, f.a, f.a.commit, prompt)
 	phaseCA := makeWorkloadCA(t)
@@ -157,7 +169,7 @@ func testBrokerWorkspaceAgentBoundary(t *testing.T, mode string) {
 	must(e)
 	parsed, e := runner.DecodeWorkspaceAgentInput(input, pin.Digest)
 	must(e)
-	if pin.JiraEnabled != jira || parsed.JiraEnabled != jira {
+	if pin.JiraEnabled != jira || parsed.JiraEnabled != jira || parsed.Resolution.Manifest.ModelAlias != modelAlias {
 		t.Fatal("wrong durable Jira selection")
 	}
 
@@ -212,10 +224,10 @@ func testBrokerWorkspaceAgentBoundary(t *testing.T, mode string) {
 	replacement := inferenceClient(t, server, workloadCA.credential(t, agentRef))
 	response, e = proxyRequest(t, replacement, server.URL, res.Ticket, "GET", "/v1/models", "")
 	readProxy(t, response, e, 403)
-	if !strings.Contains(models, "small") {
+	if !strings.Contains(models, `"id":"`+modelAlias+`"`) {
 		t.Fatal("approved model missing")
 	}
-	response, e = proxyRequest(t, agentClient, server.URL, res.Ticket, "POST", "/v1/chat/completions", chatBody)
+	response, e = proxyRequest(t, agentClient, server.URL, res.Ticket, "POST", "/v1/chat/completions", strings.Replace(chatBody, `"small"`, `"`+modelAlias+`"`, 1))
 	readProxy(t, response, e, 200)
 	if _, e = x.broker.MintJiraIssue(ctx, agentRef, "jira-personal", JiraIssueArgs{Key: project + "-42"}); e == nil {
 		t.Fatal("generic workspace Jira grant enabled")
@@ -243,13 +255,13 @@ func testBrokerWorkspaceAgentBoundary(t *testing.T, mode string) {
 			t.Fatal("workspace MCP did not read own issue")
 		}
 		expectedCalls := int64(1)
-		if binary := os.Getenv("DELEGROVE_TEST_OPENCODE"); mode == "jira-alice" && binary != "" {
+		if binary := os.Getenv("DELEGROVE_TEST_OPENCODE"); (mode == "jira-alice" || mode == "jira-bob-large") && binary != "" {
 			// Actual pinned CLI against the same workspace-only mTLS
 			// capability, not a separately issued fixture ticket.
 			root, scratch := t.TempDir(), t.TempDir()
 			must(os.MkdirAll(filepath.Join(root, "source", "nested"), 0700))
 			file := filepath.Join(root, "source", "nested", "source.txt")
-			must(os.WriteFile(file, []byte("private synthetic source alice\n"), 0600))
+			must(os.WriteFile(file, []byte(sourceText), 0600))
 			x.fixturePath.Store(file)
 			var local [32]byte
 			_, e = rand.Read(local[:])
@@ -269,15 +281,31 @@ func testBrokerWorkspaceAgentBoundary(t *testing.T, mode string) {
 			e = runner.RunWorkspaceAgent(runCtx, parsed, root, scratch, binary, capability, &out)
 			cancel()
 			x.mode.Store(0)
-			if e != nil || !strings.Contains(out.String(), "Synthetic Jira tool result verified") || !strings.Contains(out.String(), "DELEGROVE_JIRA_SYNTHETIC") || strings.Contains(out.String(), capability) || strings.Contains(out.String(), jiraAliceFixturePAT) || strings.Contains(out.String(), res.Ticket) {
+			if e != nil || !strings.Contains(out.String(), "Synthetic Jira tool result verified") || !strings.Contains(out.String(), "DELEGROVE_JIRA_SYNTHETIC") || !strings.Contains(out.String(), project+"-42") || strings.Contains(out.String(), capability) || strings.Contains(out.String(), jiraAliceFixturePAT) || strings.Contains(out.String(), jiraBobFixturePAT) || strings.Contains(out.String(), res.Ticket) {
 				t.Fatalf("actual workspace CLI Jira round-trip failed: %v; verified=%t, calls=%d", e, strings.Contains(out.String(), "Synthetic Jira tool result verified"), m.calls.Load())
 			}
 			edited, e := os.ReadFile(file)
 			must(e)
-			if string(edited) != "DELEGROVE_WORKSPACE_UPDATED\n" || !x.workspaceWrite.Load() || !x.workspaceEdited.Load() || x.chatCalls.Load() < 4 {
+			if string(edited) != editedSource || !x.workspaceWrite.Load() || !x.workspaceEdited.Load() || x.chatCalls.Load() < 4 {
 				t.Fatal("actual workspace Jira and source tool sequence incomplete")
 			}
 			expectedCalls++
+			if mode == "jira-bob-large" {
+				var rows []model.InferenceAttempt
+				must(x.f.db.Where("execution_id = ?", r.ExecutionID).Find(&rows).Error)
+				var completed int
+				for _, row := range rows {
+					if row.OwnerID != scope.Owner || row.TeamID != scope.Team || row.ModelAlias != "large" || row.GatewayTarget != "gateway-large" || row.GatewayUser != "bob-upstream" || row.GatewayTeam != "beta" {
+						t.Fatal("Bob's distinct model or gateway identity not preserved")
+					}
+					if row.State == "completed" {
+						completed++
+					}
+				}
+				if completed < 4 || m.aliceCalls.Load() != 0 || m.bobCalls.Load() != 2 {
+					t.Fatal("Bob's actual CLI did not perform his own scoped calls")
+				}
+			}
 		}
 		var budget model.MCPBudget
 		must(x.f.db.Take(&budget, "execution_id = ?", r.ExecutionID).Error)
