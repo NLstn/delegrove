@@ -252,3 +252,14 @@ and requires a distinct incremented fence, cleanup-only capability grants,
 positive stop/reclaim evidence, one worker-lost usage receipt, no collected
 patch and three additional unique runsc identities. It never advances the
 clock, edits the abandoned lease or runs on a real deployment.
+
+The actual Kubernetes admission API test uses short-lived fixture service
+account tokens, not impersonation or production identities. It checks warning-free
+typing of the namespaced Pod/Secret guards, exact named authorization, positive
+dry-run phase shapes, foreign volumes and credentials, runtime, service account,
+namespace incarnation and scheduling gate refusal, alternate agent/bridge image
+refusal, and image mutation and token
+Secret refusal. A real synthetic Pod remains gated throughout; gate removal is
+dry-run only. The local node-free API fixture validates CEL and RBAC, not runtime
+isolation. The hosted CSI fixture additionally installs these guards before
+launching the actual isolated workload.
