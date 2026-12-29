@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nlstn/delegrove/backend/internal/artifact"
+	env "github.com/nlstn/delegrove/backend/internal/environment"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
 )
@@ -26,6 +27,7 @@ type WorkspaceControlServices struct {
 	ResultStore         *artifact.ResultStore
 	WorkloadProvisioner *Provisioner
 	Capabilities        *workspace.CapabilityController
+	TextCatalog         *env.WorkspaceTextCatalog
 }
 
 // NewWorkspaceControlHandler assembles only the exact private workspace
@@ -43,7 +45,13 @@ func NewWorkspaceControlHandler(s WorkspaceControlServices) (http.Handler, error
 	if e != nil {
 		return nil, e
 	}
-	input, e := s.Broker.WorkspaceAgentInputControllerHandler(s.ControllerCA)
+	inputHandler := s.Broker.WorkspaceAgentInputControllerHandler
+	if s.TextCatalog != nil {
+		inputHandler = func(issuer *x509.Certificate) (http.Handler, error) {
+			return s.Broker.WorkspaceAgentInputControllerHandlerWithText(issuer, s.TextCatalog)
+		}
+	}
+	input, e := inputHandler(s.ControllerCA)
 	if e != nil {
 		return nil, e
 	}
