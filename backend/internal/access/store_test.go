@@ -180,3 +180,107 @@ func TestOperatorCanRecoverFromLastAdminSuspension(t *testing.T) {
 		t.Fatal("concurrent recovery did not provision exactly one platform administrator")
 	}
 }
+
+func TestScopedAccessEpochs(t *testing.T) {
+	s, db, admin, bob, carol := testStore(t)
+	ctx := t.Context()
+	alpha, err := s.CreateTeam(ctx, admin.ID, "alpha", "Alpha")
+	must(t, err)
+	beta, err := s.CreateTeam(ctx, admin.ID, "beta", "Beta")
+	must(t, err)
+	const mappings = `[{"group":"beta-members","team":"beta","role":"member"},{"group":"alpha-members","team":"alpha","role":"member"}]`
+	must(t, s.ConfigureGroups(ctx, mappings))
+	must(t, s.SetManualRole(ctx, admin.ID, alpha.ID, bob.ID, model.TeamMember))
+	must(t, s.SetManualRole(ctx, admin.ID, beta.ID, carol.ID, model.TeamMember))
+	bobAlpha := model.Scope{Owner: bob.ID, Team: alpha.ID}
+	bobBeta := model.Scope{Owner: bob.ID, Team: beta.ID}
+	carolBeta := model.Scope{Owner: carol.ID, Team: beta.ID}
+	now := time.Now().UTC()
+	must(t, s.ReconcileGroups(ctx, bob, []string{"beta-members"}, now, now.Add(time.Hour)))
+	must(t, s.ReconcileGroups(ctx, carol, []string{"beta-members"}, now, now.Add(time.Hour)))
+	epoch := func(scope model.Scope) uint64 {
+		t.Helper()
+		var v uint64
+		must(t, db.Transaction(func(tx *gorm.DB) error {
+			if e := model.LockAccessPolicy(tx); e != nil {
+				return e
+			}
+			var e error
+			v, e = scope.AccessEpoch(tx)
+			return e
+		}))
+		return v
+	}
+	a, b, c := epoch(bobAlpha), epoch(bobBeta), epoch(carolBeta)
+	// Same group renewal, stale observations, identical configuration, no-op
+	// role update, and ordinary quota change do not alter any epoch.
+	must(t, s.ReconcileGroups(ctx, bob, []string{"beta-members"}, now.Add(time.Second), now.Add(2*time.Hour)))
+	must(t, s.ReconcileGroups(ctx, carol, []string{"beta-members"}, now.Add(time.Second), now.Add(2*time.Hour)))
+	must(t, s.ReconcileGroups(ctx, carol, []string{}, now, now.Add(2*time.Hour)))
+	must(t, s.ConfigureGroups(ctx, mappings))
+	must(t, s.SetManualRole(ctx, admin.ID, alpha.ID, bob.ID, model.TeamMember))
+	must(t, s.SetUserQuota(ctx, admin.ID, carol.ID, model.QuotaLimits{Active: number(1)}))
+	if epoch(bobAlpha) != a || epoch(bobBeta) != b || epoch(carolBeta) != c {
+		t.Fatal("unrelated/no-op access or quota change invalidated a scope")
+	}
+	// Carol's actual role change remains local even if she shares Bob's team.
+	must(t, s.SetManualRole(ctx, admin.ID, beta.ID, carol.ID, model.TeamAdmin))
+	if epoch(carolBeta) <= c || epoch(bobAlpha) != a || epoch(bobBeta) != b {
+		t.Fatal("role change crossed scope")
+	}
+	c = epoch(carolBeta)
+	// Remove and restore an entire membership: the old authorization can
+	// NEVER return merely because a fresh row has the same user/team.
+	must(t, s.SetManualRole(ctx, admin.ID, alpha.ID, bob.ID, ""))
+	removed := epoch(bobAlpha)
+	if removed <= a || bobAlpha.CheckMembership(db, false) == nil {
+		t.Fatal("removed grant did not invalidate")
+	}
+	must(t, s.SetManualRole(ctx, admin.ID, alpha.ID, bob.ID, model.TeamMember))
+	if epoch(bobAlpha) <= removed || epoch(bobBeta) != b || epoch(carolBeta) != c {
+		t.Fatal("restored grant resurrected an epoch or crossed scope")
+	}
+	a = epoch(bobAlpha)
+	// Same managed role but shorter/expired lifetime and subsequent fresh
+	// sign-in cannot restore the old epoch. Bob's manual team stays valid.
+	must(t, s.ReconcileGroups(ctx, bob, []string{"beta-members"}, now.Add(2*time.Second), now.Add(-time.Second)))
+	expired := epoch(bobBeta)
+	if expired <= b || bobBeta.CheckMembership(db, false) == nil {
+		t.Fatal("expired grant remained authorized")
+	}
+	must(t, s.ReconcileGroups(ctx, bob, []string{"beta-members"}, now.Add(3*time.Second), now.Add(3*time.Hour)))
+	b = epoch(bobBeta)
+	if b <= expired || epoch(bobAlpha) != a || epoch(carolBeta) != c {
+		t.Fatal("renewing an expired grant revived stale evidence or another scope changed")
+	}
+	// Also exercise renewal of a grant which expired naturally, without
+	// stamping a shorter interval first. Use a short-lived real observation.
+	must(t, s.ReconcileGroups(ctx, bob, []string{"beta-members"}, now.Add(4*time.Second), time.Now().Add(20*time.Millisecond)))
+	shortEpoch := epoch(bobBeta)
+	time.Sleep(35 * time.Millisecond)
+	if bobBeta.CheckMembership(db, false) == nil {
+		t.Fatal("managed expiry not observed")
+	}
+	must(t, s.ReconcileGroups(ctx, bob, []string{"beta-members"}, now.Add(5*time.Second), now.Add(4*time.Hour)))
+	if epoch(bobBeta) <= shortEpoch {
+		t.Fatal("natural expiry renewal reused pre-expiry epoch")
+	}
+	b = epoch(bobBeta)
+	// Suspension and reinstatement invalidate all of one account's teams,
+	// not another owner's history. Managed grants require new verification.
+	must(t, s.SetSuspended(ctx, "epoch-test", bob.Issuer, bob.Subject, true))
+	if epoch(bobAlpha) <= a || epoch(bobBeta) <= b || epoch(carolBeta) != c {
+		t.Fatal("account suspension scope incorrect")
+	}
+	suspended := epoch(bobAlpha)
+	must(t, s.SetSuspended(ctx, "epoch-test", bob.Issuer, bob.Subject, false))
+	if epoch(bobAlpha) <= suspended || epoch(carolBeta) != c {
+		t.Fatal("reinstatement reused old epoch")
+	}
+	a = epoch(bobAlpha)
+	// Real mapping changes deliberately fail closed globally.
+	must(t, s.ConfigureGroups(ctx, "[]"))
+	if epoch(bobAlpha) <= a || epoch(carolBeta) <= c {
+		t.Fatal("installation-wide mapping transition not fenced")
+	}
+}
