@@ -2,7 +2,8 @@
 
 The environment compiler and immutable submission receipts implement the
 configuration foundation of issue #20. A trusted operator can provision
-revisions; browser editing and real runtime execution are not yet enabled.
+revisions and users can edit their own preferences in OIDC mode. Shared
+real workspace assignment remains disabled.
 
 ## Inputs and precedence
 
@@ -118,8 +119,9 @@ worker must recheck the exact frozen receipt and current membership, model,
 runtime and asset approvals under the access-policy lock before launch.
 Changed defaults do not rewrite accepted sessions; revoking or replacing an
 approval blocks the affected snapshot. This is a prerequisite, not a fully
-enabled execution path. The profile editor, credential broker, pinned source
-checkout and asset materialization still need separate implementation.
+enabled execution path. The personal profile editor, credential broker and pinned source checkout
+now have synthetic qualification; approved instruction/skill content
+materialization and executable plugin delivery remain separate work.
 
 ## Personal profile editor
 
@@ -140,7 +142,13 @@ configuration, provider settings, remote instructions and secret values are
 never uploaded. A local Markdown skill can match an already approved exact
 file digest; unapproved material is not uploaded or installed. The user can
 select a remote approved plugin/MCP/skill in the editor instead. This feature
-does not transfer a home directory or materialize executable assets.
+does not transfer a home directory or materialize executable assets. The
+preview explicitly distinguishes a successful policy compilation from private
+workspace compatibility. The current isolated agent rejects selected
+instructions, skills, plugins or multiple MCP connections; it never silently
+omits them. A single native Jira MCP still requires current broker approval
+and authorization. [Issue #105](https://github.com/NLstn/delegrove/issues/105)
+tracks controlled materialization; executable plugins remain disabled.
 
 The protected `/environments/` endpoints use the same verified browser session,
 active team and exact mutation Origin as native OData session submission.
