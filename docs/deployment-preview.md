@@ -318,7 +318,11 @@ local development mode. Do not use shared real task assignment or copy
 the synthetic fixture's direct database enqueue operation into production.
 The private processes still require operator-provisioned addresses, secrets,
 RBAC and installation pins; they are not automatically deployed by the Helm
-preview chart. Do not bind these listeners to wildcard/public interfaces.
+preview chart. The separate [disposable private process chart](../deploy/helm/delegrove-private/README.md)
+packages both trusted processes, including independent Secret preparation,
+read-only configuration, reserved service addresses and readiness probes.
+It does not provision the gateways/observer/runner cluster, enable dispatch,
+or qualify the full installed pilot. Do not bind these listeners to wildcard/public interfaces.
 
 For retained result reads in a separately configured OIDC API, follow the
 [protected result keyring and owner access instructions](artifacts.md#owner-facing-retained-result-downloads).
