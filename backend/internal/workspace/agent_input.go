@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"regexp"
 	"strings"
 
@@ -25,13 +26,14 @@ type AgentInputPin struct {
 	Image       string
 	ModelAlias  string
 	JiraEnabled bool
+	RunMode     string
 }
 
 func (p AgentInputPin) Valid() bool {
-	return hashValid(p.Digest, 32) && len(p.Image) <= 512 && inputImage.MatchString(p.Image) && strings.ContainsAny(strings.Split(p.Image, "/")[0], ".:") && inputAlias.MatchString(p.ModelAlias)
+	return env.ValidWorkspaceRunMode(p.RunMode) && hashValid(p.Digest, 32) && len(p.Image) <= 512 && inputImage.MatchString(p.Image) && strings.ContainsAny(strings.Split(p.Image, "/")[0], ".:") && inputAlias.MatchString(p.ModelAlias)
 }
 func PinnedAgentInput(w model.ExecutionWorkspace) (AgentInputPin, error) {
-	p := AgentInputPin{Digest: w.AgentInputDigest, Image: w.AgentImage, ModelAlias: w.AgentModelAlias, JiraEnabled: w.AgentJiraEnabled}
+	p := AgentInputPin{Digest: w.AgentInputDigest, Image: w.AgentImage, ModelAlias: w.AgentModelAlias, JiraEnabled: w.AgentJiraEnabled, RunMode: w.AgentRunMode}
 	if !p.Valid() {
 		return AgentInputPin{}, ErrUncertain
 	}
@@ -39,7 +41,7 @@ func PinnedAgentInput(w model.ExecutionWorkspace) (AgentInputPin, error) {
 }
 func validAgentInputPin(w model.ExecutionWorkspace) bool {
 	if w.AgentInputDigest == "" && w.AgentImage == "" && w.AgentModelAlias == "" {
-		return !w.AgentJiraEnabled
+		return !w.AgentJiraEnabled && w.AgentRunMode == ""
 	}
 	_, e := PinnedAgentInput(w)
 	return e == nil
@@ -66,7 +68,7 @@ type PreparedAgentInput struct {
 // preactivation boundary; changed bytes, activation or takeover fail closed.
 // This operation is reserved for the trusted private controller listener.
 func (j *Journal) PrepareAgentInput(ctx context.Context, r Ref, encode AgentInputEncoder) (PreparedAgentInput, error) {
-	return j.prepareAgentInput(ctx, r, encode, nil, false)
+	return j.prepareAgentInput(ctx, r, encode, nil, false, "", nil)
 }
 
 // PrepareAgentInputWithJira accepts only an explicit trusted authorizer for
@@ -76,7 +78,7 @@ func (j *Journal) PrepareAgentInputWithJira(ctx context.Context, r Ref, encode A
 	if authorize == nil {
 		return PreparedAgentInput{}, ErrUncertain
 	}
-	return j.prepareAgentInput(ctx, r, encode, authorize, false)
+	return j.prepareAgentInput(ctx, r, encode, authorize, false, "", nil)
 }
 
 // PrepareAgentInputWithTextAndJira is the explicit trusted text-catalog
@@ -86,12 +88,27 @@ func (j *Journal) PrepareAgentInputWithTextAndJira(ctx context.Context, r Ref, e
 	if authorize == nil {
 		return PreparedAgentInput{}, ErrUncertain
 	}
-	return j.prepareAgentInput(ctx, r, encode, authorize, true)
+	return j.prepareAgentInput(ctx, r, encode, authorize, true, "", nil)
 }
 
-func (j *Journal) prepareAgentInput(ctx context.Context, r Ref, encode AgentInputEncoder, authorize AgentJiraAuthorizer, allowText bool) (PreparedAgentInput, error) {
+// InteractiveAgentAuthorizer is a separate trusted controller-only policy
+// check; never build it from an HTTP request parameter or an agent claim.
+// The initial private mode refuses executable/native integration assets
+// until the distinct interactive capability and launcher are qualified.
+type InteractiveAgentAuthorizer func(*gorm.DB, model.Scope, env.Resolution) error
+
+// PrepareInteractiveAgentInput pins the reserved mode before any phase can
+// create a workload. No production controller calls this operation yet.
+func (j *Journal) PrepareInteractiveAgentInput(ctx context.Context, r Ref, encode AgentInputEncoder, authorize InteractiveAgentAuthorizer) (PreparedAgentInput, error) {
+	if authorize == nil {
+		return PreparedAgentInput{}, ErrUncertain
+	}
+	return j.prepareAgentInput(ctx, r, encode, nil, true, env.WorkspaceInteractiveV1, authorize)
+}
+
+func (j *Journal) prepareAgentInput(ctx context.Context, r Ref, encode AgentInputEncoder, authorize AgentJiraAuthorizer, allowText bool, mode string, interactive InteractiveAgentAuthorizer) (PreparedAgentInput, error) {
 	var out PreparedAgentInput
-	if encode == nil {
+	if encode == nil || !env.ValidWorkspaceRunMode(mode) || (mode != "" && interactive == nil) {
 		return out, ErrUncertain
 	}
 	e := j.transaction(ctx, r, true, func(l *locked) error {
@@ -109,6 +126,9 @@ func (j *Journal) prepareAgentInput(ctx context.Context, r Ref, encode AgentInpu
 		if e != nil || frozen.ManifestDigest != l.row.EnvironmentDigest || frozen.ResolutionDigest != l.row.ResolutionDigest {
 			return ErrStale
 		}
+		if mode != "" && (len(frozen.Manifest.MCP) != 0 || interactive(l.tx, l.scope, frozen) != nil) {
+			return ErrStale
+		}
 		jira := len(frozen.Manifest.MCP) == 1
 		if _, e = env.WorkspaceTextRefs(frozen.Manifest); e != nil ||
 			!allowText && len(frozen.Manifest.Instructions)+len(frozen.Manifest.Skills) != 0 ||
@@ -120,9 +140,15 @@ func (j *Journal) prepareAgentInput(ctx context.Context, r Ref, encode AgentInpu
 			return ErrStale
 		}
 		raw, digest, e := encode(frozen, s.Prompt)
-		pin := AgentInputPin{Digest: digest, Image: frozen.Manifest.Image, ModelAlias: frozen.Manifest.ModelAlias, JiraEnabled: jira}
+		pin := AgentInputPin{Digest: digest, Image: frozen.Manifest.Image, ModelAlias: frozen.Manifest.ModelAlias, JiraEnabled: jira, RunMode: mode}
 		sum := sha256.Sum256(raw)
-		if e != nil || len(raw) == 0 || len(raw) > AgentInputLimit || !pin.Valid() || hex.EncodeToString(sum[:]) != digest {
+		// Check the canonical encoder actually supplied the expected mode,
+		// not just a valid digest of bytes for a different launch path.
+		var header struct {
+			RunMode string `json:"runMode"`
+		}
+		modeErr := json.Unmarshal(raw, &header)
+		if e != nil || modeErr != nil || header.RunMode != mode || len(raw) == 0 || len(raw) > AgentInputLimit || !pin.Valid() || hex.EncodeToString(sum[:]) != digest {
 			clear(raw)
 			return ErrUncertain
 		}
@@ -132,7 +158,7 @@ func (j *Journal) prepareAgentInput(ctx context.Context, r Ref, encode AgentInpu
 				clear(raw)
 				return ErrStale
 			}
-		} else if e = l.update(map[string]any{"agent_input_digest": pin.Digest, "agent_image": pin.Image, "agent_model_alias": pin.ModelAlias, "agent_jira_enabled": pin.JiraEnabled}); e != nil {
+		} else if e = l.update(map[string]any{"agent_input_digest": pin.Digest, "agent_image": pin.Image, "agent_model_alias": pin.ModelAlias, "agent_jira_enabled": pin.JiraEnabled, "agent_run_mode": pin.RunMode}); e != nil {
 			clear(raw)
 			return e
 		}
