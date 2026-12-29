@@ -1,6 +1,8 @@
 # Explicit synthetic-only installation. No production dispatch or broad role grants.
 mode: disposable-private
 confirmDisposable: false
+# Explicit reserved interactive pilot mode; ordinary one-shot by default.
+agentRunMode: ""
 image: ""
 trustedNodePool: ""
 gatewayNamespace: ""
