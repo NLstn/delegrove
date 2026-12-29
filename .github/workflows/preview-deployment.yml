@@ -4,6 +4,11 @@ on:
     paths:
       - 'deploy/**'
       - 'scripts/test-helm-preview.py'
+      - 'scripts/test-helm-private.py'
+      - 'scripts/test-kubernetes-private-package.sh'
+      - 'backend/cmd/workspace-control/**'
+      - 'backend/cmd/workspace-worker/**'
+      - 'backend/internal/pilotpackage/**'
       - 'scripts/test-kubernetes-preview.sh'
       - 'scripts/preview-worker-grants.sql'
       - 'backend/cmd/server/**'
@@ -19,6 +24,11 @@ on:
     paths:
       - 'deploy/**'
       - 'scripts/test-helm-preview.py'
+      - 'scripts/test-helm-private.py'
+      - 'scripts/test-kubernetes-private-package.sh'
+      - 'backend/cmd/workspace-control/**'
+      - 'backend/cmd/workspace-worker/**'
+      - 'backend/internal/pilotpackage/**'
       - 'scripts/test-kubernetes-preview.sh'
       - 'scripts/preview-worker-grants.sql'
       - 'backend/cmd/server/**'
@@ -37,7 +47,7 @@ concurrency:
 jobs:
   clean-preview:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:17.12-bookworm@sha256:b05ed042e6779f57c6a9b67eb475035c254a7ac8b6dfb1280491aa5bd83da3b8
@@ -54,6 +64,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
       - name: Install synthetic control plane with restricted roles on clean kind/Calico
         env:
           DELEGROVE_PREVIEW_PG_CONTAINER_ID: ${{ job.services.postgres.id }}
