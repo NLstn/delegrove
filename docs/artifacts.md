@@ -340,7 +340,7 @@ mutual TLS, deterministic Git patch construction and durable journal
 transitions. The disposable hosted combined Kubernetes/CSI/OpenCode run and actual
 private worker process are verified: the pinned CLI edits synthetic source,
 returns an owner-only exact patch, revokes scoped grants and reclaims the
-volume. See #93. Production public dispatch and artifact UI remain gated.
+volume. See #93. Production public dispatch remains gated; the result UI is explicitly opt-in.
 
 ### Owner-facing retained result downloads
 
@@ -348,8 +348,8 @@ In the trusted OIDC API service, set `ARTIFACT_RESULT_KEYRING_FILE` only when
 the operator has provisioned the credential broker and the same result keyring
 used by the private control service. Mount that keyring as a protected regular
 file (0600 or 0400), readable by the trusted API process UID, with only the required active and retention-period keys.
-Do not mount it into queue workers, execution Pods or the synthetic Helm
-preview. This opt-in enables the authenticated artifact read routes; it does
+Do not mount it into queue workers or execution Pods. Disposable deployments
+use generated fixture keys only. This opt-in enables the authenticated artifact read routes; it does
 not admit real execution. The API consults the existing broker's current GitHub
 credential mapping, rechecks upstream repository access, local membership,
 execution evidence and expiry for every metadata or patch request. No artifact
@@ -357,3 +357,19 @@ is returned solely because a session is complete. An owner sees retained
 result details in the session UI on demand rather than repeatedly contacting
 GitHub during status polling. The patch download repeats authorization and
 uses a fixed binary attachment name.
+
+### Deploy the optional result reader
+
+The synthetic-preview Helm chart supports `results.enabled=true` with
+`results.keyringSecretRef` naming a separate existing Secret containing
+only `keyring.json` (the same independently provisioned data-key ring
+used by the trusted collector; never paste keys into values or Git).
+The API and approved credential broker must be enabled. An init
+container copies the bounded keyring to an owner-only file in a memory
+volume; only the API mounts that copy read-only. The database migration,
+demo worker, and vault-token init container never receive the key.
+Restart the API when rotating the Secret, retaining old authorized
+decryption keys until their artifacts expire. Disable results for
+migration-only installs. The reader fails startup on invalid or partial
+configuration. This is still a synthetic preview chart, not permission
+to enable real shared workspace dispatch.
