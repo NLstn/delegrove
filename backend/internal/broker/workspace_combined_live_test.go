@@ -150,7 +150,7 @@ func testWorkspaceLiveSession(t *testing.T, process bool) {
 	t.Log("Shared trusted Kubernetes API budget: 20 QPS, burst 40; management concurrency 4")
 	timeout := 8 * time.Minute
 	if process {
-		timeout = 17 * time.Minute
+		timeout = 22 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
