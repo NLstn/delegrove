@@ -282,3 +282,15 @@ render, rejecting missing or ambiguous options, unsafe credential file modes,
 trusted-identity reuse and local-development mode. Rendering never applies a
 role. The live hosted worker test independently verifies the installed storage
 identity and actual runtime prerequisites.
+
+`TestWorkspaceTextCatalogSelectedImmutableContent`,
+`TestWorkspaceTextCatalogBoundsAndOwnerModes` and
+`TestWorkspaceTextInputAndMaterialization` verify selected digest/ownership
+boundaries, exact ordered text, missing/tampered/linked content, limits and
+new scratch-only paths. `TestWorkspaceTextAssetsPinnedCLI` exercises the
+actual checksum-pinned OpenCode 2.2.0 CLI against an isolated synthetic SSE
+gateway: exact managed instruction and skill body, denied other skill and
+an unapproved repository same-ID skill/AGENTS canary excluded. The private
+controller TLS and actual hosted two-team worker fixtures exercise distinct
+team catalogs, missing/tampered/revoked content, authorized replay and actual
+scoped model messages with the selected assets. No real dispatch is enabled.
