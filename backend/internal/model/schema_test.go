@@ -239,6 +239,57 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	if got, err := scope.AccessEpoch(db); err != nil || got != 52 {
 		t.Fatal("mode migration moved access epoch", err)
 	}
+	// Revision 6 runtime-grant evidence must survive the additive native
+	// session checkpoint table without inventing a creation intent.
+	grant := InteractiveRuntimeGrant{ExecutionID: legacyWorkspace.ExecutionID, SessionID: sid, OwnerID: scope.Owner, TeamID: scope.Team, Fence: 1, HolderID: legacyWorkspace.LaunchHolderID, PodID: uuid.New(), Installation: legacyWorkspace.Binding, InputDigest: legacyWorkspace.AgentInputDigest, PhasePlanDigest: legacyWorkspace.PlanDigest, CertificateDigest: strings.Repeat("a", 64), AccessEpoch: 52, Mode: "interactive-v1", Generation: uuid.New(), KeyID: "fixture", IssuedMillis: 1, ExpiresMillis: 2}
+	if err := db.Create(&grant).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrator().DropTable(&InteractiveNativeSession{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE schema_revisions SET revision=6 WHERE id=1").Error; err != nil {
+		t.Fatal(err)
+	}
+	if RequireManagedSchema(db) == nil {
+		t.Fatal("revision 6 accepted before migration")
+	}
+	if err := MigrateManaged(db); err != nil {
+		t.Fatal(err)
+	}
+	var keptGrant InteractiveRuntimeGrant
+	if err := db.Take(&keptGrant, "execution_id = ?", grant.ExecutionID).Error; err != nil || !reflect.DeepEqual(grant, keptGrant) {
+		t.Fatal("native migration altered grant", err)
+	}
+	var nativeCount int64
+	if err := db.Model(&InteractiveNativeSession{}).Count(&nativeCount).Error; err != nil || nativeCount != 0 {
+		t.Fatal("migration fabricated native creation", err)
+	}
+	if err := db.Take(&c, "session_id = ?", sid).Error; err != nil || c.LastSequence != 7 || c.ReplayFloor != 3 || c.LastCommandSequence != 1 {
+		t.Fatal("native migration reset cursor", err)
+	}
+	if got, err := scope.AccessEpoch(db); err != nil || got != 52 {
+		t.Fatal("native migration changed epoch", err)
+	}
+	// Revision 7 grants had no model binding. Remove only additive
+	// columns to exercise the exact revision-8 upgrade.
+	for _, column := range []string{"ModelConnectionID", "ModelConnectionRevision", "ModelGenerationID", "ModelPolicyDigest", "ModelAlias"} {
+		if err := db.Migrator().DropColumn(&InteractiveRuntimeGrant{}, column); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Exec("UPDATE schema_revisions SET revision=7 WHERE id=1").Error; err != nil {
+		t.Fatal(err)
+	}
+	if RequireManagedSchema(db) == nil {
+		t.Fatal("revision 7 accepted before migration")
+	}
+	if err := MigrateManaged(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Take(&keptGrant, "execution_id = ?", grant.ExecutionID).Error; err != nil || !reflect.DeepEqual(grant, keptGrant) || keptGrant.ModelPin().Valid() {
+		t.Fatal("migration fabricated inference authority", err)
+	}
 	if CheckManagedRuntimeRole(db) == nil {
 		t.Fatal("migration owner accepted as runtime")
 	}
