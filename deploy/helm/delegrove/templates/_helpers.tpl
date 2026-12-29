@@ -49,6 +49,11 @@ capabilities:
 {{- $token := .Values.broker.vaultTokenSecretRef -}}
 {{- if or (eq $token $migration) (eq $token $api) (eq $token $oidc) (eq $token .Values.database.workerSecretRef) }}{{ fail "vault token must use a separate Secret" }}{{ end -}}
 {{- else if .Values.broker.reconcileUsage }}{{ fail "usage reconciliation requires the broker" }}{{ end -}}
+{{- if .Values.results.enabled -}}
+{{- if or (not .Values.api.enabled) (not .Values.broker.enabled) }}{{ fail "retained result access requires the API and credential broker" }}{{ end -}}
+{{- $keyring := required "protected result keyring Secret required" .Values.results.keyringSecretRef -}}
+{{- if or (eq $keyring $migration) (eq $keyring $api) (eq $keyring $oidc) (eq $keyring .Values.database.workerSecretRef) (eq $keyring .Values.broker.vaultTokenSecretRef) (eq $keyring .Values.ingress.tlsSecretRef) }}{{ fail "result keyring must use a separate Secret" }}{{ end -}}
+{{- end -}}
 {{- end -}}
 {{- define "delegrove.dbEnv" -}}
 - name: DATABASE_URL
