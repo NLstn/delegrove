@@ -33,10 +33,11 @@ type phaseProviderConfig struct {
 	LaunchGuard kube.PhaseGuard
 }
 type phaseState struct {
-	provider *kube.WorkspacePhaseProvider
-	plan     workspace.PhasePlan
-	id       workspace.PhaseIdentity
-	row      *model.WorkspacePhase
+	provider          *kube.WorkspacePhaseProvider
+	plan              workspace.PhasePlan
+	id                workspace.PhaseIdentity
+	row               *model.WorkspacePhase
+	interactivePolicy *kube.WorkspaceInteractivePolicy
 }
 
 // A phase's immutable Pod timeout must fit the remaining admitted lease
