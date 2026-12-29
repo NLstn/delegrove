@@ -86,7 +86,7 @@ jobs:
         run: |
           go build -o "$RUNNER_TEMP/delegrove-workspace-control" ./cmd/workspace-control
           go build -o "$RUNNER_TEMP/delegrove-workspace-worker" ./cmd/workspace-worker
-          DELEGROVE_WORKSPACE_CONTROL_BINARY="$RUNNER_TEMP/delegrove-workspace-control" DELEGROVE_WORKSPACE_WORKER_BINARY="$RUNNER_TEMP/delegrove-workspace-worker" go test -race ./cmd/workspace-control ./cmd/workspace-worker ./internal/broker ./internal/sandbox/kubernetes -run '^(TestControlExplicitPrivateConfigAndCommand|TestControlRoleChecksDoNotContradictRenderedGrants|TestControlStaticStorageRolesMatchRuntime|TestDisposableWorkspaceCheckConfigCommand|TestBrokerWorkspacePrivateDataListeners|TestBrokerWorkspaceControlRole|TestWorkspaceManagementStaticRolesContainOnlyDelegationPrerequisites)$' -count=1
+          DELEGROVE_WORKSPACE_CONTROL_BINARY="$RUNNER_TEMP/delegrove-workspace-control" DELEGROVE_WORKSPACE_WORKER_BINARY="$RUNNER_TEMP/delegrove-workspace-worker" go test -race ./cmd/workspace-control ./cmd/workspace-worker ./internal/broker ./internal/sandbox/kubernetes -run '^(TestHelmFixtureWorkerRestrictions|TestHelmGeneratedWorkerBundleCommand|TestControlExplicitPrivateConfigAndCommand|TestControlRoleChecksDoNotContradictRenderedGrants|TestControlStaticStorageRolesMatchRuntime|TestDisposableWorkspaceCheckConfigCommand|TestBrokerWorkspacePrivateDataListeners|TestBrokerWorkspaceControlRole|TestWorkspaceManagementStaticRolesContainOnlyDelegationPrerequisites)$' -count=1
       - name: Test real disposable TLS OpenBao KV-v2 and browser API
         run: bash ../scripts/test-vault-broker.sh
   litellm:
