@@ -146,7 +146,7 @@ func (b *Broker) issueInferenceTicket(tx *gorm.DB, ref ExecutionRef, live liveEx
 			return "", ErrDenied
 		}
 		pin, e := workspace.PinnedAgentInput(row)
-		if e != nil || len(r.Manifest.MCP) > 1 || pin.JiraEnabled != (len(r.Manifest.MCP) == 1) {
+		if e != nil || pin.RunMode != "" || len(r.Manifest.MCP) > 1 || pin.JiraEnabled != (len(r.Manifest.MCP) == 1) {
 			return "", ErrDenied
 		}
 		jira = pin.JiraEnabled
