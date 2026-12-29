@@ -163,6 +163,9 @@ start. This is file/mount qualification, not a fully installed live control
 and worker end-to-end session. The real CSI/gVisor workflow additionally exercises installed private chart
 startup, independent restricted roles, live verification egress, protected
 relay mTLS, CNI route separation, failed pin and same-schema rollback. It
-also qualifies actual worker task execution independently. Combining actual
-installed chart processes with the full synthetic two-team task flow remains
-a separate release gate.
+also qualifies actual worker task execution independently. The subsequent
+installed two-team test exercises both actual chart processes, scoped TLS
+OpenBao, locally routed synthetic GitHub/model/Jira, approved text, queued
+cancellation, active revocation and exact cleanup. The candidate must pass
+that test; installed worker interruption and the operator go/no-go decision
+remain separate gates. It does not exercise production data or providers.
