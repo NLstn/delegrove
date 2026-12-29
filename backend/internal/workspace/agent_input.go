@@ -66,7 +66,7 @@ type PreparedAgentInput struct {
 // preactivation boundary; changed bytes, activation or takeover fail closed.
 // This operation is reserved for the trusted private controller listener.
 func (j *Journal) PrepareAgentInput(ctx context.Context, r Ref, encode AgentInputEncoder) (PreparedAgentInput, error) {
-	return j.prepareAgentInput(ctx, r, encode, nil)
+	return j.prepareAgentInput(ctx, r, encode, nil, false)
 }
 
 // PrepareAgentInputWithJira accepts only an explicit trusted authorizer for
@@ -76,9 +76,20 @@ func (j *Journal) PrepareAgentInputWithJira(ctx context.Context, r Ref, encode A
 	if authorize == nil {
 		return PreparedAgentInput{}, ErrUncertain
 	}
-	return j.prepareAgentInput(ctx, r, encode, authorize)
+	return j.prepareAgentInput(ctx, r, encode, authorize, false)
 }
-func (j *Journal) prepareAgentInput(ctx context.Context, r Ref, encode AgentInputEncoder, authorize AgentJiraAuthorizer) (PreparedAgentInput, error) {
+
+// PrepareAgentInputWithTextAndJira is the explicit trusted text-catalog
+// variant. Only the controller can opt in; the encoder must independently
+// verify every selected text digest and never silently drop content.
+func (j *Journal) PrepareAgentInputWithTextAndJira(ctx context.Context, r Ref, encode AgentInputEncoder, authorize AgentJiraAuthorizer) (PreparedAgentInput, error) {
+	if authorize == nil {
+		return PreparedAgentInput{}, ErrUncertain
+	}
+	return j.prepareAgentInput(ctx, r, encode, authorize, true)
+}
+
+func (j *Journal) prepareAgentInput(ctx context.Context, r Ref, encode AgentInputEncoder, authorize AgentJiraAuthorizer, allowText bool) (PreparedAgentInput, error) {
 	var out PreparedAgentInput
 	if encode == nil {
 		return out, ErrUncertain
@@ -99,7 +110,9 @@ func (j *Journal) prepareAgentInput(ctx context.Context, r Ref, encode AgentInpu
 			return ErrStale
 		}
 		jira := len(frozen.Manifest.MCP) == 1
-		if len(frozen.Manifest.Instructions)+len(frozen.Manifest.Skills)+len(frozen.Manifest.Plugins) != 0 || len(frozen.Manifest.MCP) > 1 || jira && (authorize == nil || authorize(l.tx, l.scope, frozen) != nil) {
+		if _, e = env.WorkspaceTextRefs(frozen.Manifest); e != nil ||
+			!allowText && len(frozen.Manifest.Instructions)+len(frozen.Manifest.Skills) != 0 ||
+			len(frozen.Manifest.MCP) > 1 || jira && (authorize == nil || authorize(l.tx, l.scope, frozen) != nil) {
 			return ErrStale
 		}
 		var s model.Session
