@@ -46,7 +46,7 @@ func newWorkspaceWorker(ctx context.Context, base workspaceDriver, client *broke
 		base.stage.Runtime == nil || base.agent.Runtime == nil || base.collector.Runtime == nil || !reflect.DeepEqual(base.stage.Runtime, base.agent.Runtime) || !reflect.DeepEqual(base.stage.Runtime, base.collector.Runtime) ||
 		!reflect.DeepEqual(base.stage.Policy.Sandbox, base.agent.Sandbox) || !reflect.DeepEqual(base.stage.Policy.Sandbox, base.collector.Policy.Sandbox) ||
 		base.stage.Policy.Sandbox.Namespace != base.store.workspacePlan.Namespace ||
-		base.issuer == nil || base.result == nil || base.agent.Provisioner == nil || base.agent.InputSource == nil || len(base.transferCA) == 0 || len(base.agent.BrokerCA) == 0 ||
+		base.issuer == nil || base.result == nil || !validAgentInstallation(base.agent) || len(base.transferCA) == 0 ||
 		base.storage.Namespaces == nil || base.storage.Claims == nil || base.storage.Volumes == nil || base.storage.Classes == nil || base.storage.Drivers == nil {
 		return nil, workspace.ErrUncertain
 	}
