@@ -7,7 +7,7 @@ provider credentials. The preview Helm chart and the privately started
 control/worker processes have different trust boundaries. The separate
 [private process package](../deploy/helm/delegrove-private/README.md) is
 synthetic-only and still requires operator-provisioned prerequisites and
-actual installed end-to-end qualification. See
+actual installed end-to-end qualification and operator approval. See
 [deployment preview](deployment-preview.md), [workspace isolation](kubernetes-sandbox.md)
 and [verification](verification.md).
 
@@ -168,8 +168,9 @@ installation:
   configuration; test invalid pins, failed preflight and same-schema
   rollback. Protect the artifact keyring and independent signing keys. The hosted workspace CSI fixture
   exercises actual private chart startup, route isolation and fail-closed
-  same-schema rollback; full task qualification on the installed processes
-  is still a separate gate.
+  same-schema rollback; the subsequent installed two-team test must also
+  pass on the same candidate, with scoped real TLS OpenBao and synthetic
+  provider endpoints. The installed interruption/recovery gate remains separate.
 - [ ] Reproduce the synthetic two-team scenario: distinct source repositories,
   approved profiles/models, Jira project rights and owner/team usage; fair
   scheduling, owner-only patches, cancellation before claim and no upstream
