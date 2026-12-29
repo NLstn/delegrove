@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"encoding/pem"
 	"io"
@@ -108,6 +109,15 @@ func TestManagedPreviewServerProcess(t *testing.T) {
 	listen := addr.Addr().String()
 	addr.Close()
 	params := []string{"DATABASE_URL=" + roleURL(runtime), "SCHEMA_MANAGED_EXTERNALLY=1", "RUNNER_MODE=demo", "LISTEN_ADDR=" + listen, "OIDC_ISSUER_URL=" + issuer.URL, "OIDC_CLIENT_ID=synthetic-preview", "OIDC_CLIENT_SECRET=synthetic-client-only", "PUBLIC_ORIGIN=https://delegrove.example.test", "OIDC_ALLOWED_EMAILS=alice@example.test", "SSL_CERT_FILE=" + ca, "FRONTEND_DIR=" + frontend}
+	// A protected result keyring alone must never expose an unauthenticated
+	// fallback or allow a reader without the trusted credential resolver.
+	badCtx, badCancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer badCancel()
+	invalidArtifact := exec.CommandContext(badCtx, binary)
+	invalidArtifact.Env = append(append(append([]string{}, baseEnv...), params...), resultKeyringEnv+"="+filepath.Join(home, "missing-result-keyring.json"))
+	if log, e := invalidArtifact.CombinedOutput(); e == nil || !strings.Contains(string(log), "retained artifact access requires") {
+		t.Fatalf("incomplete artifact reader startup not refused: %v %s", e, log)
+	}
 	c := command(params)
 	logFile, e := os.CreateTemp(home, "server-log-")
 	if e != nil {
@@ -169,6 +179,7 @@ func TestManagedPreviewServerProcess(t *testing.T) {
 	}
 	check("/healthz", 204)
 	check("/odata/Sessions", 401)
+	check("/artifacts/"+uuid.NewString()+"/patch", 401)
 	if len(check("/", 200)) == 0 {
 		t.Fatal("frontend missing")
 	}
