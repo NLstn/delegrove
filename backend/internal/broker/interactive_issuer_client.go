@@ -138,7 +138,7 @@ func (c *InteractiveIssuerClient) Provision(ctx context.Context, ref ExecutionRe
 	defer clear(issued.Issuer)
 	now := time.Now()
 	leaf, e := x509.ParseCertificate(issued.Certificate)
-	if e != nil || issued.Generation == uuid.Nil || !bytes.Equal(issued.Issuer, c.issuer.Raw) || leaf.IsCA || !leaf.BasicConstraintsValid || leaf.KeyUsage != x509.KeyUsageDigitalSignature || len(leaf.ExtKeyUsage) != 1 || leaf.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth || len(leaf.UnknownExtKeyUsage) != 0 || len(leaf.URIs) != 1 || len(leaf.DNSNames) != 0 || len(leaf.IPAddresses) != 0 || len(leaf.EmailAddresses) != 0 || !key.PublicKey.Equal(leaf.PublicKey) || leaf.CheckSignatureFrom(c.issuer) != nil {
+	if e != nil || issued.Generation == uuid.Nil || !bytes.Equal(issued.Issuer, c.issuer.Raw) || leaf.IsCA || !leaf.BasicConstraintsValid || len(leaf.Subject.Names) != 0 || leaf.KeyUsage != x509.KeyUsageDigitalSignature || len(leaf.ExtKeyUsage) != 1 || leaf.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth || len(leaf.UnknownExtKeyUsage) != 0 || len(leaf.URIs) != 1 || len(leaf.DNSNames) != 0 || len(leaf.IPAddresses) != 0 || len(leaf.EmailAddresses) != 0 || !key.PublicKey.Equal(leaf.PublicKey) || leaf.CheckSignatureFrom(c.issuer) != nil {
 		return zero, ErrDenied
 	}
 	expected := "spiffe://delegrove/installation/" + strings.TrimPrefix(ref.Binding, "sha256:") + "/pod/" + pod.String() + "/execution/" + ref.ExecutionID.String() + "/interactive/v1"
