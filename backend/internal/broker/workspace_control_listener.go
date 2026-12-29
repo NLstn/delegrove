@@ -71,10 +71,6 @@ func workspaceControlRoutes(binding string, issuer *x509.Certificate, phase, inp
 		phase == nil || input == nil || result == nil || capability == nil || provision == nil {
 		return nil, ErrInvalid
 	}
-	pin, e := x509.ParseCertificate(bytes.Clone(issuer.Raw))
-	if e != nil {
-		return nil, ErrInvalid
-	}
 	// Deliberately use exact dispatch, not a subtree/fallback mux. In
 	// particular there is no workload renewal, inference, MCP, OData,
 	// artifact download or administrative route on this listener.
@@ -87,6 +83,25 @@ func workspaceControlRoutes(binding string, issuer *x509.Certificate, phase, inp
 		workspaceRetireCapabilityPath:   capability,
 		workspaceActiveCapabilityPath:   capability,
 		"/internal/workloads/provision": provision,
+	}
+	return privateControllerRoutes(binding, issuer, routes)
+}
+
+// Private controller dispatch uses a finite exact route table with no
+// fallback. The ordinary and reserved installations assemble disjoint
+// input/issuance operations over the same authenticated controller identity.
+func privateControllerRoutes(binding string, issuer *x509.Certificate, routes map[string]http.Handler) (http.Handler, error) {
+	if !model.ValidExecutionBinding(binding) || issuer == nil || !issuer.IsCA || issuer.KeyUsage&x509.KeyUsageCertSign == 0 || len(issuer.Raw) == 0 {
+		return nil, ErrInvalid
+	}
+	pin, e := x509.ParseCertificate(bytes.Clone(issuer.Raw))
+	if e != nil {
+		return nil, ErrInvalid
+	}
+	for path, h := range routes {
+		if path == "" || h == nil {
+			return nil, ErrInvalid
+		}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -119,12 +134,18 @@ func NewWorkspaceControlServer(addr string, identity tls.Certificate, s Workspac
 	if e != nil {
 		return nil, e
 	}
+	return privateControllerServer(addr, identity, s.ControllerCA, h)
+}
+func privateControllerServer(addr string, identity tls.Certificate, issuer *x509.Certificate, h http.Handler) (*http.Server, error) {
+	if issuer == nil || h == nil {
+		return nil, ErrInvalid
+	}
 	host, port, e := net.SplitHostPort(addr)
 	n, pe := strconv.Atoi(port)
 	if e != nil || pe != nil || host == "" || n < 0 || n > 65535 || len(identity.Certificate) == 0 || identity.PrivateKey == nil {
 		return nil, ErrInvalid
 	}
-	pin, e := x509.ParseCertificate(bytes.Clone(s.ControllerCA.Raw))
+	pin, e := x509.ParseCertificate(bytes.Clone(issuer.Raw))
 	if e != nil {
 		return nil, ErrInvalid
 	}
