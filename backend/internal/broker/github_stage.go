@@ -135,15 +135,15 @@ func (b *Broker) sourceLocked(tx *gorm.DB, ref SourceStageRef) (sourceAuthorizat
 	if e != nil || resolved.ManifestDigest != session.EnvironmentDigest {
 		return empty, ErrDenied
 	}
-	var access model.AccessPolicy
-	if e = tx.Select("id", "revision").Take(&access, "id = ?", 1).Error; e != nil {
+	epoch, e := scope.AccessEpoch(tx)
+	if e != nil {
 		return empty, ErrUnavailable
 	}
 	selected, e := b.githubSelect(tx, scope, func(repo artifact.GitHubBinding) bool { return repo.MatchesRepositoryURL(session.Repository) })
 	if e != nil {
 		return empty, e
 	}
-	return sourceAuthorization{ref: ref, scope: scope, github: selected, repository: session.Repository, commit: session.RepositoryCommit, manifest: resolved.ManifestDigest, resolution: resolved.ResolutionDigest, scratchMiB: contentMiB, revision: access.Revision, deadline: lease.Deadline.UTC()}, nil
+	return sourceAuthorization{ref: ref, scope: scope, github: selected, repository: session.Repository, commit: session.RepositoryCommit, manifest: resolved.ManifestDigest, resolution: resolved.ResolutionDigest, scratchMiB: contentMiB, revision: epoch, deadline: lease.Deadline.UTC()}, nil
 }
 func (b *Broker) sourceCheck(ctx context.Context, ref SourceStageRef) (sourceAuthorization, error) {
 	var auth sourceAuthorization
