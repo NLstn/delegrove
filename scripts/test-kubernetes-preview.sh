@@ -109,6 +109,13 @@ k -n preview create secret generic preview-api --from-literal="database-url=post
 k -n preview create secret generic preview-worker --from-literal="database-url=postgres://delegrove_preview_worker:ephemeral-worker-only@$pgip:5432/delegrove_test?sslmode=disable&search_path=preview"
 k -n preview create secret generic preview-oidc --from-literal=client-secret=synthetic-client-only
 k -n preview create configmap preview-trust --from-file=ca-bundle.pem="$tmp/issuer.crt"
+k -n preview create configmap preview-empty-broker --from-literal='policy.json={"bindings":[]}'
+k -n preview create secret generic preview-vault-fixture --from-literal=token=synthetic-fixture-token-not-a-real-credential
+# The broker has no approved bindings and the fixture TLS endpoint cannot
+# access a real vault. Generate the isolated reader key without logging it.
+( umask 077; python3 -c 'import json,secrets,base64; print(json.dumps({"Active":"fixture","Keys":{"fixture":base64.b64encode(secrets.token_bytes(32)).decode()}}))' > "$tmp/result-keyring.json" )
+k -n preview create secret generic preview-results --from-file=keyring.json="$tmp/result-keyring.json"
+k -n preview create secret generic preview-invalid-results --from-literal='keyring.json={"Active":"invalid","Keys":{}}'
 python3 - "$image" "$pgip" "$hostbridge" "$issuer_port" > "$tmp/values.json" <<'PY'
 import json,sys
 image, pg, host, port=sys.argv[1:]
@@ -125,9 +132,14 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA preview TO delegrov
 REVOKE INSERT,UPDATE,DELETE ON schema_revisions FROM delegrove_preview_api;
 SQL
 { echo 'SET search_path=preview;'; cat "$root/scripts/preview-worker-grants.sql"; } | psql_fixture
-helm upgrade preview "$chart" -n preview -f "$tmp/values.json" --set worker.enabled=true --wait --wait-for-jobs --timeout 5m
+result_flags=(--set "broker.enabled=true,broker.policyConfigMap=preview-empty-broker,broker.vaultOrigin=https://$hostbridge:$issuer_port,broker.vaultTokenSecretRef=preview-vault-fixture,results.enabled=true,results.keyringSecretRef=preview-results,worker.enabled=true")
+helm upgrade preview "$chart" -n preview -f "$tmp/values.json" "${result_flags[@]}" --wait --wait-for-jobs --timeout 5m
 k -n preview rollout status deployment/preview-delegrove-api --timeout=90s
 k -n preview rollout status deployment/preview-delegrove-worker --timeout=90s
+# Observe the mounted owner-only key in the actual API container without
+# reading its contents. No original secret volume or demo-worker copy.
+k -n preview exec deployment/preview-delegrove-api -- sh -ec 'test "$ARTIFACT_RESULT_KEYRING_FILE" = /run/results/keyring.json; test "$(stat -c "%a:%u" /run/results/keyring.json)" = 600:65532; test ! -e /bootstrap/keyring.json'
+k -n preview exec deployment/preview-delegrove-worker -- sh -ec 'test -z "${ARTIFACT_RESULT_KEYRING_FILE:-}"; test ! -e /run/results/keyring.json'
 k -n preview logs deployment/preview-delegrove-worker | grep -F 'Shared simulation worker started; no source or model provider will be contacted'
 k -n preview port-forward service/preview-delegrove-api 18080:8080 > "$tmp/forward.log" 2>&1 & forward_pid=$!
 for _ in $(seq 1 40); do if curl -fsS --max-time 3 http://127.0.0.1:18080/readyz >/dev/null; then break; fi; sleep .5; done
@@ -155,4 +167,21 @@ expect_denied worker "$hostbridge" "$issuer_port"
 # Runtime role cannot migrate or overwrite the managed revision (rollback).
 if k -n preview exec deployment/preview-delegrove-api -- /usr/local/bin/delegrove-server migrate; then echo 'API runtime migrated schema' >&2; exit 1; fi
 [[ $(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/readyz) == 204 ]]
-echo 'Actual clean kind/Calico control-plane preview installed: migration, separate DB roles, OIDC discovery, UI, readiness and network denials verified'
+# Prove the actual server rejects the malformed keyring, then roll back to
+# the prior validated Secret reference (same managed schema revision).
+good_revision="$(helm history preview -n preview -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)[-1]["revision"])')"
+[[ "$good_revision" =~ ^[0-9]+$ ]]
+if helm upgrade preview "$chart" -n preview -f "$tmp/values.json" "${result_flags[@]}" --set results.keyringSecretRef=preview-invalid-results --wait --timeout 90s; then
+  echo 'Invalid result keyring unexpectedly passed readiness' >&2; exit 1
+fi
+[[ $(k -n preview get deployment preview-delegrove-api -o jsonpath='{.spec.template.spec.volumes[?(@.name=="result-bootstrap")].secret.secretName}') == preview-invalid-results ]]
+if ! k -n preview logs deployment/preview-delegrove-api -c api 2>/dev/null | grep -Fq 'retained artifact access requires'; then
+  k -n preview logs deployment/preview-delegrove-api -c api --previous 2>/dev/null | grep -Fq 'retained artifact access requires'
+fi
+helm rollback preview "$good_revision" -n preview --wait --wait-for-jobs --timeout 3m
+k -n preview rollout status deployment/preview-delegrove-api --timeout=90s
+[[ $(k -n preview get deployment preview-delegrove-api -o jsonpath='{.spec.template.spec.volumes[?(@.name=="result-bootstrap")].secret.secretName}') == preview-results ]]
+# Port-forward connects to an old pod on a Recreate rollout. Check the
+# restored actual Pod directly instead of trusting the old forwarded socket.
+k -n preview exec deployment/preview-delegrove-api -- sh -ec 'test "$(stat -c "%a:%u" /run/results/keyring.json)" = 600:65532'
+echo 'Actual clean kind/Calico preview installed: migration, separate DB roles, OIDC discovery, UI, owner-only keyring mount, failed keyring rollback, readiness and network denials verified'
