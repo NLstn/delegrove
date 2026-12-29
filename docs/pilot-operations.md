@@ -166,7 +166,10 @@ installation:
 - [ ] From a clean cluster, install the matching managed schema, restricted
   roles, Helm API, and separately attested private control and worker
   configuration; test invalid pins, failed preflight and same-schema
-  rollback. Protect the artifact keyring and independent signing keys.
+  rollback. Protect the artifact keyring and independent signing keys. The hosted workspace CSI fixture
+  exercises actual private chart startup, route isolation and fail-closed
+  same-schema rollback; full task qualification on the installed processes
+  is still a separate gate.
 - [ ] Reproduce the synthetic two-team scenario: distinct source repositories,
   approved profiles/models, Jira project rights and owner/team usage; fair
   scheduling, owner-only patches, cancellation before claim and no upstream
@@ -181,7 +184,13 @@ installation:
   under the same operator configuration.
 - [ ] Record queue delay, work duration, total allocation duration, CPU and
   peak memory where actually measured, plus cleanup lag. Missing measures
-  remain unknown; do not treat them as zero. Keep the exact CI run, image
+  remain unknown; do not treat them as zero. The actual workspace worker
+  fixture emits a versioned JSON measurement record for its five synthetic
+  cases after exact success/revocation/recovery verification: queue delay,
+  allocated time, verified agent runtime, observed agent-stop-to-release
+  (including collection/reclaim), storage-reclaim-to-release, measured CPU
+  and peak memory where available. No identity, timestamps or content.
+  Keep the exact CI run, image
   digests and evidence receipts for review, excluding real user data.
 - [ ] Review the access ownership and epoch logic, broker provider allowlists,
   scoped ephemeral grants and Kubernetes RBAC/admission policy, CSI storage
