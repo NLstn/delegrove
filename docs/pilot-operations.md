@@ -4,7 +4,10 @@ This is an operator procedure for the **synthetic preview and disposable
 private runner qualification**. It does not enable public workspace task
 assignment, approve a production deployment, or authorize connecting real
 provider credentials. The preview Helm chart and the privately started
-control/worker processes have different trust boundaries. See
+control/worker processes have different trust boundaries. The separate
+[private process package](../deploy/helm/delegrove-private/README.md) is
+synthetic-only and still requires operator-provisioned prerequisites and
+actual installed end-to-end qualification. See
 [deployment preview](deployment-preview.md), [workspace isolation](kubernetes-sandbox.md)
 and [verification](verification.md).
 
