@@ -607,7 +607,7 @@ func TestWorkerRoleBoundary(t *testing.T) {
 	if err = workerDB.Raw("SELECT secret_ref FROM credentials LIMIT 1").Scan(&value).Error; err == nil {
 		t.Fatal("demo role can read credential references")
 	}
-	for _, table := range []string{"connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "execution_artifacts", "interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "source_stage_receipts", "execution_workspaces", "workspace_phases", "workspace_capability_grants"} {
+	for _, table := range []string{"connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "execution_artifacts", "interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_finishes", "interactive_finish_proofs", "source_stage_receipts", "execution_workspaces", "workspace_phases", "workspace_capability_grants"} {
 		if err = workerDB.Raw("SELECT 1 FROM " + table + " LIMIT 1").Scan(&value).Error; err == nil {
 			t.Fatal("demo role can read private broker table")
 		}
