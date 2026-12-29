@@ -2,10 +2,13 @@ package kubernetes
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"strings"
 
 	"github.com/google/uuid"
@@ -97,4 +100,23 @@ func (p *WorkspacePhaseProvider) InstallInteractiveCredential(ctx context.Contex
 		return WorkspacePhaseSecretReceipt{}, e
 	}
 	return p.installPhaseData(ctx, h, data, fingerprint, g)
+}
+
+// interactiveCredentialDigest authenticates the complete immutable Secret
+// receipt, not a password. The independent random 256-bit local capability
+// provides the MAC key; domain separation confines its use to this receipt.
+// This avoids exposing an unkeyed digest of the native password or input.
+func interactiveCredentialDigest(data map[string][]byte) (string, error) {
+	key, err := base64.RawURLEncoding.Strict().DecodeString(string(data["local-capability"]))
+	if err != nil || len(key) != 32 || len(data) != 7 {
+		return "", ErrUncertain
+	}
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return "", ErrUncertain
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte("delegrove/interactive-credential-receipt/v1\x00"))
+	mac.Write(raw)
+	return hex.EncodeToString(mac.Sum(nil)), nil
 }
