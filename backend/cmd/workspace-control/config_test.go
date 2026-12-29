@@ -97,6 +97,8 @@ func fixtureConfig(t *testing.T) config {
 }
 func TestControlExplicitPrivateConfigAndCommand(t *testing.T) {
 	c := fixtureConfig(t)
+	c.WorkspaceTextCatalogDir = t.TempDir()
+	must(t, os.Chmod(c.WorkspaceTextCatalogDir, 0700))
 	raw, e := json.Marshal(c)
 	must(t, e)
 	path := put(t, filepath.Join(t.TempDir(), "config.json"), raw, 0600)
@@ -110,7 +112,14 @@ func TestControlExplicitPrivateConfigAndCommand(t *testing.T) {
 	if !supportedPolicy(s.policy, c.InferenceConnection) || s.verifier.ExpectedBinding != c.ExpectedBinding {
 		t.Fatal("unexpected prepared config")
 	}
+	must(t, os.Chmod(c.WorkspaceTextCatalogDir, 0755))
+	if _, e = c.load(); e == nil {
+		t.Fatal("public text catalog accepted")
+	}
+	must(t, os.Chmod(c.WorkspaceTextCatalogDir, 0700))
 	for _, mutate := range []func(*config){
+		func(x *config) { x.WorkspaceTextCatalogDir = "relative-catalog" },
+		func(x *config) { x.WorkspaceTextCatalogDir = x.TransferParent },
 		func(x *config) { x.RuntimeImages.Agent = "" },
 		func(x *config) { x.RuntimeImages.Bridge = x.RuntimeImages.Agent },
 		func(x *config) { x.RuntimeImages.Transfer = x.Sandbox.ProbeImage },
