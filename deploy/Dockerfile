@@ -17,7 +17,11 @@ RUN CGO_ENABLED=1 go build -trimpath -o /out/server ./cmd/server && \
     CGO_ENABLED=1 go build -trimpath -o /out/workspace-worker ./cmd/workspace-worker
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
-RUN printf 'delegrove:x:65532:65532:Delegrove:/nonexistent:/usr/sbin/nologin\n' >> /etc/passwd && \
+# The trusted artifact collector constructs isolated Git trees and patches.
+# Git is a runtime dependency, not just a build/test dependency.
+RUN apt-get update && apt-get install -y --no-install-recommends git && \
+    rm -rf /var/lib/apt/lists/* && \
+    printf 'delegrove:x:65532:65532:Delegrove:/nonexistent:/usr/sbin/nologin\n' >> /etc/passwd && \
     printf 'delegrove:x:65532:\n' >> /etc/group
 COPY --from=go-build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=go-build /out/server /usr/local/bin/delegrove-server
