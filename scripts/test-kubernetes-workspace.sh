@@ -486,3 +486,32 @@ chmod 0755 "$tmp/host-evidence"
 chmod 0644 "$tmp/host-evidence/observations.jsonl"
 go test -v ./cmd/workspace-control -run '^TestControlLiveStandaloneProcess$' -count=1 -timeout=25m
 kill -0 "$pid_observer"
+
+# Qualify actual chart-installed full synthetic sessions, including separately
+# scoped TLS OpenBao and fixed-host local GitHub, model and Jira fixtures.
+download https://github.com/openbao/openbao/releases/download/v2.7.4/openbao_2.7.4_linux_amd64.tar.gz \
+  07da74902ea02b35acf06dd5e446e02fd8dd982f82ca06a0ae6c4e27a38d0cd4 "$tmp/bao.tgz"
+tar -xzf "$tmp/bao.tgz" -C "$tmp" bao
+chmod 0700 "$tmp/bao"
+export DELEGROVE_WORKSPACE_LIVE_BAO="$tmp/bao"
+export DELEGROVE_WORKSPACE_LIVE_INSTALLED=1
+export DELEGROVE_WORKSPACE_LIVE_RECEIPTS="$tmp/installed-receipts"
+: > "$tmp/installed-runtime-observed"
+(
+  while true; do
+    docker exec "$control" ctr -n k8s.io containers list | awk '/delegrove-workspace-(transfer|agent|bridge)/ && /io.containerd.runsc.v1/ {print $1}' >> "$tmp/installed-runtime-observed"
+    sleep 0.5
+  done
+) &
+observer=$!
+go test -v ./internal/broker -run '^TestWorkspaceLiveInstalledPilot$' -count=1 -timeout=29m
+kill "$observer" 2>/dev/null || true
+wait "$observer" 2>/dev/null || true
+observer=
+test "$(sort -u "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS" | wc -l)" = 11
+while read -r container; do
+  [[ "$container" =~ ^[0-9a-f]{64}$ ]]
+  grep -Fxq "$container" "$tmp/installed-runtime-observed"
+done < "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS"
+kill -0 "$pid_observer"
+echo "Verified actual chart-installed two-team sessions and eleven exact runsc IDs including active revocation"
