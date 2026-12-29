@@ -335,6 +335,7 @@ func TestControlLiveStandaloneProcess(t *testing.T) {
 		t.Fatal("not a pinned local probe")
 	}
 	gatewayNS := "delegrove-workspace-gateways"
+	c.RuntimeImages = kube.WorkspaceRuntimeImages{Transfer: os.Getenv("DELEGROVE_WORKSPACE_LIVE_TRANSFER_IMAGE"), Agent: os.Getenv("DELEGROVE_WORKSPACE_LIVE_AGENT_IMAGE"), Bridge: os.Getenv("DELEGROVE_WORKSPACE_LIVE_BRIDGE_IMAGE")}
 	c.Sandbox = kube.Policy{Namespace: "delegrove-sandbox-control-" + suffix, RuntimeClass: "delegrove-workspace-gvisor", Handler: "runsc", Pool: "workspace-ci", ProbeImage: image, PIDLimit: 128, Routes: []kube.Route{{Name: "artifact", Namespace: gatewayNS, Port: 8443}, {Name: "broker", Namespace: gatewayNS, Port: 8443}}}
 	c.ControlNamespace = "delegrove-workspace-control-" + suffix
 	trusted := "delegrove-trusted-control-" + suffix
@@ -482,6 +483,17 @@ func TestControlLiveStandaloneProcess(t *testing.T) {
 	closed()
 	admissionObjects, e := kube.WorkspaceManagementAdmissionObjects(c.StorageTemplate, c.ControlNamespace, c.ControlNamespaceUID, trusted, c.ManagementAccount.Name)
 	must(t, e)
+	markedNamespace, e := admin.CoreV1().Namespaces().Get(ctx, ns.Name, meta.GetOptions{})
+	must(t, e)
+	if markedNamespace.UID != ns.UID {
+		t.Fatal("fixture namespace UID changed")
+	}
+	markedNamespace.Labels[kube.WorkspaceRuntimeUIDLabel] = string(ns.UID)
+	_, e = admin.CoreV1().Namespaces().Update(ctx, markedNamespace, meta.UpdateOptions{})
+	must(t, e)
+	runtimeObjects, e := kube.WorkspaceRuntimeAdmissionObjects(c.Sandbox, c.RuntimeImages, c.StorageTemplate, c.ControlNamespace, c.ControlNamespaceUID, c.ProbeAccount.Namespace, c.ProbeAccount.Name)
+	must(t, e)
+	admissionObjects = append(admissionObjects, runtimeObjects...)
 	for _, o := range admissionObjects {
 		switch v := o.(type) {
 		case *admission.ValidatingAdmissionPolicy:
