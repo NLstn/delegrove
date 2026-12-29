@@ -10,35 +10,62 @@ import (
 	wire "github.com/nlstn/delegrove/backend/internal/interactivewire"
 )
 
-// PrivateInteractiveBridge is trusted sidecar logic over a fixed selected
-// OpenCode session and an independently authenticated outbound control
-// client. It cannot create a new native session or authorize a different
-// task. No production loop, session binding recovery or completion/finish
-// path is enabled yet. The caller must establish the exact native session
-// and initial known anchor through separately durable trusted state.
+// PrivateInteractiveBridge manages exactly one durably bound native
+// session under the independently authenticated outbound control client.
+// Production dispatch and explicit finish remain disabled.
 type PrivateInteractiveBridge struct {
 	mu                        sync.Mutex
 	control                   *wire.Client
 	native                    *openCodeServerSession
 	canaries                  [][]byte
-	anchor                    string
 	positivePermissionReceipt *wire.PermissionReceipt
 }
 
 func (*PrivateInteractiveBridge) String() string   { return "[private interactive bridge]" }
 func (*PrivateInteractiveBridge) GoString() string { return "[private interactive bridge]" }
 
-func NewPrivateInteractiveBridge(control *wire.Client, origin, password, localCapability, model, nativeSessionID, knownAnchor string) (*PrivateInteractiveBridge, error) {
-	if control == nil || !validCapability(password) || !validCapability(localCapability) || password == localCapability ||
-		!validOpenCodeID(nativeSessionID, "ses_") || (knownAnchor != "" && !validOpenCodeID(knownAnchor, "msg_")) {
+func NewPrivateInteractiveBridge(ctx context.Context, control *wire.Client, origin, password, localCapability, model string) (*PrivateInteractiveBridge, error) {
+	if control == nil || !validCapability(password) || !validCapability(localCapability) || password == localCapability {
 		return nil, errWorkspaceInteractive
 	}
 	client, e := newOpenCodeServerClient(origin, password, model)
 	if e != nil {
 		return nil, e
 	}
-	return &PrivateInteractiveBridge{control: control, native: &openCodeServerSession{client: client, id: nativeSessionID},
-		canaries: [][]byte{[]byte(password), []byte("opencode:" + password), []byte(localCapability)}, anchor: knownAnchor}, nil
+	success := false
+	defer func() {
+		if !success {
+			client.close()
+		}
+	}()
+	view, e := control.ReadNative(ctx)
+	if e != nil {
+		return nil, e
+	}
+	if view == nil {
+		intent, e := control.BeginNative(ctx)
+		if e != nil {
+			return nil, e
+		}
+		// Once the intent is committed, no new create is permitted even
+		// if the POST or receipt is lost. No inference from GET lists.
+		created, e := client.create(ctx)
+		if e != nil {
+			return nil, interactive.ErrAmbiguous
+		}
+		bound, e := control.BindNative(ctx, wire.Binding{ID: intent, SessionID: created.id})
+		if e != nil {
+			return nil, e
+		}
+		view = &bound
+	}
+	bound, e := control.ForNativeSession(view.SessionID)
+	if e != nil {
+		return nil, e
+	}
+	success = true
+	return &PrivateInteractiveBridge{control: bound, native: &openCodeServerSession{client: client, id: view.SessionID},
+		canaries: [][]byte{[]byte(password), []byte("opencode:" + password), []byte(localCapability)}}, nil
 }
 
 func (b *PrivateInteractiveBridge) Close() {
@@ -53,12 +80,6 @@ func (b *PrivateInteractiveBridge) Close() {
 	}
 	b.canaries = nil
 	b.positivePermissionReceipt = nil
-}
-
-func (b *PrivateInteractiveBridge) setFirstAnchor(id string) {
-	if b.anchor == "" {
-		b.anchor = id
-	}
 }
 
 // PollCommand handles at most one exact ordered durable action. A lost
@@ -80,17 +101,22 @@ func (b *PrivateInteractiveBridge) PollCommand(ctx context.Context) (bool, error
 		b.positivePermissionReceipt = nil
 		return true, nil
 	}
+	if _, e := b.control.EnsureAnchor(ctx); e != nil {
+		return false, e
+	}
 	claimed, e := b.control.ClaimedMessage(ctx)
 	if e != nil {
 		return false, e
 	}
 	if claimed != nil {
-		b.setFirstAnchor(claimed.RuntimeMessageID)
 		receipt, e := b.native.readAdmittedPrompt(ctx, claimed.RuntimeMessageID)
 		if e != nil || receipt == nil {
 			return false, interactive.ErrAmbiguous
 		}
 		if _, e = b.control.ObserveMessage(ctx, wire.MessageReceipt{ID: claimed.ID, RuntimeMessageID: receipt.id, Text: receipt.text}); e != nil {
+			return false, e
+		}
+		if _, e = b.control.EnsureAnchor(ctx); e != nil {
 			return false, e
 		}
 		return true, nil
@@ -101,7 +127,6 @@ func (b *PrivateInteractiveBridge) PollCommand(ctx context.Context) (bool, error
 	}
 	if d.Message != nil {
 		m := d.Message
-		b.setFirstAnchor(m.RuntimeMessageID)
 		if time.Now().UnixMilli() >= m.ExpiresMillis || b.control.CheckClaim(ctx, wire.ClaimCheck{ID: m.ID, Kind: "message"}) != nil ||
 			ctx.Err() != nil || time.Now().UnixMilli() >= m.ExpiresMillis {
 			return false, interactive.ErrAmbiguous
@@ -112,6 +137,9 @@ func (b *PrivateInteractiveBridge) PollCommand(ctx context.Context) (bool, error
 			return false, interactive.ErrAmbiguous
 		}
 		if _, e = b.control.ObserveMessage(ctx, wire.MessageReceipt{ID: m.ID, RuntimeMessageID: m.RuntimeMessageID, Text: m.Text}); e != nil {
+			return false, e
+		}
+		if _, e = b.control.EnsureAnchor(ctx); e != nil {
 			return false, e
 		}
 		return true, nil
@@ -170,35 +198,48 @@ func (b *PrivateInteractiveBridge) PublishPending(ctx context.Context) ([]wire.R
 	return out, nil
 }
 
-// ReconcileCompleted publishes whole messages from an actual bounded
-// snapshot and advances its VOLATILE known anchor only after each
-// authenticated durable ACK. Stable message source IDs deduplicate on
-// loss of response. A process restart requires the separately durable
-// trusted anchor; this is not a full resumable session lifecycle.
+// ReconcileCompleted uses the durable control checkpoint every time,
+// including after process restart or a lost advance acknowledgement.
+// Appends use stable source IDs; only the full ordered set of durable
+// sequence receipts can move the anchor. No partial native deltas.
 func (b *PrivateInteractiveBridge) ReconcileCompleted(ctx context.Context) (int, bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.native == nil || b.anchor == "" {
+	if b.native == nil {
+		return 0, false, errOpenCodeHistoryGap
+	}
+	view, e := b.control.EnsureAnchor(ctx)
+	if e != nil {
+		return 0, false, e
+	}
+	if view.Anchor == "" {
 		return 0, false, errOpenCodeHistoryGap
 	}
 	snapshot, e := b.native.recentMessages(ctx)
 	if e != nil {
 		return 0, false, e
 	}
-	plan, e := planCompletedOpenCodeMessages(b.anchor, snapshot)
+	plan, e := planCompletedOpenCodeMessages(view.Anchor, snapshot)
 	if e != nil {
 		return 0, false, e
 	}
+	receipts := make([]wire.EventReceipt, 0, len(plan.messages))
 	for _, m := range plan.messages {
 		id, ok := strings.CutPrefix(m.source, "assistant-message:")
 		if !ok {
 			return 0, false, errOpenCodeHistoryGap
 		}
-		if _, e = b.control.Append(ctx, wire.Completed{MessageID: id, Parts: m.parts}); e != nil {
+		ack, e := b.control.Append(ctx, wire.Completed{MessageID: id, Parts: m.parts})
+		if e != nil {
 			return 0, false, e
 		}
+		receipts = append(receipts, wire.EventReceipt{MessageID: id, Sequence: ack.Sequence})
 	}
-	advanced := plan.anchor != b.anchor
-	b.anchor = plan.anchor
-	return len(plan.messages), advanced, nil
+	if plan.anchor == view.Anchor {
+		return 0, false, nil
+	}
+	if _, e = b.control.AdvanceAnchor(ctx, wire.Advance{Revision: view.Revision, OldAnchor: view.Anchor, NewAnchor: plan.anchor, Receipts: receipts}); e != nil {
+		return 0, false, e
+	}
+	return len(receipts), true, nil
 }
