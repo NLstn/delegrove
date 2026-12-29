@@ -87,3 +87,15 @@ for setting in (
 ): render('--set',setting,success=False)
 render(namespace='delegrove-sandbox-fixture',success=False)
 print('Private chart: strict disposable scope, separated init/runtime secrets, identities, bound private endpoints and network policy validated')
+
+# System trust is an explicit complete operator CA bundle, distinct from
+# provider-scoped roots, and is never exposed to the workspace worker.
+with_trust=render('--set','control.systemTrustBundleConfigMap=reviewed-system-trust')
+trusted_pods={d['spec']['template']['metadata']['labels']['app.kubernetes.io/component']:d['spec']['template']['spec'] for d in with_trust if d['kind']=='Deployment'}
+control,worker=trusted_pods['control'],trusted_pods['worker']
+assert next(v['configMap'] for v in control['volumes'] if v['name']=='system-trust')=={'name':'reviewed-system-trust','items':[{'key':'ca-bundle.pem','path':'ca-bundle.pem'}]}
+for container in (control['initContainers'][1],control['containers'][0]):
+    assert {'name':'SSL_CERT_FILE','value':'/package-system-trust/ca-bundle.pem'} in container['env']
+    assert {'name':'system-trust','mountPath':'/package-system-trust','readOnly':True} in container['volumeMounts']
+assert 'system-trust' not in str(control['initContainers'][0]) and 'system-trust' not in str(worker)
+print('Explicit control-only system trust bundle validated')
