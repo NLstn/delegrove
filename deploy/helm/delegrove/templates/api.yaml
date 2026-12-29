@@ -39,6 +39,20 @@ spec:
           volumeMounts:
             - {name: vault-bootstrap, mountPath: /bootstrap, readOnly: true}
             - {name: vault-runtime, mountPath: /runtime}
+        {{- if .Values.results.enabled }}
+        - name: prepare-result-keyring
+          image: {{ .Values.image | quote }}
+          command: [/bin/sh, -ec]
+          args: ['umask 077; test -s /bootstrap/keyring.json; test "$(wc -c </bootstrap/keyring.json)" -le 16384; cp /bootstrap/keyring.json /runtime/keyring.json; chmod 600 /runtime/keyring.json']
+          securityContext:
+            {{- include "delegrove.containerSecurity" . | nindent 12 }}
+          resources:
+            requests: {cpu: "10m", memory: "16Mi"}
+            limits: {cpu: "100m", memory: "32Mi"}
+          volumeMounts:
+            - {name: result-bootstrap, mountPath: /bootstrap, readOnly: true}
+            - {name: result-runtime, mountPath: /runtime}
+        {{- end }}
       {{- end }}
       containers:
         - name: api
@@ -71,6 +85,9 @@ spec:
             - {name: BROKER_VAULT_ADDR, value: {{ .Values.broker.vaultOrigin | quote }}}
             - {name: BROKER_VAULT_MOUNT, value: {{ .Values.broker.vaultMount | quote }}}
             - {name: BROKER_VAULT_TOKEN_FILE, value: /run/vault/token}
+            {{- if .Values.results.enabled }}
+            - {name: ARTIFACT_RESULT_KEYRING_FILE, value: /run/results/keyring.json}
+            {{- end }}
             {{- if .Values.broker.reconcileUsage }}
             - {name: BROKER_RECONCILE_USAGE, value: "1"}
             {{- end }}
@@ -95,6 +112,9 @@ spec:
             {{- if .Values.broker.enabled }}
             - {name: vault-runtime, mountPath: /run/vault, readOnly: true}
             - {name: broker-policy, mountPath: /broker, readOnly: true}
+            {{- if .Values.results.enabled }}
+            - {name: result-runtime, mountPath: /run/results, readOnly: true}
+            {{- end }}
             {{- end }}
       volumes:
         - name: tmp
@@ -116,6 +136,16 @@ spec:
             name: {{ .Values.broker.policyConfigMap | quote }}
             items:
               - {key: policy.json, path: policy.json}
+        {{- if .Values.results.enabled }}
+        - name: result-bootstrap
+          secret:
+            secretName: {{ .Values.results.keyringSecretRef | quote }}
+            defaultMode: 0440
+            items:
+              - {key: keyring.json, path: keyring.json}
+        - name: result-runtime
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        {{- end }}
         {{- end }}
 ---
 apiVersion: v1
