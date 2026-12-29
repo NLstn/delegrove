@@ -24,7 +24,8 @@ type WorkspaceAgentPolicy struct {
 	ModelAlias     string
 	ManifestDigest string
 	InputDigest    string
-	JiraEnabled    bool `json:",omitempty"`
+	JiraEnabled    bool   `json:",omitempty"`
+	RunMode        string `json:",omitempty"`
 }
 
 // ValidateWorkspaceAgentInstallation checks the static native bridge
@@ -54,6 +55,9 @@ func ValidateWorkspaceAgentInstallation(sandbox Policy, bridgeImage, origin stri
 }
 
 func (p WorkspaceAgentPolicy) Validate() error {
+	if p.RunMode != "" {
+		return ErrUncertain
+	}
 	if e := ValidateWorkspaceAgentInstallation(p.Sandbox, p.BridgeImage, p.BrokerOrigin); e != nil {
 		return e
 	}
