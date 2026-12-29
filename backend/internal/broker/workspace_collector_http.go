@@ -9,7 +9,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/artifact"
+	env "github.com/nlstn/delegrove/backend/internal/environment"
 	"github.com/nlstn/delegrove/backend/internal/model"
+	"github.com/nlstn/delegrove/backend/internal/runtimegrant"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
 	"gorm.io/gorm"
 )
@@ -17,17 +19,18 @@ import (
 const workspaceCollectorPath = "/workspace/v1/collector"
 
 type collectorAuthorization struct {
-	source sourceAuthorization
-	stage  uuid.UUID
-	proof  artifact.TransferProof
-	grant  workspace.PhaseGrant
+	source         sourceAuthorization
+	stage          uuid.UUID
+	proof          artifact.TransferProof
+	grant          workspace.PhaseGrant
+	interactivePin runtimegrant.RuntimeGrantPin
 }
 
 // Recheck the original stage's immutable source identity against the
 // currently active collector certificate and current repository policy.
 // The stage's short transfer reservation naturally expired once the stage
 // finished; it is not an ongoing source grant.
-func (b *Broker) collectorLocked(tx *gorm.DB, c workspace.PhaseCredential, grant workspace.PhaseGrant) (collectorAuthorization, error) {
+func (b *Broker) collectorLocked(tx *gorm.DB, c workspace.PhaseCredential, grant workspace.PhaseGrant, keys *runtimegrant.RuntimeCapabilityKeyring) (collectorAuthorization, error) {
 	var out collectorAuthorization
 	current, e := workspace.New(tx).AuthorizePhase(tx.Statement.Context, c, workspace.CollectorProof)
 	if e != nil || current != grant || current.Identity.Phase != workspace.Collector {
@@ -54,7 +57,19 @@ func (b *Broker) collectorLocked(tx *gorm.DB, c workspace.PhaseCredential, grant
 	if !sourceReceiptMatches(receipt, auth, receipt.StageID) {
 		return out, ErrDenied
 	}
-	return collectorAuthorization{source: auth, stage: receipt.StageID, proof: receiptProof(receipt), grant: grant}, nil
+	out = collectorAuthorization{source: auth, stage: receipt.StageID, proof: receiptProof(receipt), grant: grant}
+	if w.AgentRunMode == env.WorkspaceInteractiveV1 {
+		if keys == nil {
+			return collectorAuthorization{}, ErrDenied
+		}
+		out.interactivePin, e = workspace.New(tx).InteractiveCollectorPin(tx.Statement.Context, c)
+		if e != nil {
+			return collectorAuthorization{}, ErrDenied
+		}
+	} else if w.AgentRunMode != "" {
+		return collectorAuthorization{}, ErrDenied
+	}
+	return out, nil
 }
 
 // WorkspaceCollectorHandler is mounted only on the dedicated phase-mTLS
@@ -62,6 +77,12 @@ func (b *Broker) collectorLocked(tx *gorm.DB, c workspace.PhaseCredential, grant
 // A successful response means encrypted candidate plus byte proof were
 // committed atomically, never merely buffered in memory.
 func (b *Broker) WorkspaceCollectorHandler(authority *workspace.PhaseVerifier, parent string, store *artifact.ResultStore) (http.Handler, error) {
+	return b.workspaceCollectorHandler(authority, parent, store, nil)
+}
+
+// Only the private interactive installation supplies its independently
+// retained control root. The ordinary collector rejects reserved mode.
+func (b *Broker) workspaceCollectorHandler(authority *workspace.PhaseVerifier, parent string, store *artifact.ResultStore, keys *runtimegrant.RuntimeCapabilityKeyring) (http.Handler, error) {
 	if b == nil || b.github == nil || authority == nil || store == nil || !filepath.IsAbs(parent) {
 		return nil, ErrInvalid
 	}
@@ -117,21 +138,34 @@ func (b *Broker) WorkspaceCollectorHandler(authority *workspace.PhaseVerifier, p
 		}
 		defer http.NewResponseController(w).SetReadDeadline(time.Time{})
 		var auth collectorAuthorization
-		e = b.trustedTx(ctx, func(tx *gorm.DB) error { var err error; auth, err = b.collectorLocked(tx, c, grant); return err })
+		e = b.trustedTx(ctx, func(tx *gorm.DB) error { var err error; auth, err = b.collectorLocked(tx, c, grant, keys); return err })
 		if e != nil {
 			w.WriteHeader(workspaceStageStatus(e))
 			return
 		}
 		guard := func(ctx context.Context) error {
 			return b.trustedTx(ctx, func(tx *gorm.DB) error {
-				current, err := b.collectorLocked(tx, c, grant)
+				current, err := b.collectorLocked(tx, c, grant, keys)
 				if err != nil || current != auth {
 					return ErrDenied
 				}
 				return nil
 			})
 		}
-		stopped, output, e := artifact.DecodeWorkspaceCollectorTransfer(ctx, http.MaxBytesReader(w, r.Body, capBytes), proof, limits, nil)
+		var runtimeCanaries [][]byte
+		if auth.interactivePin.Generation != uuid.Nil {
+			runtimeCanaries, e = keys.StoppedArtifactCanaries(auth.interactivePin)
+			if e != nil {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			defer func() {
+				for _, c := range runtimeCanaries {
+					clear(c)
+				}
+			}()
+		}
+		stopped, output, e := artifact.DecodeWorkspaceCollectorTransfer(ctx, http.MaxBytesReader(w, r.Body, capBytes), proof, limits, runtimeCanaries)
 		if e != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -152,7 +186,12 @@ func (b *Broker) WorkspaceCollectorHandler(authority *workspace.PhaseVerifier, p
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		candidate, e := store.PrepareWorkspaceCandidate(ctx, base, stopped, proof, output, auth.source.github.credential, token)
+		var candidate *artifact.WorkspaceCandidate
+		if auth.interactivePin.Generation != uuid.Nil {
+			candidate, e = store.PrepareInteractiveWorkspaceCandidate(ctx, base, stopped, proof, output, auth.source.github.credential, token, auth.interactivePin, keys)
+		} else {
+			candidate, e = store.PrepareWorkspaceCandidate(ctx, base, stopped, proof, output, auth.source.github.credential, token)
+		}
 		if e != nil {
 			w.WriteHeader(http.StatusForbidden)
 			return
@@ -181,7 +220,7 @@ func (b *Broker) WorkspaceCollectorHandler(authority *workspace.PhaseVerifier, p
 		}
 		ev.OutputSHA256, ev.OutputBytes = outputProof.SHA256, outputProof.Bytes
 		e = j.RecordAuthenticatedTransfer(ctx, c, workspace.CollectorProof, ev, func(tx *gorm.DB, scope model.Scope, session uuid.UUID, kind string, evidence workspace.TransferEvidence) error {
-			current, err := b.collectorLocked(tx, c, grant)
+			current, err := b.collectorLocked(tx, c, grant, keys)
 			if err != nil || current != auth || scope != auth.source.scope || session != grant.Ref.SessionID || evidence != ev {
 				return ErrDenied
 			}
