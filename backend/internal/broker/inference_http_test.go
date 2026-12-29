@@ -18,11 +18,13 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/access"
 	"github.com/nlstn/delegrove/backend/internal/model"
 )
 
@@ -103,6 +105,21 @@ type inferenceFixture struct {
 	workspaceWrite  atomic.Bool
 	workspaceEdited atomic.Bool
 	twoTeamPilot    atomic.Bool
+	hold            atomic.Pointer[heldInferenceFixture]
+}
+
+// Hold an exact synthetic execution's gateway stream until the proxy closes
+// the request. A distinct execution can still use the same test gateway.
+type heldInferenceFixture struct {
+	execution           uuid.UUID
+	started, done       chan struct{}
+	startOnce, doneOnce sync.Once
+	calls               atomic.Int64
+	ended               atomic.Int64
+}
+
+func newHeldInferenceFixture(id uuid.UUID) *heldInferenceFixture {
+	return &heldInferenceFixture{execution: id, started: make(chan struct{}), done: make(chan struct{})}
 }
 
 func makeInferenceFixture(t *testing.T) *inferenceFixture {
@@ -154,6 +171,18 @@ func makeInferenceFixture(t *testing.T) *inferenceFixture {
 			var meta map[string]string
 			if json.Unmarshal([]byte(r.Header.Get("x-litellm-spend-logs-metadata")), &meta) != nil || meta["delegrove_execution"] == "" || meta["delegrove_team"] == "" || meta["delegrove_session"] == "" || meta["forged"] != "" {
 				w.WriteHeader(400)
+				return
+			}
+			if hold := x.hold.Load(); hold != nil && meta["delegrove_execution"] == hold.execution.String() {
+				hold.calls.Add(1)
+				w.Header().Set("x-litellm-call-id", uuid.NewString())
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintf(w, `data: {"id":"held","object":"chat.completion.chunk","created":1,"model":%q,"choices":[{"index":0,"delta":{"role":"assistant","content":"Synthetic held "},"finish_reason":null}]}`+"\n\n", target)
+				w.(http.Flusher).Flush()
+				hold.startOnce.Do(func() { close(hold.started) })
+				<-r.Context().Done()
+				hold.ended.Add(1)
+				hold.doneOnce.Do(func() { close(hold.done) })
 				return
 			}
 			w.Header().Set("x-litellm-call-id", x.callID.String())
@@ -453,6 +482,71 @@ func TestInferenceMTLSBoundStreaming(t *testing.T) {
 		}
 	}
 }
+
+// Use the trusted membership administration path, not a direct fixture DB
+// mutation, to revoke an actual in-flight mTLS-protected gateway request.
+func TestInferenceActiveMembershipRevocation(t *testing.T) {
+	x := makeInferenceFixture(t)
+	f, b := x.f, x.broker
+	a, other := f.execution(t, f.alice), f.execution(t, f.bob)
+	hold := newHeldInferenceFixture(a.ExecutionID)
+	x.hold.Store(hold)
+	ca := makeWorkloadCA(t)
+	server := inferenceServer(t, b, ca)
+	alice, bob := inferenceClient(t, server, ca.credential(t, a)), inferenceClient(t, server, ca.credential(t, other))
+	aToken, e := b.IssueInferenceTicket(t.Context(), a, "litellm-personal")
+	combinedMust(t, e)
+	bToken, e := b.IssueInferenceTicket(t.Context(), other, "litellm-personal")
+	combinedMust(t, e)
+	resp, e := proxyRequest(t, alice, server.URL, aToken, "POST", "/v1/chat/completions", chatBody)
+	combinedMust(t, e)
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("held stream returned %d", resp.StatusCode)
+	}
+	select {
+	case <-hold.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("gateway never observed held request")
+	}
+	admin := model.User{ID: uuid.New(), Issuer: "https://identity.example.test", Subject: "fixture-admin", Email: "fixture-admin@example.test", PlatformAdmin: true}
+	combinedMust(t, f.db.Create(&admin).Error)
+	combinedMust(t, access.New(f.db).SetManualRole(t.Context(), admin.ID, f.alice.Team, f.alice.Owner, ""))
+	raw, e := io.ReadAll(resp.Body)
+	if e != nil {
+		t.Fatal("held stream read failed", e)
+	}
+	if !bytes.Contains(raw, []byte("Synthetic held")) || bytes.Contains(raw, []byte("[DONE]")) {
+		t.Fatal("revoked stream did not end without completion")
+	}
+	select {
+	case <-hold.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("provider request did not end after access revocation")
+	}
+	resp, e = proxyRequest(t, alice, server.URL, aToken, "POST", "/v1/chat/completions", chatBody)
+	readProxy(t, resp, e, 403)
+	if hold.calls.Load() != 1 {
+		t.Fatal("revoked execution reached provider again")
+	}
+	// Today's platform-wide access epoch intentionally invalidates all
+	// preexisting tickets, even those for another team. A separately
+	// re-authorized Bob request must still be permitted.
+	resp, e = proxyRequest(t, bob, server.URL, bToken, "POST", "/v1/chat/completions", chatBody)
+	readProxy(t, resp, e, 403)
+	bToken, e = b.IssueInferenceTicket(t.Context(), other, "litellm-personal")
+	combinedMust(t, e)
+	resp, e = proxyRequest(t, bob, server.URL, bToken, "POST", "/v1/chat/completions", chatBody)
+	if stream := readProxy(t, resp, e, 200); !strings.Contains(stream, "[DONE]") {
+		t.Fatal("unaffected team did not complete")
+	}
+	var attempt model.InferenceAttempt
+	combinedMust(t, f.db.Take(&attempt, "execution_id = ?", a.ExecutionID).Error)
+	if attempt.State != "cancelled" || attempt.FinishedAt == nil || attempt.OwnerID != f.alice.Owner || attempt.TeamID != f.alice.Team || attempt.GatewayCallID == nil {
+		t.Fatal("revoked stream lacked exact cancelled receipt")
+	}
+}
+
 func TestInferenceProofRequired(t *testing.T) {
 	x := makeInferenceFixture(t)
 	ref := x.f.execution(t, x.f.alice)
