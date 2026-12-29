@@ -92,7 +92,7 @@ func CheckManagedManagementRole(db *gorm.DB) error {
 	if err := CheckManagedRuntimeRole(db); err != nil {
 		return err
 	}
-	for _, table := range []string{"interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions"} {
+	for _, table := range []string{"interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_finishes", "interactive_finish_proofs"} {
 		var allowed bool
 		if err := db.Raw(`SELECT has_any_column_privilege(current_user, ?, 'SELECT,INSERT,UPDATE,REFERENCES') OR has_table_privilege(current_user, ?, 'DELETE,TRUNCATE,TRIGGER')`, table, table).Scan(&allowed).Error; err != nil || allowed {
 			return errors.New("managed management API must not have private interactive journal access")
