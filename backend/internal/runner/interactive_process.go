@@ -96,6 +96,14 @@ func RunPrivateInteractiveBridge(ctx context.Context, handler http.Handler, cont
 			if finished.RequestID == nil {
 				return errWorkspaceInteractive
 			}
+			// Kubernetes serializes container FinishedAt to whole seconds.
+			// The committed control proof has millisecond precision. Do
+			// not relax the coordinator's proof-before-exit predicate:
+			// wait one full timestamp bucket AFTER receiving acceptance
+			// before allowing the local agent to exit.
+			if e = waitProviderFinishTimestamp(ctx); e != nil {
+				return errWorkspaceInteractive
+			}
 			// Local stop is idempotent and never an external write. A
 			// response may disappear as the native wrapper shuts down.
 			for i := 0; i < 2 && ctx.Err() == nil; i++ {
@@ -165,4 +173,22 @@ func RunPrivateInteractiveBridge(ctx context.Context, handler http.Handler, cont
 		}
 	}
 	return errWorkspaceInteractive
+}
+
+// waitProviderFinishTimestamp is cancellable and monotonic. The delay
+// ensures a subsequently observed whole-second provider timestamp cannot
+// round before the received acceptance on synchronized clocks. It never
+// grants success or excuses a skewed/uncertain terminal observation.
+func waitProviderFinishTimestamp(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return ctx.Err()
+	}
 }
