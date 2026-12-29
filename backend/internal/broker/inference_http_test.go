@@ -511,7 +511,22 @@ func TestInferenceActiveMembershipRevocation(t *testing.T) {
 	}
 	admin := model.User{ID: uuid.New(), Issuer: "https://identity.example.test", Subject: "fixture-admin", Email: "fixture-admin@example.test", PlatformAdmin: true}
 	combinedMust(t, f.db.Create(&admin).Error)
-	combinedMust(t, access.New(f.db).SetManualRole(t.Context(), admin.ID, f.alice.Team, f.alice.Owner, ""))
+	store := access.New(f.db)
+	combinedMust(t, store.SetManualRole(t.Context(), admin.ID, f.bob.Team, f.bob.Owner, model.TeamAdmin))
+	// The stream's periodic authorization recheck must survive unrelated
+	// changes; hold it across multiple rechecks before revoking Alice.
+	select {
+	case <-hold.done:
+		t.Fatal("unrelated membership change cancelled Alice's active stream")
+	case <-time.After(2500 * time.Millisecond):
+	}
+	// Bob's own prior ticket should be fenced by his actual role change.
+	respBob, err := proxyRequest(t, bob, server.URL, bToken, "POST", "/v1/chat/completions", chatBody)
+	readProxy(t, respBob, err, 403)
+	bToken, e = b.IssueInferenceTicket(t.Context(), other, "litellm-personal")
+	combinedMust(t, e)
+	combinedMust(t, store.SetManualRole(t.Context(), admin.ID, f.bob.Team, f.bob.Owner, model.TeamAdmin))
+	combinedMust(t, store.SetManualRole(t.Context(), admin.ID, f.alice.Team, f.alice.Owner, ""))
 	raw, e := io.ReadAll(resp.Body)
 	if e != nil {
 		t.Fatal("held stream read failed", e)
@@ -529,13 +544,11 @@ func TestInferenceActiveMembershipRevocation(t *testing.T) {
 	if hold.calls.Load() != 1 {
 		t.Fatal("revoked execution reached provider again")
 	}
-	// Today's platform-wide access epoch intentionally invalidates all
-	// preexisting tickets, even those for another team. A separately
-	// re-authorized Bob request must still be permitted.
-	resp, e = proxyRequest(t, bob, server.URL, bToken, "POST", "/v1/chat/completions", chatBody)
+	// Bob's preexisting ticket remains authorized; Alice's old ticket
+	// remains permanently invalid even if the scope is later restored.
+	combinedMust(t, access.New(f.db).SetManualRole(t.Context(), admin.ID, f.alice.Team, f.alice.Owner, model.TeamMember))
+	resp, e = proxyRequest(t, alice, server.URL, aToken, "POST", "/v1/chat/completions", chatBody)
 	readProxy(t, resp, e, 403)
-	bToken, e = b.IssueInferenceTicket(t.Context(), other, "litellm-personal")
-	combinedMust(t, e)
 	resp, e = proxyRequest(t, bob, server.URL, bToken, "POST", "/v1/chat/completions", chatBody)
 	if stream := readProxy(t, resp, e, 200); !strings.Contains(stream, "[DONE]") {
 		t.Fatal("unaffected team did not complete")
@@ -544,6 +557,39 @@ func TestInferenceActiveMembershipRevocation(t *testing.T) {
 	combinedMust(t, f.db.Take(&attempt, "execution_id = ?", a.ExecutionID).Error)
 	if attempt.State != "cancelled" || attempt.FinishedAt == nil || attempt.OwnerID != f.alice.Owner || attempt.TeamID != f.alice.Team || attempt.GatewayCallID == nil {
 		t.Fatal("revoked stream lacked exact cancelled receipt")
+	}
+}
+
+func TestInferenceLegacyEpochCannotReauthorize(t *testing.T) {
+	x := makeInferenceFixture(t)
+	ref := x.f.execution(t, x.f.alice)
+	token, e := x.broker.IssueInferenceTicket(t.Context(), ref, "litellm-personal")
+	combinedMust(t, e)
+	// Recreate the legacy epoch-less schema in the disposable fixture.
+	// Its persisted ticket's revision was the old global policy counter.
+	var legacy model.AccessPolicy
+	combinedMust(t, x.f.db.Take(&legacy, "id = ?", 1).Error)
+	var before model.InferenceTicket
+	combinedMust(t, x.f.db.Take(&before, "execution_id = ?", ref.ExecutionID).Error)
+	if before.AccessRevision != legacy.Revision {
+		t.Fatal("fixture ticket is not a legacy-equivalent revision")
+	}
+	combinedMust(t, x.f.db.Migrator().DropTable(&model.AccessEpoch{}))
+	combinedMust(t, model.Migrate(x.f.db))
+	ca := makeWorkloadCA(t)
+	server := inferenceServer(t, x.broker, ca)
+	client := inferenceClient(t, server, ca.credential(t, ref))
+	reads := x.f.v.readCount()
+	resp, e := proxyRequest(t, client, server.URL, token, "POST", "/v1/chat/completions", chatBody)
+	readProxy(t, resp, e, 403)
+	if x.f.v.readCount() != reads || x.chatCalls.Load() != 0 {
+		t.Fatal("legacy ticket reached a provider after migration")
+	}
+	fresh, e := x.broker.IssueInferenceTicket(t.Context(), ref, "litellm-personal")
+	combinedMust(t, e)
+	resp, e = proxyRequest(t, client, server.URL, fresh, "POST", "/v1/chat/completions", chatBody)
+	if stream := readProxy(t, resp, e, 200); !strings.Contains(stream, "[DONE]") {
+		t.Fatal("fresh reauthorized ticket did not complete")
 	}
 }
 
