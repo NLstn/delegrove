@@ -115,6 +115,12 @@ func (l *locked) activeAgent(all map[string]*model.WorkspacePhase, podUID string
 }
 func (j *Journal) CheckAgentExecution(ctx context.Context, r Ref, podUID string) error {
 	return j.transaction(ctx, r, true, func(l *locked) error {
+		// Inference-only/one-shot operation. The reserved interactive
+		// mode must use a distinct verified provisioning/authorization path.
+		if l.row.AgentRunMode != "" {
+			return ErrStale
+		}
+
 		all, e := l.phases()
 		if e != nil {
 			return e
@@ -130,6 +136,12 @@ func (j *Journal) CheckAgentExecution(ctx context.Context, r Ref, podUID string)
 // inference ticket. A lost issuance response is cleanup-only.
 func (j *Journal) RequestAgentCredential(ctx context.Context, r Ref, podUID string) error {
 	return j.transaction(ctx, r, true, func(l *locked) error {
+		// Inference-only/one-shot operation. The reserved interactive
+		// mode must use a distinct verified provisioning/authorization path.
+		if l.row.AgentRunMode != "" {
+			return ErrStale
+		}
+
 		all, e := l.phases()
 		if e != nil {
 			return e
@@ -146,6 +158,12 @@ func (j *Journal) RequestAgentCredential(ctx context.Context, r Ref, podUID stri
 }
 func (j *Journal) RecordAgentCredential(ctx context.Context, r Ref, podUID, fingerprint string, expires time.Time) error {
 	return j.transaction(ctx, r, true, func(l *locked) error {
+		// Inference-only/one-shot operation. The reserved interactive
+		// mode must use a distinct verified provisioning/authorization path.
+		if l.row.AgentRunMode != "" {
+			return ErrStale
+		}
+
 		all, e := l.phases()
 		if e != nil {
 			return e
@@ -163,6 +181,12 @@ func (j *Journal) RecordAgentCredential(ctx context.Context, r Ref, podUID, fing
 }
 func (j *Journal) CheckAgentCredential(ctx context.Context, r Ref, podUID, fingerprint string, expires time.Time) error {
 	return j.transaction(ctx, r, true, func(l *locked) error {
+		// Inference-only/one-shot operation. The reserved interactive
+		// mode must use a distinct verified provisioning/authorization path.
+		if l.row.AgentRunMode != "" {
+			return ErrStale
+		}
+
 		all, e := l.phases()
 		if e != nil {
 			return e
