@@ -61,6 +61,13 @@ download() {
   curl --fail --silent --show-error --location --retry 4 --retry-all-errors --retry-delay 2 --connect-timeout 10 --max-time 120 "$url" -o "$dest"
   printf '%s  %s\n' "$sha" "$dest" | sha256sum --check
 }
+download https://get.helm.sh/helm-v3.19.2-linux-amd64.tar.gz \
+  2114c9dea2844dce6d0ee2d792a9aae846be8cf53d5b19dc2988b5a0e8fec26e "$tmp/helm.tgz"
+tar -xzf "$tmp/helm.tgz" -C "$tmp" linux-amd64/helm
+mv "$tmp/linux-amd64/helm" "$tmp/helm"
+chmod +x "$tmp/helm"
+# Run the exact chart value generator before spending time on the cluster.
+(cd "$root/backend" && DELEGROVE_WORKSPACE_LIVE_HELM="$tmp/helm" go test -v ./internal/broker -run '^TestInstalledAPIChartValues$' -count=1 -timeout=2m)
 download https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 \
   aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d "$kind"
 download https://dl.k8s.io/release/v1.35.8/bin/linux/amd64/kubectl \
@@ -458,11 +465,6 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$tmp/workspace-cont
 docker exec -i "$control" sh -ec 'umask 077; cat >/usr/local/bin/delegrove-fixture-workspace-control; chmod 700 /usr/local/bin/delegrove-fixture-workspace-control' < "$tmp/workspace-control"
 # Completely synthetic real Helm startup on the same unique kind CI node.
 # Build the actual platform Dockerfile, not a fixture-only substitute image.
-download https://get.helm.sh/helm-v3.19.2-linux-amd64.tar.gz \
-  2114c9dea2844dce6d0ee2d792a9aae846be8cf53d5b19dc2988b5a0e8fec26e "$tmp/helm.tgz"
-tar -xzf "$tmp/helm.tgz" -C "$tmp" linux-amd64/helm
-mv "$tmp/linux-amd64/helm" "$tmp/helm"
-chmod +x "$tmp/helm"
 platform_ref="$registry:5000/delegrove-platform:fixture"
 docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
   --output "type=docker,dest=$tmp/platform.tar" -f "$root/deploy/Dockerfile" -t "$platform_ref" "$root"
