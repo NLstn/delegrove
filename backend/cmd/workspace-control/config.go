@@ -53,6 +53,7 @@ type listenerConfig struct{ Address, Origin, CertificateFile, KeyFile, CAFile st
 type config struct {
 	ExpectedBinding                                                              string
 	Sandbox                                                                      kube.Policy
+	RuntimeImages                                                                kube.WorkspaceRuntimeImages
 	StorageTemplate                                                              kube.WorkspacePlan
 	ControlNamespace                                                             string
 	ControlNamespaceUID                                                          types.UID
@@ -130,7 +131,7 @@ func exactUID(raw string) bool {
 	return e == nil && id != uuid.Nil && id.String() == raw
 }
 func (c config) validate() error {
-	if !model.ValidExecutionBinding(c.ExpectedBinding) || c.Sandbox.Validate() != nil || c.StorageTemplate.Namespace != c.Sandbox.Namespace || c.StorageTemplate.ExecutionID != uuid.Nil || c.StorageTemplate.LaunchFence != 0 || c.StorageTemplate.SizeMiB != 0 || !exactUID(string(c.StorageTemplate.NamespaceUID)) || !exactUID(string(c.ControlNamespaceUID)) || c.StorageTemplate.NamespaceUID == c.ControlNamespaceUID || c.ControlNamespace == c.Sandbox.Namespace || !strings.HasPrefix(c.ControlNamespace, "delegrove-workspace-control-") || len(validation.IsDNS1123Label(c.ControlNamespace)) != 0 {
+	if !model.ValidExecutionBinding(c.ExpectedBinding) || c.Sandbox.Validate() != nil || c.RuntimeImages.Validate(c.Sandbox.ProbeImage) != nil || c.StorageTemplate.Namespace != c.Sandbox.Namespace || c.StorageTemplate.ExecutionID != uuid.Nil || c.StorageTemplate.LaunchFence != 0 || c.StorageTemplate.SizeMiB != 0 || !exactUID(string(c.StorageTemplate.NamespaceUID)) || !exactUID(string(c.ControlNamespaceUID)) || c.StorageTemplate.NamespaceUID == c.ControlNamespaceUID || c.ControlNamespace == c.Sandbox.Namespace || !strings.HasPrefix(c.ControlNamespace, "delegrove-workspace-control-") || len(validation.IsDNS1123Label(c.ControlNamespace)) != 0 {
 		return invalid
 	}
 	template := c.StorageTemplate
