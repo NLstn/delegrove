@@ -103,7 +103,10 @@ func main() {
 		if !supportedPolicy(s.policy, c.InferenceConnection) || broker.ValidatePolicy(s.policy) != nil || artifact.ValidateResultKeyring(s.keyring) != nil {
 			log.Fatal(invalid)
 		}
-		log.Print("Private disposable configuration files validated; no listener or installation verified")
+		if artifact.CheckPatchRuntime(context.Background()) != nil {
+			log.Fatal("private control requires Git and writable isolated patch scratch")
+		}
+		log.Print("Private disposable configuration files and patch runtime validated; no listener or installation verified")
 		return
 	}
 	dsn := os.Getenv("WORKSPACE_CONTROL_DATABASE_URL")
