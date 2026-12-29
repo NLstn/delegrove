@@ -449,7 +449,14 @@ func testWorkspaceLiveSession(t *testing.T, process, installed bool) {
 
 	}
 
-	phaseCA, workloadCA, controllerCA := makeWorkloadCA(t), makeWorkloadCA(t), makeWorkloadCA(t)
+	issuerLifetime := time.Hour
+	if installed {
+		// The actual packaged control requires at least one hour of remaining
+		// issuer validity at startup. Match the separate chart startup fixture;
+		// these are disposable test-only CAs, not production credentials.
+		issuerLifetime = 4 * time.Hour
+	}
+	phaseCA, workloadCA, controllerCA := makeWorkloadCAWithLifetime(t, issuerLifetime), makeWorkloadCAWithLifetime(t, issuerLifetime), makeWorkloadCAWithLifetime(t, issuerLifetime)
 	authority, e := workspace.NewPhaseAuthority(phaseCA.cert, phaseCA.key)
 	combinedMust(t, e)
 	parent := t.TempDir()
