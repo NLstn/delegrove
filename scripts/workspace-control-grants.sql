@@ -4,7 +4,7 @@
 -- workload or queue worker. The private control does not admit new tasks,
 -- modify membership or rotate stored connection credentials.
 BEGIN;
-GRANT SELECT ON schema_revisions, users, memberships, teams, profiles, environment_revisions, session_environments,
+GRANT SELECT ON schema_revisions, access_epochs, users, memberships, teams, profiles, environment_revisions, session_environments,
  connections, vault_generations, platform_quota, team_quota, user_quota, member_quota TO delegrove_workspace_control;
 GRANT SELECT (id, revision), UPDATE (revision) ON access_policies TO delegrove_workspace_control;
 GRANT SELECT, UPDATE (status, queue_reason, updated_at) ON sessions TO delegrove_workspace_control;
