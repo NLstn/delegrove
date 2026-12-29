@@ -65,8 +65,8 @@ func TestPrivateInteractiveClientNeverRedirectsOrReplays(t *testing.T) {
 			w.WriteHeader(400)
 			return
 		}
-		raw, _ := io.ReadAll(io.LimitReader(r.Body, 10))
-		if string(raw) != "{}" {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 100))
+		if string(raw) != `{"sessionId":"ses_fixture","request":{}}` {
 			w.WriteHeader(400)
 			return
 		}
@@ -86,6 +86,10 @@ func TestPrivateInteractiveClientNeverRedirectsOrReplays(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer client.Close()
+	client, e = client.ForNativeSession("ses_fixture")
+	if e != nil {
+		t.Fatal(e)
+	}
 	if d, e := client.Claim(t.Context()); d != nil || !errors.Is(e, interactive.ErrUnavailable) {
 		t.Fatal("redirect accepted", e)
 	}
