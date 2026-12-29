@@ -37,6 +37,30 @@ func git(t *testing.T, dir string, args ...string) string {
 	}
 	return strings.TrimSpace(string(out))
 }
+func TestCheckPatchRuntime(t *testing.T) {
+	scratch := t.TempDir()
+	t.Setenv("TMPDIR", scratch)
+	if e := CheckPatchRuntime(t.Context()); e != nil {
+		t.Fatal(e)
+	}
+	entries, e := os.ReadDir(scratch)
+	if e != nil || len(entries) != 0 {
+		t.Fatal("synthetic patch runtime left scratch files")
+	}
+	t.Run("missing scratch", func(t *testing.T) {
+		t.Setenv("TMPDIR", filepath.Join(scratch, "absent"))
+		if e := CheckPatchRuntime(t.Context()); !errors.Is(e, ErrGit) {
+			t.Fatal("missing writable scratch accepted", e)
+		}
+	})
+	t.Run("missing git", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		if e := CheckPatchRuntime(t.Context()); !errors.Is(e, ErrGit) {
+			t.Fatal("missing git accepted", e)
+		}
+	})
+}
+
 func TestPatchAppliesToExactTrustedBase(t *testing.T) {
 	root, result := t.TempDir(), t.TempDir()
 	git(t, root, "init", "--template=", "--object-format=sha1")
