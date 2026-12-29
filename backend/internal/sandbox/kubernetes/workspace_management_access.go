@@ -83,6 +83,13 @@ func WorkspaceInspectionAccessObjects(template WorkspacePlan, trustedNamespace, 
 		{APIGroups: []string{"admissionregistration.k8s.io"}, Resources: []string{"validatingadmissionpolicies", "validatingadmissionpolicybindings"}, ResourceNames: []string{p.Namespace + "-cap-reader"}, Verbs: []string{"get"}},
 		{APIGroups: []string{"admissionregistration.k8s.io"}, Resources: []string{"validatingadmissionpolicies", "validatingadmissionpolicybindings"}, ResourceNames: []string{p.Namespace + "-cap-binding"}, Verbs: []string{"get"}},
 	}}
+	podCreate, podUpdate, secretCreate := workspaceRuntimeAdmissionNames(p.Namespace)
+	for _, name := range []string{podCreate, podUpdate, secretCreate} {
+		if len(name) > 63 {
+			return nil, ErrUncertain
+		}
+		role.Rules = append(role.Rules, rbac.PolicyRule{APIGroups: []string{"admissionregistration.k8s.io"}, Resources: []string{"validatingadmissionpolicies", "validatingadmissionpolicybindings"}, ResourceNames: []string{name}, Verbs: []string{"get"}})
+	}
 	binding := &rbac.ClusterRoleBinding{TypeMeta: meta.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "ClusterRoleBinding"}, ObjectMeta: meta.ObjectMeta{Name: name}, RoleRef: rbac.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: name}, Subjects: []rbac.Subject{{Kind: "ServiceAccount", Namespace: trustedNamespace, Name: account}}}
 	return []runtime.Object{role, binding}, nil
 }
