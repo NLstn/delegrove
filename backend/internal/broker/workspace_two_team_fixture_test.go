@@ -5,8 +5,12 @@ package broker
 // ONLY the disposable fixture moves its own known synthetic queued session
 // into the isolated workspace partition. No production dispatch is enabled.
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -26,9 +30,53 @@ type liveTeamCase struct {
 	CreatedAt                                                           time.Time
 }
 
+// Two disjoint, synthetic, immutable text selections. Only the trusted
+// control catalog receives the files, not browser/worker or repo checkout.
+type twoTeamTextFixture struct {
+	catalog     *env.WorkspaceTextCatalog
+	dir         string
+	alpha, beta []env.WorkspaceTextAsset
+	policy      env.PlatformPolicy
+}
+
+func makeTwoTeamTextFixture(t *testing.T) *twoTeamTextFixture {
+	t.Helper()
+	dir := t.TempDir()
+	combinedMust(t, os.Chmod(dir, 0700))
+	f := &twoTeamTextFixture{dir: dir}
+	for _, team := range []string{"alpha", "beta"} {
+		instruction := "DG_" + strings.ToUpper(team) + "_APPROVED_INSTRUCTION"
+		skillDesc := "DG_" + strings.ToUpper(team) + "_APPROVED_SKILL_DESCRIPTION"
+		skillBody := "DG_" + strings.ToUpper(team) + "_APPROVED_SKILL_BODY"
+		var texts []env.WorkspaceTextAsset
+		for _, x := range []struct {
+			kind          env.Kind
+			name, content string
+		}{{env.Instruction, team + "-instructions", instruction + "\n"}, {env.Skill, team + "-review", "---\nname: Fixture " + team + "\ndescription: " + skillDesc + "\n---\n\n" + skillBody + "\n"}} {
+			d := sha256.Sum256([]byte(x.content))
+			a := env.WorkspaceTextAsset{Ref: env.AssetRef{Kind: x.kind, Name: x.name, Digest: "sha256:" + hex.EncodeToString(d[:])}, Content: x.content}
+			combinedMust(t, os.WriteFile(filepath.Join(dir, string(x.kind)+"-"+hex.EncodeToString(d[:])+".md"), []byte(x.content), 0600))
+			texts = append(texts, a)
+		}
+		if team == "alpha" {
+			f.alpha = texts
+		} else {
+			f.beta = texts
+		}
+	}
+	c, e := env.OpenWorkspaceTextCatalog(dir)
+	combinedMust(t, e)
+	f.catalog = c
+	t.Cleanup(func() { _ = c.Close() })
+	return f
+}
+func (f *twoTeamTextFixture) path(a env.WorkspaceTextAsset) string {
+	return filepath.Join(f.dir, string(a.Ref.Kind)+"-"+strings.TrimPrefix(a.Ref.Digest, "sha256:")+".md")
+}
+
 // Distinct own profiles, distinct allowable models, same approved Jira tool
 // type with separate per-user credential/project mappings.
-func twoTeamProfiles(t *testing.T, f *brokerFixture, image string) (uuid.UUID, uuid.UUID) {
+func twoTeamProfiles(t *testing.T, f *brokerFixture, image string, text ...*twoTeamTextFixture) (uuid.UUID, uuid.UUID) {
 	t.Helper()
 	small, large := "small", "large"
 	a, b := uuid.New(), uuid.New()
@@ -41,6 +89,24 @@ func twoTeamProfiles(t *testing.T, f *brokerFixture, image string) (uuid.UUID, u
 	profiles := []model.PersonalEnvironment{
 		{ProfileID: a, OwnerID: f.alice.Owner, Name: "Alice synthetic", Version: 1, Preferences: env.Preferences{Model: &small}},
 		{ProfileID: b, OwnerID: f.bob.Owner, Name: "Bob synthetic", Version: 1, Preferences: env.Preferences{Model: &large}},
+	}
+	if len(text) > 1 {
+		t.Fatal("unexpected text catalog count")
+	}
+	if len(text) == 1 {
+		for i, selection := range [][]env.WorkspaceTextAsset{text[0].alpha, text[0].beta} {
+			teams[i].AllowedAssets = []env.AssetRef{asset}
+			for _, a := range selection {
+				platform.Assets = append(platform.Assets, env.Approval{Ref: a.Ref})
+				teams[i].AllowedAssets = append(teams[i].AllowedAssets, a.Ref)
+				if a.Ref.Kind == env.Instruction {
+					profiles[i].Preferences.Instructions = append(profiles[i].Preferences.Instructions, a.Ref)
+				} else {
+					profiles[i].Preferences.Skills = append(profiles[i].Preferences.Skills, a.Ref)
+				}
+			}
+		}
+		text[0].policy = platform
 	}
 	combinedMust(t, model.InstallEnvironmentBundle(f.db, model.EnvironmentBundle{Platform: &platform, Teams: teams, Profiles: profiles}))
 	return a, b
