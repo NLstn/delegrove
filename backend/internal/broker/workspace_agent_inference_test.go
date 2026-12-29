@@ -13,9 +13,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -36,7 +38,7 @@ import (
 // handler tests. This exercises the real controller and agent TLS inference
 // boundary over the exact durable workspace agent receipt.
 func TestBrokerWorkspaceInferenceAgentBoundary(t *testing.T) {
-	for _, mode := range []string{"plain", "jira-alice", "jira-bob", "jira-bob-large", "disconnected"} {
+	for _, mode := range []string{"plain", "jira-alice", "jira-bob", "jira-bob-large", "disconnected", "text-unconfigured", "text-missing", "text-tampered", "text-revoked", "text-revoked-after-pin"} {
 		t.Run(mode, func(t *testing.T) { testBrokerWorkspaceAgentBoundary(t, mode) })
 	}
 }
@@ -66,16 +68,28 @@ func testBrokerWorkspaceAgentBoundary(t *testing.T, mode string) {
 	}
 	sourceBinding := artifact.GitHubBinding{UserID: 1, AppID: 9, InstallationID: 101, OwnerID: 10, RepositoryID: 1001, Owner: "alice", Repository: "project", Branch: "main"}
 	modelAlias, sourceText, editedSource := "small", "private synthetic source alice\n", "DELEGROVE_WORKSPACE_UPDATED\n"
-	if mode == "jira-bob-large" {
-		_, profile := twoTeamProfiles(t, x.f, "registry.example.test/runner@sha256:"+strings.Repeat("c", 64))
+	var text *twoTeamTextFixture
+	if mode == "jira-alice" || mode == "jira-bob-large" || strings.HasPrefix(mode, "text-") {
+		text = makeTwoTeamTextFixture(t)
+		alice, bob := twoTeamProfiles(t, x.f, "registry.example.test/runner@sha256:"+strings.Repeat("c", 64), text)
+		profile := alice
+		if mode == "jira-bob-large" {
+			profile = bob
+		}
 		x.f.profile = model.Profile{}
 		if e := x.f.db.Take(&x.f.profile, "id = ?", profile).Error; e != nil {
 			t.Fatal(e)
 		}
+		if mode == "jira-alice" || mode == "jira-bob-large" {
+			x.textAssetPilot.Store(true)
+		}
+	}
+	if mode == "jira-bob-large" {
 		x.twoTeamPilot.Store(true)
 		sourceBinding = artifact.GitHubBinding{UserID: 2, AppID: 9, InstallationID: 202, OwnerID: 20, RepositoryID: 2002, Owner: "bob", Repository: "project", Branch: "main"}
 		modelAlias, sourceText, editedSource = "large", "private synthetic source bob\n", "DELEGROVE_WORKSPACE_UPDATED_BOB\n"
 	}
+
 	f := &githubBrokerFixture{f: x.f, a: makeSourceRepo(t, sourceBinding)}
 	prompt := "Fixed disposable source task"
 	if mode == "jira-alice" || mode == "jira-bob-large" {
@@ -138,7 +152,28 @@ func testBrokerWorkspaceAgentBoundary(t *testing.T, mode string) {
 	must(j.ObservePhaseSecretRemoved(ctx, r, stage, stop, secret))
 	must(j.ObserveAbsent(ctx, r, stage, journalDigest))
 	workloadCA, controllerCA := makeWorkloadCA(t), makeWorkloadCA(t)
-	inputHandler, e := x.broker.WorkspaceAgentInputControllerHandler(controllerCA.cert)
+	if mode == "text-missing" {
+		must(os.Remove(text.path(text.alpha[1])))
+	}
+	if mode == "text-tampered" {
+		must(os.WriteFile(text.path(text.alpha[1]), []byte("synthetic changed skill"), 0600))
+	}
+	if mode == "text-revoked" {
+		p := text.policy
+		p.Version++
+		for i := range p.Assets {
+			if p.Assets[i].Ref == text.alpha[0].Ref {
+				p.Assets[i].Revoked = true
+			}
+		}
+		must(model.InstallEnvironmentBundle(x.f.db, model.EnvironmentBundle{Platform: &p}))
+	}
+	var inputHandler http.Handler
+	if text != nil && mode != "text-unconfigured" {
+		inputHandler, e = x.broker.WorkspaceAgentInputControllerHandlerWithText(controllerCA.cert, text.catalog)
+	} else {
+		inputHandler, e = x.broker.WorkspaceAgentInputControllerHandler(controllerCA.cert)
+	}
 	must(e)
 	inputServer := httptest.NewUnstartedServer(inputHandler)
 	inputServer.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: controllerCA.pool}
@@ -150,9 +185,9 @@ func testBrokerWorkspaceAgentBoundary(t *testing.T, mode string) {
 	must(e)
 	defer inputClient.Close()
 	input, e := inputClient.WorkspaceAgentInput(ctx, r)
-	if mode == "disconnected" {
+	if mode == "disconnected" || strings.HasPrefix(mode, "text-") && mode != "text-revoked-after-pin" {
 		if e == nil || len(input) != 0 {
-			t.Fatal("disconnected selected MCP returned agent input")
+			t.Fatal("unavailable or revoked selected asset returned agent input")
 		}
 		var row model.ExecutionWorkspace
 		must(x.f.db.Take(&row, "execution_id = ?", r.ExecutionID).Error)
@@ -173,6 +208,35 @@ func testBrokerWorkspaceAgentBoundary(t *testing.T, mode string) {
 		t.Fatal("wrong durable Jira selection")
 	}
 
+	if text != nil {
+		expected := text.alpha
+		if scope == x.f.bob {
+			expected = text.beta
+		}
+		if !reflect.DeepEqual(parsed.TextAssets, expected) {
+			t.Fatal("controller selected wrong scoped text")
+		}
+		foreign, e := NewControllerClient(inputServer.URL, roots, workloadCA.pool, controllerCredential(t, controllerCA, r.Binding, uuid.New()))
+		must(e)
+		defer foreign.Close()
+		if raw, e := foreign.WorkspaceAgentInput(ctx, r); e == nil || len(raw) != 0 {
+			t.Fatal("foreign holder read scoped text")
+		}
+		// A mutable catalog file must not change the pinned input on retry.
+		changed := text.path(expected[1])
+		must(os.WriteFile(changed, []byte("synthetic changed content"), 0600))
+		if raw, e := inputClient.WorkspaceAgentInput(ctx, r); e == nil || len(raw) != 0 {
+			t.Fatal("tampered catalog replay accepted")
+		}
+		must(os.WriteFile(changed, []byte(expected[1].Content), 0600))
+		replay, e := inputClient.WorkspaceAgentInput(ctx, r)
+		must(e)
+		if !bytes.Equal(replay, input) {
+			t.Fatal("exact catalog replay changed immutable input")
+		}
+		clear(replay)
+	}
+
 	plan := workspace.PhasePlan{Phase: workspace.Agent, Name: workspace.ExpectedPhaseName(r.ExecutionID, r.Fence, workspace.Agent), Digest: strings.Repeat("b", 64), RunSeconds: 60}
 	agent := stage
 	agent.Phase = workspace.Agent
@@ -183,6 +247,28 @@ func testBrokerWorkspaceAgentBoundary(t *testing.T, mode string) {
 	must(j.RequestPhaseCreate(ctx, r, plan))
 	must(j.ObservePod(ctx, r, agent))
 	agentRef := ExecutionRef{ExecutionID: r.ExecutionID, SessionID: r.SessionID, HolderID: r.HolderID, Fence: r.Fence, PodUID: agent.PodUID, Binding: r.Binding}
+	if mode == "text-revoked-after-pin" {
+		p := text.policy
+		p.Version++
+		for i := range p.Assets {
+			if p.Assets[i].Ref == text.alpha[1].Ref {
+				p.Assets[i].Revoked = true
+			}
+		}
+		must(model.InstallEnvironmentBundle(x.f.db, model.EnvironmentBundle{Platform: &p}))
+		if raw, e := inputClient.WorkspaceAgentInput(ctx, r); e == nil || len(raw) != 0 {
+			t.Fatal("revoked pinned text replay accepted")
+		}
+		if e := j.RequestActivate(ctx, r, agent); e == nil {
+			t.Fatal("revoked text allowed gated agent activation")
+		}
+		var phase model.WorkspacePhase
+		must(x.f.db.Take(&phase, "execution_id = ? AND phase = ?", r.ExecutionID, workspace.Agent).Error)
+		if phase.ActivationRequestedAt != nil || phase.ActivatedAt != nil {
+			t.Fatal("revoked text advanced activation evidence")
+		}
+		return
+	}
 	// The receipt is already provisioned but the gate is not observed open.
 	if _, e = x.broker.IssueInferenceTicket(ctx, agentRef, "litellm-personal"); e == nil {
 		t.Fatal("preactivation inference")
@@ -286,7 +372,7 @@ func testBrokerWorkspaceAgentBoundary(t *testing.T, mode string) {
 			}
 			edited, e := os.ReadFile(file)
 			must(e)
-			if string(edited) != editedSource || !x.workspaceWrite.Load() || !x.workspaceEdited.Load() || x.chatCalls.Load() < 4 {
+			if string(edited) != editedSource || !x.workspaceWrite.Load() || !x.workspaceEdited.Load() || x.chatCalls.Load() < 4 || mode == "jira-alice" && !x.alphaTextSeen.Load() || mode == "jira-bob-large" && !x.betaTextSeen.Load() {
 				t.Fatal("actual workspace Jira and source tool sequence incomplete")
 			}
 			expectedCalls++
