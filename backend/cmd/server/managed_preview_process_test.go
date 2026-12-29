@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"encoding/pem"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/artifact"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -118,6 +120,31 @@ func TestManagedPreviewServerProcess(t *testing.T) {
 	if log, e := invalidArtifact.CombinedOutput(); e == nil || !strings.Contains(string(log), "retained artifact access requires") {
 		t.Fatalf("incomplete artifact reader startup not refused: %v %s", e, log)
 	}
+	// Exercise the actual positive protected-reader startup with an empty
+	// approved connection catalog and disposable TLS endpoint. No real
+	// credentials, vault access, or provider call is possible.
+	writeProtected := func(name string, data []byte) string {
+		t.Helper()
+		p := filepath.Join(home, name)
+		if e := os.WriteFile(p, data, 0600); e != nil {
+			t.Fatal(e)
+		}
+		return p
+	}
+	policy := writeProtected("policy.json", []byte(`{"bindings":[]}`))
+	token := writeProtected("vault-fixture.token", []byte("synthetic-vault-token-not-real"))
+	key := make([]byte, 32)
+	if _, e = rand.Read(key); e != nil {
+		t.Fatal(e)
+	}
+	defer clear(key)
+	raw, e := json.Marshal(artifact.ResultKeyring{Active: "fixture", Keys: map[string][]byte{"fixture": key}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer clear(raw)
+	keyring := writeProtected("keyring.json", raw)
+	params = append(params, "BROKER_POLICY_FILE="+policy, "BROKER_VAULT_ADDR="+issuer.URL, "BROKER_VAULT_MOUNT=secret", "BROKER_VAULT_TOKEN_FILE="+token, resultKeyringEnv+"="+keyring)
 	c := command(params)
 	logFile, e := os.CreateTemp(home, "server-log-")
 	if e != nil {
@@ -179,6 +206,7 @@ func TestManagedPreviewServerProcess(t *testing.T) {
 	}
 	check("/healthz", 204)
 	check("/odata/Sessions", 401)
+	check("/artifacts/"+uuid.NewString(), 401)
 	check("/artifacts/"+uuid.NewString()+"/patch", 401)
 	if len(check("/", 200)) == 0 {
 		t.Fatal("frontend missing")
