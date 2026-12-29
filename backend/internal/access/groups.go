@@ -64,6 +64,11 @@ func (s *Store) ConfigureGroups(ctx context.Context, raw string) error {
 		if err := clearManaged(tx, "operator:oidc-configuration", nil); err != nil {
 			return err
 		}
+		// A changed mapping is an installation-wide policy transition.
+		// Reconfiguring identical mappings or routine sign-in is not.
+		if err := model.StampAccessEpoch(tx, uuid.Nil, uuid.Nil); err != nil {
+			return err
+		}
 		return tx.Model(&current).Update("group_policy", policy).Error
 	})
 	if err != nil {
@@ -148,6 +153,7 @@ func clearManaged(tx *gorm.DB, actor string, userID *uuid.UUID) error {
 
 func writeManaged(tx *gorm.DB, actor string, grant model.Membership, role model.TeamRole, expires time.Time) error {
 	old := grant.ManagedRole
+	oldUntil := grant.ManagedUntil
 	grant.ManagedRole = role
 	grant.ManagedUntil = nil
 	if role != "" {
@@ -158,6 +164,12 @@ func writeManaged(tx *gorm.DB, actor string, grant model.Membership, role model.
 	}
 	if old != role {
 		return record(tx, actor, &grant.UserID, &grant.TeamID, "idp_role", string(old), string(role), rank(role) < rank(old))
+	}
+	// Same-role renewal before expiry preserves continuous authorization.
+	// An expired, missing or shortened validity interval is not continuous:
+	// do not revive a pre-expiry credential when the member signs in again.
+	if role != "" && (oldUntil == nil || !oldUntil.After(time.Now()) || expires.Before(*oldUntil)) {
+		return model.StampAccessEpoch(tx, grant.UserID, grant.TeamID)
 	}
 	return nil
 }
