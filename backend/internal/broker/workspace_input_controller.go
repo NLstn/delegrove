@@ -27,6 +27,19 @@ const workspaceInputDigestHeader = "X-Delegrove-Agent-Input-Digest"
 // generic prompt/session reader. The trusted database journal pins only
 // non-secret plan metadata; cleanup never needs the prompt again.
 func (b *Broker) WorkspaceAgentInputControllerHandler(issuer *x509.Certificate) (http.Handler, error) {
+	return b.workspaceAgentInputControllerHandler(issuer, nil)
+}
+
+// WorkspaceAgentInputControllerHandlerWithText explicitly opts in to the
+// trusted local, digest-checked catalog. No caller path or content is accepted.
+func (b *Broker) WorkspaceAgentInputControllerHandlerWithText(issuer *x509.Certificate, catalog *env.WorkspaceTextCatalog) (http.Handler, error) {
+	if catalog == nil {
+		return nil, ErrInvalid
+	}
+	return b.workspaceAgentInputControllerHandler(issuer, catalog)
+}
+func (b *Broker) workspaceAgentInputControllerHandler(issuer *x509.Certificate, catalog *env.WorkspaceTextCatalog) (http.Handler, error) {
+
 	if b == nil || issuer == nil || !issuer.IsCA || issuer.KeyUsage&x509.KeyUsageCertSign == 0 || len(issuer.Raw) == 0 {
 		return nil, ErrInvalid
 	}
@@ -65,8 +78,17 @@ func (b *Broker) WorkspaceAgentInputControllerHandler(issuer *x509.Certificate) 
 		ctx, cancel := context.WithDeadline(r.Context(), minTime(time.Now().Add(10*time.Second), proof.expiresAt))
 		defer cancel()
 		ref := workspace.Ref{ExecutionID: request.ExecutionID, SessionID: request.SessionID, HolderID: proof.holder, Fence: request.Fence, Binding: proof.binding}
-		input, e := workspace.New(b.db).PrepareAgentInputWithJira(ctx, ref, func(frozen env.Resolution, prompt string) ([]byte, string, error) {
-			return runner.EncodeWorkspaceAgentInput(runner.WorkspaceAgentInput{Resolution: frozen, Prompt: prompt, JiraEnabled: len(frozen.Manifest.MCP) == 1})
+		journal := workspace.New(b.db)
+		prepare := journal.PrepareAgentInputWithJira
+		if catalog != nil {
+			prepare = journal.PrepareAgentInputWithTextAndJira
+		}
+		input, e := prepare(ctx, ref, func(frozen env.Resolution, prompt string) ([]byte, string, error) {
+			texts, e := catalog.Load(frozen.Manifest)
+			if e != nil {
+				return nil, "", ErrDenied
+			}
+			return runner.EncodeWorkspaceAgentInput(runner.WorkspaceAgentInput{Resolution: frozen, Prompt: prompt, JiraEnabled: len(frozen.Manifest.MCP) == 1, TextAssets: texts})
 		}, func(tx *gorm.DB, scope model.Scope, frozen env.Resolution) error {
 			if len(frozen.Manifest.MCP) != 1 {
 				return ErrDenied
