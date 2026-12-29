@@ -170,7 +170,8 @@ installation:
   exercises actual private chart startup, route isolation and fail-closed
   same-schema rollback; the subsequent installed two-team test must also
   pass on the same candidate, with scoped real TLS OpenBao and synthetic
-  provider endpoints. The installed interruption/recovery gate remains separate.
+  provider endpoints, including exact installed worker interruption, distinct
+  successor and cleanup-only recovery after genuine lease expiry.
 - [ ] Reproduce the synthetic two-team scenario: distinct source repositories,
   approved profiles/models, Jira project rights and owner/team usage; fair
   scheduling, owner-only patches, cancellation before claim and no upstream
