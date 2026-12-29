@@ -188,6 +188,25 @@ func TestSharedTaskOwnership(t *testing.T) {
 		request(alice, a.ID, "GET", p, "", 200)
 		request(bob, a.ID, "GET", p, "", 404)
 	}
+	// The retained result UI discovers only the selected session's latest
+	// successful execution through this exact navigation query. Even with
+	// a guessed UUID, the second user cannot discover an execution ID.
+	resultQuery := path + "/Executions?" + (url.Values{"$filter": {"Status eq 'succeeded'"}, "$orderby": {"CreatedAt desc,ID desc"}, "$top": {"1"}}).Encode()
+	request(bob, a.ID, "GET", resultQuery, "", 404)
+	request(alice, b.ID, "GET", resultQuery, "", 404)
+	if err = db.Model(&model.Execution{}).Where("id = ?", execution.ID).Update("status", model.Succeeded).Error; err != nil {
+		t.Fatal(err)
+	}
+	found := request(alice, a.ID, "GET", resultQuery, "", 200)
+	var resultRows struct {
+		Value []model.Execution `json:"value"`
+	}
+	if err = json.Unmarshal(found.Body.Bytes(), &resultRows); err != nil || len(resultRows.Value) != 1 || resultRows.Value[0].ID != execution.ID || resultRows.Value[0].SessionID != sa.ID {
+		t.Fatalf("retained result execution lookup failed: %v %s", err, found.Body.String())
+	}
+	if err = db.Model(&model.Execution{}).Where("id = ?", execution.ID).Update("status", model.Queued).Error; err != nil {
+		t.Fatal(err)
+	}
 	request(alice, a.ID, "GET", "/odata/Sessions("+sb.ID.String()+")", "", 404)
 	request(alice, a.ID, "GET", "/odata/Sessions("+legacySession.ID.String()+")", "", 404)
 	request(alice, b.ID, "GET", path, "", 404)
