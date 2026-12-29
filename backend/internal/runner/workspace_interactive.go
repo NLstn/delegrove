@@ -168,3 +168,17 @@ func freshInteractivePaths(root, scratch string) bool {
 	entries, err := f.ReadDir(1)
 	return errors.Is(err, io.EOF) && len(entries) == 0
 }
+
+// StartReservedWorkspaceRuntime is the internal launcher entry for a
+// future separately provisioned interactive agent executable. The
+// caller must have verified the exact pin, isolated workload and
+// control-generated capabilities. Port 0 is for disposable qualification;
+// production must use the exact privately pinned numeric loopback port.
+// This function does not admit a task or prove terminal success.
+func StartReservedWorkspaceRuntime(ctx context.Context, in WorkspaceAgentInput, root, scratch, binary, origin, capability, password string, port int) (*privateWorkspaceInteractive, error) {
+	return startWorkspaceInteractive(ctx, in, root, scratch, binary, origin, capability, password, port)
+}
+
+func (r *privateWorkspaceInteractive) Origin() string        { return r.client.origin }
+func (r *privateWorkspaceInteractive) Stop()                 { r.stop() }
+func (r *privateWorkspaceInteractive) Done() <-chan struct{} { return r.done }
