@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	env "github.com/nlstn/delegrove/backend/internal/environment"
 	admission "k8s.io/api/admissionregistration/v1"
 	auth "k8s.io/api/authentication/v1"
 	core "k8s.io/api/core/v1"
@@ -86,6 +87,10 @@ func TestWorkspaceRuntimeAdmissionPinned(t *testing.T) {
 // exact disposable GitHub-hosted kind fixture. All Pods in this test remain
 // gated, or use dry run, and all identities/credentials are synthetic.
 func TestWorkspaceRuntimeAdmissionAPIServer(t *testing.T) {
+	t.Run("one-shot", func(t *testing.T) { testWorkspaceRuntimeAdmissionAPIServer(t, false) })
+	t.Run("interactive", func(t *testing.T) { testWorkspaceRuntimeAdmissionAPIServer(t, true) })
+}
+func testWorkspaceRuntimeAdmissionAPIServer(t *testing.T, private bool) {
 	path := os.Getenv("DELEGROVE_TEST_KUBECONFIG")
 	expectedContext := "delegrove-local-envtest"
 	hosted := false
@@ -172,7 +177,13 @@ func TestWorkspaceRuntimeAdmissionAPIServer(t *testing.T) {
 	must(e)
 	template := plan
 	template.ExecutionID, template.LaunchFence, template.SizeMiB = uuid.Nil, 0, 0
-	expected, e := WorkspaceRuntimeAdmissionObjects(policy, testRuntimeImages(), template, control.Name, control.UID, trustedNS, "probe")
+	images := testRuntimeImages()
+	if private {
+		images.RunMode = env.WorkspaceInteractiveV1
+		images.InteractiveInstallation = "sha256:" + strings.Repeat("a", 64)
+		images.InteractiveIssuerDigest = strings.Repeat("d", 64)
+	}
+	expected, e := WorkspaceRuntimeAdmissionObjects(policy, images, template, control.Name, control.UID, trustedNS, "probe")
 	must(e)
 	for _, o := range expected {
 		switch v := o.(type) {
@@ -256,6 +267,13 @@ func TestWorkspaceRuntimeAdmissionAPIServer(t *testing.T) {
 	agentPolicy := WorkspaceAgentPolicy{Sandbox: policy, AgentImage: "registry.example.test/delegrove/agent@sha256:" + strings.Repeat("b", 64), BridgeImage: "registry.example.test/delegrove/bridge@sha256:" + strings.Repeat("c", 64), BrokerOrigin: "https://10.42.0.4:8443", ModelAlias: "small", ManifestDigest: "sha256:" + strings.Repeat("d", 64), InputDigest: strings.Repeat("e", 64)}
 	pod, e := BuildWorkspaceAgentPod(agentPolicy, a, plan, bound)
 	must(e)
+	legacyPod := pod.DeepCopy()
+	if private {
+		a.CPUMilli = 500
+		agentPolicy.RunMode = env.WorkspaceInteractiveV1
+		pod, e = BuildWorkspaceInteractivePod(WorkspaceInteractivePolicy{WorkspaceAgentPolicy: agentPolicy, Installation: images.InteractiveInstallation, InteractiveIssuerDigest: images.InteractiveIssuerDigest}, a, plan, bound)
+		must(e)
+	}
 	transferPolicy := WorkspaceTransferPolicy{Sandbox: policy, HelperImage: "registry.example.test/delegrove/transfer@sha256:" + strings.Repeat("f", 64), BrokerOrigin: "https://10.42.0.4:9443"}
 	stage, e := BuildWorkspaceTransferPod(transferPolicy, a, plan, bound, "stage")
 	must(e)
@@ -284,6 +302,15 @@ func TestWorkspaceRuntimeAdmissionAPIServer(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), reason) {
 			t.Fatalf("expected actual admission denial %q: %v", reason, err)
 		}
+	}
+	if private {
+		deny(agent, legacyPod, "container requests violate isolation constraints")
+		wrongIssuer := pod.DeepCopy()
+		wrongIssuer.Annotations["delegrove.io/interactive-issuer-digest"] = strings.Repeat("0", 64)
+		deny(agent, wrongIssuer, "storage, credential projection or phase shape")
+		wrongMode := pod.DeepCopy()
+		delete(wrongMode.Annotations, "delegrove.io/agent-run-mode")
+		deny(agent, wrongMode, "storage, credential projection or phase shape")
 	}
 	bad := pod.DeepCopy()
 	// Coherent name/label replacement, including all references, defeats
@@ -358,7 +385,11 @@ func TestWorkspaceRuntimeAdmissionAPIServer(t *testing.T) {
 	bad.Spec.Containers[0].VolumeMounts[3].Name = "bridge-credentials"
 	deny(agent, bad, "storage, credential projection or phase shape")
 	bad = pod.DeepCopy()
-	bad.Spec.Containers[0].Env[3].ValueFrom.SecretKeyRef.Name = "foreign-secret"
+	if private {
+		bad.Spec.Containers[0].Env = append(bad.Spec.Containers[0].Env, core.EnvVar{Name: "UNAPPROVED", ValueFrom: &core.EnvVarSource{SecretKeyRef: &core.SecretKeySelector{LocalObjectReference: core.LocalObjectReference{Name: bad.Name + "-agent"}, Key: "native-password"}}})
+	} else {
+		bad.Spec.Containers[0].Env[3].ValueFrom.SecretKeyRef.Name = "foreign-secret"
+	}
 	deny(agent, bad, "container requests violate isolation constraints")
 	deny(transfer, pod.DeepCopy(), "exact named authorization")
 	deny(probe, pod.DeepCopy(), "exact named authorization")
@@ -386,6 +417,14 @@ func TestWorkspaceRuntimeAdmissionAPIServer(t *testing.T) {
 		t.Fatalf("image replacement not denied: %v", e)
 	}
 	secret := fixtureSecret(created, created.Name+"-agent", true, map[string][]byte{"broker-ca.pem": []byte("fixture"), "workload-cert.pem": []byte("fixture"), "workload-key.pem": []byte("fixture"), "broker-ticket": []byte("fixture"), "local-capability": []byte("fixture"), "input.json": []byte("fixture")})
+	if private {
+		if _, e = agent.CoreV1().Secrets(ns.Name).Create(ctx, secret, dry); e == nil || !strings.Contains(e.Error(), "immutable phase data") {
+			t.Fatal("one-shot secret accepted", e)
+		}
+		delete(secret.Data, "broker-ticket")
+		secret.Data["interactive-bearer"] = []byte("fixture")
+		secret.Data["native-password"] = []byte("fixture")
+	}
 	_, e = agent.CoreV1().Secrets(ns.Name).Create(ctx, secret, dry)
 	must(e)
 	foreign := secret.DeepCopy()
@@ -437,4 +476,54 @@ func testRuntimeSubject(t *testing.T, ctx context.Context, admin *kubernetes.Cli
 		t.Fatal(e)
 	}
 	return client
+}
+
+func TestWorkspaceInteractiveRuntimeAdmissionPinned(t *testing.T) {
+	p := capabilityFixture(t)
+	p.Workspace.NamespaceUID = types.UID(uuid.NewString())
+	template := p.Workspace
+	template.ExecutionID, template.LaunchFence, template.SizeMiB = uuid.Nil, 0, 0
+	policy := testPolicy()
+	policy.Namespace = template.Namespace
+	images := testRuntimeImages()
+	legacy, e := WorkspaceRuntimeAdmissionObjects(policy, images, template, p.ControlNamespace, p.ControlNamespaceUID, "trusted-control", "probe")
+	if e != nil {
+		t.Fatal(e)
+	}
+	images.RunMode = env.WorkspaceInteractiveV1
+	if _, e = WorkspaceRuntimeAdmissionObjects(policy, images, template, p.ControlNamespace, p.ControlNamespaceUID, "trusted-control", "probe"); e == nil {
+		t.Fatal("unbound interactive guard")
+	}
+	images.InteractiveInstallation = "sha256:" + strings.Repeat("2", 64)
+	images.InteractiveIssuerDigest = strings.Repeat("1", 64)
+	dedicated, e := WorkspaceRuntimeAdmissionObjects(policy, images, template, p.ControlNamespace, p.ControlNamespaceUID, "trusted-control", "probe")
+	if e != nil {
+		t.Fatal(e)
+	}
+	expressions := func(objects []runtime.Object) string {
+		var out string
+		for _, o := range objects {
+			if x, ok := o.(*admission.ValidatingAdmissionPolicy); ok {
+				for _, v := range x.Spec.Validations {
+					out += v.Expression + "\n"
+				}
+			}
+		}
+		return out
+	}
+	old, now := expressions(legacy), expressions(dedicated)
+	for _, value := range []string{"/interactive-agent", "/interactive-bridge", "interactive-bearer", "native-password", images.InteractiveIssuerDigest, images.InteractiveInstallation} {
+		if strings.Contains(old, value) || !strings.Contains(now, value) {
+			t.Fatal("wrong isolated guard projection", value)
+		}
+	}
+	for _, value := range []string{"/workspace-agent", "/inference-bridge", "broker-ticket", "DELEGROVE_INFERENCE_TOKEN"} {
+		if !strings.Contains(old, value) || strings.Contains(now, value) {
+			t.Fatal("one-shot authority in reserved guard", value)
+		}
+	}
+	images.RunMode = ""
+	if images.Validate(policy.ProbeImage) == nil {
+		t.Fatal("legacy allowed interactive pin")
+	}
 }
