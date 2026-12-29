@@ -234,8 +234,14 @@ cleanup and exactly-once usage for that execution, with no collected patch.
 It checks that Alice's previous patch is inaccessible and Bob's is still
 accessible, and adds three distinct runsc identities for the aborted task.
 A separate local TLS regression tests cancellation of the held stream.
-Currently a platform-wide access revision conservatively invalidates
-preexisting execution tickets for every team; fresh authorized tickets
-remain possible for unaffected members. Scope-specific invalidation is
-a future availability improvement, not a reason to weaken the guard.
+Access changes are serialized by the global policy lock, but credential
+and workspace authorization compare the durable maximum of global,
+account and membership epochs. An unrelated role or quota change and
+a continuously valid OIDC renewal must not interrupt another session.
+The live fixture requires an actual heartbeat and held gateway request
+to survive an unrelated team role change before revoking the active
+owner. Local TLS tests also prove that another team's prior ticket
+remains authorized and a removed/re-added membership cannot revive an
+old ticket. Tests cover no-op mapped login, expiry/renewal, suspension,
+global mapping transitions, migration fencing and read-only epoch grants.
 Worker interruption remains a separate pilot gate.
