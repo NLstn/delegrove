@@ -30,6 +30,8 @@ type Membership struct {
 }
 
 // AccessPolicy is a single row that serializes changes to effective access.
+// Revision is the shared monotonic sequence for stamping private scope
+// epochs, not itself an execution authorization epoch.
 type AccessPolicy struct {
 	ID          uint   `gorm:"primaryKey;autoIncrement:false"`
 	Revision    uint64 `gorm:"not null"`
