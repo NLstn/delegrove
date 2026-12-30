@@ -125,3 +125,28 @@ for role,pod in interactive_pods.items():
 assert {d['spec']['podSelector']['matchLabels']['app.kubernetes.io/component']:d['spec'] for d in interactive if d['kind']=='NetworkPolicy'}==policies
 render('--set','agentRunMode=unsupported',success=False)
 print('Reserved interactive chart mode is explicit; network and credential boundaries unchanged')
+
+# Owner management is a fourth isolated TCP service; neither the ordinary
+# runner paths nor the worker receive the management route or credentials.
+management = (
+    '--set', 'ownerManagement.enabled=true',
+    '--set', 'ownerManagement.serviceIP=10.96.1.41',
+    '--set', 'ownerManagement.apiNamespace=delegrove-preview-fixture',
+    '--set', 'ownerManagement.apiRelease=preview',
+)
+render(*management, success=False)
+with_management = render('--set', 'agentRunMode=interactive-v1', '--set', 'control.textCatalogSecretRef=', *management)
+management_service = next(d for d in with_management if d['kind']=='Service' and d['metadata']['name'].endswith('-owner-management'))
+assert management_service['spec']['clusterIP']=='10.96.1.41'
+assert management_service['spec']['ports']==[{'name':'owner-management','port':9445,'targetPort':'owner-management'}]
+mpods={d['spec']['template']['metadata']['labels']['app.kubernetes.io/component']:d['spec']['template']['spec'] for d in with_management if d['kind']=='Deployment'}
+assert any(x['containerPort']==9445 for x in mpods['control']['containers'][0]['ports'])
+assert any(x['name']=='DELEGROVE_OWNER_MANAGEMENT_ORIGIN' and x['value']=='https://10.96.1.41:9445' for x in mpods['control']['initContainers'][0]['env'])
+assert not any(x['name']=='DELEGROVE_OWNER_MANAGEMENT_ORIGIN' for x in mpods['worker']['initContainers'][0]['env'])
+policies={d['metadata']['name']:d['spec'] for d in with_management if d['kind']=='NetworkPolicy'}
+control_policy=policies['fixture-private-control']
+ingress=[r for r in control_policy['ingress'] if {'port':9445,'protocol':'TCP'} in r['ports']]
+assert len(ingress)==1 and ingress[0]['from']==[{'namespaceSelector':{'matchLabels':{'kubernetes.io/metadata.name':'delegrove-preview-fixture'}},'podSelector':{'matchLabels':{'app.kubernetes.io/name':'delegrove','app.kubernetes.io/instance':'preview','app.kubernetes.io/component':'api'}}}]
+assert '9445' not in str(policies['fixture-private-worker'])
+render('--set', 'agentRunMode=interactive-v1', '--set', 'control.textCatalogSecretRef=', *management, '--set', 'ownerManagement.apiNamespace=delegrove-gateways-fixture', success=False)
+render('--set', 'agentRunMode=interactive-v1', '--set', 'control.textCatalogSecretRef=', *management, '--set', 'ownerManagement.serviceIP=10.96.1.40', success=False)
