@@ -31,6 +31,8 @@ const (
 	DecidePermissionPath   = "/internal/management/v1/decide-permission"
 	FinishStatusPath       = "/internal/management/v1/finish-status"
 	FinishPath             = "/internal/management/v1/finish"
+	SuspendPath            = "/internal/management/v1/suspend"
+	ResumePath             = "/internal/management/v1/resume"
 	MaxBody                = 512 << 10
 	Lifetime               = 100 * time.Second
 )
@@ -40,7 +42,7 @@ var ErrDenied = errors.New("private management authorization denied")
 
 func ValidPath(path string) bool {
 	switch path {
-	case ReplayPath, MessagePath, MessageStatusPath, PendingPermissionsPath, ReadPermissionPath, DecidePermissionPath, FinishStatusPath, FinishPath:
+	case ReplayPath, MessagePath, MessageStatusPath, PendingPermissionsPath, ReadPermissionPath, DecidePermissionPath, FinishStatusPath, FinishPath, SuspendPath, ResumePath:
 		return true
 	}
 	return false

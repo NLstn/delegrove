@@ -154,6 +154,16 @@ func TestBrokerGitHubWorkspaceStageMTLSHandoff(t *testing.T) {
 	if f.reads.Load() != before {
 		t.Fatal("unauthorized requests accessed provider")
 	}
+	// Disposable migration-owner fixture simulates a mistakenly admitted
+	// ordinary stage for a later execution. It must not read Git source
+	// or fall back to the original tree until resume is qualified.
+	predecessor := model.Execution{ID: uuid.New(), SessionID: ref.SessionID, OwnerID: &f.f.alice.Owner, TeamID: &f.f.alice.Team, Status: model.Suspended}
+	f.mutate(t, func(tx *gorm.DB) error { return tx.Create(&predecessor).Error })
+	do(client, "GET", workspaceStagePath, "", 403)
+	if f.reads.Load() != before {
+		t.Fatal("unqualified resume read upstream source")
+	}
+	f.mutate(t, func(tx *gorm.DB) error { return tx.Delete(&predecessor).Error })
 	res, e := client.Get(s.URL + workspaceStagePath)
 	if e != nil {
 		t.Fatal(e)

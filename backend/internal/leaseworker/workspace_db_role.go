@@ -27,9 +27,13 @@ func CheckWorkspaceWorkerRole(ctx context.Context, db *gorm.DB) error {
       FROM pg_roles WHERE rolname = current_user`).Scan(&acceptable).Error; e != nil || !acceptable {
 		return denied
 	}
+	var resumeAllowed bool
+	if e := tx.Raw("SELECT has_function_privilege(current_user, 'prepare_interactive_resume_execution(uuid,uuid,text)', 'EXECUTE') OR has_function_privilege(current_user, 'admit_interactive_resume_execution(uuid,uuid,text)', 'EXECUTE')").Scan(&resumeAllowed).Error; e != nil || resumeAllowed {
+		return denied
+	}
 	// Require that the new schema actually exists and reject grants even
 	// when the private tables happen to be empty.
-	private := []string{"credentials", "browser_sessions", "management_login_sessions", "login_attempts", "access_events", "connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "mcp_invocations", "execution_artifacts", "interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_native_checkpoints", "interactive_suspend_intents", "interactive_workspace_checkpoints", "interactive_finishes", "source_stage_receipts", "workspace_capability_grants"}
+	private := []string{"credentials", "browser_sessions", "management_login_sessions", "login_attempts", "access_events", "connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "mcp_invocations", "execution_artifacts", "interactive_cursors", "interactive_segment_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_native_checkpoints", "interactive_suspend_intents", "interactive_resume_intents", "interactive_resume_deliveries", "interactive_resume_delivery_sents", "interactive_resume_import_proofs", "interactive_resume_activation_proofs", "interactive_workspace_checkpoints", "interactive_finishes", "source_stage_receipts", "workspace_capability_grants"}
 	for _, table := range private {
 		var broad bool
 		e := tx.Raw(`SELECT has_any_column_privilege(current_user, ?, 'SELECT, INSERT, UPDATE, REFERENCES') OR
@@ -39,7 +43,7 @@ func CheckWorkspaceWorkerRole(ctx context.Context, db *gorm.DB) error {
 		}
 	}
 	// Only read the immutable nonsecret, control-authored lifecycle proofs.
-	for _, table := range []string{"interactive_finish_proofs", "interactive_suspend_stop_proofs"} {
+	for _, table := range []string{"interactive_finish_proofs", "interactive_suspend_stop_proofs", "interactive_workspace_checkpoint_proofs", "workspace_resume_plan_pins", "workspace_resume_admissions"} {
 		var broadProof bool
 		if e := tx.Raw(`SELECT has_any_column_privilege(current_user, ?, 'INSERT,UPDATE,REFERENCES') OR has_table_privilege(current_user,?,'DELETE,TRUNCATE,TRIGGER') OR NOT has_table_privilege(current_user,?,'SELECT')`, table, table, table).Scan(&broadProof).Error; e != nil || broadProof {
 			return denied
@@ -56,7 +60,7 @@ func CheckWorkspaceWorkerRole(ctx context.Context, db *gorm.DB) error {
 		{"access_policies", "group_policy", "SELECT, UPDATE"},
 		{"execution_workspaces", "agent_input_digest", "UPDATE"}, {"execution_workspaces", "agent_run_mode", "UPDATE"}, {"execution_workspaces", "agent_jira_enabled", "UPDATE"}, {"execution_workspaces", "stage_sender_digest", "UPDATE"},
 		{"execution_workspaces", "stage_receiver_digest", "UPDATE"}, {"execution_workspaces", "collector_digest", "UPDATE"},
-		{"execution_workspaces", "artifact_id", "UPDATE"}, {"execution_workspaces", "artifact_digest", "UPDATE"},
+		{"execution_workspaces", "artifact_id", "UPDATE"}, {"execution_workspaces", "artifact_digest", "UPDATE"}, {"execution_workspaces", "suspend_verified_at", "UPDATE"}, {"execution_workspaces", "suspend_receipt_tag", "UPDATE"},
 		{"execution_workspaces", "finalized_at", "UPDATE"}, {"execution_workspaces", "plan_digest", "UPDATE"},
 		{"workspace_phases", "credential_digest", "UPDATE"}, {"workspace_phases", "credential_issued_at", "UPDATE"},
 		{"workspace_phases", "credential_expires_at", "UPDATE"}, {"workspace_phases", "plan_digest", "UPDATE"},

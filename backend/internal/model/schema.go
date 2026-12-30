@@ -10,7 +10,7 @@ import (
 // ManagedSchemaRevision is the deployment schema contract. Bump it with every
 // incompatible or additive PostgreSQL model change after the pilot baseline.
 // A migration job owns DDL; the API only reads the committed revision.
-const ManagedSchemaRevision = 15
+const ManagedSchemaRevision = 28
 
 type schemaRevision struct {
 	ID       int `gorm:"primaryKey;autoIncrement:false"`
@@ -49,7 +49,7 @@ func MigrateManaged(db *gorm.DB) error {
 		}
 		// The private checkpoint tables remain unavailable to PUBLIC. The control
 		// role has only the explicit independently checked grants.
-		if err := tx.Exec("REVOKE ALL ON interactive_native_checkpoints, interactive_suspend_intents, interactive_workspace_checkpoints, interactive_suspend_stop_proofs FROM PUBLIC").Error; err != nil {
+		if err := tx.Exec("REVOKE ALL ON interactive_cursors, interactive_segment_cursors, interactive_native_checkpoints, interactive_suspend_intents, interactive_resume_intents, interactive_resume_deliveries, interactive_resume_delivery_sents, interactive_resume_import_proofs, interactive_resume_activation_proofs, interactive_workspace_checkpoints, interactive_suspend_stop_proofs, interactive_workspace_checkpoint_proofs, workspace_resume_plan_pins, workspace_resume_admissions FROM PUBLIC").Error; err != nil {
 			return ErrManagedSchema
 		}
 		// Perform the legacy binding exactly once; a later retention
@@ -58,6 +58,17 @@ func MigrateManaged(db *gorm.DB) error {
 			if err := bindLegacyInteractiveCursors(tx); err != nil {
 				return ErrManagedSchema
 			}
+		}
+		if previousRevision < 19 {
+			if err := migrateInteractiveSegments(tx); err != nil {
+				return ErrManagedSchema
+			}
+		}
+		if err := migrateResumePreparation(tx); err != nil {
+			return ErrManagedSchema
+		}
+		if err := migrateResumeAdmission(tx); err != nil {
+			return ErrManagedSchema
 		}
 		if err := migrateManagementLoginView(tx); err != nil {
 			return ErrManagedSchema
@@ -97,8 +108,6 @@ func CheckManagedRuntimeRole(db *gorm.DB) error {
    AND NOT has_schema_privilege(current_user,current_schema(),'CREATE')
    AND NOT has_any_column_privilege(current_user,'schema_revisions','INSERT,UPDATE,REFERENCES')
    AND NOT has_table_privilege(current_user,'schema_revisions','DELETE,TRUNCATE,TRIGGER')
-   AND NOT has_any_column_privilege(current_user,'interactive_workspace_checkpoints','SELECT,INSERT,UPDATE,REFERENCES')
-   AND NOT has_table_privilege(current_user,'interactive_workspace_checkpoints','DELETE,TRUNCATE,TRIGGER')
    FROM pg_roles WHERE rolname=current_user`).Scan(&acceptable).Error
 	if err != nil || !acceptable {
 		return errors.New("managed runtime requires a dedicated non-DDL PostgreSQL role")
@@ -113,7 +122,11 @@ func CheckManagedManagementRole(db *gorm.DB) error {
 	if err := CheckManagedRuntimeRole(db); err != nil {
 		return err
 	}
-	for _, table := range []string{"interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_finishes", "interactive_finish_proofs", "interactive_native_checkpoints", "interactive_suspend_intents", "interactive_suspend_stop_proofs", "management_login_sessions"} {
+	var resumeAllowed bool
+	if err := db.Raw("SELECT has_function_privilege(current_user, 'prepare_interactive_resume_execution(uuid,uuid,text)', 'EXECUTE') OR has_function_privilege(current_user, 'admit_interactive_resume_execution(uuid,uuid,text)', 'EXECUTE')").Scan(&resumeAllowed).Error; err != nil || resumeAllowed {
+		return errors.New("managed management API must not prepare private resume executions")
+	}
+	for _, table := range []string{"interactive_cursors", "interactive_segment_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_finishes", "interactive_finish_proofs", "interactive_native_checkpoints", "interactive_suspend_intents", "interactive_resume_intents", "interactive_resume_deliveries", "interactive_resume_delivery_sents", "interactive_resume_import_proofs", "interactive_resume_activation_proofs", "workspace_resume_plan_pins", "workspace_resume_admissions", "interactive_suspend_stop_proofs", "interactive_workspace_checkpoints", "interactive_workspace_checkpoint_proofs", "management_login_sessions"} {
 		var allowed bool
 		if err := db.Raw(`SELECT has_any_column_privilege(current_user, ?, 'SELECT,INSERT,UPDATE,REFERENCES') OR has_table_privilege(current_user, ?, 'DELETE,TRUNCATE,TRIGGER')`, table, table).Scan(&allowed).Error; err != nil || allowed {
 			return errors.New("managed management API must not have private interactive journal access")

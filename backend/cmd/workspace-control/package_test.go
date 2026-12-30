@@ -14,12 +14,14 @@ import (
 )
 
 func TestPreparePrivateControlPackage(t *testing.T) {
-	t.Run("one-shot", func(t *testing.T) { testPreparePrivateControlPackage(t, false, false) })
-	t.Run("interactive", func(t *testing.T) { testPreparePrivateControlPackage(t, true, false) })
-	t.Run("interactive-management", func(t *testing.T) { testPreparePrivateControlPackage(t, true, true) })
+	t.Run("one-shot", func(t *testing.T) { testPreparePrivateControlPackage(t, false, false, false) })
+	t.Run("interactive", func(t *testing.T) { testPreparePrivateControlPackage(t, true, false, false) })
+	t.Run("interactive-management", func(t *testing.T) { testPreparePrivateControlPackage(t, true, true, false) })
+	t.Run("restorable-management", func(t *testing.T) { testPreparePrivateControlPackage(t, true, true, true) })
 }
-func testPreparePrivateControlPackage(t *testing.T, private, management bool) {
+func testPreparePrivateControlPackage(t *testing.T, private, management, restorable bool) {
 	c := fixtureConfig(t)
+	c.RestoredInteractive = restorable
 	source, parent := t.TempDir(), t.TempDir()
 	dest := filepath.Join(parent, "files")
 	c.Controller = fixtureServer(t, t.TempDir(), "packaged-controller", "127.0.0.1:9444", "https://10.96.1.40:9444", "10.96.1.40")
@@ -93,12 +95,26 @@ func testPreparePrivateControlPackage(t *testing.T, private, management bool) {
 			}
 		}
 	}
-	must(t, preparePackage(source, parent, "", "10.244.1.2", c.HostObservations, c.TransferParent, c.Controller.Origin, "delegrove-gateways", endpoints, expectedMode, managementOrigin))
+	flag := ""
+	if restorable {
+		flag = "1"
+	}
+	wrongFlag := "1"
+	if restorable {
+		wrongFlag = ""
+	}
+	if e = preparePackage(source, parent, "", "10.244.1.2", c.HostObservations, c.TransferParent, c.Controller.Origin, "delegrove-gateways", endpoints, expectedMode, managementOrigin, wrongFlag); e == nil {
+		t.Fatal("mismatched restore flag accepted")
+	}
+	must(t, preparePackage(source, parent, "", "10.244.1.2", c.HostObservations, c.TransferParent, c.Controller.Origin, "delegrove-gateways", endpoints, expectedMode, managementOrigin, flag))
 
 	staged, e := readConfig(filepath.Join(dest, "config.json"))
 	must(t, e)
 	if staged.Controller.Address != "10.244.1.2:9444" || staged.Transfer.Address != "10.244.1.2:9443" || staged.Inference.Address != "10.244.1.2:8443" || staged.Controller.Origin != c.Controller.Origin || staged.ExpectedBinding != c.ExpectedBinding {
 		t.Fatal("unexpected bind/identity change")
+	}
+	if staged.RestoredInteractive != restorable {
+		t.Fatal("restore option lost")
 	}
 	if management && (staged.OwnerManagement == nil || staged.OwnerManagement.Listener.Address != "10.244.1.2:9445" || staged.OwnerManagement.Listener.Origin != managementOrigin) {
 		t.Fatal("management bind incorrect")

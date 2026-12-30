@@ -179,3 +179,24 @@ func (c *Client) Finish(ctx context.Context, l model.ManagementLogin, s Scope, r
 	}
 	return out, nil
 }
+
+func (c *Client) Suspend(ctx context.Context, l model.ManagementLogin, s Scope, ready, id uuid.UUID) (SuspendAccepted, error) {
+	var out SuspendAccepted
+	if e := c.call(ctx, l, s, SuspendPath, FinishRequest{ReadyID: ready, ID: id}, &out); e != nil {
+		return SuspendAccepted{}, e
+	}
+	if !out.Valid(id) {
+		return SuspendAccepted{}, interactive.ErrUnavailable
+	}
+	return out, nil
+}
+func (c *Client) Resume(ctx context.Context, l model.ManagementLogin, s Scope, id uuid.UUID) (ResumeAccepted, error) {
+	var out ResumeAccepted
+	if e := c.call(ctx, l, s, ResumePath, IDRequest{ID: id}, &out); e != nil {
+		return ResumeAccepted{}, e
+	}
+	if !out.Valid(id, s.ExecutionID) {
+		return ResumeAccepted{}, interactive.ErrUnavailable
+	}
+	return out, nil
+}

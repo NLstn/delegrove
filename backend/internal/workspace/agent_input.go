@@ -112,6 +112,9 @@ func (j *Journal) prepareAgentInput(ctx context.Context, r Ref, encode AgentInpu
 		return out, ErrUncertain
 	}
 	e := j.transaction(ctx, r, true, func(l *locked) error {
+		if !l.initialExecution() {
+			return ErrStale
+		}
 		all, e := l.phases()
 		if e != nil {
 			return e

@@ -168,3 +168,9 @@ for bad in ('ownerManagement.clientSecretRef=test-api','ownerManagement.clientSe
     render(*owner,'--set',bad,success=False)
 render('--set','ownerManagement.serviceIP=10.96.1.41',success=False)
 print('Private owner management opt-in, exact control egress and client key isolation validated')
+
+render('--set','ownerManagement.restorable=true',success=False)
+restore_api=template(render(*owner,'--set','ownerManagement.restorable=true'),'api')
+restore_env={e['name']:e.get('value') for e in restore_api['containers'][0]['env']}
+assert restore_env['OWNER_MANAGEMENT_RESTORABLE']=='1' and restore_env['RUNNER_MODE']=='demo' and 'SHARED_EXECUTION_ADAPTER' not in restore_env
+assert 'OWNER_MANAGEMENT_RESTORABLE' not in menv

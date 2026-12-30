@@ -43,18 +43,43 @@ import (
 // grant persistence, real native GitHub fixture and encrypted journal. Its
 // synthetic reserved agent receipt is NOT an installed runtime attestation.
 func TestPrivateInteractiveSourceAuthorization(t *testing.T) {
-	t.Run("typed", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, "", false, false, false, false) })
+	t.Run("typed", func(t *testing.T) {
+		testPrivateInteractiveSourceAuthorization(t, "", false, false, false, false, false, false, false, false, false)
+	})
 	if binary := os.Getenv("DELEGROVE_TEST_OPENCODE"); binary != "" {
-		t.Run("native", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, binary, false, false, false, false) })
-		t.Run("lost-native-create", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, binary, true, false, false, false) })
-		t.Run("native-finish", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, binary, false, true, false, false) })
-		t.Run("native-process-loop", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, binary, false, true, true, false) })
+		t.Run("native", func(t *testing.T) {
+			testPrivateInteractiveSourceAuthorization(t, binary, false, false, false, false, false, false, false, false, false)
+		})
+		t.Run("lost-native-create", func(t *testing.T) {
+			testPrivateInteractiveSourceAuthorization(t, binary, true, false, false, false, false, false, false, false, false)
+		})
+		t.Run("native-finish", func(t *testing.T) {
+			testPrivateInteractiveSourceAuthorization(t, binary, false, true, false, false, false, false, false, false, false)
+		})
+		t.Run("native-process-loop", func(t *testing.T) {
+			testPrivateInteractiveSourceAuthorization(t, binary, false, true, true, false, false, false, false, false, false)
+		})
 	}
 }
 func TestPrivateInteractiveSourceSuspendCapture(t *testing.T) {
-	testPrivateInteractiveSourceAuthorization(t, "", false, false, false, true)
+	testPrivateInteractiveSourceAuthorization(t, "", false, false, false, true, false, false, false, false, false)
 }
-func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lostCreate, finishCase, processCase, suspendCase bool) {
+func TestPrivateInteractiveSourceSuspendTransferInterrupted(t *testing.T) {
+	testPrivateInteractiveSourceAuthorization(t, "", false, false, false, true, true, false, false, false, false)
+}
+func TestPrivateInteractiveSourceTypedRestore(t *testing.T) {
+	testPrivateInteractiveSourceAuthorization(t, "", false, false, false, true, false, true, false, false, false)
+}
+func TestPrivateRestoredIssuerRevokedBeforeDelivery(t *testing.T) {
+	testPrivateInteractiveSourceAuthorization(t, "", false, false, false, true, false, true, true, false, false)
+}
+func TestPrivateInteractiveResumeAdmission(t *testing.T) {
+	testPrivateInteractiveSourceAuthorization(t, "", false, false, false, true, false, false, false, true, false)
+}
+func TestPrivateInteractiveOwnerLifecycle(t *testing.T) {
+	testPrivateInteractiveSourceAuthorization(t, "", false, false, false, true, false, false, false, false, true)
+}
+func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lostCreate, finishCase, processCase, suspendCase, interruptTransfer, typedRestore, denyDelivery, admissionCase, managementCase bool) {
 	x := makeInferenceFixture(t)
 	x.f.b = x.broker
 	f := makeGitHubBrokerFixtureOn(t, x.f)
@@ -488,6 +513,12 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 	// reserved interactive runtime, source identity and restricted DB.
 	actual, e := b.newInteractiveWorkloadHandler(verifier, keys, journalKeys)
 	must(e)
+	if binary == "" && !suspendCase {
+		cipher, e := artifact.NewWorkspaceCheckpointCipher(artifact.ResultKeyring{Active: "result", Keys: map[string][]byte{"result": bytes.Repeat([]byte{39}, 32)}})
+		must(e)
+		actual, e = b.newResumeCapableInteractiveRuntimeHandler(verifier, &resumeStageKeys{runtime: keys, native: journalKeys, workspace: cipher})
+		must(e)
+	}
 	// Synthetic one-response loss hooks. Real typed handler is otherwise
 	// used unchanged. A lost receipt may be retried, never the native action.
 	var dropMessageReceipt, dropPermissionReceipt, dropCompletedReceipt, dropAdvanceReceipt, dropFinishReceipt, dropSuspendReceipt atomic.Bool
@@ -565,7 +596,36 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 	scope := interactive.Scope{SessionID: ref.SessionID, ExecutionID: ref.ExecutionID, OwnerID: f.f.alice.Owner, TeamID: f.f.alice.Team, Fence: ref.Fence}
 	ownerGuard := fixtureMessageOwner(scope)
 	if suspendCase {
-		testTypedSuspendCapture(t, bridge, journal, b, keys, ownerProof, scope, f, admin, &dropSuspendReceipt)
+		var lifecycle *managementNativeFixture
+		if managementCase && controlRole != "" {
+			lifecycle = setupManagementNativeFixture(t, admin, b, controlRole, ref.Binding, scope, f.f.bob, controllerCA, legacyCA, phaseCA, interactiveCA, keys, journalKeys)
+			if _, e := lifecycle.client.Resume(ctx, lifecycle.login, lifecycle.scope, uuid.New()); !errors.Is(e, interactive.ErrDenied) {
+				t.Fatal("live root resumed", e)
+			}
+		}
+		testTypedSuspendCapture(t, bridge, journal, b, keys, ownerProof, scope, f, admin, &dropSuspendReceipt, lifecycle)
+		// The provider receipt below is explicitly synthetic. All native
+		// proof persistence, source handoff, restricted worker and
+		// collector TLS roles are real; no Pod is claimed to have stopped.
+		var suspendProof model.InteractiveSuspendStopProof
+		must(admin.Take(&suspendProof, "execution_id = ?", ref.ExecutionID).Error)
+		terminal := time.UnixMilli(suspendProof.AuthorizedMillis + 1).UTC()
+		stop := kube.WorkspacePhaseStopReceipt{Handle: kube.Handle{Name: name, UID: types.UID(pod.String())}, PlanDigest: planDigest, Kind: kube.WorkspacePhaseTerminated, NodeName: "fixture-node", ContainerID: "synthetic-suspended-agent", SidecarDigest: strings.Repeat("b", 64), StartedAt: prior, FinishedAt: terminal, Phase: "Succeeded", Reason: "Completed"}
+		raw, _ := json.Marshal(stop)
+		sum := sha256.Sum256(raw)
+		stop.Digest = hex.EncodeToString(sum[:])
+		workerJournal := workspace.New(workerDB)
+		stopDigest, e := workerJournal.ObserveProviderStop(ctx, ref, id, stop)
+		must(e)
+		var lease model.WorkerLease
+		must(admin.Take(&lease, "execution_id = ?", ref.ExecutionID).Error)
+		if lease.Phase != workspace.Cleaning || lease.Result != model.Suspended || lease.EndReason != model.UsageSuspended {
+			t.Fatal("suspend did not enter separate cleaning state")
+		}
+		must(workerJournal.RequestPhaseSecretRemoval(ctx, ref, id, stop, agentSecret))
+		must(workerJournal.ObservePhaseSecretRemoved(ctx, ref, id, stop, agentSecret))
+		must(workerJournal.ObserveAbsent(ctx, ref, id, stopDigest))
+		testSuspendedFullTreeCollector(t, b, admin, workerJournal, ref, stage, stageBytes, transfer, phaseCA, phaseAuthority, controllerCA, keys, journalKeys, secrets, f, x, interruptTransfer, typedRestore, denyDelivery, admissionCase, lifecycle)
 		return
 	}
 	var management *managementNativeFixture

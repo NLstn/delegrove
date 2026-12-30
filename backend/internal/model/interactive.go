@@ -10,7 +10,7 @@ import (
 // authorization precede access to them. Never grant them to workloads, the
 // management API or the queue worker. Only the trusted control owns the
 // journal; an independent read service may be designed later.
-type InteractiveCursor struct {
+type LegacyInteractiveCursor struct {
 	SessionID uuid.UUID `gorm:"type:uuid;primaryKey"`
 	OwnerID   uuid.UUID `gorm:"type:uuid;not null"`
 	TeamID    uuid.UUID `gorm:"type:uuid;not null"`
@@ -23,6 +23,34 @@ type InteractiveCursor struct {
 	ReplayFloor         int64      `gorm:"not null;check:interactive_cursor_floor,replay_floor >= 0"`
 	LastCommandSequence int64      `gorm:"not null;default:0;check:interactive_cursor_command,last_command_sequence >= 0"`
 }
+
+// LegacyInteractiveCursor preserves the revision-18 session cursor as an
+// immutable migration witness. Runtime control may only read it to refuse
+// a new history for an old or quarantined session.
+func (LegacyInteractiveCursor) TableName() string { return "interactive_cursors" }
+
+// InteractiveCursor is the exact execution segment cursor. Its immutable
+// start offsets keep session-global event/command IDs monotonic, while
+// retention can advance only the segment's own replay floor. Only the
+// first segment can currently be created by normal journal entry points.
+// A successor requires a separate qualified admission transaction.
+type InteractiveCursor struct {
+	ExecutionID            *uuid.UUID `gorm:"type:uuid;primaryKey;not null;check:interactive_segment_execution,execution_id IS NOT NULL AND fence > 0"`
+	SessionID              uuid.UUID  `gorm:"type:uuid;not null;uniqueIndex:idx_interactive_segment_ordinal,priority:1"`
+	OwnerID                uuid.UUID  `gorm:"type:uuid;not null"`
+	TeamID                 uuid.UUID  `gorm:"type:uuid;not null"`
+	Fence                  int64      `gorm:"not null"`
+	Ordinal                int64      `gorm:"not null;default:1;uniqueIndex:idx_interactive_segment_ordinal,priority:2;check:interactive_segment_lineage,(ordinal = 1 AND predecessor_execution_id IS NULL AND checkpoint_id IS NULL AND origin_sequence = 0 AND origin_command_sequence = 0) OR (ordinal > 1 AND predecessor_execution_id IS NOT NULL AND checkpoint_id IS NOT NULL AND predecessor_execution_id <> execution_id)"`
+	PredecessorExecutionID *uuid.UUID `gorm:"type:uuid;uniqueIndex"`
+	CheckpointID           *uuid.UUID `gorm:"type:uuid;uniqueIndex"`
+	OriginSequence         int64      `gorm:"not null;default:0;check:interactive_segment_event_range,origin_sequence >= 0 AND replay_floor >= origin_sequence AND last_sequence >= replay_floor"`
+	OriginCommandSequence  int64      `gorm:"not null;default:0;check:interactive_segment_command_range,origin_command_sequence >= 0 AND last_command_sequence >= origin_command_sequence"`
+	LastSequence           int64      `gorm:"not null"`
+	ReplayFloor            int64      `gorm:"not null"`
+	LastCommandSequence    int64      `gorm:"not null;default:0"`
+}
+
+func (InteractiveCursor) TableName() string { return "interactive_segment_cursors" }
 
 type InteractiveEvent struct {
 	SessionID     uuid.UUID `gorm:"type:uuid;primaryKey"`
@@ -270,8 +298,8 @@ func (InteractiveSuspendIntent) String() string   { return "[private suspend int
 func (InteractiveSuspendIntent) GoString() string { return "[private suspend intent]" }
 
 // InteractiveWorkspaceCheckpoint is an inactive encrypted full-tree
-// candidate, independent from public reviewable artifacts. Only migration
-// owners currently access this table. It cannot prove stopped/reclaimed
+// candidate, independent from public reviewable artifacts. Only trusted
+// control may read or insert it. It cannot prove stopped/reclaimed
 // evidence, release quota or authorize restoration by itself.
 type InteractiveWorkspaceCheckpoint struct {
 	ExecutionID     uuid.UUID `gorm:"type:uuid;primaryKey" json:"-"`
@@ -286,6 +314,12 @@ type InteractiveWorkspaceCheckpoint struct {
 	ExpiresMillis   int64     `gorm:"not null;index;check:interactive_tree_expiry,expires_millis>created_millis AND expires_millis-created_millis<=604800000" json:"-"`
 	CipherBytes     int64     `gorm:"not null;check:interactive_tree_size,cipher_bytes>0 AND cipher_bytes<=33554496 AND cipher_bytes=length(ciphertext)" json:"-"`
 	Ciphertext      []byte    `gorm:"not null" json:"-"`
+	// The separate bounded encrypted transfer manifest permits fresh
+	// settlement/restore to recover the result proof without trusting a
+	// client or indexing plaintext tree hashes. Legacy rows remain
+	// deliberately unqualified (empty manifest), never backfilled.
+	ManifestBytes      int64  `gorm:"not null;default:0;check:interactive_tree_manifest_size,manifest_bytes>=0 AND manifest_bytes<=512 AND (manifest_bytes=0 OR manifest_bytes=length(manifest_ciphertext))" json:"-"`
+	ManifestCiphertext []byte `json:"-"`
 }
 
 func (InteractiveWorkspaceCheckpoint) String() string {
@@ -321,3 +355,64 @@ type InteractiveSuspendStopProof struct {
 
 func (InteractiveSuspendStopProof) String() string   { return "[private suspend stop authorization]" }
 func (InteractiveSuspendStopProof) GoString() string { return "[private suspend stop authorization]" }
+
+// InteractiveWorkspaceCheckpointProof is an immutable non-plaintext
+// receipt for a sealed full-tree candidate and exact collector transfer.
+// It does not by itself prove actual provider termination/reclamation,
+// successful suspension, or authorization to resume.
+type InteractiveWorkspaceCheckpointProof struct {
+	ExecutionID      uuid.UUID `gorm:"type:uuid;primaryKey" json:"-"`
+	SessionID        uuid.UUID `gorm:"type:uuid;not null;index" json:"-"`
+	OwnerID          uuid.UUID `gorm:"type:uuid;not null" json:"-"`
+	TeamID           uuid.UUID `gorm:"type:uuid;not null" json:"-"`
+	Fence            int64     `gorm:"not null;check:interactive_tree_proof_fence,fence>0" json:"-"`
+	GrantGeneration  uuid.UUID `gorm:"type:uuid;not null;uniqueIndex" json:"-"`
+	CheckpointID     uuid.UUID `gorm:"type:uuid;not null;uniqueIndex" json:"-"`
+	KeyID            string    `gorm:"size:64;not null" json:"-"`
+	CollectorDigest  string    `gorm:"size:64;not null" json:"-"`
+	TerminalDigest   string    `gorm:"size:64;not null" json:"-"`
+	ReservationTag   string    `gorm:"size:64;not null" json:"-"`
+	NativeContentTag string    `gorm:"size:64;not null" json:"-"`
+	ReceiptTag       string    `gorm:"size:64;not null" json:"-"`
+	CreatedMillis    int64     `gorm:"not null;check:interactive_tree_proof_created,created_millis>0" json:"-"`
+	ExpiresMillis    int64     `gorm:"not null;check:interactive_tree_proof_expiry,expires_millis>created_millis AND expires_millis-created_millis<=604800000" json:"-"`
+}
+
+func (InteractiveWorkspaceCheckpointProof) String() string {
+	return "[private sealed workspace checkpoint proof]"
+}
+func (InteractiveWorkspaceCheckpointProof) GoString() string {
+	return "[private sealed workspace checkpoint proof]"
+}
+
+// InteractiveResumeIntent reserves exactly one possible successor to a
+// qualified, reclaimed suspension. It does not create an execution,
+// renew an old grant, reserve compute, or authorize a runner. The trusted
+// control must independently requalify the retained evidence and current
+// policy before any later admission. The row is immutable and private.
+type InteractiveResumeIntent struct {
+	PredecessorExecutionID uuid.UUID `gorm:"type:uuid;primaryKey" json:"-"`
+	SuccessorExecutionID   uuid.UUID `gorm:"type:uuid;not null;uniqueIndex;check:interactive_resume_successor,successor_execution_id <> predecessor_execution_id" json:"-"`
+	SessionID              uuid.UUID `gorm:"type:uuid;not null;index" json:"-"`
+	OwnerID                uuid.UUID `gorm:"type:uuid;not null" json:"-"`
+	TeamID                 uuid.UUID `gorm:"type:uuid;not null" json:"-"`
+	PredecessorFence       int64     `gorm:"not null;check:interactive_resume_fence,predecessor_fence > 0" json:"-"`
+	GrantGeneration        uuid.UUID `gorm:"type:uuid;not null;uniqueIndex" json:"-"`
+	CheckpointID           uuid.UUID `gorm:"type:uuid;not null;uniqueIndex" json:"-"`
+	RequestID              uuid.UUID `gorm:"type:uuid;not null;uniqueIndex" json:"-"`
+	SegmentOrdinal         int64     `gorm:"not null;check:interactive_resume_ordinal,segment_ordinal > 0" json:"-"`
+	EventSequence          int64     `gorm:"not null;check:interactive_resume_event,event_sequence >= 0" json:"-"`
+	CommandSequence        int64     `gorm:"not null;check:interactive_resume_command,command_sequence > 0" json:"-"`
+	AccessEpoch            uint64    `gorm:"not null" json:"-"`
+	Installation           string    `gorm:"size:71;not null" json:"-"`
+	ReceiptTag             string    `gorm:"size:64;not null" json:"-"`
+	ReservationTag         string    `gorm:"size:64;not null" json:"-"`
+	NativeContentTag       string    `gorm:"size:64;not null" json:"-"`
+	KeyID                  string    `gorm:"size:64;not null" json:"-"`
+	IntentTag              string    `gorm:"size:64;not null" json:"-"`
+	CreatedMillis          int64     `gorm:"not null;check:interactive_resume_created,created_millis > 0" json:"-"`
+	ExpiresMillis          int64     `gorm:"not null;check:interactive_resume_expiry,expires_millis > created_millis AND expires_millis-created_millis <= 604800000" json:"-"`
+}
+
+func (InteractiveResumeIntent) String() string   { return "[private resume intent]" }
+func (InteractiveResumeIntent) GoString() string { return "[private resume intent]" }

@@ -3,8 +3,10 @@ package runner
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -73,11 +76,25 @@ func TestPinnedOpenCodeCheckpointEditContract(t *testing.T) {
 	if e := os.WriteFile(target, []byte("synthetic before\n"), 0600); e != nil {
 		t.Fatal(e)
 	}
+	sourceProof := func() artifact.TransferProof {
+		root, e := os.OpenRoot(mount)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer root.Close()
+		_, proof, e := artifact.CaptureWorkspaceTransfer(ctx, root, artifact.DefaultLimits(), nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return proof
+	}
+	baseProof := sourceProof()
+
 	capability := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32))
 	password := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
 	resumedCapability := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{6}, 32))
 	resumedPassword := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{8}, 32))
-	var calls, unexpected atomic.Int32
+	var calls, unexpected, resumeClaims, resumeChecks atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+capability && r.Header.Get("Authorization") != "Bearer "+resumedCapability {
 			unexpected.Add(1)
@@ -175,7 +192,7 @@ func TestPinnedOpenCodeCheckpointEditContract(t *testing.T) {
 					priorAssistant = priorAssistant || strings.Contains(string(msg.Content), "Synthetic write verified")
 				}
 			}
-			if r.Header.Get("Authorization") != "Bearer "+resumedCapability || len(outputs) != 0 || !priorPrompt || !priorTool || !priorAssistant || !newPrompt {
+			if resumeClaims.Load() != 1 || resumeChecks.Load() != 1 || r.Header.Get("Authorization") != "Bearer "+resumedCapability || len(outputs) != 0 || !priorPrompt || !priorTool || !priorAssistant || !newPrompt {
 				unexpected.Add(1)
 				w.WriteHeader(422)
 				return
@@ -359,9 +376,38 @@ func TestPinnedOpenCodeCheckpointEditContract(t *testing.T) {
 		t.Fatal("stale post-capture idle triggered stop authorization", err)
 	}
 	stale.Store(false)
-	if authorization, err := bridge.ReviewSuspendStop(ctx, *captured); err != nil || authorization == nil || authorization.CheckpointID != checkpointID || stopChecks.Load() != 1 || calls.Load() != 3 {
+	authorization, err := bridge.ReviewSuspendStop(ctx, *captured)
+	if err != nil || authorization == nil || authorization.CheckpointID != checkpointID || stopChecks.Load() != 1 || calls.Load() != 3 {
 		t.Fatal("real post-capture quiet check missing", err)
 	}
+	// The separate local launcher gate accepts only this exact short
+	// receipt, after provider timestamp precision barrier. This is a
+	// loopback qualification, not an installed provider stop.
+	digest := strings.Repeat("d", 64)
+	gate, err := StartNativeReadyGate("127.0.0.1:0", digest, capability)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Close()
+	gate.MarkReady()
+	if err = waitProviderFinishTimestamp(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = SignalSuspendedNative(ctx, gate.Origin(), digest, capability, authorization.CheckpointID, authorization.AuthorizedMillis, authorization.StopByMillis); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case sig := <-gate.SuspendSignal():
+		if sig.CheckpointID != checkpointID || !sig.valid(time.Now()) {
+			t.Fatal("unexpected local stop permit")
+		}
+	case <-ctx.Done():
+		t.Fatal("local suspend signal missing")
+	}
+	if err = SignalFinishedNative(ctx, gate.Origin(), digest, capability, uuid.New()); err == nil {
+		t.Fatal("local Finish raced past suspend")
+	}
+
 	// No bridge success/stop signal: native still reachable, and no
 	// inference was triggered by any capture operation.
 	if _, e = native.recentMessages(ctx); e != nil || calls.Load() != 3 {
@@ -388,7 +434,7 @@ func TestPinnedOpenCodeCheckpointEditContract(t *testing.T) {
 
 	// Synthetic fixed mount restoration in a fresh native runtime. Stop the
 	// old one first, remove and recreate its synthetic source directory,
-	// then import only the opened canonical local file into a fresh HOME.
+	// then import only the opened canonical export into a fresh HOME.
 	runtime.stop()
 	if e = os.RemoveAll(work); e != nil {
 		t.Fatal(e)
@@ -399,42 +445,216 @@ func TestPinnedOpenCodeCheckpointEditContract(t *testing.T) {
 	if e = os.WriteFile(target, actual, 0600); e != nil {
 		t.Fatal(e)
 	}
-	resumed, e := startWorkspaceInteractive(ctx, in, mount, t.TempDir(), binary, server.URL, resumedCapability, resumedPassword, 0)
-	if e != nil {
-		t.Fatal("fresh checkpoint runtime failed", e)
+	restoredProof := sourceProof()
+	if restoredProof == baseProof {
+		t.Fatal("restore fixture did not preserve actual edit")
 	}
-	defer resumed.stop()
-	local := filepath.Join(t.TempDir(), "checkpoint.json")
-	if e = os.WriteFile(local, opened, 0600); e != nil {
+	resumeBinding := environment.WorkspaceResumeBinding{SessionID: expected.Scope.Scope.SessionID, ExecutionID: uuid.New(), Fence: 1, PredecessorExecutionID: expected.Scope.Scope.ExecutionID, PredecessorFence: expected.Scope.Scope.Fence, CheckpointID: expected.CheckpointID, IntentTag: strings.Repeat("a", 64), StageID: uuid.New(), StageDigest: strings.Repeat("b", 64), BaseCommit: strings.Repeat("c", 40), BaseTree: baseProof.GitTree, RestoredTree: restoredProof.GitTree, RestoredWireSHA256: restoredProof.WireSHA256}
+	resumeBytes, resumeDigest, e := environment.EncodeWorkspaceResumeInput(environment.WorkspaceResumeInput{Kind: environment.WorkspaceResumeInputKind, Resolution: in.Resolution, Binding: resumeBinding})
+	if e != nil {
 		t.Fatal(e)
 	}
-	defer os.Remove(local)
-	imported, e := runCheckpointFixtureCLI(t, ctx, binary, resumedPassword, work, "session", "import", "--server", resumed.client.origin, "--directory", work, local)
-	if e != nil || !bytes.Contains(imported, []byte(native.id)) || calls.Load() != 3 {
-		t.Fatal("native restored session identity or import triggered inference", e)
+	defer clear(resumeBytes)
+	if _, e = DecodeWorkspaceAgentInput(resumeBytes, resumeDigest); e == nil {
+		t.Fatal("ordinary input decoder accepted restored input")
 	}
-	clear(imported)
-	freshNative := &openCodeServerSession{client: resumed.client, id: native.id}
-	pending, e := freshNative.pending(ctx)
-	if e != nil || len(pending) != 0 {
-		t.Fatal("old grants were present after import", e)
+	resumed, e := startRestoredWorkspaceInteractive(ctx, resumeBytes, resumeDigest, mount, t.TempDir(), binary, server.URL, resumedCapability, resumedPassword, 0)
+	if e != nil {
+		t.Fatal("fresh restored native runtime failed", e)
 	}
+	defer resumed.stop()
+	// A disposable control fixture sends the actual previously qualified
+	// canonical export in the same private wire frame as the broker.
+	// The local bridge must import and return the actual pinned native
+	// re-export, not merely echo the received bytes. The real broker
+	// mTLS/DB sender and ACK proof are tested independently.
+	checksum := sha256.Sum256(opened)
+	resumeBearer := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{22}, 32))
+	header := wire.NativeResumeHeader{Binding: resumeBinding, InputDigest: resumeDigest, DeliveryID: uuid.New(), DeliveryTag: strings.Repeat("a", 64), RuntimeID: native.id, Anchor: anchor, ExportSHA256: hex.EncodeToString(checksum[:]), ExportBytes: int64(len(opened)), ExpiresMillis: time.Now().Add(20 * time.Second).UnixMilli()}
+	footer := wire.NativeResumeFooter{ConfirmByMillis: header.ExpiresMillis + 20000, SentTag: strings.Repeat("d", 64)}
+	prefix, _, frameLength, e := wire.EncodeNativeResumePrefix(header)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer clear(prefix)
+	finalFooter, e := wire.EncodeNativeResumeFooter(header, footer)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer clear(finalFooter)
+	var wireCalls, acks, activates, originIdles, commandAcks, appended, advances atomic.Int32
+	var acceptedReceipt atomic.Pointer[wire.NativeResumeAckReceipt]
+	var currentView atomic.Pointer[wire.NativeView]
+	var latestSource atomic.Pointer[string]
+	followupID := uuid.MustParse("11111111-1111-4111-8111-111111111113")
+	followupNativeID := "msg_dg_" + strings.ReplaceAll(followupID.String(), "-", "")
+	followupText := "Report the prior completed write."
+	commandExpiry := time.Now().Add(35 * time.Second).UnixMilli()
+	const oldCommandSequence int64 = 1
+	const oldEventSequence int64 = 1
+
+	resumeControl := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.Header.Get("Authorization") != "Bearer "+resumeBearer {
+			w.WriteHeader(401)
+			return
+		}
+		reply := func(v any) {
+			raw, e := json.Marshal(v)
+			if e != nil {
+				w.WriteHeader(500)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(raw)
+		}
+		switch r.URL.Path {
+		case wire.NativeResumeTransferPath:
+			var request wire.Empty
+			if wire.DecodeCanonical(r.Body, &request) != nil || wireCalls.Add(1) != 1 {
+				w.WriteHeader(403)
+				return
+			}
+			w.Header().Set("Content-Type", wire.NativeResumeMediaType)
+			w.Header().Set("Content-Length", strconv.FormatInt(frameLength, 10))
+			w.Write(prefix)
+			w.Write(opened)
+			w.Write(finalFooter)
+		case wire.NativeResumeAckPath:
+			var ack wire.NativeResumeAck
+			defer clear(ack.ReExport)
+			if wire.DecodeNativeResumeAckCanonical(r.Body, &ack) != nil || ack.Header != header || ack.Footer != footer || !keys.VerifyRestoredNativeCheckpoint(record, ack.ReExport, expected, time.Now(), canaries) || calls.Load() != 3 || acks.Add(1) != 1 {
+				t.Error("actual native import acknowledgement did not match previous checkpoint")
+				w.WriteHeader(403)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			receipt := wire.NativeResumeAckReceipt{DeliveryID: header.DeliveryID, ImportTag: strings.Repeat("e", 64), ImportedMillis: time.Now().UnixMilli()}
+			acceptedReceipt.Store(&receipt)
+			response, _ := json.Marshal(receipt)
+			w.Write(response)
+		case wire.NativeResumeActivatePath:
+			var receipt wire.NativeResumeAckReceipt
+			stored := acceptedReceipt.Load()
+			if wire.DecodeCanonical(r.Body, &receipt) != nil || stored == nil || receipt != *stored || acks.Load() != 1 || calls.Load() != 3 || activates.Add(1) != 1 {
+				w.WriteHeader(403)
+				return
+			}
+			view := wire.NativeView{CreationID: header.DeliveryID, SessionID: header.RuntimeID, Anchor: header.Anchor, Revision: 2, LastEventSequence: oldEventSequence}
+			currentView.Store(&view)
+			w.Header().Set("Content-Type", "application/json")
+			reply(wire.NativeResumeActivated{Native: view, OriginCommandSequence: oldCommandSequence})
+		case wire.NativeResumeOriginIdlePath:
+			var witness wire.OriginIdle
+			bound := wire.Bound{Request: &witness}
+			view := currentView.Load()
+			if wire.DecodeCanonical(r.Body, &bound) != nil || bound.SessionID != header.RuntimeID || view == nil || witness != (wire.OriginIdle{Revision: 2, Anchor: header.Anchor, EventSequence: oldEventSequence, CommandSequence: oldCommandSequence}) || calls.Load() != 3 || originIdles.Add(1) != 1 {
+				w.WriteHeader(403)
+				return
+			}
+			updated := *view
+			updated.Revision = 3
+			currentView.Store(&updated)
+			w.Header().Set("Content-Type", "application/json")
+			reply(updated)
+		case wire.NativeAnchorPath, wire.ClaimedMessagePath, wire.ClaimPath:
+			var p wire.Empty
+			bound := wire.Bound{Request: &p}
+			view := currentView.Load()
+			if wire.DecodeCanonical(r.Body, &bound) != nil || bound.SessionID != header.RuntimeID || view == nil || originIdles.Load() != 1 {
+				w.WriteHeader(403)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case wire.NativeAnchorPath:
+				reply(*view)
+			case wire.ClaimedMessagePath:
+				reply(wire.ClaimedResponse{})
+			default:
+				res := wire.ClaimResponse{}
+				if resumeClaims.Load() == 0 {
+					resumeClaims.Add(1)
+					res.Command = &wire.Delivery{Message: &wire.Message{ID: followupID, Sequence: oldCommandSequence + 1, RuntimeMessageID: followupNativeID, Text: followupText, ExpiresMillis: commandExpiry}}
+				}
+				reply(res)
+			}
+		case wire.CheckClaimPath:
+			var p wire.ClaimCheck
+			sub := wire.Bound{Request: &p}
+			if wire.DecodeCanonical(r.Body, &sub) != nil || sub.SessionID != header.RuntimeID || p.ID != followupID || p.Kind != "message" || resumeClaims.Load() != 1 || calls.Load() != 3 || resumeChecks.Add(1) != 1 {
+				w.WriteHeader(403)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			reply(wire.Empty{})
+		case wire.MessageReceiptPath:
+			var p wire.MessageReceipt
+			sub := wire.Bound{Request: &p}
+			if wire.DecodeCanonical(r.Body, &sub) != nil || sub.SessionID != header.RuntimeID || p.ID != followupID || p.RuntimeMessageID != followupNativeID || p.Text != followupText || resumeChecks.Load() != 1 || commandAcks.Add(1) != 1 {
+				w.WriteHeader(403)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			reply(wire.Status{ID: followupID, Sequence: oldCommandSequence + 1, State: "acknowledged", ExpiresMillis: commandExpiry})
+		case wire.CompletedPath:
+			var p wire.Completed
+			sub := wire.Bound{Request: &p}
+			if wire.DecodeCanonical(r.Body, &sub) != nil || sub.SessionID != header.RuntimeID || !p.Valid() || len(p.Parts) != 1 || p.Parts[0] != "Synthetic resumed follow-up verified" || commandAcks.Load() != 1 || appended.Add(1) != 1 {
+				w.WriteHeader(403)
+				return
+			}
+			latestSource.Store(&p.MessageID)
+			w.Header().Set("Content-Type", "application/json")
+			reply(wire.Appended{Sequence: oldEventSequence + 1})
+		case wire.NativeAdvancePath:
+			var p wire.Advance
+			sub := wire.Bound{Request: &p}
+			source := latestSource.Load()
+			view := currentView.Load()
+			if wire.DecodeCanonical(r.Body, &sub) != nil || sub.SessionID != header.RuntimeID || view == nil || source == nil || p.OldAnchor != view.Anchor || p.Revision != view.Revision || len(p.Receipts) != 1 || p.Receipts[0].MessageID != *source || p.Receipts[0].Sequence != oldEventSequence+1 || advances.Add(1) != 1 {
+				w.WriteHeader(403)
+				return
+			}
+			updated := *view
+			updated.Revision++
+			updated.Anchor = p.NewAnchor
+			updated.LastEventSequence = oldEventSequence + 1
+			currentView.Store(&updated)
+			w.Header().Set("Content-Type", "application/json")
+			reply(updated)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer resumeControl.Close()
+	resumeRoots := x509.NewCertPool()
+	resumeRoots.AddCert(resumeControl.Certificate())
+	resumeClient, e := wire.NewClient(resumeControl.URL, resumeRoots, resumeControl.TLS.Certificates[0], resumeBearer)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer resumeClient.Close()
+	restoredBridge, e := newPrivateRestoredInteractiveBridge(ctx, resumeClient, resumed.client.origin, resumedPassword, resumedCapability, in.Resolution.Manifest.ModelAlias, resumeBytes, resumeDigest, mount)
+	if e != nil || restoredBridge == nil || calls.Load() != 3 || wireCalls.Load() != 1 || acks.Load() != 1 || activates.Load() != 1 || originIdles.Load() != 1 {
+		t.Fatal("actual native import, private activation and current idle witness failed or triggered inference", e)
+	}
+	defer restoredBridge.Close()
+	if _, e = newPrivateRestoredInteractiveBridge(ctx, resumeClient, resumed.client.origin, resumedPassword, resumedCapability, in.Resolution.Manifest.ModelAlias, resumeBytes, resumeDigest, mount); e == nil {
+		t.Fatal("native import replay accepted")
+	}
+	if _, e = restoredBridge.ReviewSuspend(ctx); e == nil {
+		t.Fatal("restored bridge permits a second suspension")
+	}
+	freshNative := restoredBridge.native
 	snapshot, e := freshNative.recentMessages(ctx)
 	if e != nil || len(snapshot) == 0 || snapshot[0].id != anchor || snapshot[0].kind != "idle" || snapshot[0].outcome != "succeeded" {
 		t.Fatal("restored native idle anchor differed", e)
 	}
-	reExport, e := runCheckpointFixtureCLI(t, ctx, binary, resumedPassword, work, "session", "export", "--server", resumed.client.origin, native.id)
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer clear(reExport)
-	if !keys.VerifyRestoredNativeCheckpoint(record, reExport, expected, time.Now(), canaries) {
-		t.Fatal("restored native export differed from exact qualified payload")
-	}
-	// Only now admit a new synthetic prompt. The model must receive the old
-	// conversation as context, not re-execute a previous tool or command.
-	if e = freshNative.prompt(ctx, "msg_dg_11111111111141118111111111111113", "Report the prior completed write."); e != nil {
-		t.Fatal(e)
+	// Only the freshly claimed owner follow-up may now reach the actual
+	// native runtime. No direct prompt bypass or original prompt replay.
+	did, e := restoredBridge.PollCommand(ctx)
+	if e != nil || !did || commandAcks.Load() != 1 {
+		t.Fatal("restored typed follow-up failed", e)
 	}
 	for ctx.Err() == nil {
 		snapshot, e = freshNative.recentMessages(ctx)
@@ -449,9 +669,18 @@ func TestPinnedOpenCodeCheckpointEditContract(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+
+	events, advanced, e := restoredBridge.ReconcileCompleted(ctx)
+	if e != nil || events != 1 || !advanced || appended.Load() != 1 || advances.Load() != 1 {
+		t.Fatal("restored completed output was not uniquely appended", e)
+	}
+	events, advanced, e = restoredBridge.ReconcileCompleted(ctx)
+	if e != nil || events != 0 || advanced || appended.Load() != 1 || advances.Load() != 1 {
+		t.Fatal("imported or new output replayed", e)
+	}
 	final, e := os.ReadFile(target)
 	if e != nil || !bytes.Equal(actual, final) || calls.Load() != 4 || unexpected.Load() != 0 || ctx.Err() != nil {
 		t.Fatal("restoration replayed work or lost follow-up context", e)
 	}
-	t.Log("Actual pinned read+write checkpoint qualified, encrypted, restored to a fresh fixed mount and native HOME; only the new synthetic follow-up invoked inference")
+	t.Log("Actual pinned read+write checkpoint qualified, encrypted, imported and activated in a fresh native HOME; typed follow-up and unique output reconciliation passed")
 }

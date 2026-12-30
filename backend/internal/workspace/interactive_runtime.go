@@ -64,6 +64,16 @@ func runtimeGrantPin(row model.InteractiveRuntimeGrant) runtimegrant.RuntimeGran
 // insist on positive observed immutable projection installation, not merely
 // a secret creation intent.
 func (l *locked) currentInteractiveRuntimeBinding(ref Ref, issue bool) (runtimegrant.RuntimeBinding, time.Time, time.Time, error) {
+	if !l.initialExecution() {
+		return runtimegrant.RuntimeBinding{}, time.Time{}, time.Time{}, runtimegrant.ErrDenied
+	}
+	return l.currentScopedRuntimeBinding(ref, issue)
+}
+
+// Shared active phase checks, without deciding whether the input belongs
+// to the initial run or an authenticated restored successor. Only the
+// explicit initial and restored wrappers may invoke this helper.
+func (l *locked) currentScopedRuntimeBinding(ref Ref, issue bool) (runtimegrant.RuntimeBinding, time.Time, time.Time, error) {
 	var out runtimegrant.RuntimeBinding
 	if l.row == nil || l.row.AgentRunMode != env.WorkspaceInteractiveV1 {
 		return out, time.Time{}, time.Time{}, runtimegrant.ErrDenied
@@ -178,12 +188,54 @@ func (j *Journal) MintInteractiveRuntimeGrant(ctx context.Context, ref Ref, keys
 // each journal transaction via the current tx (New(tx)), and recheck
 // before outbound delivery; this primitive alone is not public authority.
 func (j *Journal) AuthorizeInteractiveRuntime(ctx context.Context, ref Ref, keys *runtimegrant.RuntimeCapabilityKeyring, guard InteractiveRuntimeGuard, bearer string) (InteractiveRuntimeAuthorization, error) {
+	return j.authorizeRuntime(ctx, ref, keys, guard, bearer, nil)
+}
+
+// AuthorizeRestoredInteractiveRuntime proves only the new active workload
+// and exact immutable resume input. It does NOT open native history or
+// admit inference, commands or permissions. Its caller must independently
+// authenticate the exact keyed predecessor/retained source and recheck
+// current upstream access in the same private control path. Ordinary
+// runtime authorization cannot call this path implicitly.
+func (j *Journal) AuthorizeRestoredInteractiveRuntime(ctx context.Context, ref Ref, keys *runtimegrant.RuntimeCapabilityKeyring, guard InteractiveRuntimeGuard, bearer string, restored env.WorkspaceResumeBinding) (InteractiveRuntimeAuthorization, error) {
+	if !restored.Valid() {
+		return InteractiveRuntimeAuthorization{}, runtimegrant.ErrDenied
+	}
+	return j.authorizeRuntime(ctx, ref, keys, guard, bearer, &restored)
+}
+func (j *Journal) authorizeRuntime(ctx context.Context, ref Ref, keys *runtimegrant.RuntimeCapabilityKeyring, guard InteractiveRuntimeGuard, bearer string, restored *env.WorkspaceResumeBinding) (InteractiveRuntimeAuthorization, error) {
+
 	var out InteractiveRuntimeAuthorization
 	if keys == nil || guard == nil || len(bearer) != 43 {
 		return out, runtimegrant.ErrDenied
 	}
 	err := j.transaction(ctx, ref, true, func(l *locked) error {
-		b, expires, err := l.interactiveRuntimeBinding(ref, guard, false)
+		var b runtimegrant.RuntimeBinding
+		var expires time.Time
+		var err error
+		if restored == nil {
+			b, expires, err = l.interactiveRuntimeBinding(ref, guard, false)
+		} else {
+			input, e := l.resumeInputPin(ref, *restored)
+			defer clear(input.Data)
+			if e != nil {
+				return runtimegrant.ErrDenied
+			}
+			durable, e := PinnedAgentInput(*l.row)
+			if e != nil || durable != input.Pin {
+				return runtimegrant.ErrDenied
+			}
+			var certificateExpiry time.Time
+			b, certificateExpiry, expires, err = l.currentScopedRuntimeBinding(ref, false)
+			if err != nil {
+				return runtimegrant.ErrDenied
+			}
+			verified, verifiedExpiry, e := guard(l.tx)
+			if e != nil || verified != b || !verifiedExpiry.Equal(certificateExpiry) {
+				return runtimegrant.ErrDenied
+			}
+		}
+
 		if err != nil {
 			return err
 		}
@@ -217,12 +269,43 @@ func (j *Journal) AuthorizeInteractiveRuntime(ctx context.Context, ref Ref, keys
 // The outer caller must independently verify current owner/source policy
 // for every operation and before delivery.
 func (j *Journal) AuthorizeInteractiveOwner(ctx context.Context, ref Ref, keys *runtimegrant.RuntimeCapabilityKeyring, scope runtimegrant.Scope) (InteractiveRuntimeAuthorization, error) {
+	return j.authorizeInteractiveOwner(ctx, ref, keys, scope, nil)
+}
+
+// AuthorizeRestoredInteractiveOwner is only for independently verified
+// current management owner proof and exact restored source binding.
+// It validates the durable prompt-free restore input and live grant
+// without exposing any workload bearer or treating owner as a workload.
+func (j *Journal) AuthorizeRestoredInteractiveOwner(ctx context.Context, ref Ref, keys *runtimegrant.RuntimeCapabilityKeyring, scope runtimegrant.Scope, restored env.WorkspaceResumeBinding) (InteractiveRuntimeAuthorization, error) {
+	if !restored.Valid() {
+		return InteractiveRuntimeAuthorization{}, runtimegrant.ErrDenied
+	}
+	return j.authorizeInteractiveOwner(ctx, ref, keys, scope, &restored)
+}
+
+func (j *Journal) authorizeInteractiveOwner(ctx context.Context, ref Ref, keys *runtimegrant.RuntimeCapabilityKeyring, scope runtimegrant.Scope, restored *env.WorkspaceResumeBinding) (InteractiveRuntimeAuthorization, error) {
 	var out InteractiveRuntimeAuthorization
 	if keys == nil || scope.SessionID != ref.SessionID || scope.ExecutionID != ref.ExecutionID || scope.Fence != ref.Fence || scope.OwnerID == uuid.Nil || scope.TeamID == uuid.Nil {
 		return out, runtimegrant.ErrDenied
 	}
 	err := j.transaction(ctx, ref, true, func(l *locked) error {
-		b, _, expires, err := l.currentInteractiveRuntimeBinding(ref, false)
+		var b runtimegrant.RuntimeBinding
+		var expires time.Time
+		var err error
+		if restored == nil {
+			b, _, expires, err = l.currentInteractiveRuntimeBinding(ref, false)
+		} else {
+			input, e := l.resumeInputPin(ref, *restored)
+			defer clear(input.Data)
+			if e != nil {
+				return runtimegrant.ErrDenied
+			}
+			durable, e := PinnedAgentInput(*l.row)
+			if e != nil || durable != input.Pin {
+				return runtimegrant.ErrDenied
+			}
+			b, _, expires, err = l.currentScopedRuntimeBinding(ref, false)
+		}
 		if err != nil || b.Scope != scope {
 			return runtimegrant.ErrDenied
 		}

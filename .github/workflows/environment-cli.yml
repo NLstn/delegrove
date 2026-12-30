@@ -20,6 +20,8 @@ on:
       - 'backend/cmd/workspace-agent/**'
       - 'backend/cmd/interactive-agent/**'
       - 'backend/cmd/interactive-bridge/**'
+      - 'backend/cmd/restored-interactive-agent/**'
+      - 'backend/cmd/restored-interactive-bridge/**'
       - '.github/workflows/environment-cli.yml'
   pull_request:
     paths:
@@ -40,6 +42,8 @@ on:
       - 'backend/cmd/workspace-agent/**'
       - 'backend/cmd/interactive-agent/**'
       - 'backend/cmd/interactive-bridge/**'
+      - 'backend/cmd/restored-interactive-agent/**'
+      - 'backend/cmd/restored-interactive-bridge/**'
       - '.github/workflows/environment-cli.yml'
 
 permissions:
@@ -83,3 +87,5 @@ jobs:
 
           CGO_ENABLED=0 go build -trimpath -o "$fixture/interactive-agent" ./cmd/interactive-agent
           CGO_ENABLED=0 go build -trimpath -o "$fixture/interactive-bridge" ./cmd/interactive-bridge
+          CGO_ENABLED=0 go build -trimpath -o "$fixture/restored-interactive-agent" ./cmd/restored-interactive-agent
+          CGO_ENABLED=0 go build -trimpath -o "$fixture/restored-interactive-bridge" ./cmd/restored-interactive-bridge

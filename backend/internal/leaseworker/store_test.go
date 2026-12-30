@@ -544,7 +544,7 @@ func TestWorkerRoleBoundary(t *testing.T) {
 	if CheckPreviewWorkerRole(workerDB) != nil {
 		t.Fatal("preview role remained rejected after exact grant removal")
 	}
-	for _, grant := range []string{"SELECT ON interactive_native_checkpoints", "SELECT ON interactive_suspend_intents", "SELECT ON interactive_workspace_checkpoints", "SELECT ON interactive_suspend_stop_proofs", "INSERT ON interactive_native_checkpoints", "UPDATE (ciphertext) ON interactive_native_checkpoints"} {
+	for _, grant := range []string{"SELECT ON interactive_native_checkpoints", "SELECT ON interactive_suspend_intents", "SELECT ON interactive_workspace_checkpoints", "SELECT ON interactive_workspace_checkpoint_proofs", "SELECT ON interactive_suspend_stop_proofs", "INSERT ON interactive_native_checkpoints", "UPDATE (ciphertext) ON interactive_native_checkpoints"} {
 		if e := db.Exec("GRANT " + grant + " TO " + role).Error; e != nil {
 			t.Fatal(e)
 		}
@@ -621,7 +621,7 @@ func TestWorkerRoleBoundary(t *testing.T) {
 	if err = workerDB.Raw("SELECT secret_ref FROM credentials LIMIT 1").Scan(&value).Error; err == nil {
 		t.Fatal("demo role can read credential references")
 	}
-	for _, table := range []string{"connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "execution_artifacts", "interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_native_checkpoints", "interactive_suspend_intents", "interactive_workspace_checkpoints", "interactive_suspend_stop_proofs", "interactive_finishes", "interactive_finish_proofs", "source_stage_receipts", "execution_workspaces", "workspace_phases", "workspace_capability_grants"} {
+	for _, table := range []string{"connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "execution_artifacts", "interactive_cursors", "interactive_segment_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_native_checkpoints", "interactive_suspend_intents", "interactive_resume_intents", "interactive_resume_deliveries", "interactive_resume_delivery_sents", "interactive_resume_import_proofs", "interactive_resume_activation_proofs", "workspace_resume_plan_pins", "workspace_resume_admissions", "interactive_workspace_checkpoints", "interactive_workspace_checkpoint_proofs", "interactive_suspend_stop_proofs", "interactive_finishes", "interactive_finish_proofs", "source_stage_receipts", "execution_workspaces", "workspace_phases", "workspace_capability_grants"} {
 		if err = workerDB.Raw("SELECT 1 FROM " + table + " LIMIT 1").Scan(&value).Error; err == nil {
 			t.Fatal("demo role can read private broker table")
 		}

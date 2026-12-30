@@ -111,25 +111,32 @@ func restrictedWorkspaceDB(t *testing.T, admin *gorm.DB, dsn string) *gorm.DB {
 		"UPDATE execution_workspaces SET agent_input_digest = '' WHERE FALSE",
 		"UPDATE execution_workspaces SET agent_jira_enabled = TRUE WHERE FALSE",
 		"UPDATE execution_workspaces SET stage_receiver_digest = '' WHERE FALSE",
-		"UPDATE execution_workspaces SET artifact_digest = '' WHERE FALSE",
+		"UPDATE execution_workspaces SET artifact_digest = '' WHERE FALSE", "UPDATE execution_workspaces SET suspend_verified_at=NULL WHERE FALSE", "UPDATE execution_workspaces SET suspend_receipt_tag='' WHERE FALSE",
 		"UPDATE execution_workspaces SET finalized_at = NULL WHERE FALSE",
 		"UPDATE workspace_phases SET credential_digest = '' WHERE FALSE",
 		"UPDATE workspace_phases SET plan_digest = '' WHERE FALSE",
 		"UPDATE environment_revisions SET payload = NULL WHERE FALSE",
 		"UPDATE session_environments SET payload = NULL WHERE FALSE",
-		"DELETE FROM execution_workspaces WHERE FALSE", "DELETE FROM workspace_phases WHERE FALSE",
+		"UPDATE workspace_resume_plan_pins SET binding_json = '{}' WHERE FALSE", "INSERT INTO workspace_resume_plan_pins (binding_json) SELECT '{}' WHERE FALSE", "DELETE FROM workspace_resume_plan_pins WHERE FALSE", "DELETE FROM execution_workspaces WHERE FALSE", "DELETE FROM workspace_phases WHERE FALSE",
 		"DELETE FROM external_workloads WHERE FALSE", "DELETE FROM execution_usage WHERE FALSE",
 		"SELECT outcome FROM execution_usage LIMIT 1", "UPDATE execution_usage SET outcome = '' WHERE FALSE",
 	} {
 		denied(q)
 	}
-	for _, table := range []string{"connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "execution_artifacts", "interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_native_checkpoints", "interactive_suspend_intents", "interactive_workspace_checkpoints", "interactive_finishes", "source_stage_receipts", "workspace_capability_grants", "browser_sessions", "management_login_sessions", "credentials"} {
+	for _, table := range []string{"connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "execution_artifacts", "interactive_cursors", "interactive_segment_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_native_checkpoints", "interactive_suspend_intents", "interactive_resume_intents", "interactive_resume_deliveries", "interactive_resume_delivery_sents", "interactive_resume_import_proofs", "interactive_resume_activation_proofs", "interactive_workspace_checkpoints", "interactive_finishes", "source_stage_receipts", "workspace_capability_grants", "browser_sessions", "management_login_sessions", "credentials"} {
 		denied("SELECT 1 FROM " + table + " LIMIT 1")
 		denied("DELETE FROM " + table + " WHERE FALSE")
 		var hasWrite bool
 		if err := db.Raw("SELECT has_any_column_privilege(current_user, ?, 'INSERT, UPDATE')", table).Scan(&hasWrite).Error; err != nil || hasWrite {
 			t.Fatalf("restricted worker has write access to %s: %v", table, err)
 		}
+	}
+	// The complete-tree receipt contains no ciphertext or source data.
+	if err := db.Exec("SELECT execution_id FROM interactive_workspace_checkpoint_proofs LIMIT 1").Error; err != nil {
+		t.Fatal("collection proof read denied", err)
+	}
+	for _, q := range []string{"INSERT INTO interactive_workspace_checkpoint_proofs(execution_id) SELECT NULL WHERE FALSE", "UPDATE interactive_workspace_checkpoint_proofs SET receipt_tag='' WHERE FALSE", "DELETE FROM interactive_workspace_checkpoint_proofs WHERE FALSE"} {
+		denied(q)
 	}
 	// The coordinator may read only the nonsecret immutable stop proof.
 	if err := db.Exec("SELECT execution_id FROM interactive_suspend_stop_proofs LIMIT 1").Error; err != nil {
@@ -174,20 +181,20 @@ func TestWorkspaceRoleRejectsAccidentalBroadGrant(t *testing.T) {
 		"SELECT (prompt) ON sessions",
 		"SELECT ON workspace_capability_grants",
 		"SELECT ON interactive_events",
-		"SELECT ON management_login_sessions",
-		"UPDATE (last_sequence) ON interactive_cursors",
+		"SELECT ON management_login_sessions", "EXECUTE ON FUNCTION prepare_interactive_resume_execution(uuid,uuid,text)", "EXECUTE ON FUNCTION admit_interactive_resume_execution(uuid,uuid,text)", "INSERT ON workspace_resume_admissions", "UPDATE (expires_millis) ON workspace_resume_admissions", "DELETE ON workspace_resume_admissions", "SELECT ON interactive_resume_intents", "SELECT ON interactive_resume_deliveries", "SELECT ON interactive_resume_delivery_sents", "SELECT ON interactive_resume_import_proofs", "SELECT ON interactive_resume_activation_proofs",
+		"UPDATE (last_sequence) ON interactive_cursors", "UPDATE (last_sequence) ON interactive_segment_cursors",
 		"SELECT ON interactive_commands",
 		"SELECT ON interactive_permissions",
 		"SELECT ON interactive_runtime_grants",
 		"SELECT ON interactive_native_sessions",
-		"SELECT ON interactive_native_checkpoints", "SELECT ON interactive_suspend_intents", "SELECT ON interactive_workspace_checkpoints", "INSERT ON interactive_suspend_stop_proofs", "UPDATE (stop_tag) ON interactive_suspend_stop_proofs", "DELETE ON interactive_suspend_stop_proofs",
+		"SELECT ON interactive_native_checkpoints", "SELECT ON interactive_suspend_intents", "SELECT ON interactive_workspace_checkpoints", "INSERT ON interactive_workspace_checkpoint_proofs", "UPDATE (receipt_tag) ON interactive_workspace_checkpoint_proofs", "DELETE ON interactive_workspace_checkpoint_proofs", "INSERT ON interactive_suspend_stop_proofs", "UPDATE (stop_tag) ON interactive_suspend_stop_proofs", "DELETE ON interactive_suspend_stop_proofs",
 		"SELECT ON interactive_finishes",
 		"INSERT ON interactive_finish_proofs",
 		"UPDATE (digest) ON interactive_finish_proofs",
 		"SELECT ON mcp_invocations",
-		"UPDATE (artifact_digest) ON execution_workspaces",
+		"UPDATE (artifact_digest) ON execution_workspaces", "UPDATE (suspend_verified_at) ON execution_workspaces", "UPDATE (suspend_receipt_tag) ON execution_workspaces",
 		"UPDATE (agent_jira_enabled) ON execution_workspaces",
-		"UPDATE (agent_run_mode) ON execution_workspaces",
+		"UPDATE (agent_run_mode) ON execution_workspaces", "INSERT ON workspace_resume_plan_pins", "UPDATE (binding_json) ON workspace_resume_plan_pins", "DELETE ON workspace_resume_plan_pins",
 		"SELECT (message) ON session_events",
 		"UPDATE (manual_role) ON memberships",
 		"UPDATE (revision) ON access_epochs",

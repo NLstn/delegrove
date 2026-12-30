@@ -11,6 +11,7 @@ import (
 	"errors"
 	"time"
 
+	env "github.com/nlstn/delegrove/backend/internal/environment"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
@@ -38,6 +39,7 @@ type phaseState struct {
 	id                workspace.PhaseIdentity
 	row               *model.WorkspacePhase
 	interactivePolicy *kube.WorkspaceInteractivePolicy
+	resumeBinding     *env.WorkspaceResumeBinding
 }
 
 // A phase's immutable Pod timeout must fit the remaining admitted lease

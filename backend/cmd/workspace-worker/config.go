@@ -49,6 +49,7 @@ type config struct {
 	APIQPS                                                                          float32
 	APIBurst                                                                        int
 	RunMode, InteractiveIssuerPath, InteractiveIssuerDigest                         string
+	RestoredInteractive                                                             bool `json:",omitempty"`
 }
 
 func readBounded(path string, limit int64, secret bool) ([]byte, error) {
@@ -135,7 +136,7 @@ func (c config) validate() error {
 				return errConfig
 			}
 		}
-	} else if c.RunMode != "" || c.InteractiveIssuerPath != "" || c.InteractiveIssuerDigest != "" {
+	} else if c.RunMode != "" || c.InteractiveIssuerPath != "" || c.InteractiveIssuerDigest != "" || c.RestoredInteractive {
 		return errConfig
 	}
 	if c.ProbeKubeconfig == c.StorageTokenPath || c.StorageTokenPath == c.ControllerKeyPath || c.ProbeKubeconfig == c.ControllerKeyPath {
@@ -292,7 +293,7 @@ func (c config) loadStartup() (leaseworker.DisposableWorkspaceOptions, verificat
 	}
 	o = leaseworker.DisposableWorkspaceOptions{StorageTemplate: c.StorageTemplate, TransferPolicy: c.transferPolicy(), BridgeImage: c.BridgeImage, InferenceOrigin: c.InferenceOrigin,
 		TransferBrokerCA: transferCA, InferenceBrokerCA: inferenceCA, ControllerOrigin: c.ControllerOrigin, ControllerServerRoots: controllerRoots, ControllerCertificate: identity,
-		ControllerIssuer: controllerIssuer, WorkloadIssuer: workloadIssuer, PhaseIssuer: phaseIssuer, InteractiveIssuer: interactiveIssuer, RunnerAPIOrigin: c.RunnerAPIOrigin, RunnerAPICA: runnerCA,
+		ControllerIssuer: controllerIssuer, WorkloadIssuer: workloadIssuer, PhaseIssuer: phaseIssuer, InteractiveIssuer: interactiveIssuer, RestoredInteractive: c.RestoredInteractive, RunnerAPIOrigin: c.RunnerAPIOrigin, RunnerAPICA: runnerCA,
 		ControlNamespace: c.ControlNamespace, ControlNamespaceUID: c.ControlNamespaceUID, APIBudget: budget, LeaseTTL: time.Duration(c.LeaseSeconds) * time.Second, RuntimeTimeout: time.Duration(c.RuntimeSeconds) * time.Second}
 	// Validate the private endpoint shape via the real mTLS transport
 	// constructor, without requesting an execution or doing any I/O.

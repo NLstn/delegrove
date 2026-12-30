@@ -135,6 +135,7 @@ type sealedResult struct {
 	FinishedMillis           int64         `json:"finishedMillis"`
 	WorkspaceCollectorDigest string        `json:"workspaceCollectorDigest,omitempty"`
 	WorkspaceStageID         *uuid.UUID    `json:"workspaceStageId,omitempty"`
+	WorkspaceResumeDigest    string        `json:"workspaceResumeDigest,omitempty"`
 }
 
 func (c *resultCipher) seal(row *model.ExecutionArtifact, payload sealedResult) error {
@@ -172,7 +173,8 @@ func (c *resultCipher) open(row model.ExecutionArtifact) (sealedResult, error) {
 		return sealedResult{}, ErrArtifactUnavailable
 	}
 	if (out.WorkspaceStageID == nil) != (out.WorkspaceCollectorDigest == "") ||
-		(out.WorkspaceStageID != nil && (*out.WorkspaceStageID == uuid.Nil || !validSHA256Digest(out.WorkspaceCollectorDigest))) {
+		(out.WorkspaceStageID != nil && (*out.WorkspaceStageID == uuid.Nil || !validSHA256Digest(out.WorkspaceCollectorDigest))) ||
+		(out.WorkspaceResumeDigest != "" && (out.WorkspaceStageID == nil || !validSHA256Digest(out.WorkspaceResumeDigest))) {
 		return sealedResult{}, ErrArtifactUnavailable
 	}
 	return out, nil

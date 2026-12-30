@@ -26,6 +26,7 @@ import (
 type Client struct {
 	origin, bearer, sessionID string
 	http                      *http.Client
+	resumeAttempt             *resumeTransferAttempt
 }
 
 func (*Client) String() string   { return "[private interactive bridge client]" }
@@ -52,7 +53,7 @@ func NewClient(origin string, roots *x509.CertPool, identity tls.Certificate, be
 		// Prefer a new authenticated connection to implicit stale-socket
 		// retry for this first private command transport.
 		DisableKeepAlives: true, MaxConnsPerHost: 4}
-	return &Client{origin: origin, bearer: bearer, http: &http.Client{Transport: tr, Timeout: 85 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+	return &Client{origin: origin, bearer: bearer, resumeAttempt: &resumeTransferAttempt{}, http: &http.Client{Transport: tr, Timeout: 85 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 func (c *Client) Close() {
 	if c != nil && c.http != nil {
@@ -65,7 +66,7 @@ func (c *Client) call(ctx context.Context, path string, p, out any) error {
 		return interactive.ErrUnavailable
 	}
 	switch path {
-	case NativeBeginPath, NativeBindPath, NativeReadPath:
+	case NativeBeginPath, NativeBindPath, NativeReadPath, NativeResumeActivatePath:
 	default:
 		if !nativeSession.MatchString(c.sessionID) {
 			return ErrInvalid

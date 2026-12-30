@@ -58,7 +58,7 @@ func main() {
 		} else if !os.IsNotExist(e) {
 			log.Fatal(invalid)
 		}
-		if e := preparePackage(pilotpackage.Input, pilotpackage.Parent, catalog, os.Getenv("DELEGROVE_POD_IP"), pilotpackage.Observations, pilotpackage.TransferParent, os.Getenv("DELEGROVE_CONTROLLER_ORIGIN"), os.Getenv("DELEGROVE_GATEWAY_NAMESPACE"), os.Getenv("DELEGROVE_VERIFICATION_ENDPOINTS"), os.Getenv("DELEGROVE_WORKSPACE_RUN_MODE"), os.Getenv("DELEGROVE_OWNER_MANAGEMENT_ORIGIN")); e != nil {
+		if e := preparePackage(pilotpackage.Input, pilotpackage.Parent, catalog, os.Getenv("DELEGROVE_POD_IP"), pilotpackage.Observations, pilotpackage.TransferParent, os.Getenv("DELEGROVE_CONTROLLER_ORIGIN"), os.Getenv("DELEGROVE_GATEWAY_NAMESPACE"), os.Getenv("DELEGROVE_VERIFICATION_ENDPOINTS"), os.Getenv("DELEGROVE_WORKSPACE_RUN_MODE"), os.Getenv("DELEGROVE_OWNER_MANAGEMENT_ORIGIN"), os.Getenv("DELEGROVE_WORKSPACE_RESTORABLE")); e != nil {
 			log.Fatal(invalid)
 		}
 		log.Print("Private disposable package files staged; live preflight still required")
@@ -73,7 +73,7 @@ func main() {
 		if e != nil {
 			log.Fatal(invalid)
 		}
-		runtimeItems, e := kube.WorkspaceRuntimeAdmissionObjects(c.Sandbox, c.RuntimeImages, c.StorageTemplate, c.ControlNamespace, c.ControlNamespaceUID, c.ProbeAccount.Namespace, c.ProbeAccount.Name)
+		runtimeItems, e := c.runtimeAdmissionObjects()
 		if e != nil || renderObjectList(append(items, runtimeItems...)) != nil {
 			log.Fatal(invalid)
 		}

@@ -14,18 +14,19 @@ import (
 )
 
 const (
-	managementConfirmEnv = "OWNER_MANAGEMENT_CONFIRM_DISPOSABLE"
-	managementOriginEnv  = "OWNER_MANAGEMENT_ORIGIN"
-	managementBindingEnv = "OWNER_MANAGEMENT_BINDING"
-	managementCertEnv    = "OWNER_MANAGEMENT_CLIENT_CERT_FILE"
-	managementKeyEnv     = "OWNER_MANAGEMENT_CLIENT_KEY_FILE"
-	managementRootEnv    = "OWNER_MANAGEMENT_SERVER_CA_FILE"
+	managementConfirmEnv    = "OWNER_MANAGEMENT_CONFIRM_DISPOSABLE"
+	managementOriginEnv     = "OWNER_MANAGEMENT_ORIGIN"
+	managementBindingEnv    = "OWNER_MANAGEMENT_BINDING"
+	managementCertEnv       = "OWNER_MANAGEMENT_CLIENT_CERT_FILE"
+	managementKeyEnv        = "OWNER_MANAGEMENT_CLIENT_KEY_FILE"
+	managementRootEnv       = "OWNER_MANAGEMENT_SERVER_CA_FILE"
+	managementRestorableEnv = "OWNER_MANAGEMENT_RESTORABLE"
 )
 
 var managementInvalid = errors.New("explicit disposable private owner management configuration required")
 
 func managementConfigured(get func(string) string) bool {
-	for _, name := range []string{managementConfirmEnv, managementOriginEnv, managementBindingEnv, managementCertEnv, managementKeyEnv, managementRootEnv} {
+	for _, name := range []string{managementConfirmEnv, managementOriginEnv, managementBindingEnv, managementCertEnv, managementKeyEnv, managementRootEnv, managementRestorableEnv} {
 		if get(name) != "" {
 			return true
 		}
@@ -55,12 +56,14 @@ func readManagementFile(path string, secret bool) ([]byte, error) {
 
 // Existing shared task admission remains synthetic. This optional client
 // accesses only already privately assigned interactive targets and cannot
-// create or dispatch one. No credential material is returned to the browser.
+// create a root or publicly assign a workspace. The separate restorable
+// flag only permits a qualified retained successor. No credential material
+// is returned to the browser.
 func configuredOwnerManagement(get func(string) string) (*mw.Client, string, error) {
 	if !managementConfigured(get) {
 		return nil, "", nil
 	}
-	if get(managementConfirmEnv) != "1" || get("ALLOW_LOCAL_DEV") == "1" || get("SCHEMA_MANAGED_EXTERNALLY") != "1" || get(managementOriginEnv) == "" || get(managementBindingEnv) == "" {
+	if (get(managementRestorableEnv) != "" && get(managementRestorableEnv) != "1") || get(managementConfirmEnv) != "1" || get("ALLOW_LOCAL_DEV") == "1" || get("SCHEMA_MANAGED_EXTERNALLY") != "1" || get(managementOriginEnv) == "" || get(managementBindingEnv) == "" {
 		return nil, "", managementInvalid
 	}
 	for _, a := range []string{managementCertEnv, managementKeyEnv, managementRootEnv} {

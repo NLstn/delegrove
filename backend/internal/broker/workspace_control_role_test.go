@@ -83,7 +83,7 @@ func TestBrokerWorkspaceControlRole(t *testing.T) {
 	if CheckWorkspaceControlRole(admin, role) == nil || CheckWorkspaceControlRole(control, "another_role") == nil {
 		t.Fatal("wrong control role accepted")
 	}
-	for _, grant := range []string{"SELECT ON browser_sessions", "SELECT ON interactive_workspace_checkpoints", "INSERT ON interactive_workspace_checkpoints", "UPDATE (ciphertext) ON interactive_native_checkpoints", "DELETE ON interactive_native_checkpoints", "UPDATE (capture_by_millis) ON interactive_suspend_intents", "DELETE ON interactive_suspend_intents", "UPDATE (stop_tag) ON interactive_suspend_stop_proofs", "DELETE ON interactive_suspend_stop_proofs", "UPDATE (execution_adapter) ON sessions", "UPDATE (holder_id) ON worker_leases", "UPDATE (pod_uid) ON external_workloads", "UPDATE (reclaimed_at) ON execution_workspaces", "UPDATE (terminal_digest) ON workspace_phases", "UPDATE (agent_credential_requested_at) ON workspace_phases", "UPDATE (revision) ON connections", "UPDATE (revision) ON access_epochs", "DELETE ON access_epochs", "UPDATE (ciphertext) ON interactive_events", "DELETE ON interactive_cursors", "UPDATE (owner_id) ON interactive_cursors", "UPDATE (execution_id) ON interactive_cursors", "UPDATE (fence) ON interactive_cursors", "UPDATE (generation) ON interactive_runtime_grants", "DELETE ON interactive_runtime_grants", "UPDATE (creation_id) ON interactive_native_sessions", "UPDATE (grant_generation) ON interactive_finishes", "UPDATE (digest) ON interactive_finish_proofs", "DELETE ON interactive_finish_proofs", "UPDATE (retain_until_millis) ON interactive_finishes", "UPDATE (owner_id) ON interactive_native_sessions", "UPDATE (ciphertext) ON interactive_permissions", "UPDATE (owner_id) ON interactive_permissions", "UPDATE (ciphertext) ON interactive_commands", "UPDATE (expires_millis) ON interactive_commands"} {
+	for _, grant := range []string{"SELECT ON browser_sessions", "UPDATE (ciphertext) ON interactive_workspace_checkpoints", "DELETE ON interactive_workspace_checkpoints", "UPDATE (receipt_tag) ON interactive_workspace_checkpoint_proofs", "DELETE ON interactive_workspace_checkpoint_proofs", "UPDATE (ciphertext) ON interactive_native_checkpoints", "DELETE ON interactive_native_checkpoints", "UPDATE (capture_by_millis) ON interactive_suspend_intents", "DELETE ON interactive_suspend_intents", "DELETE ON interactive_resume_intents", "DELETE ON interactive_resume_deliveries", "DELETE ON interactive_resume_delivery_sents", "DELETE ON interactive_resume_import_proofs", "DELETE ON interactive_resume_activation_proofs", "UPDATE (activation_tag) ON interactive_resume_activation_proofs", "UPDATE (binding_json) ON workspace_resume_plan_pins", "DELETE ON workspace_resume_plan_pins", "INSERT ON workspace_resume_admissions", "UPDATE (expires_millis) ON workspace_resume_admissions", "DELETE ON workspace_resume_admissions", "UPDATE (import_tag) ON interactive_resume_import_proofs", "UPDATE (sent_tag) ON interactive_resume_delivery_sents", "UPDATE (delivery_tag) ON interactive_resume_deliveries", "UPDATE (successor_execution_id) ON interactive_resume_intents", "UPDATE (expires_millis) ON interactive_resume_intents", "UPDATE (intent_tag) ON interactive_resume_intents", "UPDATE (stop_tag) ON interactive_suspend_stop_proofs", "DELETE ON interactive_suspend_stop_proofs", "UPDATE (execution_adapter) ON sessions", "UPDATE (holder_id) ON worker_leases", "UPDATE (pod_uid) ON external_workloads", "UPDATE (reclaimed_at) ON execution_workspaces", "UPDATE (terminal_digest) ON workspace_phases", "UPDATE (agent_credential_requested_at) ON workspace_phases", "UPDATE (revision) ON connections", "UPDATE (revision) ON access_epochs", "DELETE ON access_epochs", "UPDATE (ciphertext) ON interactive_events", "DELETE ON interactive_cursors", "INSERT ON interactive_cursors", "UPDATE (last_sequence) ON interactive_cursors", "DELETE ON interactive_segment_cursors", "UPDATE (owner_id) ON interactive_segment_cursors", "UPDATE (execution_id) ON interactive_segment_cursors", "UPDATE (fence) ON interactive_segment_cursors", "UPDATE (ordinal) ON interactive_segment_cursors", "UPDATE (predecessor_execution_id) ON interactive_segment_cursors", "UPDATE (checkpoint_id) ON interactive_segment_cursors", "UPDATE (origin_sequence) ON interactive_segment_cursors", "UPDATE (origin_command_sequence) ON interactive_segment_cursors", "UPDATE (owner_id) ON interactive_cursors", "UPDATE (execution_id) ON interactive_cursors", "UPDATE (fence) ON interactive_cursors", "UPDATE (generation) ON interactive_runtime_grants", "DELETE ON interactive_runtime_grants", "UPDATE (creation_id) ON interactive_native_sessions", "UPDATE (grant_generation) ON interactive_finishes", "UPDATE (digest) ON interactive_finish_proofs", "DELETE ON interactive_finish_proofs", "UPDATE (retain_until_millis) ON interactive_finishes", "UPDATE (owner_id) ON interactive_native_sessions", "UPDATE (ciphertext) ON interactive_permissions", "UPDATE (owner_id) ON interactive_permissions", "UPDATE (ciphertext) ON interactive_commands", "UPDATE (expires_millis) ON interactive_commands"} {
 		combinedMust(t, admin.Exec("GRANT "+grant+" TO "+role).Error)
 		if CheckWorkspaceControlRole(control, role) == nil {
 			t.Fatal("broader control grant accepted", grant)
@@ -91,4 +91,27 @@ func TestBrokerWorkspaceControlRole(t *testing.T) {
 		combinedMust(t, admin.Exec("REVOKE "+grant+" FROM "+role).Error)
 		combinedMust(t, CheckWorkspaceControlRole(control, role))
 	}
+	// The preceding deployed grant included table INSERT and column
+	// UPDATE on the legacy cursor. Reapplying the revision-19 script
+	// must remove both, rather than relying on a fresh role.
+	combinedMust(t, admin.Exec("GRANT SELECT, INSERT, UPDATE (last_sequence,replay_floor,last_command_sequence) ON interactive_cursors TO "+role).Error)
+	if CheckWorkspaceControlRole(control, role) == nil {
+		t.Fatal("legacy writer accepted")
+	}
+	raw, e := os.ReadFile("../../../scripts/workspace-control-grants.sql")
+	combinedMust(t, e)
+	combinedMust(t, admin.Transaction(func(tx *gorm.DB) error {
+		for _, stmt := range strings.Split(strings.Join(stripGrantComments(string(raw)), "\n"), ";") {
+			stmt = strings.TrimSpace(stmt)
+			if stmt == "" || stmt == "BEGIN" || stmt == "COMMIT" {
+				continue
+			}
+			if e := tx.Exec(strings.ReplaceAll(stmt, "delegrove_workspace_control", role)).Error; e != nil {
+				return e
+			}
+		}
+		return nil
+	}))
+	combinedMust(t, CheckWorkspaceControlRole(control, role))
+
 }

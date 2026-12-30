@@ -169,3 +169,25 @@ func ProjectReplay(page interactive.ReplayPage, after int64) (ReplayResponse, er
 	}
 	return out, nil
 }
+
+// SuspendAccepted is only acknowledgement of the frozen quiet capture request,
+// not evidence that the workspace has stopped or that capacity is released.
+type SuspendAccepted struct {
+	ID    uuid.UUID `json:"id"`
+	State string    `json:"state"`
+}
+
+func (v SuspendAccepted) Valid(id uuid.UUID) bool {
+	return id != uuid.Nil && v.ID == id && v.State == "requested"
+}
+
+// ResumeAccepted is the committed queued successor, never a live launch grant.
+type ResumeAccepted struct {
+	ID          uuid.UUID `json:"id"`
+	ExecutionID uuid.UUID `json:"executionId"`
+	State       string    `json:"state"`
+}
+
+func (v ResumeAccepted) Valid(id uuid.UUID, old uuid.UUID) bool {
+	return id != uuid.Nil && v.ID == id && v.ExecutionID != uuid.Nil && v.ExecutionID != old && v.State == "queued"
+}

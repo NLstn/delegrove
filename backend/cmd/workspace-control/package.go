@@ -59,7 +59,7 @@ func preparePackage(source, parent, catalogSource, podIP, observations, transfer
 		return invalid
 	}
 	mode := ""
-	if len(expectedMode) > 2 {
+	if len(expectedMode) > 3 {
 		return invalid
 	}
 	if len(expectedMode) >= 1 {
@@ -69,8 +69,15 @@ func preparePackage(source, parent, catalogSource, podIP, observations, transfer
 		return invalid
 	}
 	managementOrigin := ""
-	if len(expectedMode) == 2 {
+	if len(expectedMode) >= 2 {
 		managementOrigin = expectedMode[1]
+	}
+	flag := ""
+	if len(expectedMode) == 3 {
+		flag = expectedMode[2]
+	}
+	if (flag != "" && flag != "1") || c.RestoredInteractive != (flag == "1") {
+		return invalid
 	}
 	if managementOrigin == "" {
 		if c.OwnerManagement != nil {

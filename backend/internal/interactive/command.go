@@ -130,7 +130,7 @@ func CheckOwnerInitialAdmission(tx *gorm.DB, scope Scope) error {
 }
 
 func (j *Journal) AdmitInitialMessage(ctx context.Context, guard InitialMessageGuard) (MessageStatus, error) {
-	if guard == nil {
+	if guard == nil || j.resumeActivity != nil {
 		return MessageStatus{}, ErrDenied
 	}
 	return j.admitMessage(ctx, guard, uuid.Nil, true)
@@ -138,6 +138,9 @@ func (j *Journal) AdmitInitialMessage(ctx context.Context, guard InitialMessageG
 
 func (j *Journal) admitMessage(ctx context.Context, guard InitialMessageGuard, id uuid.UUID, initial bool) (MessageStatus, error) {
 	var out MessageStatus
+	if initial && j.resumeActivity != nil {
+		return out, ErrDenied
+	}
 	err := j.transaction(ctx, func(tx *gorm.DB) error {
 		scope, text, err := guard(tx)
 		if err != nil || !scope.valid() || !validMessage(text) {
@@ -155,9 +158,28 @@ func (j *Journal) admitMessage(ctx context.Context, guard InitialMessageGuard, i
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		c, err := scopedCursor(tx, scope, true)
+		c, err := j.activityCursor(tx, scope, true)
 		if err != nil {
 			return err
+		}
+		// Owner replay is available immediately after activation, but
+		// new messages must not race the bridge's first current
+		// imported-origin idle witness. Preserve normal lock order:
+		// live scope, authenticated cursor, then exact native binding.
+		if j.resumeActivity != nil {
+			live, _, err := j.resumeActivity(tx)
+			if err != nil || Scope(live.Binding.Scope) != scope {
+				return ErrDenied
+			}
+			ns := NativeScope{scope, live.Generation}
+			native, err := nativeLookup(tx, ns)
+			if err != nil || native.State != "bound" || native.Revision < 3 {
+				return ErrDenied
+			}
+			payload, err := j.keys.openNative(native, ns)
+			if err != nil || payload.Anchor == "" {
+				return ErrDenied
+			}
 		}
 		prior, err := commandLookup(tx, scope, id)
 		if err == nil {
@@ -186,7 +208,7 @@ func (j *Journal) admitMessage(ctx context.Context, guard InitialMessageGuard, i
 		if initial && c.LastCommandSequence != 0 {
 			return ErrConflict
 		}
-		if err = finishAllowsNewActivity(tx, scope); err != nil {
+		if err = j.activityAllowsNew(tx, scope, c); err != nil {
 			return err
 		}
 		if c.LastCommandSequence == math.MaxInt64 {
@@ -265,11 +287,11 @@ func (j *Journal) claimCommand(ctx context.Context, guard LiveGuard, canaries []
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		c, err := scopedCursor(tx, scope, false)
+		c, err := j.activityCursor(tx, scope, false)
 		if err != nil {
 			return err
 		}
-		if err = finishAllowsNewActivity(tx, scope); err != nil {
+		if err = j.activityAllowsNew(tx, scope, c); err != nil {
 			return err
 		}
 		// A changed fence cannot make an earlier ambiguous claim vanish
@@ -356,7 +378,7 @@ func (j *Journal) ClaimedMessage(ctx context.Context, guard LiveGuard) (*Claimed
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		c, err := scopedCursor(tx, scope, false)
+		c, err := j.activityCursor(tx, scope, false)
 		if err != nil {
 			return err
 		}
@@ -411,7 +433,7 @@ func (j *Journal) ObserveMessageAdmission(ctx context.Context, guard LiveGuard, 
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		c, err := scopedCursor(tx, scope, false)
+		c, err := j.activityCursor(tx, scope, false)
 		if err != nil {
 			return err
 		}
@@ -477,7 +499,7 @@ func (j *Journal) PruneCommands(ctx context.Context, owner model.Scope, sessionI
 			return ErrUnavailable
 		}
 		var rows []model.InteractiveCommand
-		if tx.Select("id", "sequence").Where("session_id = ? AND owner_id = ? AND team_id = ? AND retain_until_millis <= ?", sessionID, owner.Owner, owner.Team, now.UnixMilli()).Where("NOT EXISTS (SELECT 1 FROM interactive_permissions p WHERE p.session_id = interactive_commands.session_id AND p.decision_id = interactive_commands.id)").Order("sequence").Limit(32).Find(&rows).Error != nil {
+		if tx.Select("id", "sequence").Where("session_id = ? AND owner_id = ? AND team_id = ? AND execution_id = ? AND fence = ? AND retain_until_millis <= ?", sessionID, owner.Owner, owner.Team, c.ExecutionID, c.Fence, now.UnixMilli()).Where("NOT EXISTS (SELECT 1 FROM interactive_permissions p WHERE p.session_id = interactive_commands.session_id AND p.decision_id = interactive_commands.id)").Order("sequence").Limit(32).Find(&rows).Error != nil {
 			return ErrUnavailable
 		}
 		if len(rows) == 0 {
@@ -490,7 +512,7 @@ func (j *Journal) PruneCommands(ctx context.Context, owner model.Scope, sessionI
 			}
 			ids = append(ids, row.ID)
 		}
-		res := tx.Where("session_id = ? AND owner_id = ? AND team_id = ? AND id IN ? AND retain_until_millis <= ?", sessionID, owner.Owner, owner.Team, ids, now.UnixMilli()).Delete(&model.InteractiveCommand{})
+		res := tx.Where("session_id = ? AND owner_id = ? AND team_id = ? AND execution_id = ? AND fence = ? AND id IN ? AND retain_until_millis <= ?", sessionID, owner.Owner, owner.Team, c.ExecutionID, c.Fence, ids, now.UnixMilli()).Delete(&model.InteractiveCommand{})
 		if res.Error != nil || res.RowsAffected != int64(len(ids)) {
 			return ErrUnavailable
 		}
@@ -521,7 +543,7 @@ func (j *Journal) GetMessageStatus(ctx context.Context, scope Scope, id uuid.UUI
 		if guard(tx, owner, sessionID) != nil {
 			return ErrDenied
 		}
-		c, err := scopedCursor(tx, scope, false)
+		c, err := j.activityCursor(tx, scope, false)
 		if err != nil {
 			return err
 		}
@@ -565,7 +587,7 @@ func (j *Journal) CheckClaim(ctx context.Context, guard LiveGuard, id uuid.UUID,
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		c, err := scopedCursor(tx, scope, false)
+		c, err := j.activityCursor(tx, scope, false)
 		if err != nil {
 			return err
 		}

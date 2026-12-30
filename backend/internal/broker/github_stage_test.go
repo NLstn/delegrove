@@ -413,7 +413,7 @@ func TestBrokerGitHubStageTransferAndEncryptedArtifact(t *testing.T) {
 		t.Fatal("handed-off source missing")
 	}
 	var receipt model.SourceStageReceipt
-	if e = f.f.db.Take(&receipt, "execution_id = ?", claim.ExecutionID).Error; e != nil || receipt.State != sourceHandedOff || receipt.HandedOffAt == nil || receiptProof(receipt) != proof || receipt.Attempts != 1 {
+	if e = f.f.db.Take(&receipt, "execution_id = ?", claim.ExecutionID).Error; e != nil || receipt.State != sourceHandedOff || receipt.HandedOffAt == nil || receiptDeliveredProof(receipt) != proof || receipt.Attempts != 1 {
 		t.Fatal("durable handoff proof missing", e)
 	}
 	serialized, _ := json.Marshal(receipt)

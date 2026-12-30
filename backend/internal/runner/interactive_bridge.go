@@ -19,6 +19,7 @@ type PrivateInteractiveBridge struct {
 	native                    *openCodeServerSession
 	canaries                  [][]byte
 	positivePermissionReceipt *wire.PermissionReceipt
+	restored                  bool
 }
 
 func (*PrivateInteractiveBridge) String() string   { return "[private interactive bridge]" }
@@ -318,7 +319,7 @@ func (b *PrivateInteractiveBridge) ReviewFinish(ctx context.Context) (*wire.Fini
 func (b *PrivateInteractiveBridge) ReviewSuspend(ctx context.Context) (*wire.SuspendCaptureReceipt, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.native == nil || ctx.Err() != nil {
+	if b.native == nil || b.restored || ctx.Err() != nil {
 		return nil, errWorkspaceInteractive
 	}
 	p, e := b.control.ProbeSuspend(ctx)
@@ -377,7 +378,7 @@ func (b *PrivateInteractiveBridge) suspendQuiet(ctx context.Context, ch wire.Fin
 func (b *PrivateInteractiveBridge) ReviewSuspendStop(ctx context.Context, captured wire.SuspendCaptureReceipt) (*wire.SuspendStopAuthorization, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.native == nil || ctx.Err() != nil || !captured.Valid() {
+	if b.native == nil || b.restored || ctx.Err() != nil || !captured.Valid() {
 		return nil, errWorkspaceInteractive
 	}
 	p, e := b.control.ProbeSuspend(ctx)

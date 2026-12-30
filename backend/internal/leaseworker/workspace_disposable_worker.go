@@ -46,6 +46,9 @@ type DisposableWorkspaceOptions struct {
 	LeaseTTL, RuntimeTimeout                      time.Duration
 	// Optional distinct public issuer selects only the disposable reserved mode.
 	InteractiveIssuer *x509.Certificate
+	// RestoredInteractive is an explicit disposable installation capability.
+	// Scheduler admission requires an immutable qualified resume record.
+	RestoredInteractive bool
 }
 
 type DisposableWorkspaceWorker struct {
@@ -73,6 +76,9 @@ func NewDisposableWorkspaceWorker(ctx context.Context, db *gorm.DB, o Disposable
 		!workspaceCABundleValid(o.TransferBrokerCA) || !workspaceCABundleValid(o.InferenceBrokerCA) || kube.ValidateWorkspaceCapabilityEndpoint(o.RunnerAPIOrigin, o.RunnerAPICA) != nil ||
 		!strings.HasPrefix(o.ControlNamespace, "delegrove-workspace-control-") || len(validation.IsDNS1123Label(o.ControlNamespace)) != 0 || o.ControlNamespaceUID == o.StorageTemplate.NamespaceUID ||
 		o.LeaseTTL < minimumScopedWorkspaceLease || o.RuntimeTimeout <= 0 || o.RuntimeTimeout > workspaceMaxRuntime {
+		return nil, workspace.ErrUncertain
+	}
+	if o.RestoredInteractive && o.InteractiveIssuer == nil {
 		return nil, workspace.ErrUncertain
 	}
 	if o.InteractiveIssuer != nil {
@@ -146,6 +152,10 @@ func NewDisposableWorkspaceWorker(ctx context.Context, db *gorm.DB, o Disposable
 		}
 		issuerHash := sha256.Sum256(o.InteractiveIssuer.Raw)
 		agent.Interactive = &interactiveAgentConfig{IssuerDigest: hex.EncodeToString(issuerHash[:]), Provisioner: interactiveClient}
+		if o.RestoredInteractive {
+			agent.Interactive.RestoredProvisioner = interactiveClient
+			store.restoredWorkspace = true
+		}
 		agent.InputSource, agent.Provisioner, agent.BrokerCA = nil, nil, nil
 	}
 	base := workspaceDriver{store: store, storage: o.StorageAPI, stage: transfer, collector: transfer, agent: agent, issuer: phase, transferCA: bytes.Clone(o.TransferBrokerCA), result: controller}

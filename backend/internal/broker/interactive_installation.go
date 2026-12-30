@@ -49,6 +49,18 @@ type PrivateListener struct {
 // encryption and runtime derivation roots must be distinct. The same
 // ordinary controller/transfer authorities cannot sign interactive leaves.
 func NewPrivateInteractiveServers(s WorkspaceControlServices, o PrivateInteractiveInstallation) ([]*http.Server, error) {
+	return newPrivateInteractiveServers(s, o, false)
+}
+
+// NewPrivateRestorableInteractiveServers assembles the separate reserved
+// restored protocols only for an explicitly selected disposable
+// installation. It binds nothing. The normal executable still uses the
+// ordinary constructor; scheduler and external production dispatch are
+// not enabled by this composition.
+func NewPrivateRestorableInteractiveServers(s WorkspaceControlServices, o PrivateInteractiveInstallation) ([]*http.Server, error) {
+	return newPrivateInteractiveServers(s, o, true)
+}
+func newPrivateInteractiveServers(s WorkspaceControlServices, o PrivateInteractiveInstallation, restorable bool) ([]*http.Server, error) {
 	if !model.ValidExecutionBinding(s.Binding) || s.ControllerCA == nil || s.PhaseAuthority == nil || s.PhaseAuthority.Verifier() == nil || s.Journal == nil || s.Broker == nil || s.ResultStore == nil || s.Capabilities == nil || s.Capabilities.Binding() != s.Binding || s.WorkloadProvisioner != nil || s.TextCatalog != nil ||
 		o.PhaseCA == nil || !s.PhaseAuthority.Verifier().IsIssuer(o.PhaseCA) || o.RuntimeKeys == nil || o.RuntimeKeys.CheckDistinctRoots(o.ResultKeys.Keys) != nil || !namePattern.MatchString(o.ModelConnection) || o.Controller.Address == o.Transfer.Address || o.Controller.Address == o.Runtime.Address || o.Transfer.Address == o.Runtime.Address {
 		return nil, ErrInvalid
@@ -120,7 +132,13 @@ func NewPrivateInteractiveServers(s WorkspaceControlServices, o PrivateInteracti
 	if e != nil {
 		return nil, e
 	}
-	result, e := WorkspaceResultControllerHandler(s.ControllerCA, s.ResultStore)
+	checkpointCipher, e := artifact.NewWorkspaceCheckpointCipher(o.ResultKeys)
+	if e != nil {
+		return nil, e
+	}
+	collectionKeys := &suspendedCollectionKeys{native: eventKeys, workspace: checkpointCipher}
+	settlement := &suspensionSettlement{broker: s.Broker, parent: o.TransferParent, keys: o.RuntimeKeys, checkpoints: collectionKeys}
+	result, e := workspaceResultControllerHandler(s.ControllerCA, s.ResultStore, settlement)
 	if e != nil {
 		return nil, e
 	}
@@ -128,11 +146,26 @@ func NewPrivateInteractiveServers(s WorkspaceControlServices, o PrivateInteracti
 	if e != nil {
 		return nil, e
 	}
-	control, e := privateControllerRoutes(s.Binding, s.ControllerCA, map[string]http.Handler{
+	routes := map[string]http.Handler{
 		workspacePhaseIssuePath: phase, privateInteractiveInputPath: input, privateInteractiveIssuePath: issuer,
-		workspaceObserveResultPath: result, workspaceFinishResultPath: result,
+		workspaceObserveResultPath: result, workspaceFinishResultPath: result, workspaceObserveSuspendPath: result, workspaceFinishSuspendPath: result,
 		workspaceAcquireCapabilityPath: capability, workspaceRetireCapabilityPath: capability, workspaceActiveCapabilityPath: capability,
-	})
+	}
+	var resumeKeys *resumeStageKeys
+	if restorable {
+		resumeKeys = &resumeStageKeys{runtime: o.RuntimeKeys, native: eventKeys, workspace: checkpointCipher}
+		restoredInput, e := s.Broker.privateResumeInputHandler(s.ControllerCA, s.Binding, resumeKeys)
+		if e != nil {
+			return nil, e
+		}
+		restoredIssuer, e := authority.restoredHandler(s.Broker, o.ModelConnection, resumeKeys)
+		if e != nil {
+			return nil, e
+		}
+		routes[privateResumeInputPath] = restoredInput
+		routes[privateRestoredInteractiveIssuePath] = restoredIssuer
+	}
+	control, e := privateControllerRoutes(s.Binding, s.ControllerCA, routes)
 	if e != nil {
 		return nil, e
 	}
@@ -140,11 +173,16 @@ func NewPrivateInteractiveServers(s WorkspaceControlServices, o PrivateInteracti
 	if e != nil {
 		return nil, e
 	}
-	t, e := newWorkspaceTransferServer(o.Transfer.Address, o.Transfer.TLS, o.PhaseCA, s.Broker, o.TransferParent, s.ResultStore, o.RuntimeKeys)
+	t, e := newWorkspaceTransferServerWithResume(o.Transfer.Address, o.Transfer.TLS, o.PhaseCA, s.Broker, o.TransferParent, s.ResultStore, o.RuntimeKeys, resumeKeys, collectionKeys)
 	if e != nil {
 		return nil, e
 	}
-	r, e := s.Broker.newInteractiveWorkloadServer(o.Runtime.Address, o.Runtime.TLS, authority.verifier, o.RuntimeKeys, eventKeys)
+	var r *http.Server
+	if restorable {
+		r, e = s.Broker.newResumeCapableInteractiveWorkloadServer(o.Runtime.Address, o.Runtime.TLS, authority.verifier, resumeKeys)
+	} else {
+		r, e = s.Broker.newInteractiveWorkloadServer(o.Runtime.Address, o.Runtime.TLS, authority.verifier, o.RuntimeKeys, eventKeys)
+	}
 	if e != nil {
 		return nil, e
 	}
@@ -154,7 +192,12 @@ func NewPrivateInteractiveServers(s WorkspaceControlServices, o PrivateInteracti
 		if e != nil {
 			return nil, ErrInvalid
 		}
-		h, e := s.Broker.newManagementOwnerHandler(m.DatabaseRole, v, o.RuntimeKeys, eventKeys)
+		var h http.Handler
+		if restorable {
+			h, e = s.Broker.newResumeCapableManagementOwnerHandler(m.DatabaseRole, v, resumeKeys, o.TransferParent)
+		} else {
+			h, e = s.Broker.newManagementOwnerHandler(m.DatabaseRole, v, o.RuntimeKeys, eventKeys)
+		}
 		if e != nil {
 			return nil, e
 		}

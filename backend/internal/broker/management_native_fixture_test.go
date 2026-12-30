@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/artifact"
 	"github.com/nlstn/delegrove/backend/internal/interactive"
 	mw "github.com/nlstn/delegrove/backend/internal/managementwire"
 	"github.com/nlstn/delegrove/backend/internal/model"
@@ -34,7 +36,9 @@ func setupManagementNativeFixture(t *testing.T, admin *gorm.DB, b *Broker, role,
 	mgmt := makeWorkloadCA(t)
 	v, e := mw.NewVerifier(binding, mgmt.cert, controller.cert, legacy.cert, phase.cert, runtime.cert)
 	combinedMust(t, e)
-	handler, e := b.newManagementOwnerHandler(role, v, keys, journalKeys)
+	cipher, e := artifact.NewWorkspaceCheckpointCipher(artifact.ResultKeyring{Active: "result", Keys: map[string][]byte{"result": bytes.Repeat([]byte{39}, 32)}})
+	combinedMust(t, e)
+	handler, e := b.newResumeCapableManagementOwnerHandler(role, v, &resumeStageKeys{runtime: keys, native: journalKeys, workspace: cipher}, t.TempDir())
 	combinedMust(t, e)
 	server := httptest.NewUnstartedServer(handler)
 	server.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: mgmt.pool}

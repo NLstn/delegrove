@@ -207,6 +207,12 @@ func TestInteractiveOwnerBrowserProxy(t *testing.T) {
 			result = mw.PendingPermissions{Items: []mw.Permission{}}
 		case mw.FinishStatusPath:
 			result = mw.FinishResponse{}
+		case mw.SuspendPath:
+			p := value.(mw.FinishRequest)
+			result = mw.SuspendAccepted{ID: p.ID, State: "requested"}
+		case mw.ResumePath:
+			p := value.(mw.IDRequest)
+			result = mw.ResumeAccepted{ID: p.ID, ExecutionID: uuid.New(), State: "queued"}
 		case mw.MessagePath:
 			p := value.(mw.MessageRequest)
 			if p.ID != command || p.Text != "synthetic follow-up" {
@@ -275,6 +281,50 @@ func TestInteractiveOwnerBrowserProxy(t *testing.T) {
 		t.Fatal("local discovery failed or contacted control")
 	}
 	request(bob, "GET", availabilityPath, "", testOrigin, 403)
+	// Ordinary installation cannot opt into lifecycle operations through a
+	// browser request; the explicitly composed restorable handler can.
+	request(alice, "POST", base+"/suspend", `{"id":"`+command.String()+`","readyId":"`+uuid.NewString()+`"}`, testOrigin, 404)
+	request(alice, "POST", base+"/resume", `{"id":"`+command.String()+`"}`, testOrigin, 404)
+	ordinaryHandler := handler
+	handler, e = s.RestorableInteractiveOwnerHandler(binding, client)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if !strings.Contains(request(alice, "GET", availabilityPath, "", testOrigin, 200).Body.String(), `"canSuspend":true`) {
+		t.Fatal("restorable running discovery missing")
+	}
+	suspendBody := `{"id":"` + command.String() + `","readyId":"` + uuid.NewString() + `"}`
+	resumeBody := `{"id":"` + command.String() + `"}`
+	previous := calls.Load()
+	request(bob, "POST", base+"/suspend", suspendBody, testOrigin, 403)
+	request(alice, "POST", base+"/resume", resumeBody, "https://wrong.test", 403)
+	request(alice, "POST", base+"/resume", `{"id":"`+command.String()+`","executionId":"`+uuid.NewString()+`"}`, testOrigin, 400)
+	if calls.Load() != previous {
+		t.Fatal("denied lifecycle request touched control")
+	}
+	if !strings.Contains(request(alice, "POST", base+"/suspend", suspendBody, testOrigin, 200).Body.String(), `"state":"requested"`) {
+		t.Fatal("suspend not forwarded")
+	}
+	if e = rows.Model(&model.Session{}).Where("id=?", session).Update("status", model.Suspended).Error; e != nil {
+		t.Fatal(e)
+	}
+	if e = rows.Model(&model.Execution{}).Where("id=?", execution).Update("status", model.Suspended).Error; e != nil {
+		t.Fatal(e)
+	}
+	if !strings.Contains(request(alice, "GET", availabilityPath, "", testOrigin, 200).Body.String(), `"canResume":true`) {
+		t.Fatal("restorable suspended discovery missing")
+	}
+	if !strings.Contains(request(alice, "POST", base+"/resume", resumeBody, testOrigin, 200).Body.String(), `"state":"queued"`) {
+		t.Fatal("resume not forwarded")
+	}
+	if e = rows.Model(&model.Session{}).Where("id=?", session).Update("status", model.Running).Error; e != nil {
+		t.Fatal(e)
+	}
+	if e = rows.Model(&model.Execution{}).Where("id=?", execution).Update("status", model.Running).Error; e != nil {
+		t.Fatal(e)
+	}
+	handler = ordinaryHandler
+
 	// A newer queued execution must not expose an older retained transcript as
 	// the current conversation, even before its workspace record exists.
 	newest := uuid.New()

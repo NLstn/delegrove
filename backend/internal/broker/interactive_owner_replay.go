@@ -21,7 +21,52 @@ func (b *Broker) interactiveOwnerReplayLocked(tx *gorm.DB, proof interactiveOwne
 	if b == nil || b.github == nil || proof.check == nil || proof.check(tx) != nil {
 		return out, ErrDenied
 	}
-	s := proof.scope
+	return b.interactiveHistoricalSourceLocked(tx, proof.scope)
+}
+
+// This common historical source check is not an owner authenticator. Only
+// call after independently proving either the current management owner or
+// the exact new resume stage credential and keyed predecessor lineage.
+func (b *Broker) interactiveHistoricalSourceLocked(tx *gorm.DB, s runtimegrant.Scope) (interactiveSourceDelivery, error) {
+	return b.interactiveHistoricalSourceScopeLocked(tx, s, nil)
+}
+
+// An activated successor may have legitimate new events. The ordinary
+// historical/owner guard cannot ignore mixed events; only this distinct
+// path first checks the authenticated current activation, both exact
+// scopes and complete sequence ranges under the same lock.
+func (b *Broker) interactiveActivatedRootSourceLocked(tx *gorm.DB, old runtimegrant.Scope, keys *interactive.Keyring, live runtimegrant.RuntimeGrantPin, pin model.InteractiveModelPin) (interactiveSourceDelivery, error) {
+	var zero interactiveSourceDelivery
+	if keys == nil || live.Binding.Scope.SessionID != old.SessionID || live.Binding.Scope.OwnerID != old.OwnerID || live.Binding.Scope.TeamID != old.TeamID {
+		return zero, ErrDenied
+	}
+	lineage, e := keys.InspectActivatedResumeLineageInTransaction(tx, live, pin)
+	if e != nil || lineage.PredecessorExecutionID != old.ExecutionID || lineage.ExecutionID != live.Binding.Scope.ExecutionID || lineage.SessionID != old.SessionID {
+		return zero, ErrDenied
+	}
+	return b.interactiveHistoricalSourceScopeLocked(tx, old, &lineage)
+}
+
+// Separate stopped successor historical-root verifier. The caller must
+// already qualify the current authenticated collector and its approved
+// source. Never convert stopped evidence into live runtime authorization.
+func (b *Broker) interactiveStoppedRootSourceLocked(tx *gorm.DB, old runtimegrant.Scope, keys *interactive.Keyring, stopped runtimegrant.RuntimeGrantPin, pin model.InteractiveModelPin) (interactiveSourceDelivery, error) {
+	var zero interactiveSourceDelivery
+	if keys == nil || stopped.Binding.Scope.SessionID != old.SessionID || stopped.Binding.Scope.OwnerID != old.OwnerID || stopped.Binding.Scope.TeamID != old.TeamID {
+		return zero, ErrDenied
+	}
+	lineage, e := keys.InspectStoppedResumeLineageInTransaction(tx, stopped, pin)
+	if e != nil || lineage.PredecessorExecutionID != old.ExecutionID || lineage.ExecutionID != stopped.Binding.Scope.ExecutionID || lineage.SessionID != old.SessionID {
+		return zero, ErrDenied
+	}
+	return b.interactiveHistoricalSourceScopeLocked(tx, old, &lineage)
+}
+
+func (b *Broker) interactiveHistoricalSourceScopeLocked(tx *gorm.DB, s runtimegrant.Scope, activated *interactive.ActivatedResumeLineage) (interactiveSourceDelivery, error) {
+	var out interactiveSourceDelivery
+	if b == nil || b.github == nil {
+		return out, ErrDenied
+	}
 	scope := model.Scope{Owner: s.OwnerID, Team: s.TeamID}
 	if scope.Local() || !scope.Valid() || s.SessionID == uuid.Nil || s.ExecutionID == uuid.Nil || s.Fence < 1 || scope.CheckMembership(tx, false) != nil {
 		return out, ErrDenied
@@ -40,7 +85,7 @@ func (b *Broker) interactiveOwnerReplayLocked(tx *gorm.DB, proof interactiveOwne
 	var session model.Session
 	if scope.Rows(tx).Select("id", "owner_id", "team_id", "status", "runner_mode", "execution_adapter", "execution_binding", "repository_commit", "environment_digest").Take(&session, "id = ?", s.SessionID).Error != nil ||
 		session.RunnerMode != "shared" || session.ExecutionAdapter != model.WorkspaceAdapter || session.ExecutionBinding != g.Installation ||
-		(session.Status != model.Running && session.Status != model.CancelRequested && session.Status != model.Succeeded && session.Status != model.Cancelled && session.Status != model.Failed) {
+		(session.Status != model.Running && session.Status != model.CancelRequested && session.Status != model.Succeeded && session.Status != model.Suspended && session.Status != model.Cancelled && session.Status != model.Failed) {
 		return out, ErrDenied
 	}
 	var x model.Execution
@@ -60,10 +105,17 @@ func (b *Broker) interactiveOwnerReplayLocked(tx *gorm.DB, proof interactiveOwne
 		p.ActivatedAt == nil || p.CredentialIssuedAt == nil || p.CredentialExpiresAt == nil || p.SecretObservedAt == nil {
 		return out, ErrDenied
 	}
-	// A replay cursor is session-scoped in schema v1. Refuse an inconsistent
-	// mixed-generation history rather than risk authorizing another source.
+	// Ordinary historical authorization still rejects mixed execution
+	// or fence rows. The activated root helper has separately validated
+	// both precise segments; here additionally reject any inconsistent
+	// old execution rows, without treating legitimate successor rows as
+	// evidence for the old source.
 	var foreign int64
-	if tx.Model(&model.InteractiveEvent{}).Where("session_id = ? AND (execution_id <> ? OR fence <> ? OR owner_id <> ? OR team_id <> ?)", s.SessionID, s.ExecutionID, s.Fence, s.OwnerID, s.TeamID).Count(&foreign).Error != nil || foreign != 0 {
+	if activated == nil {
+		if tx.Model(&model.InteractiveEvent{}).Where("session_id = ? AND (execution_id <> ? OR fence <> ? OR owner_id <> ? OR team_id <> ?)", s.SessionID, s.ExecutionID, s.Fence, s.OwnerID, s.TeamID).Count(&foreign).Error != nil || foreign != 0 {
+			return out, ErrDenied
+		}
+	} else if activated.PredecessorExecutionID != s.ExecutionID || activated.SessionID != s.SessionID || tx.Model(&model.InteractiveEvent{}).Where("execution_id = ? AND (session_id <> ? OR fence <> ? OR owner_id <> ? OR team_id <> ?)", s.ExecutionID, s.SessionID, s.Fence, s.OwnerID, s.TeamID).Count(&foreign).Error != nil || foreign != 0 {
 		return out, ErrDenied
 	}
 	frozen, err := model.CheckSessionEnvironment(tx, s.SessionID, scope)

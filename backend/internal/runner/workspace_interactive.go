@@ -45,6 +45,13 @@ func startWorkspaceInteractive(ctx context.Context, in WorkspaceAgentInput, root
 	if err != nil {
 		return nil, errWorkspaceInteractive
 	}
+	return launchInteractiveProcess(ctx, env, in.Resolution.Manifest.ModelAlias, root, binary, password, port)
+}
+
+// launchInteractiveProcess receives only locally verified process config.
+// It always checks an empty native runtime before returning authority to a
+// separate controller or import path. It does not admit a prompt.
+func launchInteractiveProcess(ctx context.Context, env []string, modelAlias, root, binary, password string, port int) (*privateWorkspaceInteractive, error) {
 	env = append(env, "OPENCODE_SERVER_USERNAME=opencode", "OPENCODE_SERVER_PASSWORD="+password)
 	run, cancel := context.WithCancel(ctx)
 	cmd := exec.CommandContext(run, binary, "serve", "--hostname", "127.0.0.1", "--port", strconv.Itoa(port))
@@ -81,7 +88,7 @@ func startWorkspaceInteractive(ctx context.Context, in WorkspaceAgentInput, root
 			first = false
 			// Strict numeric-loopback parser also rejects path, query,
 			// fragments, user info and noncanonical ports.
-			checked, err := newOpenCodeServerClient(address, password, in.Resolution.Manifest.ModelAlias)
+			checked, err := newOpenCodeServerClient(address, password, modelAlias)
 			if err != nil || (port != 0 && address != "http://127.0.0.1:"+strconv.Itoa(port)) {
 				if checked != nil {
 					checked.close()
@@ -110,7 +117,7 @@ func startWorkspaceInteractive(ctx context.Context, in WorkspaceAgentInput, root
 		stop()
 		return nil, errWorkspaceInteractive
 	case address := <-ready:
-		client, err := newOpenCodeServerClient(address, password, in.Resolution.Manifest.ModelAlias)
+		client, err := newOpenCodeServerClient(address, password, modelAlias)
 		if err != nil {
 			stop()
 			return nil, errWorkspaceInteractive
@@ -182,3 +189,31 @@ func StartReservedWorkspaceRuntime(ctx context.Context, in WorkspaceAgentInput, 
 func (r *privateWorkspaceInteractive) Origin() string        { return r.client.origin }
 func (r *privateWorkspaceInteractive) Stop()                 { r.stop() }
 func (r *privateWorkspaceInteractive) Done() <-chan struct{} { return r.done }
+
+// startRestoredWorkspaceInteractive starts an empty, fresh native runtime
+// from the distinct prompt-free input, without signalling ordinary readiness.
+// The caller must attest the isolated staged volume and current restore
+// authorization; native import and proof are separate. No installed agent
+// entrypoint invokes this yet.
+func startRestoredWorkspaceInteractive(ctx context.Context, raw []byte, digest, root, scratch, binary, origin, capability, password string, port int) (*privateWorkspaceInteractive, error) {
+	in, e := environment.DecodeWorkspaceResumeInput(raw, digest)
+	if e != nil || !validCapability(capability) || !validCapability(password) || capability == password ||
+		port < 0 || port > 65535 || ctx.Err() != nil || !freshInteractivePaths(root, scratch) || fixedSource(root) != nil {
+		return nil, restoredFailure("agent-fresh-paths", errWorkspaceInteractive)
+	}
+	// No prompt, fake placeholder or implicit inherited local configuration.
+	fields := WorkspaceAgentInput{RunMode: environment.WorkspaceInteractiveV1, Resolution: in.Resolution}
+	config, e := renderWorkspaceAgentConfigFields(fields, origin, "")
+	if e != nil {
+		return nil, restoredFailure("agent-config", errWorkspaceInteractive)
+	}
+	processEnv, e := prepareWorkspaceProcessEnvironment(ctx, config, in.Resolution.Manifest.ModelAlias, root, scratch, binary, capability, origin, true)
+	if e != nil {
+		return nil, restoredFailure("agent-environment", e)
+	}
+	native, e := launchInteractiveProcess(ctx, processEnv, in.Resolution.Manifest.ModelAlias, root, binary, password, port)
+	if e != nil {
+		return nil, restoredFailure("agent-launch", e)
+	}
+	return native, nil
+}

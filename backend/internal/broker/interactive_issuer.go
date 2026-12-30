@@ -66,8 +66,22 @@ func (interactiveIssueResponse) String() string   { return "[private interactive
 func (interactiveIssueResponse) GoString() string { return "[private interactive issuance]" }
 
 func (a *interactiveWorkloadAuthority) issue(ctx context.Context, j *workspace.Journal, keys *runtimegrant.RuntimeCapabilityKeyring, proof controllerProof, req interactiveIssueRequest, authorizeModel workspace.InteractiveModelAuthorizer) (interactiveIssueResponse, error) {
+	return a.issueWith(ctx, j, keys, proof, req, func(ref workspace.Ref, id workspace.PhaseIdentity, limit time.Time, sign workspace.InteractiveCertificateSigner) (runtimegrant.RuntimeGrantPin, runtimegrant.RuntimeGrantSecrets, error) {
+		pin, secrets, e := j.IssueInteractiveCredential(ctx, ref, id, keys, limit, authorizeModel, sign)
+		if e != nil || j.VerifyIssuedInteractiveGrant(ctx, ref, pin, authorizeModel) != nil {
+			return runtimegrant.RuntimeGrantPin{}, runtimegrant.RuntimeGrantSecrets{}, ErrDenied
+		}
+		return pin, secrets, nil
+	})
+}
+
+type interactiveIssuanceFlow func(workspace.Ref, workspace.PhaseIdentity, time.Time, workspace.InteractiveCertificateSigner) (runtimegrant.RuntimeGrantPin, runtimegrant.RuntimeGrantSecrets, error)
+
+// Common CSR and local leaf construction only. Each separate authenticated
+// controller route must supply its own exact guarded issuance/delivery flow.
+func (a *interactiveWorkloadAuthority) issueWith(ctx context.Context, j *workspace.Journal, keys *runtimegrant.RuntimeCapabilityKeyring, proof controllerProof, req interactiveIssueRequest, flow interactiveIssuanceFlow) (interactiveIssueResponse, error) {
 	var out interactiveIssueResponse
-	if a == nil || j == nil || keys == nil || req.ExecutionID == uuid.Nil || req.SessionID == uuid.Nil || req.Fence < 1 || req.PodID == uuid.Nil || len(req.CSR) == 0 || len(req.CSR) > 4096 ||
+	if flow == nil || a == nil || j == nil || keys == nil || req.ExecutionID == uuid.Nil || req.SessionID == uuid.Nil || req.Fence < 1 || req.PodID == uuid.Nil || len(req.CSR) == 0 || len(req.CSR) > 4096 ||
 		proof.binding != a.verifier.binding || proof.holder == uuid.Nil || !time.Now().Before(proof.expiresAt) {
 		return out, ErrDenied
 	}
@@ -98,7 +112,7 @@ func (a *interactiveWorkloadAuthority) issue(ctx context.Context, j *workspace.J
 	}
 	limit := minTime(proof.expiresAt, a.verifier.issuer.NotAfter)
 	var der []byte
-	pin, secrets, e := j.IssueInteractiveCredential(ctx, ref, id, keys, limit, authorizeModel, func(b runtimegrant.RuntimeBinding, now, expires time.Time) (string, error) {
+	pin, secrets, e := flow(ref, id, limit, func(b runtimegrant.RuntimeBinding, now, expires time.Time) (string, error) {
 		ca := a.verifier.issuer
 		if now.Before(ca.NotBefore) || !now.Before(ca.NotAfter) || !now.Before(proof.expiresAt) {
 			return "", ErrDenied
@@ -119,7 +133,11 @@ func (a *interactiveWorkloadAuthority) issue(ctx context.Context, j *workspace.J
 		digest := sha256.Sum256(der)
 		return hex.EncodeToString(digest[:]), nil
 	})
-	if e != nil || j.VerifyIssuedInteractiveGrant(ctx, ref, pin, authorizeModel) != nil || ctx.Err() != nil {
+	digest := sha256.Sum256(der)
+	if e != nil || len(der) == 0 || !pin.Live(time.Now()) || ctx.Err() != nil ||
+		pin.Binding.Scope.ExecutionID != req.ExecutionID || pin.Binding.Scope.SessionID != req.SessionID || pin.Binding.Scope.Fence != req.Fence ||
+		pin.Binding.HolderID != proof.holder || pin.Binding.Installation != proof.binding || pin.Binding.PodID != req.PodID ||
+		pin.Binding.PhasePlanDigest != id.PlanDigest || pin.Binding.CertificateDigest != hex.EncodeToString(digest[:]) || pin.ExpiresMillis > limit.UnixMilli() {
 		clear(der)
 		return out, ErrDenied
 	}
@@ -135,6 +153,12 @@ func (a *interactiveWorkloadAuthority) handler(b *Broker, connection string, key
 	}
 	j := workspace.New(b.db)
 	authorizeModel := b.interactiveModelAuthorizer(connection)
+	return a.issueHandler(privateInteractiveIssuePath, func(ctx context.Context, proof controllerProof, req interactiveIssueRequest) (interactiveIssueResponse, error) {
+		return a.issue(ctx, j, keys, proof, req, authorizeModel)
+	}), nil
+}
+
+func (a *interactiveWorkloadAuthority) issueHandler(path string, issue func(context.Context, controllerProof, interactiveIssueRequest) (interactiveIssueResponse, error)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -143,7 +167,7 @@ func (a *interactiveWorkloadAuthority) handler(b *Broker, connection string, key
 			privateInteractiveFailure(w, 401, "unauthorized")
 			return
 		}
-		if r.Method != http.MethodPost || r.URL.Path != privateInteractiveIssuePath {
+		if r.Method != http.MethodPost || r.URL.Path != path {
 			privateInteractiveFailure(w, 404, "unsupported")
 			return
 		}
@@ -158,12 +182,12 @@ func (a *interactiveWorkloadAuthority) handler(b *Broker, connection string, key
 		}
 		ctx, cancel := context.WithDeadline(r.Context(), minTime(time.Now().Add(10*time.Second), proof.expiresAt))
 		defer cancel()
-		out, e := a.issue(ctx, j, keys, proof, req, authorizeModel)
+		out, e := issue(ctx, proof, req)
 		if e != nil {
 			privateInteractiveFailure(w, 403, "denied")
 			return
 		}
 		defer clear(out.Certificate)
 		privateInteractiveJSON(w, 200, out)
-	}), nil
+	})
 }

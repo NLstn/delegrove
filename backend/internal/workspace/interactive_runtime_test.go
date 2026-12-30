@@ -179,6 +179,17 @@ func TestPrivateInteractiveRuntimeGrant(t *testing.T) {
 		if _, e = grantJournal.AuthorizeInteractiveRuntime(f.ctx, stale, keys, guard, winner.secret.InteractiveBearer); e == nil {
 			t.Fatal("stale fence authorized")
 		}
+		// A second execution in the same logical session must close
+		// ordinary runtime authority even if all old proof still looks live.
+		extra := model.Execution{ID: uuid.New(), SessionID: f.ref.SessionID, OwnerID: &f.scope.Owner, TeamID: &f.scope.Team, Status: model.Suspended}
+		ok(t, db.Create(&extra).Error)
+		if _, e = grantJournal.AuthorizeInteractiveRuntime(f.ctx, f.ref, keys, guard, winner.secret.InteractiveBearer); e == nil {
+			t.Fatal("ordinary runtime grant accepted mixed execution history")
+		}
+		ok(t, db.Delete(&extra).Error)
+		again, e := grantJournal.AuthorizeInteractiveRuntime(f.ctx, f.ref, keys, guard, winner.secret.InteractiveBearer)
+		ok(t, e)
+		again.Clear()
 		ok(t, db.Model(&model.User{}).Where("id = ?", f.scope.Owner).Update("suspended", true).Error)
 		if _, e = grantJournal.AuthorizeInteractiveRuntime(f.ctx, f.ref, keys, guard, winner.secret.InteractiveBearer); e == nil {
 			t.Fatal("revoked owner authorized")

@@ -403,6 +403,19 @@ func (b *Broker) newInteractiveWorkloadServer(addr string, identity tls.Certific
 	if e != nil {
 		return nil, e
 	}
+	return privateInteractiveRuntimeServer(addr, identity, verifier, h)
+}
+func (b *Broker) newResumeCapableInteractiveWorkloadServer(addr string, identity tls.Certificate, verifier *interactiveWorkloadVerifier, keys *resumeStageKeys) (*http.Server, error) {
+	h, e := b.newResumeCapableInteractiveRuntimeHandler(verifier, keys)
+	if e != nil {
+		return nil, e
+	}
+	return privateInteractiveRuntimeServer(addr, identity, verifier, h)
+}
+func privateInteractiveRuntimeServer(addr string, identity tls.Certificate, verifier *interactiveWorkloadVerifier, h http.Handler) (*http.Server, error) {
+	if verifier == nil || verifier.issuer == nil || h == nil {
+		return nil, ErrInvalid
+	}
 	host, port, e := net.SplitHostPort(addr)
 	n, pe := strconv.Atoi(port)
 	ip := net.ParseIP(host)

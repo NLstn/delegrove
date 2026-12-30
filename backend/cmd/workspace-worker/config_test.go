@@ -189,6 +189,21 @@ func TestWorkerExplicitInteractiveConfiguration(t *testing.T) {
 	if o.InteractiveIssuer == nil || string(o.InteractiveIssuer.Raw) != string(ca.Raw) {
 		t.Fatal("worker issuer pin missing")
 	}
+	if o.RestoredInteractive {
+		t.Fatal("ordinary interactive worker enabled resume")
+	}
+	restored := c
+	restored.RestoredInteractive = true
+	o, _, _, e = restored.loadStartup()
+	must(t, e)
+	if !o.RestoredInteractive {
+		t.Fatal("restore option missing")
+	}
+	restored.RunMode = ""
+	if restored.validate() == nil {
+		t.Fatal("ordinary worker accepted restore")
+	}
+
 	for _, bad := range []func(*config){
 		func(x *config) { x.RunMode = "unknown" },
 		func(x *config) { x.InteractiveIssuerDigest = strings.Repeat("0", 64) },

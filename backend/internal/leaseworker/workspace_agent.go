@@ -29,9 +29,18 @@ type interactiveAgentProvisioner interface {
 	WorkspaceInteractiveInput(context.Context, workspace.Ref) ([]byte, error)
 	Provision(context.Context, broker.ExecutionRef, kube.WorkspaceInteractivePolicy, []byte, time.Time) (broker.InteractiveIssuedCredential, error)
 }
+
+// This separate private capability cannot be selected by a task. An
+// ordinary interactive installation has no restored input/issuer methods.
+type restoredInteractiveAgentProvisioner interface {
+	WorkspaceRestoredInteractiveInput(context.Context, workspace.Ref) ([]byte, error)
+	ProvisionRestored(context.Context, broker.ExecutionRef, kube.WorkspaceInteractivePolicy, []byte, time.Time) (broker.InteractiveIssuedCredential, error)
+}
+
 type interactiveAgentConfig struct {
-	IssuerDigest string
-	Provisioner  interactiveAgentProvisioner
+	IssuerDigest        string
+	Provisioner         interactiveAgentProvisioner
+	RestoredProvisioner restoredInteractiveAgentProvisioner
 }
 type agentProviderConfig struct {
 	Pods                      kube.PodAPI
@@ -73,6 +82,17 @@ func (s *Store) agentPhaseState(ctx context.Context, c *Claim, g *Guard, cfg age
 	if e != nil {
 		return out, nil, e
 	}
+	j := workspace.New(s.db)
+	restored := false
+	if cfg.Interactive != nil {
+		restored, e = j.RestoredExecutionRequired(ctx, workspaceRef(c))
+		if e != nil {
+			return out, nil, e
+		}
+		if restored && cfg.Interactive.RestoredProvisioner == nil {
+			return out, nil, workspace.ErrUncertain
+		}
+	}
 	findRow := func() {
 		out.row = nil
 		for i := range rows {
@@ -87,7 +107,9 @@ func (s *Store) agentPhaseState(ctx context.Context, c *Claim, g *Guard, cfg age
 	}
 	needInput := start && (out.row == nil || out.row.ActivationRequestedAt == nil && out.row.SecretCreateRequestedAt == nil)
 	if needInput {
-		if cfg.Interactive != nil {
+		if restored {
+			input, e = cfg.Interactive.RestoredProvisioner.WorkspaceRestoredInteractiveInput(ctx, workspaceRef(c))
+		} else if cfg.Interactive != nil {
 			input, e = cfg.Interactive.Provisioner.WorkspaceInteractiveInput(ctx, workspaceRef(c))
 		} else if cfg.InputSource != nil {
 			input, e = cfg.InputSource.WorkspaceAgentInput(ctx, workspaceRef(c))
@@ -116,13 +138,26 @@ func (s *Store) agentPhaseState(ctx context.Context, c *Claim, g *Guard, cfg age
 	if pin.RunMode != expectedMode || expectedMode != "" && pin.JiraEnabled {
 		return out, nil, workspace.ErrUncertain
 	}
-	if needInput {
+	if restored {
+		provenance, e := j.RestoredPlanBinding(ctx, workspaceRef(c))
+		if e != nil {
+			return out, nil, e
+		}
+		out.resumeBinding = &provenance
+		if needInput {
+			parsed, e := env.DecodeWorkspaceResumeInput(input, pin.Digest)
+			if e != nil || parsed.Binding != provenance || parsed.Resolution.ManifestDigest != w.EnvironmentDigest || parsed.Resolution.ResolutionDigest != w.ResolutionDigest || parsed.Resolution.Manifest.Image != pin.Image || parsed.Resolution.Manifest.ModelAlias != pin.ModelAlias {
+				return out, nil, workspace.ErrUncertain
+			}
+		}
+	} else if needInput {
 		parsed, e := runner.DecodeWorkspaceAgentInput(input, pin.Digest)
 		if e != nil || parsed.Resolution.ManifestDigest != w.EnvironmentDigest || parsed.Resolution.ResolutionDigest != w.ResolutionDigest ||
 			parsed.Resolution.Manifest.Image != pin.Image || parsed.Resolution.Manifest.ModelAlias != pin.ModelAlias || parsed.JiraEnabled != pin.JiraEnabled || parsed.RunMode != pin.RunMode {
 			return out, nil, workspace.ErrUncertain
 		}
 	}
+
 	b, e := boundRecord(w, p)
 	if e != nil {
 		return out, nil, e
@@ -143,7 +178,25 @@ func (s *Store) agentPhaseState(ctx context.Context, c *Claim, g *Guard, cfg age
 	if cfg.Interactive != nil {
 		policy.RunMode = env.WorkspaceInteractiveV1
 		private := kube.WorkspaceInteractivePolicy{WorkspaceAgentPolicy: policy, Installation: w.Binding, InteractiveIssuerDigest: cfg.Interactive.IssuerDigest}
-		provider, e = kube.NewWorkspaceInteractiveProvider(cfg.Pods, cfg.Secrets, cfg.Storage, private, a, p, b, cfg.Runtime)
+		if restored {
+			if needInput {
+				plan, e := kube.NewWorkspaceRestoredInteractivePolicy(private, input)
+				if e != nil {
+					return out, nil, e
+				}
+				provider, e = kube.NewWorkspaceRestoredInteractiveProvider(cfg.Pods, cfg.Secrets, cfg.Storage, plan, a, p, b, cfg.Runtime)
+				if e != nil {
+					return out, nil, e
+				}
+			} else {
+				if out.row == nil || out.resumeBinding == nil {
+					return out, nil, workspace.ErrUncertain
+				}
+				provider, e = kube.NewWorkspaceRestoredInteractiveRecoveryProvider(cfg.Pods, cfg.Secrets, cfg.Storage, private, *out.resumeBinding, a, p, b, cfg.Runtime, out.row.PodName, out.row.PlanDigest)
+			}
+		} else {
+			provider, e = kube.NewWorkspaceInteractiveProvider(cfg.Pods, cfg.Secrets, cfg.Storage, private, a, p, b, cfg.Runtime)
+		}
 		out.interactivePolicy = &private
 	} else {
 		provider, e = kube.NewWorkspaceAgentProvider(cfg.Pods, cfg.Secrets, cfg.Storage, policy, a, p, b, cfg.Runtime)
@@ -183,7 +236,11 @@ func (s *Store) startWorkspaceAgent(ctx context.Context, c *Claim, g *Guard, cfg
 	create := s.phaseLaunchGuard(c, g, cfg.LaunchGuard, func(ctx context.Context) error { return j.CheckPhaseCreate(ctx, r, st.plan) })
 	if st.row == nil {
 		if st.interactivePolicy != nil {
-			qualified, err := j.PlanInteractiveAgentPhase(ctx, r, *st.interactivePolicy, cfg.Runtime, st.plan.RunSeconds)
+			plan := j.PlanInteractiveAgentPhase
+			if st.resumeBinding != nil {
+				plan = j.PlanRestoredInteractiveAgentPhase
+			}
+			qualified, err := plan(ctx, r, *st.interactivePolicy, cfg.Runtime, st.plan.RunSeconds)
 			if err != nil || qualified.Phase != st.plan {
 				return st.id, workspace.ErrUncertain
 			}
@@ -196,7 +253,11 @@ func (s *Store) startWorkspaceAgent(ctx context.Context, c *Claim, g *Guard, cfg
 			return st.id, e
 		}
 		if st.interactivePolicy != nil {
-			qualified, err := j.RequestInteractiveAgentCreate(ctx, r, *st.interactivePolicy, cfg.Runtime, st.plan.RunSeconds)
+			create := j.RequestInteractiveAgentCreate
+			if st.resumeBinding != nil {
+				create = j.RequestRestoredInteractiveAgentCreate
+			}
+			qualified, err := create(ctx, r, *st.interactivePolicy, cfg.Runtime, st.plan.RunSeconds)
 			if err != nil || qualified.Phase != st.plan {
 				return st.id, workspace.ErrUncertain
 			}
@@ -323,13 +384,26 @@ func (s *Store) installInteractiveAgentCredential(ctx context.Context, c *Claim,
 	}
 	j := workspace.New(s.db)
 	r := workspaceRef(c)
-	if e := j.RequestInteractiveCredential(ctx, r, st.id); e != nil {
+	var e error
+	if st.resumeBinding != nil {
+		if cfg.Interactive.RestoredProvisioner == nil {
+			return workspace.ErrUncertain
+		}
+		e = j.RequestRestoredInteractiveCredential(ctx, r, st.id, *st.resumeBinding)
+	} else {
+		e = j.RequestInteractiveCredential(ctx, r, st.id)
+	}
+	if e != nil {
 		return e
 	}
 	if e := s.checkWorkspaceLaunch(ctx, c, g, cfg.LaunchGuard); e != nil {
 		return e
 	}
-	creds, e := cfg.Interactive.Provisioner.Provision(ctx, broker.ExecutionRef{ExecutionID: r.ExecutionID, SessionID: r.SessionID, HolderID: r.HolderID, Fence: r.Fence, PodUID: st.id.PodUID, Binding: r.Binding}, *st.interactivePolicy, input, c.Lease.Deadline)
+	provision := cfg.Interactive.Provisioner.Provision
+	if st.resumeBinding != nil {
+		provision = cfg.Interactive.RestoredProvisioner.ProvisionRestored
+	}
+	creds, e := provision(ctx, broker.ExecutionRef{ExecutionID: r.ExecutionID, SessionID: r.SessionID, HolderID: r.HolderID, Fence: r.Fence, PodUID: st.id.PodUID, Binding: r.Binding}, *st.interactivePolicy, input, c.Lease.Deadline)
 	if e != nil {
 		return e
 	}
@@ -346,7 +420,11 @@ func (s *Store) installInteractiveAgentCredential(ctx context.Context, c *Claim,
 		return e
 	}
 	secretGuard := s.phaseLaunchGuard(c, g, cfg.LaunchGuard, func(ctx context.Context) error { return j.CheckPhaseSecretCreate(ctx, r, st.id) })
-	receipt, e := st.provider.InstallInteractiveCredential(ctx, phaseHandle(st.id), creds.Material, row.CredentialDigest, secretGuard)
+	install := st.provider.InstallInteractiveCredential
+	if st.resumeBinding != nil {
+		install = st.provider.InstallRestoredInteractiveCredential
+	}
+	receipt, e := install(ctx, phaseHandle(st.id), creds.Material, row.CredentialDigest, secretGuard)
 	if e != nil {
 		return e
 	}

@@ -245,3 +245,12 @@ Do not place the API's management client private key in the control bundle.
 The default chart has no such service or listener. This does not enable
 public shared task assignment. Verify actual CNI ingress and API egress
 before using the optional endpoint.
+
+For the separate disposable suspend/resume qualification only, set
+`restorableInteractive: true` with `agentRunMode: interactive-v1`, enabled
+worker and dedicated owner management. Both private configuration bundles must
+contain `RestoredInteractive: true`. Package preparation rejects a mismatch.
+The control must render and independently recheck the restored-capable
+admission-policy shape; ordinary policies do not permit the restored commands.
+The API chart must separately opt in to `ownerManagement.restorable: true`.
+This does not enable public root workspace assignments or production dispatch.

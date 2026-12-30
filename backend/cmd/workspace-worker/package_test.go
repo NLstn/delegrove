@@ -12,11 +12,13 @@ import (
 )
 
 func TestPreparePrivateWorkerPackage(t *testing.T) {
-	t.Run("one-shot", func(t *testing.T) { testPreparePrivateWorkerPackage(t, false) })
-	t.Run("interactive", func(t *testing.T) { testPreparePrivateWorkerPackage(t, true) })
+	t.Run("one-shot", func(t *testing.T) { testPreparePrivateWorkerPackage(t, false, false) })
+	t.Run("interactive", func(t *testing.T) { testPreparePrivateWorkerPackage(t, true, false) })
+	t.Run("restorable", func(t *testing.T) { testPreparePrivateWorkerPackage(t, true, true) })
 }
-func testPreparePrivateWorkerPackage(t *testing.T, private bool) {
+func testPreparePrivateWorkerPackage(t *testing.T, private, restorable bool) {
 	c := fixtureConfig(t)
+	c.RestoredInteractive = restorable
 	c.ControllerOrigin = "https://10.96.1.40:9444"
 	// The private controller origin is the exact reviewed Service; fixture
 	// trust roots identify the controller and are separately verified by load.
@@ -62,7 +64,18 @@ func testPreparePrivateWorkerPackage(t *testing.T, private bool) {
 	if e = preparePackage(source, parent, c.HostObservations, c.ControllerOrigin, "delegrove-gateways", endpoints, wrongMode); e == nil {
 		t.Fatal("mismatched chart mode accepted")
 	}
-	must(t, preparePackage(source, parent, c.HostObservations, c.ControllerOrigin, "delegrove-gateways", endpoints, expectedMode))
+	flag := ""
+	if restorable {
+		flag = "1"
+	}
+	wrongFlag := "1"
+	if restorable {
+		wrongFlag = ""
+	}
+	if e = preparePackage(source, parent, c.HostObservations, c.ControllerOrigin, "delegrove-gateways", endpoints, expectedMode, wrongFlag); e == nil {
+		t.Fatal("mismatched restore flag accepted")
+	}
+	must(t, preparePackage(source, parent, c.HostObservations, c.ControllerOrigin, "delegrove-gateways", endpoints, expectedMode, flag))
 
 	staged, e := readConfig(filepath.Join(dest, "config.json"))
 	must(t, e)
@@ -71,6 +84,9 @@ func testPreparePrivateWorkerPackage(t *testing.T, private bool) {
 	}
 	o, _, _, e := staged.loadStartup()
 	must(t, e)
+	if o.RestoredInteractive != restorable {
+		t.Fatal("restore option lost")
+	}
 	if private {
 		if o.InteractiveIssuer == nil {
 			t.Fatal("staged public issuer missing")

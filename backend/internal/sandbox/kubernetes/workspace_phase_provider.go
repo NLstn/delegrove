@@ -32,17 +32,19 @@ type PhaseSecretAPI interface {
 // guard; the provider checks it and the exact CSI binding around operations.
 // This is not a public dispatch adapter or an authorization implementation.
 type WorkspacePhaseProvider struct {
-	pods              PodAPI
-	secrets           PhaseSecretAPI
-	storage           WorkspaceAPI
-	expected          *core.Pod
-	rc                *node.RuntimeClass
-	allocation        WorkspacePlan
-	bound             BoundWorkspace
-	phase             string
-	digest            string
-	agentPolicy       *WorkspaceAgentPolicy
-	interactivePolicy *WorkspaceInteractivePolicy
+	pods                      PodAPI
+	secrets                   PhaseSecretAPI
+	storage                   WorkspaceAPI
+	expected                  *core.Pod
+	rc                        *node.RuntimeClass
+	allocation                WorkspacePlan
+	bound                     BoundWorkspace
+	phase                     string
+	digest                    string
+	agentPolicy               *WorkspaceAgentPolicy
+	interactivePolicy         *WorkspaceInteractivePolicy
+	restoredInteractivePolicy *WorkspaceRestoredInteractivePolicy
+	cleanupOnly               bool
 }
 
 type PhaseGuard func(context.Context) error
@@ -119,6 +121,9 @@ func (p *WorkspacePhaseProvider) assertSecretAbsent(ctx context.Context, g Phase
 // AlreadyExists and lost responses are uncertain. A successor may read, but
 // never repeat a create, through RecoverPrepared.
 func (p *WorkspacePhaseProvider) Prepare(ctx context.Context, g PhaseGuard) (Handle, error) {
+	if p == nil || p.cleanupOnly {
+		return Handle{}, ErrUncertain
+	}
 	h := Handle{Name: p.expected.Name}
 	if e := p.assertSecretAbsent(ctx, g); e != nil {
 		return h, e
@@ -202,11 +207,17 @@ func (p *WorkspacePhaseProvider) secretReceipt(s *core.Secret, h Handle, fingerp
 	}
 	var data map[string][]byte
 	var e error
-	if p.phase == "agent" && p.interactivePolicy != nil {
-		if len(s.Data) != 7 || p.agentPolicy != nil {
+	if p.phase == "agent" && (p.interactivePolicy != nil || p.restoredInteractivePolicy != nil) {
+		if len(s.Data) != 7 || p.agentPolicy != nil || (p.interactivePolicy != nil && p.restoredInteractivePolicy != nil) {
 			return out, ErrUncertain
 		}
-		interactiveData, e := interactiveCredentialData(WorkspaceInteractiveCredentials{BrokerCA: s.Data["broker-ca.pem"], Certificate: s.Data["workload-cert.pem"], PrivateKey: s.Data["workload-key.pem"], Bearer: string(s.Data["interactive-bearer"]), LocalCapability: string(s.Data["local-capability"]), NativePassword: string(s.Data["native-password"]), Input: s.Data["input.json"]}, fingerprint, *p.interactivePolicy, p.allocation.ExecutionID, h)
+		credentials := WorkspaceInteractiveCredentials{BrokerCA: s.Data["broker-ca.pem"], Certificate: s.Data["workload-cert.pem"], PrivateKey: s.Data["workload-key.pem"], Bearer: string(s.Data["interactive-bearer"]), LocalCapability: string(s.Data["local-capability"]), NativePassword: string(s.Data["native-password"]), Input: s.Data["input.json"]}
+		var interactiveData map[string][]byte
+		if p.restoredInteractivePolicy != nil {
+			interactiveData, e = restoredInteractiveCredentialData(credentials, fingerprint, *p.restoredInteractivePolicy, p.allocation.ExecutionID, h)
+		} else {
+			interactiveData, e = interactiveCredentialData(credentials, fingerprint, *p.interactivePolicy, p.allocation.ExecutionID, h)
+		}
 		if e != nil || !reflect.DeepEqual(interactiveData, s.Data) {
 			return out, ErrUncertain
 		}
@@ -247,6 +258,9 @@ func (p *WorkspacePhaseProvider) InstallCredential(ctx context.Context, h Handle
 	return p.installPhaseData(ctx, h, data, fingerprint, g)
 }
 func (p *WorkspacePhaseProvider) installPhaseData(ctx context.Context, h Handle, data map[string][]byte, fingerprint string, g PhaseGuard) (WorkspacePhaseSecretReceipt, error) {
+	if p == nil || p.cleanupOnly {
+		return WorkspacePhaseSecretReceipt{}, ErrUncertain
+	}
 	var zero WorkspacePhaseSecretReceipt
 	pod, e := p.readPod(ctx, h, g)
 	if e != nil || p.validateActive(pod, h, false) != nil || pod.Status.Phase == core.PodSucceeded || pod.Status.Phase == core.PodFailed || pod.Status.Phase == core.PodUnknown {
@@ -302,6 +316,9 @@ func (p *WorkspacePhaseProvider) RecoverCredential(ctx context.Context, h Handle
 // installing that Secret. Thus a fast scheduler cannot run the helper
 // against a broker whose durable phase is still inactive.
 func (p *WorkspacePhaseProvider) Activate(ctx context.Context, h Handle, g PhaseGuard) error {
+	if p == nil || p.cleanupOnly {
+		return ErrUncertain
+	}
 	pod, e := p.readPod(ctx, h, g)
 	if e != nil || ValidateAdmission(p.expected, pod, p.rc) != nil {
 		return ErrUncertain
@@ -327,6 +344,9 @@ func (p *WorkspacePhaseProvider) Activate(ctx context.Context, h Handle, g Phase
 	return p.check(ctx, g)
 }
 func (p *WorkspacePhaseProvider) ObserveActivated(ctx context.Context, h Handle, g PhaseGuard) error {
+	if p == nil || p.cleanupOnly {
+		return ErrUncertain
+	}
 	o, e := p.readPod(ctx, h, g)
 	if e != nil || p.validateActive(o, h, false) != nil || o.Status.Phase == core.PodSucceeded || o.Status.Phase == core.PodFailed || o.Status.Phase == core.PodUnknown {
 		return ErrUncertain

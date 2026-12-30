@@ -42,6 +42,7 @@ func (ExecutionUsage) TableName() string { return "execution_usage" }
 
 const (
 	UsageCompleted                = "completed"
+	UsageSuspended                = "suspended"
 	UsageCancelled                = "cancelled"
 	UsageCancelledBeforeClaim     = "cancelled_before_claim"
 	UsageAccessRevoked            = "access_revoked"
@@ -72,7 +73,7 @@ func usageMicros(start, end time.Time) *int64 {
 
 func usageReasonValid(r string) bool {
 	switch r {
-	case UsageCompleted, UsageCancelled, UsageCancelledBeforeClaim, UsageAccessRevoked, UsageAccessRevokedBeforeClaim, UsageDeadline, UsageWorkerLost, UsageFailedStart, UsageInfrastructureFailure, UsageExecutionFailed, UsageResourceLimit:
+	case UsageCompleted, UsageSuspended, UsageCancelled, UsageCancelledBeforeClaim, UsageAccessRevoked, UsageAccessRevokedBeforeClaim, UsageDeadline, UsageWorkerLost, UsageFailedStart, UsageInfrastructureFailure, UsageExecutionFailed, UsageResourceLimit:
 		return true
 	default:
 		return false
@@ -88,8 +89,11 @@ func RecordExecutionUsage(tx *gorm.DB, s Session, e Execution, end UsageEnd) err
 		return nil
 	}
 	if s.OwnerID == nil || s.TeamID == nil || e.SessionID != s.ID || e.OwnerID == nil || e.TeamID == nil || *e.OwnerID != *s.OwnerID || *e.TeamID != *s.TeamID ||
-		e.ID == uuid.Nil || end.At.IsZero() || !usageReasonValid(end.Reason) || (end.Outcome != Succeeded && end.Outcome != Failed && end.Outcome != Cancelled) {
+		e.ID == uuid.Nil || end.At.IsZero() || !usageReasonValid(end.Reason) || (end.Outcome != Succeeded && end.Outcome != Suspended && end.Outcome != Failed && end.Outcome != Cancelled) {
 		return errors.New("invalid execution usage receipt")
+	}
+	if (end.Outcome == Suspended) != (end.Reason == UsageSuspended) || (end.Outcome == Suspended && (!end.Reserved || end.WorkStartedAt == nil || s.ExecutionAdapter != WorkspaceAdapter)) {
+		return errors.New("invalid suspended usage receipt")
 	}
 	if end.MeasuredCPUUsec != nil && *end.MeasuredCPUUsec < 0 || end.PeakMemoryBytes != nil && *end.PeakMemoryBytes < 0 {
 		return errors.New("invalid trusted resource measurement")

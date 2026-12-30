@@ -96,10 +96,10 @@ func (b *Broker) interactiveSourceFromPin(tx *gorm.DB, pin runtimegrant.RuntimeG
 	}
 	source := sourceAuthorization{ref: SourceStageRef{ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, HolderID: ref.HolderID, Fence: ref.Fence, Binding: ref.Binding},
 		scope: scope, github: selected, repository: session.Repository, commit: session.RepositoryCommit, manifest: w.EnvironmentDigest, resolution: w.ResolutionDigest, revision: w.AccessRevision, scratchMiB: session.ScratchMiB}
-	if !sourceReceiptMatches(receipt, source, receipt.StageID) {
+	if !sourceReceiptMatches(receipt, source, receipt.StageID) || !sourceHandoffMatchesWorkspace(tx, w, receipt) {
 		return out, ErrDenied
 	}
-	out.auth = interactiveSourceAuthorization{pin, modelPin, source, receipt.StageID, receiptProof(receipt)}
+	out.auth = interactiveSourceAuthorization{pin, modelPin, source, receipt.StageID, receiptBaseProof(receipt)}
 	out.canaries = canaries
 	accepted = true
 	return out, nil

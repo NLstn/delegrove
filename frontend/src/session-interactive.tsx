@@ -2,12 +2,17 @@ import React, { useEffect, useRef, useState } from "react";
 import { interactiveClient, InteractiveError, validMessage, type Replay, type ReplayItem, type Permission, type Finish } from "./interactive-client";
 
 type Pending = { kind: "message"; id: string } | { kind: "permission"; id: string; permissionId: string } | { kind: "finish"; id: string; readyId: string };
+type Lifecycle = { kind: "suspend"; id: string; readyId: string; from: string } | { kind: "resume"; id: string; from: string };
 const pollMillis = 12000;
 
 // Remounted by the parent on changing team/session. No persistent client-side
 // copies, no auto-retrying mutations, and no upstream access polling until opened.
 export function SessionInteractive({session, team, status}: {session: string; team: string; status: string}) {
   const [execution, setExecution] = useState<string>();
+  const [canSuspend,setCanSuspend] = useState(false);
+  const [canResume,setCanResume] = useState(false);
+  const [lifecyclePending,setLifecyclePending] = useState<Lifecycle>();
+  const [lifecycleAck,setLifecycleAck] = useState(false);
   const [opened, setOpened] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -49,23 +54,27 @@ export function SessionInteractive({session, team, status}: {session: string; te
     let timer: number | undefined;
     async function discover() {
       try {
-        const id = await client.availability(controller.signal);
+        const availability = await client.availabilityDetails(controller.signal);
+        const id=availability.executionId;
         if (controller.signal.aborted) return;
         if (boundExecution.current !== id) {
           stop(); setOpened(false); setPending(undefined); setDraft(""); setReceipt(""); setError("");
-          boundExecution.current = id;
+          boundExecution.current = id; setLifecyclePending(undefined);setLifecycleAck(false);
         }
-        setExecution(id);
+        setExecution(id);setCanSuspend(availability.canSuspend);setCanResume(availability.canResume);
         // A running session may be visible before the worker records its
         // workspace. Retry discovery only (no upstream checks) in that case.
         if (!id && live) timer = window.setTimeout(discover, pollMillis);
       } catch {
-        if (!controller.signal.aborted) { stop(); setOpened(false); setExecution(undefined); boundExecution.current = undefined; setPending(undefined); setDraft(""); setReceipt(""); }
+        if (!controller.signal.aborted) { stop(); setOpened(false); setExecution(undefined);setCanSuspend(false);setCanResume(false); boundExecution.current = undefined; setPending(undefined); setDraft(""); setReceipt(""); }
       }
     }
     void discover();
     return () => { controller.abort(); if (timer !== undefined) window.clearTimeout(timer); };
   }, [session, team, status]);
+  useEffect(() => {
+    if (lifecyclePending && status!==lifecyclePending.from) {setLifecyclePending(undefined);setLifecycleAck(false);}
+  },[status,lifecyclePending]);
   useEffect(() => () => { request.current?.abort(); streamRequest.current?.abort(); }, []);
   function start() {
     if (request.current || !execution) return undefined;
@@ -194,7 +203,7 @@ export function SessionInteractive({session, team, status}: {session: string; te
     return () => { document.removeEventListener("visibilitychange", visibility); if (timer !== undefined) window.clearInterval(timer); closeStream(); };
   }, [opened, execution, live]);
   async function mutate(command: Pending, payload?: string) {
-    if (!execution || !live || pending) return;
+    if (!execution || !live || pending || lifecyclePending) return;
     const controller = start(); if (!controller) return;
     setPending(command); setReceipt(""); setPermissions([]); setFinish(null);
     try {
@@ -209,6 +218,27 @@ export function SessionInteractive({session, team, status}: {session: string; te
       }
       if (!controller.signal.aborted) { setReceipt(`${command.kind}: ${state}`); if (["acknowledged", "expired", "accepted"].includes(state)) setPending(undefined); }
     } catch (e) { fail(controller, e, command); } finally { end(controller); }
+  }
+  async function changeLifecycle(command: Lifecycle) {
+    if (!execution || pending || currentStatus.current!==command.from || lifecycleAck) return;
+    const controller=start();if(!controller)return;
+    setLifecyclePending(command);setReceipt("");setPermissions([]);setFinish(null);closeStream();autoRefresh.current=false;
+    try {
+      // A manual retry uses the same ID only, and first checks that the
+      // original target is still advertised. No automatic mutation retry.
+      const a=await client.availabilityDetails(controller.signal);
+      if(a.executionId!==execution || (command.kind==="suspend"?!a.canSuspend:!a.canResume)) throw new InteractiveError(409);
+      if(command.kind==="suspend") await client.suspend(execution,command.readyId,command.id,controller.signal);
+      else await client.resume(execution,command.id,controller.signal);
+      if(!controller.signal.aborted){setLifecycleAck(true);setReceipt(command.kind==="suspend"?"Suspension requested. Capacity is released only after the workspace stops and is reclaimed.":"Resume queued. Waiting for runner capacity.");}
+    } catch(e) {
+      if(!controller.signal.aborted){
+        clearPrivate();
+        const definitive=e instanceof InteractiveError && [400,401,403,404,409,429].includes(e.status);
+        if(definitive)setLifecyclePending(undefined);
+        setError(definitive?(e.status===429?"Queue or rate limit reached. Recheck before retrying.":"Lifecycle action unavailable. Recheck the session status."):"Outcome not verified. Check the session status or retry the same request.");
+      }
+    } finally {end(controller);}
   }
   async function reconcile() {
     if (!pending || !execution) return;
@@ -237,6 +267,10 @@ export function SessionInteractive({session, team, status}: {session: string; te
   if (!execution) return null;
   return <section className="retained-result" aria-label="Interactive session">
     <h4>Interactive session</h4>
+    {status==="suspended" && canResume && !lifecyclePending && !pending && <p><button type="button" disabled={busy} onClick={()=>void changeLifecycle({kind:"resume",id:crypto.randomUUID(),from:status})}>Resume session</button> Starts a new runner from the retained checkpoint after access and quota checks.</p>}
+    {lifecyclePending && <p role="status">{lifecycleAck?"Waiting for session status to update.":`Pending ${lifecyclePending.kind} request.`}{!lifecycleAck && <button type="button" className="outline" disabled={busy} onClick={()=>void changeLifecycle(lifecyclePending)}>Retry same request</button>}</p>}
+    {!opened && receipt && <p role="status">{receipt}</p>}
+    {!opened && error && <p role="alert">{error}</p>}
     {!opened ? <button type="button" className="outline" onClick={() => { autoRefresh.current = true; pollOnly.current=false; setTransportNotice(""); setOpened(true); }}>Open conversation</button> : <>
       <p>Access is checked for each request. Responses are retained only for a limited time.</p>
       <button type="button" className="outline" disabled={busy} onClick={() => { autoRefresh.current = true; pollOnly.current=false; setTransportNotice(""); void refresh(); }}>{busy ? "Checking…" : more ? "Load more responses" : "Recheck and refresh"}</button>{" "}
@@ -244,13 +278,14 @@ export function SessionInteractive({session, team, status}: {session: string; te
       {historyNotice && <p role="status">{historyNotice}</p>}
       {transportNotice && <p role="status">{transportNotice}</p>}
       <div aria-label="Retained responses">{items.map(i => <article key={i.sequence}><small>Assistant response {i.sequence}{i.redacted ? " (redacted)" : ""}</small><pre className="terminal result-output">{i.text}</pre></article>)}</div>
-      {live && !pending && <>
+      {live && !pending && !lifecyclePending && <>
         <form onSubmit={e => { e.preventDefault(); if (validMessage(draft)) void mutate({kind: "message", id: crypto.randomUUID()}, draft); }}>
           <label>Follow-up message<textarea value={draft} maxLength={65536} onChange={e => setDraft(e.target.value)} /></label>
           <button type="submit" disabled={busy || !validMessage(draft)}>Send follow-up</button>
         </form>
         {permissions.map(p => <div key={p.id}><p>OpenCode requests permission to read:</p><ul>{p.resources?.map(r => <li key={r}><code>{r}</code></li>)}</ul><button type="button" disabled={busy} onClick={() => mutate({kind:"permission", id:crypto.randomUUID(), permissionId:p.id},"once")}>Allow once</button>{" "}<button type="button" className="outline" disabled={busy} onClick={() => mutate({kind:"permission", id:crypto.randomUUID(), permissionId:p.id},"reject")}>Reject</button></div>)}
         {finish?.state === "ready" && <p><button type="button" disabled={busy} onClick={() => mutate({kind:"finish", id:crypto.randomUUID(), readyId:finish.readyId})}>Finish session</button> The runner will close and prepare the result.</p>}
+        {canSuspend && finish?.state==="ready" && <p><button type="button" className="outline" disabled={busy} onClick={()=>void changeLifecycle({kind:"suspend",id:crypto.randomUUID(),readyId:finish.readyId,from:status})}>Suspend session</button> Save the workspace and pause compute; resume later while the checkpoint is retained.</p>}
         {finish && finish.state !== "ready" && <p>Finish: {finish.state}</p>}
       </>}
       {pending && <p>{!live ? "Session is no longer running. " : ""}Pending {pending.kind} command. Do not send it again before confirming its outcome. <button type="button" className="outline" disabled={busy} onClick={reconcile}>Check command status</button></p>}
