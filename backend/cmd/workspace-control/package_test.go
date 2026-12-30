@@ -14,10 +14,11 @@ import (
 )
 
 func TestPreparePrivateControlPackage(t *testing.T) {
-	t.Run("one-shot", func(t *testing.T) { testPreparePrivateControlPackage(t, false) })
-	t.Run("interactive", func(t *testing.T) { testPreparePrivateControlPackage(t, true) })
+	t.Run("one-shot", func(t *testing.T) { testPreparePrivateControlPackage(t, false, false) })
+	t.Run("interactive", func(t *testing.T) { testPreparePrivateControlPackage(t, true, false) })
+	t.Run("interactive-management", func(t *testing.T) { testPreparePrivateControlPackage(t, true, true) })
 }
-func testPreparePrivateControlPackage(t *testing.T, private bool) {
+func testPreparePrivateControlPackage(t *testing.T, private, management bool) {
 	c := fixtureConfig(t)
 	source, parent := t.TempDir(), t.TempDir()
 	dest := filepath.Join(parent, "files")
@@ -44,6 +45,16 @@ func testPreparePrivateControlPackage(t *testing.T, private bool) {
 		paths = append(paths, &c.InteractiveCAFile, &c.InteractiveKeyFile, &c.InteractiveRuntimeKeyringFile)
 	} else {
 		paths = append(paths, &c.WorkloadKeyFile)
+	}
+
+	managementOrigin := ""
+	if management {
+		managementOrigin = "https://10.96.1.41:9445"
+		dir := t.TempDir()
+		_, _, ca := fixtureCA(t)
+		c.OwnerManagement = &ownerManagementConfig{Listener: fixtureServer(t, dir, "management", "127.0.0.1:9445", managementOrigin, "10.96.1.41"), ClientCAFile: put(t, filepath.Join(dir, "client-ca"), ca, 0600)}
+		m := c.OwnerManagement
+		paths = append(paths, &m.ClientCAFile, &m.Listener.CertificateFile, &m.Listener.KeyFile, &m.Listener.CAFile)
 	}
 
 	for _, p := range paths {
@@ -75,12 +86,22 @@ func testPreparePrivateControlPackage(t *testing.T, private bool) {
 	if e = preparePackage(source, parent, "", "10.244.1.2", c.HostObservations, c.TransferParent, c.Controller.Origin, "delegrove-gateways", endpoints, wrongMode); e == nil {
 		t.Fatal("mismatched chart mode accepted")
 	}
-	must(t, preparePackage(source, parent, "", "10.244.1.2", c.HostObservations, c.TransferParent, c.Controller.Origin, "delegrove-gateways", endpoints, expectedMode))
+	if management {
+		for _, bad := range []string{"", "https://10.96.1.99:9445", "https://10.96.1.40:9445"} {
+			if e = preparePackage(source, parent, "", "10.244.1.2", c.HostObservations, c.TransferParent, c.Controller.Origin, "delegrove-gateways", endpoints, expectedMode, bad); e == nil {
+				t.Fatal("mismatched management Service accepted")
+			}
+		}
+	}
+	must(t, preparePackage(source, parent, "", "10.244.1.2", c.HostObservations, c.TransferParent, c.Controller.Origin, "delegrove-gateways", endpoints, expectedMode, managementOrigin))
 
 	staged, e := readConfig(filepath.Join(dest, "config.json"))
 	must(t, e)
 	if staged.Controller.Address != "10.244.1.2:9444" || staged.Transfer.Address != "10.244.1.2:9443" || staged.Inference.Address != "10.244.1.2:8443" || staged.Controller.Origin != c.Controller.Origin || staged.ExpectedBinding != c.ExpectedBinding {
 		t.Fatal("unexpected bind/identity change")
+	}
+	if management && (staged.OwnerManagement == nil || staged.OwnerManagement.Listener.Address != "10.244.1.2:9445" || staged.OwnerManagement.Listener.Origin != managementOrigin) {
+		t.Fatal("management bind incorrect")
 	}
 	startup, e := staged.load()
 	must(t, e)
