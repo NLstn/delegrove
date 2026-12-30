@@ -138,9 +138,23 @@ render(*management, success=False)
 with_management = render('--set', 'agentRunMode=interactive-v1', '--set', 'control.textCatalogSecretRef=', *management)
 management_service = next(d for d in with_management if d['kind']=='Service' and d['metadata']['name'].endswith('-owner-management'))
 assert management_service['spec']['clusterIP']=='10.96.1.41'
-assert management_service['spec']['ports']==[{'name':'owner-management','port':9445,'targetPort':'owner-management'}]
+assert management_service['spec']['ports']==[{'name':'owner-mgmt','port':9445,'targetPort':'owner-mgmt'}]
 mpods={d['spec']['template']['metadata']['labels']['app.kubernetes.io/component']:d['spec']['template']['spec'] for d in with_management if d['kind']=='Deployment'}
-assert any(x['containerPort']==9445 for x in mpods['control']['containers'][0]['ports'])
+assert {'name':'owner-mgmt','containerPort':9445} in mpods['control']['containers'][0]['ports']
+# Kubernetes validates IANA service port names (maximum 15 characters),
+# including named targetPort and matching container ports. Helm template
+# alone does not run that API validation.
+for doc in with_management:
+    if doc['kind'] == 'Service':
+        for port in doc['spec']['ports']:
+            assert len(port['name']) <= 15
+            if isinstance(port['targetPort'], str):
+                assert len(port['targetPort']) <= 15
+    if doc['kind'] == 'Deployment':
+        for container in doc['spec']['template']['spec']['containers']:
+            for port in container.get('ports', []):
+                if 'name' in port:
+                    assert len(port['name']) <= 15
 assert any(x['name']=='DELEGROVE_OWNER_MANAGEMENT_ORIGIN' and x['value']=='https://10.96.1.41:9445' for x in mpods['control']['initContainers'][0]['env'])
 assert not any(x['name']=='DELEGROVE_OWNER_MANAGEMENT_ORIGIN' for x in mpods['worker']['initContainers'][0]['env'])
 policies={d['metadata']['name']:d['spec'] for d in with_management if d['kind']=='NetworkPolicy'}
