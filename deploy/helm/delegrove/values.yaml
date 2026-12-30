@@ -38,6 +38,15 @@ broker:
 results:
   enabled: false
   keyringSecretRef: ""
+# Optional private session-owner control access. Synthetic preview admission
+# remains demo-only; the existing interactive target must be privately assigned.
+ownerManagement:
+  enabled: false
+  binding: ""
+  serviceIP: ""
+  clientSecretRef: ""
+  controlNamespace: ""
+  controlRelease: ""
 # First run with worker disabled, then grant the dedicated restricted role.
 worker:
   enabled: false
