@@ -394,6 +394,7 @@ else
   # The exact native local process edit/approval/finish test also runs
   # in this mode before trusting the real installed worker.
   DELEGROVE_TEST_OPENCODE="$tmp/workspace-images/opencode" go test -v ./internal/broker -run '^TestPrivateInteractiveSourceAuthorization$/^native-process-loop$' -count=1 -timeout=4m
+  DELEGROVE_TEST_OPENCODE="$tmp/workspace-images/opencode" go test -v ./internal/broker -run '^TestPrivateInteractiveNativeToolCancellation$' -count=1 -timeout=4m
 fi
 
 # Exercise the compiled private workspace-worker in the trusted kind node.

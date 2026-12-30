@@ -59,7 +59,12 @@ func TestSessionLifecycle(t *testing.T) {
 		}
 		return rec
 	}
-	request("GET", "/odata/$metadata", nil, 200)
+	metadata := request("GET", "/odata/$metadata", nil, 200)
+	if strings.Contains(metadata.Body.String(), "PublicationApproval") || strings.Contains(metadata.Body.String(), "PublicationOperation") {
+		t.Fatal("private publication authority exposed through metadata")
+	}
+	request("GET", "/odata/PublicationApprovals", nil, 405)
+	request("GET", "/odata/PublicationOperations", nil, 405)
 	request("GET", "/odata/Profiles", nil, 200)
 	request("POST", "/odata/Sessions", map[string]string{}, 400)
 	request("POST", "/odata/$batch", map[string]string{}, 405)

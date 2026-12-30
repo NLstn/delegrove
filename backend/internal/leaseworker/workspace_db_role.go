@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 
+	"github.com/nlstn/delegrove/backend/internal/model"
+
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -25,6 +27,9 @@ func CheckWorkspaceWorkerRole(ctx context.Context, db *gorm.DB) error {
       AND NOT has_database_privilege(current_user, current_database(), 'CREATE')
       AND NOT has_schema_privilege(current_user, current_schema(), 'CREATE')
       FROM pg_roles WHERE rolname = current_user`).Scan(&acceptable).Error; e != nil || !acceptable {
+		return denied
+	}
+	if model.CheckPublicationTablesDenied(tx) != nil {
 		return denied
 	}
 	var resumeAllowed bool

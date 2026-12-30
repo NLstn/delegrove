@@ -14,7 +14,9 @@ concurrency:
 jobs:
   backend:
     runs-on: ubuntu-latest
-    # Keep the cumulative PostgreSQL/race qualification bounded without dropping tests.
+    # The cumulative PostgreSQL/race qualification took 15 minutes before
+    # reaching the final runtime and vault checks. Keep every check enabled
+    # and retain a bounded job budget with room for those remaining tests.
     timeout-minutes: 30
     services:
       postgres:
@@ -69,7 +71,7 @@ jobs:
       - name: Test encrypted result authorization and retention on PostgreSQL
         env:
           DELEGROVE_TEST_POSTGRES: postgres://delegrove_test:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/delegrove_test?sslmode=disable
-        run: go test -race ./internal/artifact ./internal/auth -run '^(TestEncryptedResultStoreAndScopedHTTP|TestArtifactRetrievalRevocationAndLiveRecheck|TestArtifactEncryptionRotationTamperExpiryAndPurge|TestArtifactRequiresTerminalEvidenceAndNoSecretOrDuplicate|TestConcurrentArtifactSaveAndExpiredExecution|TestArtifactGenericDetectionOnlyOnChangedFiles|TestResultRedactionAndRandomNonce|TestWorkspaceCheckpointAuthenticatedFullTree|TestWorkspaceCheckpointRejectsWrongScopeProofAndSecrets|TestWorkspaceCheckpointCandidatePersistence|TestWorkspaceCheckpointCandidateConcurrentPostgreSQL|TestArtifactHTTPRequiresCurrentBrowserTeam)$' -count=1
+        run: go test -race ./internal/artifact ./internal/auth -run '^(TestEncryptedResultStoreAndScopedHTTP|TestArtifactRetrievalRevocationAndLiveRecheck|TestArtifactEncryptionRotationTamperExpiryAndPurge|TestArtifactRequiresTerminalEvidenceAndNoSecretOrDuplicate|TestConcurrentArtifactSaveAndExpiredExecution|TestArtifactGenericDetectionOnlyOnChangedFiles|TestResultRedactionAndRandomNonce|TestWorkspaceCheckpointAuthenticatedFullTree|TestWorkspaceCheckpointRejectsWrongScopeProofAndSecrets|TestWorkspaceCheckpointCandidatePersistence|TestWorkspaceCheckpointCandidateConcurrentPostgreSQL|TestArtifactHTTPRequiresCurrentBrowserTeam|TestPublicationReviewUsesAuthorizedImmutableResult|TestSeparatePublicationEntitlementGETOnly|TestPublicationIntentBindsExplicitReviewAndCurrentWriteGrant|TestPublicationQualificationRequiresCurrentSeparateAuthorities|TestPublicationApprovalAndExclusiveClaim|TestPublicationClaimRechecksExpiryTamperAndRevocation|TestPublicationManagedRoleSeparation)$' -count=1
       - name: Test native GitHub source authority and handoff on PostgreSQL
         env:
           DELEGROVE_TEST_POSTGRES: postgres://delegrove_test:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/delegrove_test?sslmode=disable
@@ -85,7 +87,7 @@ jobs:
           go build -o "$RUNNER_TEMP/delegrove-preview-worker" ./cmd/worker
           go build -o "$RUNNER_TEMP/delegrove-preview-server" ./cmd/server
           DELEGROVE_WORKER_BINARY="$RUNNER_TEMP/delegrove-preview-worker" DELEGROVE_PREVIEW_SERVER_BINARY="$RUNNER_TEMP/delegrove-preview-server" go test -race ./internal/model ./internal/leaseworker ./cmd/server -run '^(TestManagedSchema.*|TestWorkerRoleBoundary|TestReadinessReportsOnlyStatus|TestManagedPreviewServerProcess)$' -count=1
-          DELEGROVE_TEST_INSTALLED_API_BINARY="$RUNNER_TEMP/delegrove-preview-server" go test ./internal/broker -run '^(TestInstalledAPIIdentityLocal|TestInstalledOIDCFixtureQualified)$' -count=1
+          DELEGROVE_TEST_INSTALLED_API_BINARY="$RUNNER_TEMP/delegrove-preview-server" go test ./internal/broker -run '^(TestInstalledAPIIdentityLocal|TestInstalledAPIPrivateResumeRole|TestInstalledOIDCFixtureQualified)$' -count=1
       - name: Test actual private control binary and independently restricted role
         env:
           DELEGROVE_TEST_POSTGRES: postgres://delegrove_test:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/delegrove_test?sslmode=disable
