@@ -14,7 +14,11 @@ func CheckPreviewWorkerRole(db *gorm.DB) error {
 	if model.CheckManagedRuntimeRole(db) != nil {
 		return denied
 	}
-	for _, table := range []string{"credentials", "browser_sessions", "management_login_sessions", "login_attempts", "access_events", "access_epochs", "connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "mcp_invocations", "execution_artifacts", "interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_finishes", "interactive_finish_proofs", "interactive_native_checkpoints", "interactive_suspend_intents", "interactive_suspend_stop_proofs", "interactive_workspace_checkpoints", "interactive_workspace_checkpoint_proofs", "source_stage_receipts", "workspace_capability_grants", "execution_workspaces", "workspace_phases", "external_workloads", "profiles", "session_environments", "environment_revisions"} {
+	var resumeAllowed bool
+	if e := db.Raw("SELECT has_function_privilege(current_user, 'prepare_interactive_resume_execution(uuid,uuid,text)', 'EXECUTE')").Scan(&resumeAllowed).Error; e != nil || resumeAllowed {
+		return denied
+	}
+	for _, table := range []string{"credentials", "browser_sessions", "management_login_sessions", "login_attempts", "access_events", "access_epochs", "connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "mcp_invocations", "execution_artifacts", "interactive_cursors", "interactive_segment_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_finishes", "interactive_finish_proofs", "interactive_native_checkpoints", "interactive_suspend_intents", "interactive_resume_intents", "interactive_suspend_stop_proofs", "interactive_workspace_checkpoints", "interactive_workspace_checkpoint_proofs", "source_stage_receipts", "workspace_capability_grants", "execution_workspaces", "workspace_phases", "external_workloads", "profiles", "session_environments", "environment_revisions"} {
 		var broad bool
 		if e := db.Raw(`SELECT has_any_column_privilege(current_user, ?, 'SELECT,INSERT,UPDATE,REFERENCES') OR has_table_privilege(current_user, ?, 'DELETE,TRUNCATE,TRIGGER')`, table, table).Scan(&broad).Error; e != nil || broad {
 			return denied

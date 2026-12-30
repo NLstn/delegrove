@@ -359,6 +359,18 @@ func (s *Store) claimCandidate(tx *gorm.DB, c candidate, now time.Time, holds []
 		return nil, false, nil, scope, setReason(tx, session, capacity.SizeChanged)
 	}
 	if adapter == model.WorkspaceAdapter {
+		// A future resume activation must explicitly select the restore
+		// path. Until that is supported, never run a later execution
+		// through ordinary source staging or replay the original prompt.
+		// The worker needs only the public lifecycle state, not the
+		// private resume intent or retained checkpoint contents.
+		var predecessors int64
+		if err := tx.Model(&model.Execution{}).Where("session_id = ? AND id <> ?", session.ID, execution.ID).Count(&predecessors).Error; err != nil {
+			return nil, false, nil, scope, err
+		}
+		if predecessors != 0 {
+			return nil, false, nil, scope, setReason(tx, session, "Waiting for qualified resume restore support")
+		}
 		if _, err := model.CheckSessionEnvironment(tx.Session(&gorm.Session{NewDB: true}), session.ID, scope); err != nil {
 			return nil, false, nil, scope, setReason(tx, session, "Frozen workspace environment unavailable")
 		}

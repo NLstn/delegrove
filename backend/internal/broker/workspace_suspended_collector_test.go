@@ -340,4 +340,121 @@ func testSuspendedFullTreeCollector(t *testing.T, b *Broker, admin *gorm.DB, wor
 	if count != 1 {
 		t.Fatal("read-only retained proof admitted replacement execution")
 	}
+	// Resume intent only: every request reopens both actual retained
+	// candidates under current owner/source/model authorization. This
+	// must not yet create a new execution or grant a live capability.
+	requestID := uuid.New()
+	if _, e := b.reserveRetainedResume(ctx, foreign, keys, nativeKeys, cipher, parent, requestID); e == nil {
+		t.Fatal("foreign owner reserved resume")
+	}
+	if _, e := b.reserveRetainedResume(ctx, owner, keys, nativeKeys, cipher, parent, uuid.Nil); e == nil {
+		t.Fatal("empty resume request accepted")
+	}
+	type reserved struct {
+		r interactive.ResumeReservation
+		e error
+	}
+	results := make(chan reserved, 2)
+	for range 2 {
+		go func() {
+			r, e := b.reserveRetainedResume(ctx, owner, keys, nativeKeys, cipher, parent, requestID)
+			results <- reserved{r, e}
+		}()
+	}
+	first, second := <-results, <-results
+	must(first.e)
+	must(second.e)
+	if first.r != second.r || first.r.RequestID != requestID || first.r.SuccessorExecutionID == uuid.Nil || first.r.SuccessorExecutionID == ref.ExecutionID || first.r.ExpiresMillis != min(retained.native.RetainUntilMillis, receipt.ExpiresMillis) {
+		t.Fatal("resume retries did not recover exact immutable intent")
+	}
+	if _, e := b.reserveRetainedResume(ctx, owner, keys, nativeKeys, cipher, parent, uuid.New()); e == nil {
+		t.Fatal("conflicting request reserved a second successor")
+	}
+	f.mode.Store("revoked")
+	if _, e := b.reserveRetainedResume(ctx, owner, keys, nativeKeys, cipher, parent, requestID); e == nil {
+		t.Fatal("revoked source replayed resume intent")
+	}
+	f.mode.Store("")
+	must(admin.Model(&model.Connection{}).Where("id = ?", pin.ConnectionID).Update("revision", pin.ConnectionRevision+1).Error)
+	if _, e := b.reserveRetainedResume(ctx, owner, keys, nativeKeys, cipher, parent, requestID); e == nil {
+		t.Fatal("changed model pin replayed resume intent")
+	}
+	must(admin.Model(&model.Connection{}).Where("id = ?", pin.ConnectionID).Update("revision", pin.ConnectionRevision).Error)
+	var intent model.InteractiveResumeIntent
+	must(admin.Take(&intent, "predecessor_execution_id = ?", ref.ExecutionID).Error)
+	originalIntentTag := intent.IntentTag
+	must(admin.Model(&model.InteractiveResumeIntent{}).Where("predecessor_execution_id = ?", ref.ExecutionID).Update("intent_tag", strings.Repeat("0", 64)).Error)
+	if _, e := b.reserveRetainedResume(ctx, owner, keys, nativeKeys, cipher, parent, requestID); e == nil {
+		t.Fatal("tampered intent was recovered")
+	}
+	must(admin.Model(&model.InteractiveResumeIntent{}).Where("predecessor_execution_id = ?", ref.ExecutionID).Update("intent_tag", originalIntentTag).Error)
+	actual, e := b.reserveRetainedResume(ctx, owner, keys, nativeKeys, cipher, parent, requestID)
+	must(e)
+	if actual != first.r {
+		t.Fatal("retry changed reservation")
+	}
+	for _, table := range []any{&model.Execution{}, &model.WorkerLease{}, &model.InteractiveCursor{}, &model.InteractiveRuntimeGrant{}, &model.InteractiveResumeIntent{}, &model.ExecutionUsage{}} {
+		must(admin.Model(table).Where("session_id = ?", ref.SessionID).Count(&count).Error)
+		if count != 1 {
+			t.Fatalf("reservation created or lost a row for %T", table)
+		}
+	}
+
+	if admin.Dialector.Name() == "postgres" {
+		// The actual independent database role still cannot insert an
+		// arbitrary execution. Only the exact existing intent may create
+		// its predetermined, idle, non-claimable pending successor.
+		var wrong uuid.UUID
+		if e := b.db.Raw("SELECT prepare_interactive_resume_execution(?,?,?)", ref.ExecutionID, requestID, strings.Repeat("0", 64)).Scan(&wrong).Error; e == nil {
+			t.Fatal("wrong intent tag prepared an execution")
+		}
+		if _, e := b.prepareRetainedResumeExecution(ctx, foreign, keys, nativeKeys, cipher, parent, requestID); e == nil {
+			t.Fatal("foreign owner prepared resume")
+		}
+		if _, e := b.prepareRetainedResumeExecution(ctx, owner, keys, nativeKeys, cipher, parent, uuid.New()); e == nil {
+			t.Fatal("different request prepared resume")
+		}
+		f.mode.Store("revoked")
+		if _, e := b.prepareRetainedResumeExecution(ctx, owner, keys, nativeKeys, cipher, parent, requestID); e == nil {
+			t.Fatal("revoked source prepared resume")
+		}
+		f.mode.Store("")
+		prepared, e := b.prepareRetainedResumeExecution(ctx, owner, keys, nativeKeys, cipher, parent, requestID)
+		must(e)
+		if prepared != first.r.SuccessorExecutionID {
+			t.Fatal("preparation assigned another execution")
+		}
+		preparedAgain, e := b.prepareRetainedResumeExecution(ctx, owner, keys, nativeKeys, cipher, parent, requestID)
+		must(e)
+		if preparedAgain != prepared {
+			t.Fatal("preparation created another execution")
+		}
+		var x model.Execution
+		must(admin.Take(&x, "id = ?", prepared).Error)
+		if x.Status != model.ResumePending || x.StartedAt != nil || x.FinishedAt != nil || x.SessionID != ref.SessionID || x.OwnerID == nil || *x.OwnerID != scopePin.OwnerID || x.TeamID == nil || *x.TeamID != scopePin.TeamID {
+			t.Fatal("successor became claimable or changed owner")
+		}
+		var logical model.Session
+		must(admin.Take(&logical, "id = ?", ref.SessionID).Error)
+		if logical.Status != model.Suspended {
+			t.Fatal("preparation queued the logical session")
+		}
+		must(admin.Model(&model.Execution{}).Where("session_id = ?", ref.SessionID).Count(&count).Error)
+		if count != 2 {
+			t.Fatal("preparation did not insert exactly one successor")
+		}
+		for _, table := range []any{&model.WorkerLease{}, &model.InteractiveCursor{}, &model.InteractiveRuntimeGrant{}, &model.ExecutionUsage{}} {
+			must(admin.Model(table).Where("session_id = ?", ref.SessionID).Count(&count).Error)
+			if count != 1 {
+				t.Fatalf("preparation admitted live capability or capacity for %T", table)
+			}
+		}
+		// The role still denied arbitrary inserts, even with valid-looking IDs.
+		a := scopePin.OwnerID
+		team := scopePin.TeamID
+		if e := b.db.Create(&model.Execution{ID: uuid.New(), SessionID: ref.SessionID, OwnerID: &a, TeamID: &team, Status: model.Queued}).Error; e == nil {
+			t.Fatal("control gained arbitrary execution insert")
+		}
+	}
+
 }

@@ -218,3 +218,165 @@ The restricted coordinator can read only the nonsecret immutable full-tree recei
 Managed schema revision 18 adds a distinct control-authored verified-suspension marker. The private controller independently reauthorizes the exact historical source and model, stages a fresh authorized base, and opens retained native and full-tree ciphertext/manifest/receipt before the marker permits reclaim. After positive provider reclamation and capability revocation a separate controller route repeats cryptographic and policy authorization before settling logical session and execution as suspended, with one usage receipt. Cancellation, changed access, expired or invalid candidates cannot report suspended success, and ordinary artifact finalization cannot substitute. Workers read only the marker and nonsecret proof; they never access retained ciphertext. The synthetic-provider fixture qualifies real dedicated controller mTLS, restricted roles, foreign and revoked pre-verification refusal, exact immutable marker retry, actual full encrypted tree recovery, synthetic positive reclaim and one terminal usage record. Native suspend signaling and resume still require independent real installed qualification.
 
 The trusted bridge and launcher now distinguish the local suspended stop mechanism from Finish. A frozen admission may trigger the existing exact capture and fresh post-capture positive idle authorization, then a cancellable full timestamp bucket before the bounded loopback signal carrying checkpoint identity and strict stop deadline. The launcher accepts only one mutually exclusive Finish or Suspend request, and the suspended launcher writes only the fixed private suspension marker. A lost local response never resumes command polling. The owner-facing reservation action remains unexposed; no installed Suspend is claimed until real end-to-end qualification and an authenticated resume path are ready.
+
+### Native stop signal and retained suspension qualification
+
+The private native bridge can now capture and obtain the separate fresh
+stop authorization after the quiet reservation has frozen command polling.
+A distinct bounded, authenticated loopback signal selects Suspend, not
+Finish. An accepted signal is not proof of process termination: positive
+terminal and reclaim evidence and the two independent ciphertext checks
+remain mandatory. The private collector and worker settlement fixtures use
+synthetic Kubernetes provider evidence; native export and local stop gate
+use the pinned native binary. Installed suspension is still unqualified.
+
+An independently authorized retained-suspension check requires the old
+session and execution to be suspended, its exact lease terminal, its
+workspace positively reclaimed and finalized, and its immutable verified
+receipt intact. It rechecks current owner, source, model and access policy,
+materializes the currently authorized exact Git base, and independently
+opens both retained native and full-tree ciphertexts, manifest and receipt.
+No old workload grant is renewed and no execution is admitted. Expired
+retention, changed model generation, revoked source, another owner or
+changed receipt fail closed. The PostgreSQL fixture verifies these cases
+with real restricted database roles and synthetic upstream identities.
+
+### Execution lineage before resume admission
+
+Keep the original execution cursor and history immutable across resume.
+The session-wide event and command sequence uniqueness constraints already
+prevent duplicate global IDs; a future segment starts at its predecessor's
+final event and command watermark, then allocates strictly increasing IDs.
+It must have its own explicitly bound execution/fence, segment ordinal,
+predecessor execution and checkpoint linkage. Neither an unbound legacy
+cursor nor a mismatch among retained evidence can seed a new segment.
+The one-time migration must preserve existing counters and replay floor
+without inferring scope from a newer lease, and refuse ambiguous history.
+
+Authorize replay in the exact requested segment before returning metadata;
+validate the segment's sequence range and current owner/source policy.
+A valid event in another explicitly linked segment is not corruption, but
+an unexplained scope/range mismatch remains an error even when it lies
+before the requested position. Pruning must be bounded and per segment;
+retaining an old cursor does not retain expired ciphertext. Permission,
+command, idempotency and native anchors stay in their original execution
+and fence. A UI may order authorized segments in a single conversation but
+must not reuse the predecessor's event IDs or silently choose its grant.
+
+An exact immutable Resume intent can create one successor execution only
+after independent retained-candidate qualification, current explicit owner
+consent, and admission/quota rechecks. Exact retries read that intent;
+conflicting IDs, stale lineage, revoked authorization, unexpired old active
+leases or a second successor are denied. Fresh source and workspace restore,
+fresh isolated native runtime import and actual ready evidence precede any
+admission. The original prompt must not be sent again. No public Resume or
+Suspend button is enabled merely because these qualification primitives
+exist. The installed real two-team lifecycle and interrupted/revoked cases
+remain release gates.
+
+### Execution segment storage (managed schema revision 19)
+
+The runtime journal now stores execution-keyed segment cursors. The
+migration copies a previously bound root cursor, including fully pruned
+history, only when retained scope-bearing evidence does not contradict it.
+Unbound or contradictory legacy rows remain immutable on the old table and
+cannot seed a fresh cursor. A collision on an execution ID also prevents
+migration. The control role may read legacy witnesses but cannot modify or
+delete them; only monotonic cursor counters can be updated on the new table.
+Reapply the matching control grants after the migration, before starting the
+new private control process. Management and worker roles are denied both
+tables. The initial segment has zero offsets and no predecessor or checkpoint.
+The schema can describe successors, but this revision's runtime refuses any
+session with more than one segment; a later independently qualified resume
+transaction must authorize successor insertion and use. Existing owner replay
+and terminal retention retain exact execution/fence boundaries. No new
+execution is admitted by this migration.
+
+### Immutable resume intent (managed schema revision 20)
+
+The private control can now qualify a retained suspension and atomically
+reserve one prospective successor ID for an explicit request. Both
+ciphertexts, the manifest and receipt, the current authorized source, model
+pin and access epoch must still pass in the same locked qualification. The
+separate keyed intent binds the old execution/fence/generation, checkpoint,
+receipt, exact event/command watermark, current policy epoch and request to
+that prospective successor, with no expiry extension. Exact retries read
+the same reservation; conflicting requests, stale authorization and corrupt
+intent tags fail closed. No successor execution, lease, segment, grant or
+compute usage is created. The later successor admission operation must
+independently requalify the retained proof again, consume this precise
+lineage once, and validate current capacity. The browser API and workers
+cannot access the immutable intent table. No installed owner action or
+resume functionality is enabled by this step.
+
+### Non-claimable successor preparation (managed schema revision 21)
+
+The private control role remains unable to insert arbitrary executions.
+A narrow managed PostgreSQL function can prepare only the specific successor
+reserved in an authenticated, still retained resume intent. It uses a fixed
+trusted-schema search path, denies PUBLIC execution, serializes policy and
+session locks, and checks current membership/epoch, exact terminal lease,
+reclaimed workspace and receipt, native retention, original cursor watermark,
+current model generation and absence of another successor. The trusted control
+must first requalify both ciphertexts and actual source and authenticate the
+intent tag in the same transaction. The function inserts a `resume_pending`
+execution without changing the Suspended session, creating a lease/segment,
+issuing credentials, or reserving capacity. Exact retries read the existing
+pending execution. Ordinary schedulers claim only queued sessions and queued
+executions; this status is deliberately unclaimable. A later qualified
+activation must validate fresh capacity and restore-capable dispatch before
+transitioning to queued. No owner endpoint invokes preparation yet.
+
+
+Defense in depth at the existing scheduler: until a restore-aware successor
+workflow is available, a workspace session with another execution is not
+claimable by the ordinary source/agent path even if a pending successor is
+mistakenly transitioned to queued. The worker needs only existing execution
+metadata, not private lineage or checkpoint access. Other fresh sessions
+remain schedulable. This prevents accidental replay of a logical session's
+original prompt and avoids charging capacity for an unsupported restore.
+
+
+### Bounded resumed source frame
+
+The retained full-tree manifest can now open a one-use in-memory frame for a
+future independently authorized destination. The original verified Git base
+proof and actual restored tree/wire proof are distinct: a restored transfer
+must not be treated as the original Git base, otherwise the final reviewable
+patch would omit pre-suspension edits. Opening authenticates the manifest,
+receipt, full ciphertext and current independently staged base in one path.
+A mandatory current destination guard runs before each bounded transfer
+chunk and after the last; partial/denied/closed frames clear their plaintext
+and cannot be replayed. A new attempt requires fresh authorization and a new
+ciphertext opening. The real bounded receiver fixture restores changed and
+deleted text, binary additions and executable mode into a fresh private
+synthetic directory; the original Git base proof cannot validate that frame.
+This is not yet a mounted stage transport or active dispatch route.
+
+### Restore-aware dispatch integration gates
+
+Before activating a pending successor, the scheduler and installed stage
+helper must explicitly support restoring it. The current source stage
+receipt uses one proof for both Git base and delivered bytes. Resume must
+split those meanings: keep the exact fresh authorized original Git commit
+and base proof for eventual patch construction, and bind a separate actual
+restored frame proof to the acknowledged new transfer and immutable old
+intent/checkpoint. Sender/receiver evidence and the fresh volume are
+qualified against the restored proof; a reviewable patch is still computed
+against the original independently authorized Git base. Ordinary source
+staging cannot silently fall back to the original tree on a restore error.
+
+The successor's stage credential must be independently authorized for its
+new execution/lease/fence. The predecessor remains a positively reclaimed
+historical execution, not a live grant. Once the logical session runs again,
+retained proof inspection must specifically authorize that successor and
+verify the exact immutable predecessor linkage; do not simply relax the
+Suspended-state check for any historical scope. A distinct private native
+import handoff then reopens the authenticated retained native export,
+imports into the new isolated pinned runtime, and qualifies actual native
+identity and re-export before new message or inference admission. Its
+segment begins at the predecessor's final event/command watermark; the
+original admitted prompt and permissions must not be replayed. Cancellation,
+revocation and expiry before activation or during transfer must not produce
+a live successor or release an uncertain allocation. A pending successor
+requires an explicit terminal abandonment path before public controls ship.

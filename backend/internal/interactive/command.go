@@ -477,7 +477,7 @@ func (j *Journal) PruneCommands(ctx context.Context, owner model.Scope, sessionI
 			return ErrUnavailable
 		}
 		var rows []model.InteractiveCommand
-		if tx.Select("id", "sequence").Where("session_id = ? AND owner_id = ? AND team_id = ? AND retain_until_millis <= ?", sessionID, owner.Owner, owner.Team, now.UnixMilli()).Where("NOT EXISTS (SELECT 1 FROM interactive_permissions p WHERE p.session_id = interactive_commands.session_id AND p.decision_id = interactive_commands.id)").Order("sequence").Limit(32).Find(&rows).Error != nil {
+		if tx.Select("id", "sequence").Where("session_id = ? AND owner_id = ? AND team_id = ? AND execution_id = ? AND fence = ? AND retain_until_millis <= ?", sessionID, owner.Owner, owner.Team, c.ExecutionID, c.Fence, now.UnixMilli()).Where("NOT EXISTS (SELECT 1 FROM interactive_permissions p WHERE p.session_id = interactive_commands.session_id AND p.decision_id = interactive_commands.id)").Order("sequence").Limit(32).Find(&rows).Error != nil {
 			return ErrUnavailable
 		}
 		if len(rows) == 0 {
@@ -490,7 +490,7 @@ func (j *Journal) PruneCommands(ctx context.Context, owner model.Scope, sessionI
 			}
 			ids = append(ids, row.ID)
 		}
-		res := tx.Where("session_id = ? AND owner_id = ? AND team_id = ? AND id IN ? AND retain_until_millis <= ?", sessionID, owner.Owner, owner.Team, ids, now.UnixMilli()).Delete(&model.InteractiveCommand{})
+		res := tx.Where("session_id = ? AND owner_id = ? AND team_id = ? AND execution_id = ? AND fence = ? AND id IN ? AND retain_until_millis <= ?", sessionID, owner.Owner, owner.Team, c.ExecutionID, c.Fence, ids, now.UnixMilli()).Delete(&model.InteractiveCommand{})
 		if res.Error != nil || res.RowsAffected != int64(len(ids)) {
 			return ErrUnavailable
 		}

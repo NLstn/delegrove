@@ -490,7 +490,8 @@ func (j *Journal) PrunePermissions(ctx context.Context, owner model.Scope, sessi
 		if tx.Model(&model.WorkerLease{}).Where("session_id = ? AND phase <> ?", sessionID, "terminal").Count(&active).Error != nil || active != 0 {
 			return ErrDenied
 		}
-		if _, err = cursor(tx, sessionID, owner, false); err != nil {
+		c, err := cursor(tx, sessionID, owner, false)
+		if err != nil {
 			return err
 		}
 		now, err := capacity.Now(tx)
@@ -498,13 +499,13 @@ func (j *Journal) PrunePermissions(ctx context.Context, owner model.Scope, sessi
 			return ErrUnavailable
 		}
 		var ids []uuid.UUID
-		if tx.Model(&model.InteractivePermission{}).Where("session_id = ? AND owner_id = ? AND team_id = ? AND retain_until_millis <= ?", sessionID, owner.Owner, owner.Team, now.UnixMilli()).Order("retain_until_millis,id").Limit(32).Pluck("id", &ids).Error != nil {
+		if tx.Model(&model.InteractivePermission{}).Where("session_id = ? AND owner_id = ? AND team_id = ? AND execution_id = ? AND fence = ? AND retain_until_millis <= ?", sessionID, owner.Owner, owner.Team, c.ExecutionID, c.Fence, now.UnixMilli()).Order("retain_until_millis,id").Limit(32).Pluck("id", &ids).Error != nil {
 			return ErrUnavailable
 		}
 		if len(ids) == 0 {
 			return nil
 		}
-		res := tx.Where("session_id = ? AND owner_id = ? AND team_id = ? AND id IN ? AND retain_until_millis <= ?", sessionID, owner.Owner, owner.Team, ids, now.UnixMilli()).Delete(&model.InteractivePermission{})
+		res := tx.Where("session_id = ? AND owner_id = ? AND team_id = ? AND execution_id = ? AND fence = ? AND id IN ? AND retain_until_millis <= ?", sessionID, owner.Owner, owner.Team, c.ExecutionID, c.Fence, ids, now.UnixMilli()).Delete(&model.InteractivePermission{})
 		if res.Error != nil || res.RowsAffected != int64(len(ids)) {
 			return ErrUnavailable
 		}
