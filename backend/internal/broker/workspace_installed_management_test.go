@@ -5,6 +5,7 @@ package broker
 // actual OIDC cookie to the installed API, which constructs the signed
 // request using the dedicated chart Secret.
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -13,11 +14,13 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -292,4 +295,63 @@ func (a *installedAPI) verifyInstalledManagementRetained(t *testing.T, c, foreig
 	cmd, e := json.Marshal(mw.MessageRequest{ID: uuid.New(), Text: "must not run after stop"})
 	combinedMust(t, e)
 	a.requestBody(t, http.MethodPost, path+"/messages", a.ownerCookie(c), c.Scope.Team, cmd, 403)
+}
+
+// A real HTTP SSE response from the installed API through its private TLS
+// management listener. Read just the first bounded authorized frame and keep
+// the connection for the caller's independent revocation witness.
+func (a *installedAPI) openInstalledManagementStream(t *testing.T, ctx context.Context, c liveTeamCase, after int64) (mw.ReplayResponse, *bufio.Reader, func()) {
+	t.Helper()
+	var page mw.ReplayResponse
+	streamCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	req, e := http.NewRequestWithContext(streamCtx, http.MethodGet, a.base+managementBrowserPath(c)+"/stream", nil)
+	if e != nil {
+		cancel()
+		t.Fatal("could not construct synthetic owner stream")
+	}
+	req.AddCookie(a.ownerCookie(c))
+	req.Header.Set("X-Delegrove-Team", c.Scope.Team.String())
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Last-Event-ID", strconv.FormatInt(after, 10))
+	res, e := a.client.Do(req)
+	if e != nil {
+		cancel()
+		t.Fatal("installed owner stream did not open", e)
+	}
+	closeStream := func() { cancel(); res.Body.Close() }
+	if res.StatusCode != 200 || res.Header.Get("Content-Type") != "text/event-stream; charset=utf-8" || res.Header.Get("Cache-Control") != "no-store" {
+		closeStream()
+		t.Fatal("installed owner stream failed", res.StatusCode)
+	}
+	rd := bufio.NewReader(io.LimitReader(res.Body, 4<<20))
+	idLine, e := rd.ReadString('\n')
+	if e != nil || !strings.HasPrefix(idLine, "id: ") {
+		closeStream()
+		t.Fatal("missing installed journal stream ID")
+	}
+	sequence, e := strconv.ParseInt(strings.TrimSuffix(strings.TrimPrefix(idLine, "id: "), "\n"), 10, 64)
+	if e != nil {
+		closeStream()
+		t.Fatal("invalid installed stream ID")
+	}
+	event, e := rd.ReadString('\n')
+	if e != nil || event != "event: replay\n" {
+		closeStream()
+		t.Fatal("installed first stream event is not replay")
+	}
+	data, e := rd.ReadString('\n')
+	if e != nil || !strings.HasPrefix(data, "data: ") || len(data) > mw.MaxBody+7 {
+		closeStream()
+		t.Fatal("invalid installed stream frame")
+	}
+	if e = json.Unmarshal([]byte(strings.TrimSuffix(strings.TrimPrefix(data, "data: "), "\n")), &page); e != nil || !page.Valid(after) || page.Gap || len(page.Items) == 0 || page.Items[len(page.Items)-1].Sequence != sequence {
+		closeStream()
+		t.Fatal("installed owner SSE replay page invalid")
+	}
+	blank, e := rd.ReadString('\n')
+	if e != nil || blank != "\n" {
+		closeStream()
+		t.Fatal("invalid installed SSE boundary")
+	}
+	return page, rd, closeStream
 }
