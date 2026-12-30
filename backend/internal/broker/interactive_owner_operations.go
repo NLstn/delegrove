@@ -89,8 +89,7 @@ func (b *Broker) ownerMessageStatus(ctx context.Context, j *interactive.Journal,
 	defer first.clear()
 	guard := b.interactiveOwnerReplayGuard(first.auth, proof)
 	scope := proof.scope
-	owner := model.Scope{Owner: scope.OwnerID, Team: scope.TeamID}
-	status, err := j.GetMessageStatus(ctx, owner, scope.SessionID, id, func(tx *gorm.DB, o model.Scope, sid uuid.UUID) error {
+	status, err := j.GetMessageStatus(ctx, interactive.Scope(scope), id, func(tx *gorm.DB, o model.Scope, sid uuid.UUID) error {
 		if guard(tx, o, sid) != nil {
 			return ErrDenied
 		}

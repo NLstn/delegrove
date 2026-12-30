@@ -128,6 +128,21 @@ func checkLiveScope(tx *gorm.DB, scope Scope, now time.Time) error {
 }
 
 func cursor(tx *gorm.DB, sessionID uuid.UUID, owner model.Scope, create bool) (model.InteractiveCursor, error) {
+	// Maintenance has no live scope. It must never create or rebind.
+	if create {
+		return model.InteractiveCursor{}, ErrDenied
+	}
+	return cursorForScope(tx, sessionID, owner, nil, false)
+}
+
+func scopedCursor(tx *gorm.DB, scope Scope, create bool) (model.InteractiveCursor, error) {
+	if !scope.valid() {
+		return model.InteractiveCursor{}, ErrDenied
+	}
+	return cursorForScope(tx, scope.SessionID, model.Scope{Owner: scope.OwnerID, Team: scope.TeamID}, &scope, create)
+}
+
+func cursorForScope(tx *gorm.DB, sessionID uuid.UUID, owner model.Scope, expected *Scope, create bool) (model.InteractiveCursor, error) {
 	var c model.InteractiveCursor
 	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Take(&c, "session_id = ?", sessionID).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -150,6 +165,11 @@ func cursor(tx *gorm.DB, sessionID uuid.UUID, owner model.Scope, create bool) (m
 			return c, ErrUnavailable
 		}
 		c = model.InteractiveCursor{SessionID: sessionID, OwnerID: owner.Owner, TeamID: owner.Team}
+		if expected != nil {
+			id := expected.ExecutionID
+			c.ExecutionID = &id
+			c.Fence = expected.Fence
+		}
 		if create && tx.Create(&c).Error != nil {
 			return c, ErrUnavailable
 		}
@@ -157,6 +177,9 @@ func cursor(tx *gorm.DB, sessionID uuid.UUID, owner model.Scope, create bool) (m
 		return c, ErrUnavailable
 	}
 	if c.OwnerID != owner.Owner || c.TeamID != owner.Team || c.ReplayFloor < 0 || c.LastSequence < c.ReplayFloor || c.LastCommandSequence < 0 {
+		return c, ErrDenied
+	}
+	if expected != nil && (c.ExecutionID == nil || *c.ExecutionID != expected.ExecutionID || c.Fence != expected.Fence) {
 		return c, ErrDenied
 	}
 	return c, nil
@@ -212,8 +235,7 @@ func (j *Journal) AppendCompleted(ctx context.Context, guard LiveGuard, source s
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		owner := model.Scope{Owner: scope.OwnerID, Team: scope.TeamID}
-		c, err := cursor(tx, scope.SessionID, owner, true)
+		c, err := scopedCursor(tx, scope, true)
 		if err != nil {
 			return err
 		}
@@ -271,7 +293,7 @@ func (j *Journal) AppendCompleted(ctx context.Context, guard LiveGuard, source s
 		if tx.Create(&row).Error != nil {
 			return ErrUnavailable
 		}
-		res := tx.Model(&model.InteractiveCursor{}).Where("session_id = ? AND owner_id = ? AND team_id = ? AND last_sequence = ? AND replay_floor = ?", c.SessionID, c.OwnerID, c.TeamID, c.LastSequence, c.ReplayFloor).UpdateColumn("last_sequence", r.Sequence)
+		res := tx.Model(&model.InteractiveCursor{}).Where("session_id = ? AND owner_id = ? AND team_id = ? AND execution_id = ? AND fence = ? AND last_sequence = ? AND replay_floor = ?", c.SessionID, c.OwnerID, c.TeamID, scope.ExecutionID, scope.Fence, c.LastSequence, c.ReplayFloor).UpdateColumn("last_sequence", r.Sequence)
 		if res.Error != nil || res.RowsAffected != 1 {
 			return ErrUnavailable
 		}
@@ -287,11 +309,17 @@ func (j *Journal) AppendCompleted(ctx context.Context, guard LiveGuard, source s
 // Replay creates a bounded authorized snapshot, not an SSE connection. The
 // caller must provide a current repository/access guard on every batch and
 // recheck authorization before delivery; do not hold tx across a network write.
-func (j *Journal) Replay(ctx context.Context, owner model.Scope, sessionID uuid.UUID, after int64, guard OwnerGuard) (ReplayPage, error) {
+// Replay requires the exact independently authorized execution/fence even
+// while the old cursor is session-scoped. A mixed history stays unavailable
+// until explicit immutable execution segments are introduced. A caller
+// cannot authorize an older segment by presenting a later session scope.
+func (j *Journal) Replay(ctx context.Context, scope Scope, after int64, guard OwnerGuard) (ReplayPage, error) {
 	var out ReplayPage
-	if after < 0 || guard == nil {
+	if after < 0 || guard == nil || !scope.valid() {
 		return out, ErrDenied
 	}
+	owner := model.Scope{Owner: scope.OwnerID, Team: scope.TeamID}
+	sessionID := scope.SessionID
 	err := j.transaction(ctx, func(tx *gorm.DB) error {
 		if _, err := scopedSession(tx, sessionID, owner, true); err != nil {
 			return err
@@ -299,9 +327,17 @@ func (j *Journal) Replay(ctx context.Context, owner model.Scope, sessionID uuid.
 		if guard(tx, owner, sessionID) != nil {
 			return ErrDenied
 		}
-		c, err := cursor(tx, sessionID, owner, false)
+		c, err := scopedCursor(tx, scope, false)
 		if err != nil {
 			return err
+		}
+		// A session-wide legacy cursor may contain more than one historical
+		// execution or fence. Detect that before opening ciphertext or
+		// returning replay metadata, even if the caller's after position
+		// would skip the foreign row.
+		var foreign int64
+		if tx.Model(&model.InteractiveEvent{}).Where("session_id = ? AND (execution_id <> ? OR fence <> ? OR owner_id <> ? OR team_id <> ?)", sessionID, scope.ExecutionID, scope.Fence, scope.OwnerID, scope.TeamID).Count(&foreign).Error != nil || foreign != 0 {
+			return ErrDenied
 		}
 		out.ReplayFloor, out.LastSequence = c.ReplayFloor, c.LastSequence
 		if after > c.LastSequence {
@@ -316,7 +352,7 @@ func (j *Journal) Replay(ctx context.Context, owner model.Scope, sessionID uuid.
 			return ErrUnavailable
 		}
 		var rows []model.InteractiveEvent
-		if tx.Where("session_id = ? AND owner_id = ? AND team_id = ? AND sequence > ?", sessionID, owner.Owner, owner.Team, after).Order("sequence").Limit(replayLimit).Find(&rows).Error != nil {
+		if tx.Where("session_id = ? AND owner_id = ? AND team_id = ? AND execution_id = ? AND fence = ? AND sequence > ?", sessionID, owner.Owner, owner.Team, scope.ExecutionID, scope.Fence, after).Order("sequence").Limit(replayLimit).Find(&rows).Error != nil {
 			return ErrUnavailable
 		}
 		next := after
@@ -335,7 +371,10 @@ func (j *Journal) Replay(ctx context.Context, owner model.Scope, sessionID uuid.
 				out.Gap = true
 				return nil
 			}
-			event, err := j.keys.Open(r.Scope, r, now)
+			if r.Scope != scope {
+				return ErrDenied
+			}
+			event, err := j.keys.Open(scope, r, now)
 			if err != nil {
 				return err
 			}

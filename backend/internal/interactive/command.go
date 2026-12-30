@@ -155,8 +155,7 @@ func (j *Journal) admitMessage(ctx context.Context, guard InitialMessageGuard, i
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		owner := model.Scope{Owner: scope.OwnerID, Team: scope.TeamID}
-		c, err := cursor(tx, scope.SessionID, owner, true)
+		c, err := scopedCursor(tx, scope, true)
 		if err != nil {
 			return err
 		}
@@ -211,7 +210,7 @@ func (j *Journal) admitMessage(ctx context.Context, guard InitialMessageGuard, i
 		if tx.Create(&row).Error != nil {
 			return ErrUnavailable
 		}
-		res := tx.Model(&model.InteractiveCursor{}).Where("session_id = ? AND owner_id = ? AND team_id = ? AND last_command_sequence = ?", c.SessionID, c.OwnerID, c.TeamID, c.LastCommandSequence).UpdateColumn("last_command_sequence", row.Sequence)
+		res := tx.Model(&model.InteractiveCursor{}).Where("session_id = ? AND owner_id = ? AND team_id = ? AND execution_id = ? AND fence = ? AND last_command_sequence = ?", c.SessionID, c.OwnerID, c.TeamID, scope.ExecutionID, scope.Fence, c.LastCommandSequence).UpdateColumn("last_command_sequence", row.Sequence)
 		if res.Error != nil || res.RowsAffected != 1 {
 			return ErrUnavailable
 		}
@@ -266,7 +265,7 @@ func (j *Journal) claimCommand(ctx context.Context, guard LiveGuard, canaries []
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		c, err := cursor(tx, scope.SessionID, model.Scope{Owner: scope.OwnerID, Team: scope.TeamID}, false)
+		c, err := scopedCursor(tx, scope, false)
 		if err != nil {
 			return err
 		}
@@ -357,7 +356,7 @@ func (j *Journal) ClaimedMessage(ctx context.Context, guard LiveGuard) (*Claimed
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		c, err := cursor(tx, scope.SessionID, model.Scope{Owner: scope.OwnerID, Team: scope.TeamID}, false)
+		c, err := scopedCursor(tx, scope, false)
 		if err != nil {
 			return err
 		}
@@ -412,7 +411,7 @@ func (j *Journal) ObserveMessageAdmission(ctx context.Context, guard LiveGuard, 
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		c, err := cursor(tx, scope.SessionID, model.Scope{Owner: scope.OwnerID, Team: scope.TeamID}, false)
+		c, err := scopedCursor(tx, scope, false)
 		if err != nil {
 			return err
 		}
@@ -508,11 +507,13 @@ func (j *Journal) PruneCommands(ctx context.Context, owner model.Scope, sessionI
 // status after a claimed command expires. It independently checks current
 // owner/team membership and the supplied current repository guard, including
 // after a session becomes terminal. Status is not dispatch authorization.
-func (j *Journal) GetMessageStatus(ctx context.Context, owner model.Scope, sessionID, id uuid.UUID, guard OwnerGuard) (MessageStatus, error) {
+func (j *Journal) GetMessageStatus(ctx context.Context, scope Scope, id uuid.UUID, guard OwnerGuard) (MessageStatus, error) {
 	var out MessageStatus
-	if id == uuid.Nil || guard == nil {
+	if id == uuid.Nil || guard == nil || !scope.valid() {
 		return out, ErrDenied
 	}
+	owner := model.Scope{Owner: scope.OwnerID, Team: scope.TeamID}
+	sessionID := scope.SessionID
 	err := j.transaction(ctx, func(tx *gorm.DB) error {
 		if _, err := scopedSession(tx, sessionID, owner, true); err != nil {
 			return err
@@ -520,13 +521,13 @@ func (j *Journal) GetMessageStatus(ctx context.Context, owner model.Scope, sessi
 		if guard(tx, owner, sessionID) != nil {
 			return ErrDenied
 		}
-		c, err := cursor(tx, sessionID, owner, false)
+		c, err := scopedCursor(tx, scope, false)
 		if err != nil {
 			return err
 		}
 		var row model.InteractiveCommand
-		if tx.Take(&row, "session_id = ? AND id = ? AND owner_id = ? AND team_id = ?", sessionID, id, owner.Owner, owner.Team).Error != nil ||
-			!validCommand(row) || row.Kind != messageKind || row.Sequence > c.LastCommandSequence {
+		if tx.Take(&row, "session_id = ? AND id = ? AND owner_id = ? AND team_id = ? AND execution_id = ? AND fence = ?", sessionID, id, owner.Owner, owner.Team, scope.ExecutionID, scope.Fence).Error != nil ||
+			commandScope(row) != scope || !validCommand(row) || row.Kind != messageKind || row.Sequence > c.LastCommandSequence {
 			return ErrDenied
 		}
 		now, err := capacity.Now(tx)
@@ -564,7 +565,7 @@ func (j *Journal) CheckClaim(ctx context.Context, guard LiveGuard, id uuid.UUID,
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		c, err := cursor(tx, scope.SessionID, model.Scope{Owner: scope.OwnerID, Team: scope.TeamID}, false)
+		c, err := scopedCursor(tx, scope, false)
 		if err != nil {
 			return err
 		}

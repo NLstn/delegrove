@@ -123,20 +123,32 @@ func TestBrokerInteractiveJournal(t *testing.T) {
 	if bytes.Contains(row.Ciphertext, []byte(secret)) || strings.Contains(row.SourceTag, source) || row.CipherBytes != int64(len(row.Ciphertext)) {
 		t.Fatal("invalid encrypted storage")
 	}
-	page, e := j.Replay(ctx, f.alice, scope.SessionID, 0, fixtureOwner)
+	page, e := j.Replay(ctx, scope, 0, fixtureOwner)
 	if e != nil || page.Gap || len(page.Items) != 1 || page.Items[0].Sequence != 1 || page.Items[0].Event.Text != "answer [REDACTED]" {
 		t.Fatalf("replay: %+v %v", page, e)
 	}
-	if _, e = j.Replay(ctx, f.bob, scope.SessionID, 0, fixtureOwner); !errors.Is(e, interactive.ErrDenied) {
+	foreignOwner := scope
+	foreignOwner.OwnerID, foreignOwner.TeamID = f.bob.Owner, f.bob.Team
+	if _, e = j.Replay(ctx, foreignOwner, 0, fixtureOwner); !errors.Is(e, interactive.ErrDenied) {
 		t.Fatal("foreign owner accepted")
 	}
-	if _, e = j.Replay(ctx, f.alice, scope.SessionID, 0, func(*gorm.DB, model.Scope, uuid.UUID) error { return errors.New("entitlement revoked") }); !errors.Is(e, interactive.ErrDenied) {
+	if _, e = j.Replay(ctx, scope, 0, func(*gorm.DB, model.Scope, uuid.UUID) error { return errors.New("entitlement revoked") }); !errors.Is(e, interactive.ErrDenied) {
 		t.Fatal("current provider guard bypassed")
 	}
 	// Same account in another team cannot use the session's ID.
 	combinedMust(t, f.db.Create(&model.Membership{UserID: f.alice.Owner, TeamID: f.bob.Team, ManualRole: model.TeamMember}).Error)
-	if _, e = j.Replay(ctx, model.Scope{Owner: f.alice.Owner, Team: f.bob.Team}, scope.SessionID, 0, fixtureOwner); !errors.Is(e, interactive.ErrDenied) {
+	foreignTeam := scope
+	foreignTeam.TeamID = f.bob.Team
+	if _, e = j.Replay(ctx, foreignTeam, 0, fixtureOwner); !errors.Is(e, interactive.ErrDenied) {
 		t.Fatal("foreign team accepted")
+	}
+	for _, wrong := range []interactive.Scope{
+		{SessionID: scope.SessionID, ExecutionID: uuid.New(), OwnerID: scope.OwnerID, TeamID: scope.TeamID, Fence: scope.Fence},
+		{SessionID: scope.SessionID, ExecutionID: scope.ExecutionID, OwnerID: scope.OwnerID, TeamID: scope.TeamID, Fence: scope.Fence + 1},
+	} {
+		if p, e := j.Replay(ctx, wrong, 1, fixtureOwner); !errors.Is(e, interactive.ErrDenied) || len(p.Items) != 0 || p.LastSequence != 0 {
+			t.Fatal("wrong execution/fence replay metadata escaped", e)
+		}
 	}
 	// Rotate with old source tags retained. Retrying under the original
 	// encryption key never creates a new sequence.
@@ -155,15 +167,15 @@ func TestBrokerInteractiveJournal(t *testing.T) {
 			t.Fatalf("append %d: %+v %v", n, r, e)
 		}
 	}
-	page, e = j.Replay(ctx, f.alice, scope.SessionID, 0, fixtureOwner)
+	page, e = j.Replay(ctx, scope, 0, fixtureOwner)
 	if e != nil || page.LastSequence != 36 || len(page.Items) != 32 || page.Items[31].Sequence != 32 || page.Gap {
 		t.Fatalf("first page: %+v %v", page, e)
 	}
-	page, e = j.Replay(ctx, f.alice, scope.SessionID, 32, fixtureOwner)
+	page, e = j.Replay(ctx, scope, 32, fixtureOwner)
 	if e != nil || len(page.Items) != 4 || page.Items[0].Sequence != 33 || page.Items[3].Sequence != 36 {
 		t.Fatalf("second page: %+v %v", page, e)
 	}
-	if _, e = j.Replay(ctx, f.alice, scope.SessionID, 37, fixtureOwner); !errors.Is(e, interactive.ErrConflict) {
+	if _, e = j.Replay(ctx, scope, 37, fixtureOwner); !errors.Is(e, interactive.ErrConflict) {
 		t.Fatal("future cursor accepted")
 	}
 	delete(root.Keys, "original")
@@ -172,7 +184,7 @@ func TestBrokerInteractiveJournal(t *testing.T) {
 	if _, e = interactiveJournal(t, db, retired).AppendCompleted(ctx, fixtureLive(scope), "new-source", parts, canaries); !errors.Is(e, interactive.ErrUnavailable) {
 		t.Fatal("unavailable retained key admitted new source")
 	}
-	if _, e = interactiveJournal(t, db, retired).Replay(ctx, f.alice, scope.SessionID, 0, fixtureOwner); !errors.Is(e, interactive.ErrUnavailable) {
+	if _, e = interactiveJournal(t, db, retired).Replay(ctx, scope, 0, fixtureOwner); !errors.Is(e, interactive.ErrUnavailable) {
 		t.Fatal("unavailable key admitted replay")
 	}
 	// Fences and lease expiry cannot be bypassed using a previously
@@ -193,7 +205,7 @@ func TestBrokerInteractiveJournal(t *testing.T) {
 		}
 		return tx.Where("user_id = ? AND team_id = ?", f.alice.Owner, f.alice.Team).Delete(&model.Membership{}).Error
 	}))
-	if _, e = j.Replay(ctx, f.alice, scope.SessionID, 32, fixtureOwner); !errors.Is(e, interactive.ErrDenied) {
+	if _, e = j.Replay(ctx, scope, 32, fixtureOwner); !errors.Is(e, interactive.ErrDenied) {
 		t.Fatal("revoked replay accepted")
 	}
 	if _, e = j.AppendCompleted(ctx, fixtureLive(scope), "new-source", parts, canaries); !errors.Is(e, interactive.ErrDenied) {
@@ -229,7 +241,7 @@ func TestBrokerInteractiveJournalRetention(t *testing.T) {
 		row := model.InteractiveEvent{SessionID: scope.SessionID, Sequence: r.Sequence, ExecutionID: scope.ExecutionID, OwnerID: scope.OwnerID, TeamID: scope.TeamID, Fence: scope.Fence, KeyID: r.Source.KeyID, SourceTag: r.Source.Value, ContentTag: r.ContentTag, CreatedMillis: r.CreatedMillis, ExpiresMillis: r.ExpiresMillis, CipherBytes: int64(len(r.Ciphertext)), Ciphertext: r.Ciphertext}
 		combinedMust(t, f.db.Create(&row).Error)
 	}
-	combinedMust(t, f.db.Create(&model.InteractiveCursor{SessionID: scope.SessionID, OwnerID: scope.OwnerID, TeamID: scope.TeamID, LastSequence: 3}).Error)
+	combinedMust(t, f.db.Create(&model.InteractiveCursor{SessionID: scope.SessionID, OwnerID: scope.OwnerID, TeamID: scope.TeamID, ExecutionID: &scope.ExecutionID, Fence: scope.Fence, LastSequence: 3}).Error)
 	if e := f.db.Model(&model.InteractiveCursor{}).Where("session_id = ?", scope.SessionID).Update("replay_floor", 4).Error; e == nil {
 		t.Fatal("database accepted replay floor beyond sequence")
 	}
@@ -237,7 +249,7 @@ func TestBrokerInteractiveJournalRetention(t *testing.T) {
 	seed(2, true)
 	seed(3, false)
 	ctx := t.Context()
-	p, e := j.Replay(ctx, f.alice, scope.SessionID, 0, fixtureOwner)
+	p, e := j.Replay(ctx, scope, 0, fixtureOwner)
 	if e != nil || !p.Gap || len(p.Items) != 0 || p.ReplayFloor != 0 {
 		t.Fatalf("expired candidate disclosed: %+v %v", p, e)
 	}
@@ -258,27 +270,40 @@ func TestBrokerInteractiveJournalRetention(t *testing.T) {
 	if e != nil || n != 0 {
 		t.Fatalf("repeat prune %d %v", n, e)
 	}
-	p, e = j.Replay(ctx, f.alice, scope.SessionID, 1, fixtureOwner)
+	p, e = j.Replay(ctx, scope, 1, fixtureOwner)
 	if e != nil || !p.Gap || p.ReplayFloor != 2 || p.LastSequence != 3 || len(p.Items) != 0 {
 		t.Fatalf("floor missing: %+v %v", p, e)
 	}
-	p, e = j.Replay(ctx, f.alice, scope.SessionID, 2, fixtureOwner)
+	p, e = j.Replay(ctx, scope, 2, fixtureOwner)
 	if e != nil || p.Gap || len(p.Items) != 1 || p.Items[0].Sequence != 3 || p.Items[0].Event.Text != "event 3" {
 		t.Fatalf("post-prune replay: %+v %v", p, e)
 	}
 	if _, e = j.AppendCompleted(ctx, fixtureLive(scope), "fixture-event:1", []string{"event 1"}, canaries); !errors.Is(e, interactive.ErrDenied) {
 		t.Fatal("old terminal source reappended")
 	}
-	// A later execution, if admitted independently, shares the session's
-	// sequence namespace and cannot reset its replay floor.
+	// A later execution cannot reuse the old bound cursor or its floor.
+	// Resume requires explicit independent execution segments.
 	newScope := interactiveFixture(t, f, f.alice, scope.SessionID, 2)
-	result, e := j.AppendCompleted(ctx, fixtureLive(newScope), "fixture-event:1", []string{"new attempt"}, canaries)
-	if e != nil || result.Duplicate || result.Sequence != 4 {
-		t.Fatalf("resumed cursor: %+v %v", result, e)
+	if _, e := j.AppendCompleted(ctx, fixtureLive(newScope), "fixture-event:1", []string{"new attempt"}, canaries); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("later execution reused bound cursor", e)
 	}
-	p, e = j.Replay(ctx, f.alice, scope.SessionID, 2, fixtureOwner)
-	if e != nil || len(p.Items) != 2 || p.Items[1].Sequence != 4 || p.ReplayFloor != 2 {
-		t.Fatalf("resumed replay: %+v %v", p, e)
+	if p, e := j.Replay(ctx, newScope, 3, fixtureOwner); !errors.Is(e, interactive.ErrDenied) || len(p.Items) != 0 || p.LastSequence != 0 {
+		t.Fatal("later execution reused retained cursor metadata", e)
+	}
+	// A corrupted database can still contain a foreign legacy row;
+	// every replay position must fail closed instead of opening it.
+	raw, e := keys.SealCompletedText(newScope, 4, "fixture-event:foreign", now, now.Add(time.Hour), []string{"foreign legacy row"}, canaries)
+	combinedMust(t, e)
+	row := model.InteractiveEvent{SessionID: newScope.SessionID, Sequence: raw.Sequence, ExecutionID: newScope.ExecutionID, OwnerID: newScope.OwnerID, TeamID: newScope.TeamID, Fence: newScope.Fence, KeyID: raw.Source.KeyID, SourceTag: raw.Source.Value, ContentTag: raw.ContentTag, CreatedMillis: raw.CreatedMillis, ExpiresMillis: raw.ExpiresMillis, CipherBytes: int64(len(raw.Ciphertext)), Ciphertext: raw.Ciphertext}
+	combinedMust(t, f.db.Create(&row).Error)
+	combinedMust(t, f.db.Model(&model.InteractiveCursor{}).Where("session_id = ?", scope.SessionID).Update("last_sequence", 4).Error)
+	for _, attempt := range []interactive.Scope{scope, newScope} {
+		for _, after := range []int64{0, 2, 3, 4} {
+			p, e = j.Replay(ctx, attempt, after, fixtureOwner)
+			if !errors.Is(e, interactive.ErrDenied) || len(p.Items) != 0 || p.LastSequence != 0 || p.ReplayFloor != 0 {
+				t.Fatal("mixed execution replay or metadata escaped", e)
+			}
+		}
 	}
 }
 
@@ -324,7 +349,7 @@ func TestBrokerInteractiveJournalCapacityAndRollback(t *testing.T) {
 	// limit remains independent of the selected team.
 	fill := func(s interactive.Scope, n int) {
 		t.Helper()
-		combinedMust(t, f.db.Create(&model.InteractiveCursor{SessionID: s.SessionID, OwnerID: s.OwnerID, TeamID: s.TeamID, LastSequence: int64(n)}).Error)
+		combinedMust(t, f.db.Create(&model.InteractiveCursor{SessionID: s.SessionID, OwnerID: s.OwnerID, TeamID: s.TeamID, ExecutionID: &s.ExecutionID, Fence: s.Fence, LastSequence: int64(n)}).Error)
 		rows := make([]model.InteractiveEvent, 0, n)
 		for i := 1; i <= n; i++ {
 			rows = append(rows, makeRow(s, int64(i), fmt.Sprintf("fixture:%d", i)))
@@ -396,5 +421,35 @@ func TestBrokerInteractiveJournalByteCap(t *testing.T) {
 	combinedMust(t, f.db.Take(&cursor, "session_id = ?", scope.SessionID).Error)
 	if cursor.LastSequence != last {
 		t.Fatal("byte cap consumed sequence")
+	}
+}
+
+func TestBrokerInteractiveJournalBoundEmptyCursorDeniesLaterScope(t *testing.T) {
+	f := makeBrokerFixture(t)
+	db := f.db
+	if os.Getenv("DELEGROVE_TEST_POSTGRES") != "" {
+		db, _ = processControlDB(t, f.db)
+	}
+	keys, _ := interactiveKeys(t)
+	j := interactiveJournal(t, db, keys)
+	scope := interactiveFixture(t, f, f.alice, uuid.Nil, 1)
+	row := model.InteractiveCursor{SessionID: scope.SessionID, OwnerID: scope.OwnerID, TeamID: scope.TeamID, ExecutionID: &scope.ExecutionID, Fence: scope.Fence, LastSequence: 7, ReplayFloor: 7, LastCommandSequence: 3}
+	combinedMust(t, f.db.Create(&row).Error)
+	if p, e := j.Replay(t.Context(), scope, 0, fixtureOwner); e != nil || !p.Gap || p.ReplayFloor != 7 || p.LastSequence != 7 || len(p.Items) != 0 {
+		t.Fatal("original pruned cursor lost", e)
+	}
+	other := scope
+	other.ExecutionID = uuid.New()
+	if p, e := j.Replay(t.Context(), other, 7, fixtureOwner); !errors.Is(e, interactive.ErrDenied) || len(p.Items) != 0 || p.LastSequence != 0 {
+		t.Fatal("later scope read pruned metadata", e)
+	}
+	// The operator migration may quarantine an unprovable historical
+	// cursor. Live control may never turn that absence into authorization.
+	combinedMust(t, f.db.Model(&row).Updates(map[string]any{"execution_id": nil, "fence": 0}).Error)
+	if p, e := j.Replay(t.Context(), scope, 0, fixtureOwner); !errors.Is(e, interactive.ErrDenied) || p.LastSequence != 0 {
+		t.Fatal("unbound cursor replay", e)
+	}
+	if _, e := j.AppendCompleted(t.Context(), fixtureLive(scope), "fixture:unbound", []string{"synthetic"}, [][]byte{[]byte("synthetic-canary")}); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("unbound cursor rebound", e)
 	}
 }

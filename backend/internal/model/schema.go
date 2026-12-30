@@ -10,7 +10,7 @@ import (
 // ManagedSchemaRevision is the deployment schema contract. Bump it with every
 // incompatible or additive PostgreSQL model change after the pilot baseline.
 // A migration job owns DDL; the API only reads the committed revision.
-const ManagedSchemaRevision = 10
+const ManagedSchemaRevision = 12
 
 type schemaRevision struct {
 	ID       int `gorm:"primaryKey;autoIncrement:false"`
@@ -30,6 +30,7 @@ func MigrateManaged(db *gorm.DB) error {
 		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext('delegrove-managed-schema'), hashtext(current_schema()))").Error; err != nil {
 			return ErrManagedSchema
 		}
+		previousRevision := 0
 		if tx.Migrator().HasTable(&schemaRevision{}) {
 			var current schemaRevision
 			err := tx.Take(&current, 1).Error
@@ -39,9 +40,24 @@ func MigrateManaged(db *gorm.DB) error {
 			if err == nil && (current.Revision < 1 || current.Revision > ManagedSchemaRevision) {
 				return ErrManagedSchema
 			}
+			if err == nil {
+				previousRevision = current.Revision
+			}
 		}
 		if err := Migrate(tx); err != nil {
 			return ErrManagedSchema
+		}
+		// The checkpoint table is deliberately inaccessible until the
+		// lifecycle coordinator and its precise role grants are qualified.
+		if err := tx.Exec("REVOKE ALL ON interactive_native_checkpoints FROM PUBLIC").Error; err != nil {
+			return ErrManagedSchema
+		}
+		// Perform the legacy binding exactly once; a later retention
+		// pass must not make previously ambiguous data look unambiguous.
+		if previousRevision < 12 {
+			if err := bindLegacyInteractiveCursors(tx); err != nil {
+				return ErrManagedSchema
+			}
 		}
 		if err := migrateManagementLoginView(tx); err != nil {
 			return ErrManagedSchema
@@ -81,6 +97,8 @@ func CheckManagedRuntimeRole(db *gorm.DB) error {
    AND NOT has_schema_privilege(current_user,current_schema(),'CREATE')
    AND NOT has_any_column_privilege(current_user,'schema_revisions','INSERT,UPDATE,REFERENCES')
    AND NOT has_table_privilege(current_user,'schema_revisions','DELETE,TRUNCATE,TRIGGER')
+   AND NOT has_any_column_privilege(current_user,'interactive_native_checkpoints','SELECT,INSERT,UPDATE,REFERENCES')
+   AND NOT has_table_privilege(current_user,'interactive_native_checkpoints','DELETE,TRUNCATE,TRIGGER')
    FROM pg_roles WHERE rolname=current_user`).Scan(&acceptable).Error
 	if err != nil || !acceptable {
 		return errors.New("managed runtime requires a dedicated non-DDL PostgreSQL role")

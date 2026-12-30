@@ -134,7 +134,6 @@ type interactiveFixtureOwnerDrive struct {
 func (d *interactiveFixtureOwnerDrive) step(t *testing.T, ctx context.Context, admin *gorm.DB, j *interactive.Journal, scope interactive.Scope, canaries [][]byte, foreign model.Scope) {
 	t.Helper()
 	owner := fixtureMessageOwner(scope)
-	modelOwner := model.Scope{Owner: scope.OwnerID, Team: scope.TeamID}
 	if d.decision == uuid.Nil {
 		var rows []model.InteractivePermission
 		combinedMust(t, admin.Where("execution_id = ?", scope.ExecutionID).Find(&rows).Error)
@@ -173,7 +172,7 @@ func (d *interactiveFixtureOwnerDrive) step(t *testing.T, ctx context.Context, a
 	if finished == nil || finished.State != "ready" {
 		return
 	}
-	replay, e := j.Replay(ctx, modelOwner, scope.SessionID, 0, fixtureOwner)
+	replay, e := j.Replay(ctx, scope, 0, fixtureOwner)
 	combinedMust(t, e)
 	if replay.Gap || len(replay.Items) == 0 {
 		t.Fatal("ready checkpoint has no durable assistant output")

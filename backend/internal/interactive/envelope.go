@@ -39,8 +39,8 @@ func (s Scope) valid() bool {
 }
 
 type eventKeys struct {
-	cipher, commandCipher, permissionCipher, nativeCipher                        cipher.AEAD
-	source, content, command, permissionSource, permissionContent, nativeContent []byte
+	cipher, commandCipher, permissionCipher, nativeCipher, checkpointCipher                         cipher.AEAD
+	source, content, command, permissionSource, permissionContent, nativeContent, checkpointContent []byte
 }
 
 // Derive independent, versioned domains from the operator's result keyring.
@@ -136,7 +136,24 @@ func NewKeyring(root artifact.ResultKeyring) (*Keyring, error) {
 		if err != nil {
 			return nil, ErrUnavailable
 		}
-		out.keys[id] = eventKeys{cipher: aead, commandCipher: commandAEAD, permissionCipher: permissionAEAD, source: src, content: content, command: command, permissionSource: permissionSource, permissionContent: permissionContent, nativeCipher: nativeAEAD, nativeContent: nativeContent}
+		checkpointRaw, err := derive("native-checkpoint-encryption")
+		if err != nil {
+			return nil, ErrUnavailable
+		}
+		checkpointBlock, err := aes.NewCipher(checkpointRaw)
+		clear(checkpointRaw)
+		if err != nil {
+			return nil, ErrUnavailable
+		}
+		checkpointAEAD, err := cipher.NewGCMWithRandomNonce(checkpointBlock)
+		if err != nil {
+			return nil, ErrUnavailable
+		}
+		checkpointContent, err := derive("native-checkpoint-content")
+		if err != nil {
+			return nil, ErrUnavailable
+		}
+		out.keys[id] = eventKeys{cipher: aead, commandCipher: commandAEAD, permissionCipher: permissionAEAD, source: src, content: content, command: command, permissionSource: permissionSource, permissionContent: permissionContent, nativeCipher: nativeAEAD, nativeContent: nativeContent, checkpointCipher: checkpointAEAD, checkpointContent: checkpointContent}
 	}
 	return out, nil
 }

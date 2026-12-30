@@ -349,6 +349,96 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	if err := db.Raw("SELECT count(*) FROM management_login_sessions").Scan(&loginCount).Error; err != nil || loginCount != 0 {
 		t.Fatal("legacy browser received attestation authority", err)
 	}
+	// Revision 10 has no suspended native checkpoint candidates.
+	if e := db.Migrator().DropTable(&InteractiveNativeCheckpoint{}); e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=10 WHERE id=1").Error; e != nil || RequireManagedSchema(db) == nil {
+		t.Fatal("revision 10 accepted before migration", e)
+	}
+	for range 2 {
+		if e := MigrateManaged(db); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var checkpointCount int64
+	if e := db.Model(&InteractiveNativeCheckpoint{}).Count(&checkpointCount).Error; e != nil || checkpointCount != 0 {
+		t.Fatal("migration fabricated native checkpoint", e)
+	}
+	if e := db.Take(&keptGrant, "execution_id = ?", grant.ExecutionID).Error; e != nil || !reflect.DeepEqual(grant, keptGrant) {
+		t.Fatal("checkpoint migration altered previous runtime grant", e)
+	}
+	if e := db.Take(&c, "session_id = ?", sid).Error; e != nil || c.LastSequence != 7 || c.ReplayFloor != 3 || c.LastCommandSequence != 1 {
+		t.Fatal("checkpoint migration altered original journal cursor", e)
+	}
+	if got, e := scope.AccessEpoch(db); e != nil || got != 52 {
+		t.Fatal("checkpoint migration changed authorization state", e)
+	}
+	// Revision 11's session-wide cursors must acquire an exact binding
+	// from durable evidence only, without resetting their counters.
+	legacyCursor := func() InteractiveCursor {
+		return InteractiveCursor{SessionID: uuid.New(), OwnerID: scope.Owner, TeamID: scope.Team, LastSequence: 2, ReplayFloor: 1, LastCommandSequence: 3}
+	}
+	single, mixed, empty, foreign, stable, grantOnly := legacyCursor(), legacyCursor(), legacyCursor(), legacyCursor(), legacyCursor(), legacyCursor()
+	stableID := uuid.New()
+	stable.ExecutionID = &stableID
+	stable.Fence = 7
+	for _, v := range []*InteractiveCursor{&single, &mixed, &empty, &foreign, &stable, &grantOnly} {
+		if e := db.Create(v).Error; e != nil {
+			t.Fatal("cursor fixture", e)
+		}
+	}
+	seed := func(c InteractiveCursor, seq int64, execution, owner uuid.UUID, fence int64) {
+		tag := strings.ReplaceAll(uuid.NewString(), "-", "")
+		row := InteractiveEvent{SessionID: c.SessionID, Sequence: seq, ExecutionID: execution, OwnerID: owner, TeamID: c.TeamID, Fence: fence, KeyID: "fixture", SourceTag: tag + tag, ContentTag: strings.Repeat("b", 64), CreatedMillis: 1, ExpiresMillis: 2, CipherBytes: 3, Ciphertext: []byte{1, 2, 3}}
+		if e := db.Create(&row).Error; e != nil {
+			t.Fatal("event fixture", e)
+		}
+	}
+	singleID, mixedID, mixedOther := uuid.New(), uuid.New(), uuid.New()
+	seed(single, 2, singleID, scope.Owner, 4)
+	seed(mixed, 1, mixedID, scope.Owner, 4)
+	seed(mixed, 2, mixedOther, scope.Owner, 5)
+	seed(foreign, 2, uuid.New(), uuid.New(), 4)
+	seed(stable, 2, uuid.New(), scope.Owner, 8)
+	only := InteractiveRuntimeGrant{ExecutionID: uuid.New(), SessionID: grantOnly.SessionID, OwnerID: grantOnly.OwnerID, TeamID: grantOnly.TeamID, HolderID: uuid.New(), PodID: uuid.New(), Fence: 5, Installation: grant.Installation, InputDigest: grant.InputDigest, PhasePlanDigest: grant.PhasePlanDigest, CertificateDigest: grant.CertificateDigest, AccessEpoch: grant.AccessEpoch, Mode: "interactive-v1", Generation: uuid.New(), KeyID: grant.KeyID, IssuedMillis: 1, ExpiresMillis: 2}
+	if e := db.Create(&only).Error; e != nil {
+		t.Fatal("grant-only fixture", e)
+	}
+
+	if e := db.Exec("UPDATE schema_revisions SET revision=11 WHERE id=1").Error; e != nil || RequireManagedSchema(db) == nil {
+		t.Fatal("revision 11 accepted before cursor binding migration", e)
+	}
+	if e := MigrateManaged(db); e != nil {
+		t.Fatal("cursor binding migration failed", e)
+	}
+	checkCursor := func(before InteractiveCursor, id *uuid.UUID, fence int64) {
+		t.Helper()
+		var after InteractiveCursor
+		if e := db.Take(&after, "session_id = ?", before.SessionID).Error; e != nil {
+			t.Fatal(e)
+		}
+		before.ExecutionID = id
+		before.Fence = fence
+		if !reflect.DeepEqual(before, after) {
+			t.Fatal("cursor bind moved scope or counters")
+		}
+	}
+	checkCursor(single, &singleID, 4)
+	checkCursor(stable, &stableID, 7)
+	for _, v := range []InteractiveCursor{mixed, empty, foreign, grantOnly} {
+		checkCursor(v, nil, 0)
+	}
+	// A later retention pass removing one mixed row cannot make a
+	// previously quarantined cursor appear as an authorized segment.
+	if e := db.Where("session_id = ? AND execution_id = ?", mixed.SessionID, mixedOther).Delete(&InteractiveEvent{}).Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := MigrateManaged(db); e != nil {
+		t.Fatal(e)
+	}
+	checkCursor(mixed, nil, 0)
+	checkCursor(single, &singleID, 4)
 	if CheckManagedRuntimeRole(db) == nil {
 		t.Fatal("migration owner accepted as runtime")
 	}

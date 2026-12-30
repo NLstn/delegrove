@@ -304,7 +304,7 @@ func testActualTypedNativeBridge(t *testing.T, binary string, in runner.Workspac
 	if n, advanced, e := bridge.ReconcileCompleted(ctx); e != nil || n != 0 || advanced {
 		t.Fatal("acknowledged anchor replayed", e)
 	}
-	replay, e := journal.Replay(ctx, model.Scope{Owner: scope.OwnerID, Team: scope.TeamID}, scope.SessionID, 0, func(*gorm.DB, model.Scope, uuid.UUID) error { return nil })
+	replay, e := journal.Replay(ctx, scope, 0, func(*gorm.DB, model.Scope, uuid.UUID) error { return nil })
 	if e != nil || len(replay.Items) == 0 || replay.Items[len(replay.Items)-1].Event.Text != "Synthetic typed bridge read verified" {
 		t.Fatal("native typed output missing", e)
 	}
