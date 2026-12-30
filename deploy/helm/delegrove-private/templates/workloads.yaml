@@ -56,6 +56,9 @@ spec:
         - {name: DELEGROVE_VERIFICATION_ENDPOINTS, value: {{ include "private.verificationEndpoints" $root | quote }}}
         - {name: DELEGROVE_WORKSPACE_RUN_MODE, value: {{ $root.Values.agentRunMode | quote }}}
         {{- if $control }}
+        {{- if $root.Values.ownerManagement.enabled }}
+        - {name: DELEGROVE_OWNER_MANAGEMENT_ORIGIN, value: {{ printf "https://%s:9445" $root.Values.ownerManagement.serviceIP | quote }}}
+        {{- end }}
         - name: DELEGROVE_POD_IP
           valueFrom: {fieldRef: {fieldPath: status.podIP}}
         {{- end }}
@@ -111,6 +114,9 @@ spec:
         - {name: control, containerPort: 9444}
         - {name: transfer, containerPort: 9443}
         - {name: inference, containerPort: 8443}
+        {{- if $root.Values.ownerManagement.enabled }}
+        - {name: owner-management, containerPort: 9445}
+        {{- end }}
         startupProbe: {tcpSocket: {port: control}, periodSeconds: 10, failureThreshold: 75}
         readinessProbe: {tcpSocket: {port: control}, periodSeconds: 5}
         {{- else }}
@@ -170,3 +176,21 @@ spec:
   - {name: control, port: 9444, targetPort: control}
   - {name: transfer, port: 9443, targetPort: transfer}
   - {name: inference, port: 8443, targetPort: inference}
+
+{{- if .Values.ownerManagement.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "private.name" . }}-owner-management
+  labels:
+    {{- include "private.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  clusterIP: {{ .Values.ownerManagement.serviceIP | quote }}
+  selector:
+    {{- include "private.labels" . | nindent 4 }}
+    app.kubernetes.io/component: control
+  ports:
+  - {name: owner-management, port: 9445, targetPort: owner-management}
+{{- end }}
