@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -130,6 +131,10 @@ func resourceEvents(dir, resource string) (uint64, map[string]uint64, error) {
 // node, outside the workloads. It reads kernel cgroup v2 counters and emits
 // positive events for exact Pod-level cgroups. No commands or secrets are read.
 func Scan(root, node string, now time.Time) ([]Observation, error) {
+	return scan(root, node, now, resourceEvents)
+}
+
+func scan(root, node string, now time.Time, readEvents func(string, string) (uint64, map[string]uint64, error)) ([]Observation, error) {
 	if !ValidNode(node) || now.IsZero() {
 		return nil, fmt.Errorf("valid node identity and observation time required")
 	}
@@ -154,9 +159,11 @@ func Scan(root, node string, now time.Time) ([]Observation, error) {
 			return nil
 		}
 		for _, resource := range []string{"pids", "memory"} {
-			limit, events, e := resourceEvents(path, resource)
-			// Pod cgroups can disappear while a terminal probe is cleaned.
-			if os.IsNotExist(e) {
+			limit, events, e := readEvents(path, resource)
+			// A removed cgroup can disappear before open (ENOENT) or die
+			// after open but before read (ENODEV). Neither supplies evidence.
+			// Other errors, including access and I/O failures, remain fatal.
+			if os.IsNotExist(e) || errors.Is(e, syscall.ENODEV) {
 				continue
 			}
 			if e != nil {
