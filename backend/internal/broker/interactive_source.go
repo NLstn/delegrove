@@ -57,9 +57,29 @@ func (b *Broker) interactiveSourceLocked(tx *gorm.DB, keys *runtimegrant.Runtime
 		return out, ErrDenied
 	}
 	defer checked.Clear()
+	return b.interactiveSourceFromChecked(tx, checked)
+}
+
+// Shared exact source intersection for two distinct authenticated roles.
+func (b *Broker) interactiveSourceFromChecked(tx *gorm.DB, checked workspace.InteractiveRuntimeAuthorization) (interactiveSourceDelivery, error) {
+	return b.interactiveSourceFromPin(tx, checked.Pin, checked.Model, checked.Canaries())
+}
+
+func (b *Broker) interactiveSourceFromPin(tx *gorm.DB, pin runtimegrant.RuntimeGrantPin, modelPin model.InteractiveModelPin, canaries [][]byte) (interactiveSourceDelivery, error) {
+	var out interactiveSourceDelivery
+	binding := pin.Binding
+	accepted := false
+	defer func() {
+		if !accepted {
+			for _, c := range canaries {
+				clear(c)
+			}
+		}
+	}()
+	ref := workspace.Ref{ExecutionID: binding.Scope.ExecutionID, SessionID: binding.Scope.SessionID, HolderID: binding.HolderID, Fence: binding.Scope.Fence, Binding: binding.Installation}
 	scope := model.Scope{Owner: binding.Scope.OwnerID, Team: binding.Scope.TeamID}
 	var session model.Session
-	if scope.Rows(tx).Take(&session, "id = ?", ref.SessionID).Error != nil || session.ExecutionAdapter != model.WorkspaceAdapter {
+	if scope.Rows(tx).Select("id", "owner_id", "team_id", "execution_adapter", "repository", "repository_commit", "scratch_mib").Take(&session, "id = ?", ref.SessionID).Error != nil || session.ExecutionAdapter != model.WorkspaceAdapter {
 		return out, ErrDenied
 	}
 	var w model.ExecutionWorkspace
@@ -79,8 +99,9 @@ func (b *Broker) interactiveSourceLocked(tx *gorm.DB, keys *runtimegrant.Runtime
 	if !sourceReceiptMatches(receipt, source, receipt.StageID) {
 		return out, ErrDenied
 	}
-	out.auth = interactiveSourceAuthorization{checked.Pin, checked.Model, source, receipt.StageID, receiptProof(receipt)}
-	out.canaries = checked.Canaries()
+	out.auth = interactiveSourceAuthorization{pin, modelPin, source, receipt.StageID, receiptProof(receipt)}
+	out.canaries = canaries
+	accepted = true
 	return out, nil
 }
 
@@ -107,7 +128,13 @@ func (b *Broker) interactiveSourceCheck(ctx context.Context, keys *runtimegrant.
 // repo authorization. The private control retains no reusable token in
 // runtime state. No actual listener calls this method yet.
 func (b *Broker) authorizeInteractiveSource(ctx context.Context, keys *runtimegrant.RuntimeCapabilityKeyring, proof interactiveWorkloadProof, bearer string) (interactiveSourceDelivery, error) {
-	first, e := b.interactiveSourceCheck(ctx, keys, proof, bearer)
+	return b.reauthorizeInteractiveSource(ctx, func(ctx context.Context) (interactiveSourceDelivery, error) {
+		return b.interactiveSourceCheck(ctx, keys, proof, bearer)
+	})
+}
+
+func (b *Broker) reauthorizeInteractiveSource(ctx context.Context, check func(context.Context) (interactiveSourceDelivery, error)) (interactiveSourceDelivery, error) {
+	first, e := check(ctx)
 	if e != nil {
 		return interactiveSourceDelivery{}, e
 	}
@@ -118,7 +145,7 @@ func (b *Broker) authorizeInteractiveSource(ctx context.Context, keys *runtimegr
 		}
 	}()
 	guard := func(callCtx context.Context) error {
-		current, err := b.interactiveSourceCheck(callCtx, keys, proof, bearer)
+		current, err := check(callCtx)
 		defer current.clear()
 		if err != nil || current.auth != first.auth {
 			return ErrDenied
