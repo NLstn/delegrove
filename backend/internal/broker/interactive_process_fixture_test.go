@@ -20,9 +20,9 @@ import (
 // Real pinned native process and actual sidecar loop on the same disposable
 // host, with separate fixed numeric listeners. Production binaries invoke
 // these same wrappers. No installed interactive Pod is implied.
-func testActualInteractiveProcessLoop(t *testing.T, binary string, in runner.WorkspaceAgentInput, control *wire.Client, journal *interactive.Journal, scope interactive.Scope, secrets runtimegrant.RuntimeGrantSecrets, x *inferenceFixture, handler http.Handler) {
+func testActualInteractiveProcessLoop(t *testing.T, binary string, in runner.WorkspaceAgentInput, control *wire.Client, journal *interactive.Journal, scope interactive.Scope, secrets runtimegrant.RuntimeGrantSecrets, x *inferenceFixture, handler http.Handler, b *Broker, keys *runtimegrant.RuntimeCapabilityKeyring, proof interactiveOwnerProof, management *managementNativeFixture) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
 	defer cancel()
 	root, scratch := t.TempDir(), t.TempDir()
 	source := filepath.Join(root, "source", "nested")
@@ -64,7 +64,11 @@ func testActualInteractiveProcessLoop(t *testing.T, binary string, in runner.Wor
 			t.Fatal("sidecar stopped before explicit finish", e)
 		default:
 		}
-		ownerDrive.step(t, ctx, x.f.db, journal, scope, secrets.Canaries(), x.f.bob)
+		if management != nil {
+			ownerDrive.stepManagement(t, ctx, x.f.db, management)
+		} else {
+			ownerDrive.stepAuthorized(t, ctx, x.f.db, journal, b, keys, proof, x.f.bob)
+		}
 		if ctx.Err() != nil {
 			t.Fatal("process loop did not finish")
 		}
