@@ -37,30 +37,15 @@ func (j *Journal) PrepareResumeAgentInput(ctx context.Context, r Ref, authorize 
 		if all[Agent] != nil || VerifyCompletedProviderPhase(l.identity(all[Stage]), *all[Stage], l.now) != nil {
 			return ErrStale
 		}
-		frozen, e := model.CheckSessionEnvironment(l.tx, l.session.ID, l.scope)
-		if e != nil || frozen.ManifestDigest != l.row.EnvironmentDigest || frozen.ResolutionDigest != l.row.ResolutionDigest {
-			return ErrStale
-		}
-		var predecessors int64
-		if e = l.tx.Model(&model.Execution{}).Where("session_id = ? AND id <> ?", r.SessionID, r.ExecutionID).Count(&predecessors).Error; e != nil || predecessors != 1 {
-			return ErrStale
-		}
 		bound, e := authorize(l.tx)
-		if e != nil || !bound.Valid() || bound.SessionID != r.SessionID || bound.ExecutionID != r.ExecutionID || bound.Fence != r.Fence || bound.StageDigest != l.row.StageSenderDigest || bound.BaseCommit != l.row.RepositoryCommit {
+		if e != nil {
 			return ErrStale
 		}
-		// Independently check the immutable exact predecessor belongs to the
-		// same logical owner and team; the broker authenticates the keyed proof.
-		var previous model.Execution
-		if l.scope.Rows(l.tx).Select("id", "session_id", "status", "finished_at").Take(&previous, "id = ? AND session_id = ?", bound.PredecessorExecutionID, r.SessionID).Error != nil || previous.Status != model.Suspended || previous.FinishedAt == nil {
-			return ErrStale
+		prepared, e := l.resumeInputPin(r, bound)
+		if e != nil {
+			return e
 		}
-		raw, d, e := env.EncodeWorkspaceResumeInput(env.WorkspaceResumeInput{Kind: env.WorkspaceResumeInputKind, Resolution: frozen, Binding: bound})
-		pin := AgentInputPin{Digest: d, Image: frozen.Manifest.Image, ModelAlias: frozen.Manifest.ModelAlias, RunMode: env.WorkspaceInteractiveV1}
-		if e != nil || !pin.Valid() {
-			clear(raw)
-			return ErrUncertain
-		}
+		raw, pin := prepared.Data, prepared.Pin
 		if l.row.AgentInputDigest != "" {
 			old, e := PinnedAgentInput(*l.row)
 			if e != nil || old != pin {
@@ -79,4 +64,42 @@ func (j *Journal) PrepareResumeAgentInput(ctx context.Context, r Ref, authorize 
 		return PreparedAgentInput{}, e
 	}
 	return out, nil
+}
+
+// resumeInputPin reconstructs the exact prompt-free bytes from current
+// environment and independently checked restored stage and predecessor
+// rows. The caller must separately authenticate the keyed source/native
+// proof. This read-only helper is also used after a successor starts.
+func (l *locked) resumeInputPin(r Ref, bound env.WorkspaceResumeBinding) (PreparedAgentInput, error) {
+	var zero PreparedAgentInput
+	if l.row == nil || !bound.Valid() || bound.SessionID != r.SessionID || bound.ExecutionID != r.ExecutionID || bound.Fence != r.Fence || bound.StageDigest != l.row.StageSenderDigest || bound.BaseCommit != l.row.RepositoryCommit || l.row.StageSenderDigest != l.row.StageReceiverDigest {
+		return zero, ErrStale
+	}
+	all, e := l.phases()
+	if e != nil || all[Stage] == nil || VerifyCompletedProviderPhase(l.identity(all[Stage]), *all[Stage], l.now) != nil {
+		return zero, ErrStale
+	}
+	frozen, e := model.CheckSessionEnvironment(l.tx, l.session.ID, l.scope)
+	if e != nil || frozen.ManifestDigest != l.row.EnvironmentDigest || frozen.ResolutionDigest != l.row.ResolutionDigest {
+		return zero, ErrStale
+	}
+	var predecessors int64
+	if e = l.tx.Model(&model.Execution{}).Where("session_id = ? AND id <> ?", r.SessionID, r.ExecutionID).Count(&predecessors).Error; e != nil || predecessors != 1 {
+		return zero, ErrStale
+	}
+	var previous model.Execution
+	if l.scope.Rows(l.tx).Select("id", "session_id", "status", "finished_at").Take(&previous, "id = ? AND session_id = ?", bound.PredecessorExecutionID, r.SessionID).Error != nil || previous.Status != model.Suspended || previous.FinishedAt == nil {
+		return zero, ErrStale
+	}
+	var prior model.WorkerLease
+	if l.tx.Take(&prior, "execution_id = ? AND session_id = ? AND owner_id = ? AND team_id = ?", bound.PredecessorExecutionID, r.SessionID, l.scope.Owner, l.scope.Team).Error != nil || prior.Fence != bound.PredecessorFence || prior.Adapter != model.WorkspaceAdapter || prior.Binding != r.Binding || prior.Phase != "terminal" || prior.Result != model.Suspended {
+		return zero, ErrStale
+	}
+	raw, d, e := env.EncodeWorkspaceResumeInput(env.WorkspaceResumeInput{Kind: env.WorkspaceResumeInputKind, Resolution: frozen, Binding: bound})
+	pin := AgentInputPin{Digest: d, Image: frozen.Manifest.Image, ModelAlias: frozen.Manifest.ModelAlias, RunMode: env.WorkspaceInteractiveV1}
+	if e != nil || !pin.Valid() {
+		clear(raw)
+		return zero, ErrUncertain
+	}
+	return PreparedAgentInput{Pin: pin, Data: raw}, nil
 }

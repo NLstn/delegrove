@@ -1,0 +1,109 @@
+package broker
+
+import (
+	"context"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/interactive"
+	"github.com/nlstn/delegrove/backend/internal/model"
+	"github.com/nlstn/delegrove/backend/internal/runtimegrant"
+	"github.com/nlstn/delegrove/backend/internal/workspace"
+	"gorm.io/gorm"
+)
+
+type resumeRuntimeQualification struct {
+	completedResumeQualification
+	pin      runtimegrant.RuntimeGrantPin
+	modelPin model.InteractiveModelPin
+}
+
+// resumeRuntimeLocked is a separate private qualification, never called
+// by ordinary interactive journal or inference. Actual current mTLS leaf,
+// exact bearer, positive active provider phase, immutable resume input,
+// retained keyed native proof and source intersection are all required.
+func (b *Broker) resumeRuntimeLocked(tx *gorm.DB, keys *resumeStageKeys, proof interactiveWorkloadProof, bearer, sourceToken string) (resumeRuntimeQualification, error) {
+	return b.resumeRuntimeWithExportLocked(tx, keys, proof, bearer, sourceToken, nil, nil)
+}
+func (b *Broker) resumeRuntimeWithExportLocked(tx *gorm.DB, keys *resumeStageKeys, proof interactiveWorkloadProof, bearer, sourceToken string, visit interactive.RetainedNativeExportVisitor, imported []byte) (resumeRuntimeQualification, error) {
+
+	var zero resumeRuntimeQualification
+	if b == nil || keys == nil || keys.runtime == nil || proof.executionID == uuid.Nil || proof.podID == uuid.Nil {
+		return zero, ErrDenied
+	}
+	var grant model.InteractiveRuntimeGrant
+	if tx.Take(&grant, "execution_id = ?", proof.executionID).Error != nil || grant.PodID != proof.podID || grant.Installation != proof.binding || grant.CertificateDigest != proof.certificateDigest {
+		return zero, ErrDenied
+	}
+	ref := workspace.Ref{ExecutionID: grant.ExecutionID, SessionID: grant.SessionID, HolderID: grant.HolderID, Fence: grant.Fence, Binding: grant.Installation}
+	dest, e := b.resumeCompletedDestinationLocked(tx, ref, true)
+	if e != nil {
+		return zero, e
+	}
+	binding := runtimegrant.RuntimeBinding{Scope: runtimegrant.Scope{SessionID: grant.SessionID, ExecutionID: grant.ExecutionID, OwnerID: grant.OwnerID, TeamID: grant.TeamID, Fence: grant.Fence}, HolderID: grant.HolderID, PodID: proof.podID, Installation: proof.binding, InputDigest: grant.InputDigest, PhasePlanDigest: grant.PhasePlanDigest, CertificateDigest: proof.certificateDigest, AccessEpoch: grant.AccessEpoch, Mode: grant.Mode}
+	checked, e := workspace.New(tx).AuthorizeRestoredInteractiveRuntime(tx.Statement.Context, ref, keys.runtime, func(*gorm.DB) (runtimegrant.RuntimeBinding, time.Time, error) {
+		return binding, proof.certificateExpiresAt, nil
+	}, bearer, dest.binding)
+	if e != nil {
+		return zero, ErrDenied
+	}
+	defer checked.Clear()
+	q, e := b.qualifyResumePredecessorWithRuntimeLocked(tx, dest.source, keys, sourceToken, &checked, visit, imported)
+	if e != nil || q.destination.resume != dest.source.resume || q.predecessor.partial.Base != dest.base || q.intent != dest.intent {
+		return zero, ErrDenied
+	}
+	return resumeRuntimeQualification{completedResumeQualification{q, dest.binding}, checked.Pin, checked.Model}, nil
+}
+
+// qualifyResumeRuntime reauthorizes the exact historical/current source
+// with actual upstream requests and local current grant checks. No native
+// bytes, grants, cursors, events or provider calls are created by this
+// read-only operation. No installed listener invokes it yet.
+func (b *Broker) qualifyResumeRuntime(ctx context.Context, keys *resumeStageKeys, proof interactiveWorkloadProof, bearer string) (resumeRuntimeQualification, error) {
+	return b.withQualifiedResumeRuntime(ctx, keys, proof, bearer, nil)
+}
+func (b *Broker) withQualifiedResumeRuntime(ctx context.Context, keys *resumeStageKeys, proof interactiveWorkloadProof, bearer string, perform func(resumeRuntimeQualification, string) error) (resumeRuntimeQualification, error) {
+
+	var zero resumeRuntimeQualification
+	if b == nil {
+		return zero, ErrDenied
+	}
+	check := func(ctx context.Context, token string) (resumeRuntimeQualification, error) {
+		var out resumeRuntimeQualification
+		e := b.trustedTx(ctx, func(tx *gorm.DB) error {
+			var err error
+			out, err = b.resumeRuntimeLocked(tx, keys, proof, bearer, token)
+			return err
+		})
+		return out, e
+	}
+	first, e := check(ctx, "")
+	if e != nil {
+		return zero, e
+	}
+	token, e := b.GitHubCredentials().Read(ctx, first.destination.scope, first.destination.github.credential)
+	if e != nil {
+		return zero, ErrDenied
+	}
+	guard := func(ctx context.Context) error {
+		current, e := check(ctx, token)
+		if e != nil || current != first {
+			return ErrDenied
+		}
+		return nil
+	}
+	a, e := b.github.AuthorizeChecked(ctx, first.destination.github.binding, first.destination.commit, token, guard)
+	if e != nil || a.Commit() != first.binding.BaseCommit || a.Tree() != first.binding.BaseTree || guard(ctx) != nil {
+		return zero, ErrDenied
+	}
+	if perform != nil {
+		if e = perform(first, token); e != nil || guard(ctx) != nil {
+			return zero, ErrDenied
+		}
+		a, e = b.github.AuthorizeChecked(ctx, first.destination.github.binding, first.destination.commit, token, guard)
+		if e != nil || a.Commit() != first.binding.BaseCommit || a.Tree() != first.binding.BaseTree || guard(ctx) != nil {
+			return zero, ErrDenied
+		}
+	}
+	return first, nil
+}

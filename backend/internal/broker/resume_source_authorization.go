@@ -7,6 +7,7 @@ import (
 	"github.com/nlstn/delegrove/backend/internal/interactive"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	"github.com/nlstn/delegrove/backend/internal/runtimegrant"
+	"github.com/nlstn/delegrove/backend/internal/workspace"
 	"gorm.io/gorm"
 )
 
@@ -46,6 +47,10 @@ func (b *Broker) resumeSourceLocked(tx *gorm.DB, ref SourceStageRef, keys *resum
 // or its positive completed handoff. This common predecessor check has
 // no independent workload authentication or receipt minting authority.
 func (b *Broker) qualifyResumePredecessorLocked(tx *gorm.DB, destination sourceAuthorization, keys *resumeStageKeys, sourceToken string) (resumeSourceQualification, error) {
+	return b.qualifyResumePredecessorWithRuntimeLocked(tx, destination, keys, sourceToken, nil, nil, nil)
+}
+func (b *Broker) qualifyResumePredecessorWithRuntimeLocked(tx *gorm.DB, destination sourceAuthorization, keys *resumeStageKeys, sourceToken string, live *workspace.InteractiveRuntimeAuthorization, visit interactive.RetainedNativeExportVisitor, imported []byte) (resumeSourceQualification, error) {
+
 	var out resumeSourceQualification
 	if b == nil || keys == nil || keys.runtime == nil || keys.native == nil || keys.workspace == nil {
 		return out, ErrDenied
@@ -69,17 +74,38 @@ func (b *Broker) qualifyResumePredecessorLocked(tx *gorm.DB, destination sourceA
 	if e != nil {
 		return out, ErrDenied
 	}
-	if sourceToken != "" {
-		canaries = append(canaries, []byte(sourceToken))
-	}
 	defer func() {
 		for _, c := range canaries {
 			clear(c)
 		}
 	}()
+	if live != nil {
+		if live.Model != historical.auth.modelPin || live.Pin.Binding.Scope.ExecutionID != ref.ExecutionID {
+			return out, ErrDenied
+		}
+		canaries = append(canaries, live.Canaries()...)
+	}
+	if sourceToken != "" {
+		canaries = append(canaries, []byte(sourceToken))
+	}
 	ns := interactive.NativeScope{Scope: interactive.Scope(oldScope), Generation: historical.auth.pin.Generation}
 	next := interactive.Scope{SessionID: ref.SessionID, ExecutionID: ref.ExecutionID, OwnerID: destination.scope.Owner, TeamID: destination.scope.Team, Fence: ref.Fence}
-	native, e := keys.native.VerifyRetainedSuspendForSuccessorInTransaction(tx, func(*gorm.DB) (interactive.NativeScope, error) { return ns, nil }, next, canaries)
+	var native interactive.StoppedSuspendEvidence
+	if live == nil {
+		native, e = keys.native.VerifyRetainedSuspendForSuccessorInTransaction(tx, func(*gorm.DB) (interactive.NativeScope, error) { return ns, nil }, next, canaries)
+	} else {
+		if interactive.Scope(live.Pin.Binding.Scope) != next {
+			return out, ErrDenied
+		}
+		if imported != nil {
+			native, e = keys.native.VerifyRetainedSuspendForLiveImportInTransaction(tx, func(*gorm.DB) (interactive.NativeScope, error) { return ns, nil }, live.Pin, live.Model, canaries, imported, visit)
+		} else if visit == nil {
+			native, e = keys.native.VerifyRetainedSuspendForLiveSuccessorInTransaction(tx, func(*gorm.DB) (interactive.NativeScope, error) { return ns, nil }, live.Pin, live.Model, canaries)
+		} else {
+			native, e = keys.native.VisitRetainedSuspendForLiveSuccessorInTransaction(tx, func(*gorm.DB) (interactive.NativeScope, error) { return ns, nil }, live.Pin, live.Model, canaries, visit)
+		}
+	}
+
 	if e != nil || native.Scope != ns || native.CheckpointID != intent.CheckpointID {
 		return out, ErrDenied
 	}

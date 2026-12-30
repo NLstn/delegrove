@@ -26,7 +26,33 @@ type completedResumeQualification struct {
 // admit a resumed prompt. All network checks happen outside the transaction.
 func (b *Broker) completedResumeStageLocked(tx *gorm.DB, ref workspace.Ref, keys *resumeStageKeys, token string) (completedResumeQualification, error) {
 	var out completedResumeQualification
-	if b == nil || b.github == nil || keys == nil || ref.ExecutionID == uuid.Nil || ref.SessionID == uuid.Nil || ref.HolderID == uuid.Nil || ref.Fence < 1 || !model.ValidExecutionBinding(ref.Binding) {
+	if keys == nil {
+		return out, ErrDenied
+	}
+	dest, e := b.resumeCompletedDestinationLocked(tx, ref, false)
+	if e != nil {
+		return out, e
+	}
+	q, e := b.qualifyResumePredecessorLocked(tx, dest.source, keys, token)
+	if e != nil || q.destination.resume != dest.source.resume || q.predecessor.partial.Base != dest.base || q.intent != dest.intent {
+		return out, ErrDenied
+	}
+	return completedResumeQualification{q, dest.binding}, nil
+}
+
+type resumeCompletedDestination struct {
+	source  sourceAuthorization
+	base    artifact.TransferProof
+	binding env.WorkspaceResumeBinding
+	intent  model.InteractiveResumeIntent
+}
+
+// resumeCompletedDestinationLocked is a local metadata check, not an
+// authenticator. The caller must present either exact controller starting
+// authority or a separately verified live successor leaf+bearer.
+func (b *Broker) resumeCompletedDestinationLocked(tx *gorm.DB, ref workspace.Ref, live bool) (resumeCompletedDestination, error) {
+	var out resumeCompletedDestination
+	if b == nil || b.github == nil || ref.ExecutionID == uuid.Nil || ref.SessionID == uuid.Nil || ref.HolderID == uuid.Nil || ref.Fence < 1 || !model.ValidExecutionBinding(ref.Binding) {
 		return out, ErrDenied
 	}
 	var session model.Session
@@ -38,7 +64,7 @@ func (b *Broker) completedResumeStageLocked(tx *gorm.DB, ref workspace.Ref, keys
 		return out, ErrDenied
 	}
 	var lease model.WorkerLease
-	if tx.Clauses(clause.Locking{Strength: "UPDATE"}).Take(&lease, "execution_id = ? AND session_id = ?", ref.ExecutionID, ref.SessionID).Error != nil || lease.OwnerID == nil || lease.TeamID == nil || *lease.OwnerID != scope.Owner || *lease.TeamID != scope.Team || lease.HolderID != ref.HolderID || lease.Fence != ref.Fence || lease.Adapter != model.WorkspaceAdapter || lease.Binding != ref.Binding || lease.Phase != "starting" || lease.Result != "" || lease.WorkStartedAt != nil {
+	if tx.Clauses(clause.Locking{Strength: "UPDATE"}).Take(&lease, "execution_id = ? AND session_id = ?", ref.ExecutionID, ref.SessionID).Error != nil || lease.OwnerID == nil || lease.TeamID == nil || *lease.OwnerID != scope.Owner || *lease.TeamID != scope.Team || lease.HolderID != ref.HolderID || lease.Fence != ref.Fence || lease.Adapter != model.WorkspaceAdapter || lease.Binding != ref.Binding || (!live && (lease.Phase != "starting" || lease.WorkStartedAt != nil)) || (live && (lease.Phase != "executing" || lease.WorkStartedAt == nil)) || lease.Result != "" {
 		return out, ErrDenied
 	}
 	now, e := capacity.Now(tx)
@@ -58,10 +84,10 @@ func (b *Broker) completedResumeStageLocked(tx *gorm.DB, ref workspace.Ref, keys
 		return out, ErrDenied
 	}
 	var n int64
-	if tx.Model(&model.WorkspacePhase{}).Where("execution_id = ? AND phase <> ?", ref.ExecutionID, workspace.Stage).Count(&n).Error != nil || n != 0 {
+	if tx.Model(&model.WorkspacePhase{}).Where("execution_id = ? AND phase <> ?", ref.ExecutionID, workspace.Stage).Count(&n).Error != nil || (!live && n != 0) || (live && n != 1) {
 		return out, ErrDenied
 	}
-	if tx.Model(&model.ExternalWorkload{}).Where("execution_id = ?", ref.ExecutionID).Count(&n).Error != nil || n != 0 {
+	if tx.Model(&model.ExternalWorkload{}).Where("execution_id = ?", ref.ExecutionID).Count(&n).Error != nil || (!live && n != 0) || (live && n != 1) {
 		return out, ErrDenied
 	}
 	var receipt model.SourceStageReceipt
@@ -92,16 +118,17 @@ func (b *Broker) completedResumeStageLocked(tx *gorm.DB, ref workspace.Ref, keys
 	if workspace.VerifyCompletedProviderPhase(stageIdentity, p, now) != nil {
 		return out, ErrDenied
 	}
-	q, e := b.qualifyResumePredecessorLocked(tx, dest, keys, token)
-	if e != nil || q.destination.resume != link || q.predecessor.partial.Base != receiptBaseProof(receipt) {
+
+	var intent model.InteractiveResumeIntent
+	if tx.Take(&intent, "successor_execution_id = ? AND session_id = ? AND owner_id = ? AND team_id = ?", ref.ExecutionID, ref.SessionID, scope.Owner, scope.Team).Error != nil || intent.PredecessorExecutionID != link.Predecessor || intent.CheckpointID != link.Checkpoint || intent.IntentTag != link.IntentTag || intent.PredecessorFence < 1 || intent.AccessEpoch != epoch || intent.Installation != ref.Binding {
 		return out, ErrDenied
 	}
-	delivered := receiptDeliveredProof(receipt)
-	bound := env.WorkspaceResumeBinding{SessionID: ref.SessionID, ExecutionID: ref.ExecutionID, Fence: ref.Fence, PredecessorExecutionID: link.Predecessor, PredecessorFence: q.intent.PredecessorFence, CheckpointID: link.Checkpoint, IntentTag: link.IntentTag, StageID: receipt.StageID, StageDigest: w.StageSenderDigest, BaseCommit: dest.commit, BaseTree: q.predecessor.partial.Base.GitTree, RestoredTree: delivered.GitTree, RestoredWireSHA256: delivered.WireSHA256}
+	base, delivered := receiptBaseProof(receipt), receiptDeliveredProof(receipt)
+	bound := env.WorkspaceResumeBinding{SessionID: ref.SessionID, ExecutionID: ref.ExecutionID, Fence: ref.Fence, PredecessorExecutionID: link.Predecessor, PredecessorFence: intent.PredecessorFence, CheckpointID: link.Checkpoint, IntentTag: link.IntentTag, StageID: receipt.StageID, StageDigest: w.StageSenderDigest, BaseCommit: dest.commit, BaseTree: base.GitTree, RestoredTree: delivered.GitTree, RestoredWireSHA256: delivered.WireSHA256}
 	if !bound.Valid() {
 		return out, ErrDenied
 	}
-	return completedResumeQualification{q, bound}, nil
+	return resumeCompletedDestination{dest, base, bound, intent}, nil
 }
 
 // qualifyCompletedResumeStage is intentionally a private read-only control
