@@ -59,6 +59,8 @@ func NewPrivatePublicationOwnerHandler(store *PublicationStore, verifier *public
 			out, e = store.ApproveForOwner(ctx, owner, scope.ExecutionID, p.RequestID, p.ReviewDigest)
 		case publicationwire.StatusPath:
 			out, e = store.Status(ctx, owner, scope.ExecutionID)
+		case publicationwire.InspectPath:
+			out, e = store.InspectIncomplete(ctx, owner, scope.ExecutionID)
 		default:
 			publicationFailure(w, 400, "invalid")
 			return

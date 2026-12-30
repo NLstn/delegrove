@@ -32,7 +32,7 @@ func sharedAssignment(get func(string) string) (string, string, error) {
 }
 func validateMode(local bool, addr string) error {
 	if local {
-		if brokerConfigured(os.Getenv) || inferenceConfigured(os.Getenv) || os.Getenv(resultKeyringEnv) != "" || managementConfigured(os.Getenv) {
+		if brokerConfigured(os.Getenv) || inferenceConfigured(os.Getenv) || os.Getenv(resultKeyringEnv) != "" || managementConfigured(os.Getenv) || publicationConfigured(os.Getenv) {
 			return errors.New("connection broker, retained artifacts and owner management require OIDC mode")
 		}
 		if os.Getenv("SHARED_EXECUTION_ADAPTER") != "" || os.Getenv("SHARED_EXECUTION_BINDING") != "" {
@@ -91,9 +91,22 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 		}
 	}
 
+	ownerPublication, err := configuredOwnerPublication(os.Getenv)
+	if err != nil || (ownerPublication != nil && result == nil) {
+		if ownerPublication != nil {
+			ownerPublication.Close()
+		}
+		closeManagement()
+		closeResult()
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, publicationInvalid
+	}
 	initialized := false
 	defer func() {
 		if !initialized {
+			ownerPublication.Close()
 			closeManagement()
 			closeResult()
 		}
@@ -115,6 +128,9 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 	mux.Handle("/connections/", service.ConnectionHandler(connections))
 	artifactHandler := service.ArtifactHandler(result)
 	mux.Handle("/artifacts/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ownerPublication != nil {
+			w.Header().Set("X-Delegrove-Publication", "draft")
+		}
 		// Limit the authentication plus live provider recheck within the
 		// ordinary API server's write deadline. Only a successful patch
 		// response may extend its own bounded write deadline.
@@ -122,6 +138,13 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 		defer cancel()
 		artifactHandler.ServeHTTP(w, r.WithContext(work))
 	}))
+	if ownerPublication != nil {
+		publicationHandler := service.PublicationHandler(ownerPublication.approver, ownerPublication.status)
+		mux.Handle("GET /artifacts/{execution}/publication", publicationHandler)
+		mux.Handle("POST /artifacts/{execution}/publication/approve", publicationHandler)
+		mux.Handle("GET /artifacts/{execution}/publication/status", publicationHandler)
+		mux.Handle("GET /artifacts/{execution}/publication/inspect", publicationHandler)
+	}
 	if ownerManagement != nil {
 		factory := service.InteractiveOwnerHandler
 		if os.Getenv(managementRestorableEnv) == "1" {
@@ -167,7 +190,7 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 	}
 	log.Printf("OIDC mode enabled. Shared execution adapter: %s (synthetic only).", adapter)
 	initialized = true
-	return mux, func() error { closeManagement(); closeResult(); return frontend.Close() }, nil
+	return mux, func() error { ownerPublication.Close(); closeManagement(); closeResult(); return frontend.Close() }, nil
 }
 
 func updateUser(db *gorm.DB, args []string) error {

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { SessionPublication } from "./session-publication";
 import {
   fetchRetainedPatch,
   fetchRetainedResult,
@@ -105,7 +106,9 @@ export function SessionResult({
           <button type="button" className="outline" disabled={busy} onClick={load}>
             Recheck access
           </button>
-          <p>Review and apply the patch locally; no upstream changes are pushed.</p>
+          <p>Review and apply the patch locally; downloading does not push upstream changes.</p>
+          {result.publicationEnabled && result.changes.length>0 &&
+            <SessionPublication key={team+":"+result.executionId+":"+result.resultTree} result={result} team={team} />}
           <h5>Captured execution output</h5>
           {result.testOutputRedacted && <p>Sensitive output was redacted.</p>}
           <pre className="terminal result-output">{result.testOutput || "No output."}</pre>

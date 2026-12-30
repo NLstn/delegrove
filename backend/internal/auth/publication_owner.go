@@ -27,6 +27,7 @@ func (s *Service) PublicationHandler(approver, status *artifact.PublicationOwner
 		{"GET /artifacts/{execution}/publication", publicationwire.ReviewPath},
 		{"POST /artifacts/{execution}/publication/approve", publicationwire.ApprovePath},
 		{"GET /artifacts/{execution}/publication/status", publicationwire.StatusPath},
+		{"GET /artifacts/{execution}/publication/inspect", publicationwire.InspectPath},
 	} {
 		mux.HandleFunc(x.pattern, func(w http.ResponseWriter, r *http.Request) { s.handlePublicationOwner(w, r, approver, status, x.path) })
 	}
@@ -113,6 +114,8 @@ func (s *Service) handlePublicationOwner(w http.ResponseWriter, r *http.Request,
 		out, e = approver.Approve(ctx, login, target, confirmation.RequestID, confirmation.ReviewDigest)
 	case publicationwire.StatusPath:
 		out, e = status.Status(ctx, login, target)
+	case publicationwire.InspectPath:
+		out, e = status.Inspect(ctx, login, target)
 	default:
 		browserPublicationFailure(w, 400, "invalid")
 		return

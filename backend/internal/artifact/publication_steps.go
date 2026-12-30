@@ -255,7 +255,7 @@ func buildPublicationExecutionPlan(claim claimedPublicationPlan, installation pu
 	// Fixed pull metadata deliberately excludes task prompts, native output,
 	// private history or arbitrary caller text. The exact head/base and draft
 	// flag must later be verified in provider receipts.
-	pull := publicationPullRequest{Title: publicationDraftTitle, Body: fmt.Sprintf("Requested by GitHub user ID %d and published by GitHub App ID %d.\n\nReviewed patch SHA-256: `%s`\n\nDelegrove approval: `%s`", b.UserID, b.AppID, intent.Review.PatchDigest, intent.RequestID), Head: intent.Review.HeadBranch, Base: intent.Review.Source.Branch, Draft: true, MaintainerCanModify: false}
+	pull := publicationPullForIntent(intent)
 	if e = add(pubPull, commit.SHA, pull); e != nil {
 		return empty, e
 	}
@@ -264,4 +264,11 @@ func buildPublicationExecutionPlan(claim claimedPublicationPlan, installation pu
 		return empty, ErrArtifactDenied
 	}
 	return plan, nil
+}
+
+// One deterministic request body is shared by the mutation plan and the
+// separate read-only historical inspection path.
+func publicationPullForIntent(intent PublicationIntent) publicationPullRequest {
+	b := intent.Write
+	return publicationPullRequest{Title: publicationDraftTitle, Body: fmt.Sprintf("Requested by GitHub user ID %d and published by GitHub App ID %d.\n\nReviewed patch SHA-256: `%s`\n\nDelegrove approval: `%s`", b.UserID, b.AppID, intent.Review.PatchDigest, intent.RequestID), Head: intent.Review.HeadBranch, Base: intent.Review.Source.Branch, Draft: true, MaintainerCanModify: false}
 }

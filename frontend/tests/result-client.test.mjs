@@ -43,3 +43,13 @@ test("foreign session execution is not fetched and denied patch is not downloade
   await assert.rejects(fetchRetainedPatch("../elsewhere",team,signal,async()=>{throw new Error("unexpected fetch")}),/Result not available/);
   await assert.rejects(fetchRetainedPatch(execution,team,signal,async()=>json({})),/Invalid patch response/);
 });
+
+test("publication capability comes only from the authenticated response header",async()=>{
+  const payload={sessionId:session,executionId:execution,changes:[],testOutput:"",baseCommit:"a".repeat(40),expiresAt:"2026-12-29T00:00:00Z",exitCode:0,publicationEnabled:true};
+  const fetcher=(header)=>async(path)=>{
+    if(path.startsWith("/odata/"))return json({value:[{ID:execution,SessionID:session,Status:"succeeded"}]});
+    return new Response(JSON.stringify(payload),{headers:{"Content-Type":"application/json",...(header?{"X-Delegrove-Publication":header}:{})}});
+  };
+  assert.equal((await fetchRetainedResult(session,team,signal,fetcher())).publicationEnabled,undefined);
+  assert.equal((await fetchRetainedResult(session,team,signal,fetcher("draft"))).publicationEnabled,true);
+});

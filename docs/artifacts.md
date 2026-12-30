@@ -373,3 +373,66 @@ decryption keys until their artifacts expire. Disable results for
 migration-only installs. The reader fails startup on invalid or partial
 configuration. This is still a synthetic preview chart, not permission
 to enable real shared workspace dispatch.
+
+### Experimental reviewed draft publication
+
+The publication workflow is opt-in and separate from session execution.
+It is intended for a disposable qualification installation, not production
+deployment. The default preview and API do not enable it. Both publication
+actors must be provisioned independently with the exact database grants
+in `scripts/publication-grants.sql`, dedicated OpenBao **read-only**
+connection-token access, the retained artifact keyring, and isolated
+private TLS listeners. Neither the approver nor publisher should share
+the browser API, runner, control, or migration database login. The worker
+uses direct/session-affine PostgreSQL connections for advisory coordination;
+transaction-pooling proxies are not supported for that worker.
+
+Use distinct GitHub Apps for source reading and publishing, with exact
+operator-approved owner/team/repository/user/branch mappings. See
+[connections](connections.md). Only the publisher receives the independently
+provisioned publication App signing key. Neither user access tokens nor
+App keys are sent to the browser or execution Pod. The publisher requests
+an installation token for only the approved repository and contents/PR
+write plus metadata read. Grant only the required provider and network
+access to the trusted publisher.
+
+The private executable `workspace-publication` accepts a protected JSON
+configuration file; use `--config /absolute/path --confirm-disposable
+--check-config` for local validation without starting a listener or
+provider operation. Run separately as `approver` (no App signing keys or
+worker) and `publisher` (exact keys for approved publication Apps). Each
+uses an explicit `WORKSPACE_PUBLICATION_DATABASE_URL`. Provision distinct
+client issuers for the two private routes, separate from management,
+controller, workload and transfer issuers. All key files must be owner-only.
+The API's optional `OWNER_PUBLICATION_CONFIRM_DISPOSABLE=1`,
+`OWNER_PUBLICATION_BINDING` and both `OWNER_PUBLICATION_APPROVER_*` and
+`OWNER_PUBLICATION_STATUS_*` sets (`ORIGIN`, `CLIENT_CERT_FILE`,
+`CLIENT_KEY_FILE`, `SERVER_CA_FILE`) require managed OIDC mode and a
+configured retained reader. Do not mount publisher keys into the API.
+These experimental executables are not yet provisioned by the preview
+Helm chart.
+
+The owner reviews a verified SHA-256 patch and exact source/target branch
+proposal; large patches must be downloaded and reviewed in full. An
+explicit draft-only confirmation records a five-minute bounded approval,
+tied to the original browser login and artifact. The worker rechecks that
+login, current repository rights, target base, exact
+Git object manifest and durable one-use intents before writing. It creates
+only the deterministic new branch and draft PR, never merges, force-pushes,
+or writes to the target branch. A lost provider response is reconciled by
+positive exact readback, not a second POST. Uncertain writes are shown as
+uncertain. Logout, access revocation or expiry prevents further writes.
+An expired or revoked unclaimed approval can be reviewed and approved again;
+a claimed result cannot acquire another write approval.
+An already recorded draft receipt is historical, not a guarantee of
+current provider state. A long approval or large change may expire before
+publication completes; the retained patch remains the fallback. Continuing
+an expired partially written operation needs a separate explicit reviewed
+reconciliation workflow; that renewal is not implemented yet.
+
+Qualification uses synthetic TLS GitHub responses, a disposable broker
+credential fixture, actual PostgreSQL role and journal checks, and
+Chromium component tests. Actual private publication actors and the
+browser API have not yet been jointly installed against a real provider;
+no production credentials or real GitHub repository writes have been
+validated by this workflow.

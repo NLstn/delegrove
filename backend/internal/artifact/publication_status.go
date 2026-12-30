@@ -19,6 +19,8 @@ import (
 // This type has no installed public route yet.
 type PublicationStatus struct {
 	State             string     `json:"state"`
+	CanApprove        bool       `json:"canApprove,omitempty"`
+	CanInspect        bool       `json:"canInspect,omitempty"`
 	ApprovalExpiresAt *time.Time `json:"approvalExpiresAt,omitempty"`
 	ObservedAt        *time.Time `json:"observedAt,omitempty"`
 	PullNumber        int64      `json:"pullNumber,omitempty"`
@@ -113,26 +115,48 @@ func (s *PublicationStore) publicationStatusLocked(tx *gorm.DB, review Publicati
 	var op model.PublicationOperation
 	e = scope.Rows(tx).Take(&op, "execution_id=?", review.ExecutionID).Error
 	if errors.Is(e, gorm.ErrRecordNotFound) {
-		var latest model.PublicationApproval
-		e = scope.Rows(tx).Where("execution_id=? AND length(intent_json)<=?", review.ExecutionID, maxPublicationIntentBytes).Order("created_millis DESC, request_id DESC").Take(&latest).Error
-		if errors.Is(e, gorm.ErrRecordNotFound) {
-			return PublicationStatus{State: "awaiting_approval"}, nil
-		}
-		if e != nil {
+		// Several request IDs can exist before a single durable claim. Report
+		// any still-current approval, not just the latest (which could have
+		// been revoked independently), and never offer another review while
+		// an existing valid approval is pending. The bounded scan is read-only.
+		var count int64
+		if e = scope.Rows(tx.Model(&model.PublicationApproval{})).Where("execution_id=?", review.ExecutionID).Count(&count).Error; e != nil {
 			return empty, ErrArtifactUnavailable
 		}
-		intent, e := historicalApproval(latest, review)
-		if e != nil {
-			return empty, e
+		if count == 0 {
+			return PublicationStatus{State: "awaiting_approval", CanApprove: true}, nil
 		}
-		expiry := time.UnixMilli(intent.ExpiresMillis).UTC()
-		state := "approval_recorded"
-		if !now.Before(expiry) {
-			state = "approval_expired"
-		} else if intent.checkDurableLoginLocked(tx) != nil {
-			state = "approval_revoked"
+		if count > maxPublicationApprovalsPerExecution {
+			return empty, ErrArtifactDenied
 		}
-		return PublicationStatus{State: state, ApprovalExpiresAt: &expiry}, nil
+		var approvals []model.PublicationApproval
+		if e = scope.Rows(tx).Where("execution_id=? AND length(intent_json)<=?", review.ExecutionID, maxPublicationIntentBytes).Order("created_millis DESC, request_id DESC").Limit(maxPublicationApprovalsPerExecution + 1).Find(&approvals).Error; e != nil {
+			return empty, ErrArtifactUnavailable
+		}
+		if int64(len(approvals)) != count {
+			return empty, ErrArtifactDenied
+		}
+		var latest PublicationStatus
+		for i, row := range approvals {
+			intent, e := historicalApproval(row, review)
+			if e != nil {
+				return empty, e
+			}
+			expiry := time.UnixMilli(intent.ExpiresMillis).UTC()
+			state := "approval_recorded"
+			if !now.Before(expiry) {
+				state = "approval_expired"
+			} else if intent.checkDurableLoginLocked(tx) != nil {
+				state = "approval_revoked"
+			}
+			if state == "approval_recorded" {
+				return PublicationStatus{State: state, ApprovalExpiresAt: &expiry}, nil
+			}
+			if i == 0 {
+				latest = PublicationStatus{State: state, ApprovalExpiresAt: &expiry, CanApprove: count < maxPublicationApprovalsPerExecution}
+			}
+		}
+		return latest, nil
 	}
 	if e != nil {
 		return empty, ErrArtifactUnavailable
@@ -182,6 +206,11 @@ func (s *PublicationStore) publicationStatusLocked(tx *gorm.DB, review Publicati
 	// cannot continue after the original browser login is invalidated.
 	if status.State == "publishing" && intent.checkDurableLoginLocked(tx) != nil {
 		status.State = "approval_revoked"
+	}
+	// The separate read-only inspection is offered only for a durable
+	// mutable branch intent, never for a new or fully observed publication.
+	if len(intents) >= pin.StepCount-1 && (status.State == "reconciliation_required" || status.State == "approval_expired" || status.State == "approval_revoked") {
+		status.CanInspect = true
 	}
 	return status, nil
 }
