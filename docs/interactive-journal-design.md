@@ -562,3 +562,60 @@ The Helm package requires an explicit matching mode in both immutable
 configuration bundles and refuses a text catalog in reserved mode. It
 preserves the existing network and credential boundaries, with no public
 admission, production dispatch, provider access or additional privilege.
+
+### Owner conversation view
+
+A scoped local availability check exposes only the latest owned execution ID
+when its workspace is pinned to the reserved interactive mode. It is not a
+transcript grant or an upstream source request. The optional browser panel
+opens on demand and uses an authorized SSE stream for completed assistant
+responses while the live panel is visible. Pending read permissions and the
+finish challenge remain separate typed reads. Retained replay is
+explicit, paginated, rendered as text and bounded in memory. An invalid or
+failed authorization response clears the visible private data. Closing,
+switching scope or hiding the tab also clears the transcript. No interactive
+content is saved to browser storage. The UI supplies a unique command ID for
+a follow-up, one-time permission decision or explicit finish; it never
+automatically resubmits after an ambiguous response. A separate status read
+can reconcile the same command ID. The panel does not enable dispatch or
+expose native IDs, credentials, raw tool interactions or a public chat API.
+
+### Bounded owner SSE delivery
+
+The optional owner management API also serves
+`GET /interactive/sessions/{session}/executions/{execution}/stream` with the
+same authenticated cookie and `X-Delegrove-Team` scope. The first request
+may use `after=0` (or omit the cursor); reconnect with a canonical decimal
+`Last-Event-ID`, not both. The ID is the last delivered Delegrove journal
+sequence, never a native OpenCode ID. Every `replay` frame contains one
+bounded typed replay page and its exact last sequence. `gap` has no new ID:
+the reader must acknowledge the missing prefix and explicitly request the
+retained floor. `heartbeat` and `end` are empty control frames, with no
+private output and no sequence advancement.
+
+Each batch makes a fresh signed, scoped private management replay call,
+which reauthorizes current source entitlement and journal access. The API
+independently rechecks the same browser login, owner/team and workspace
+fence before and after the call. A denial, timeout, malformed response or
+lost authorization closes an already-open stream without a normal end
+marker. No database lock is held while writing. The transport is bounded
+by a 60-second lifetime, eight pages, 25-second read and five-second flush
+budgets, and an eight-second polling interval when caught up. It is not a
+raw runtime stream or real-time delivery of tool internals. The small pilot
+limits streams to two per API process and one per owner across teams so
+private management capacity remains available for mutations. This limit
+is not global across replicas; further capacity testing precedes any wider
+rollout. An authorized JSON replay remains available on stream saturation.
+
+The browser fetch transport sends the team header, consumes only the fixed
+typed frame grammar, bounds bytes before UTF-8/JSON decoding, deduplicates
+by the exact sequence and reconnects only after an authorized normal end.
+Unexpected EOF or access failure clears the visible private data. Manual
+recheck can independently reopen a stream. Ingress must disable buffering
+for this route and allow the bounded response time; the API requests no-store
+and sends `X-Accel-Buffering: no`. No browser reconnect grants new access,
+renews a command, or retries a mutation. The separately hosted synthetic
+fixture checks first delivery, a last-ID reconnect and source revocation and
+logout on an open stream. Local real OIDC/mTLS HTTP tests cover membership
+revocation while a reply is held, stale cursors, duplicates, explicit gaps,
+connection saturation/disconnect, and a normal bounded end.
