@@ -30,7 +30,15 @@ import (
 	"k8s.io/client-go/kubernetes"
 )
 
-const installedManagementIP = "10.96.88.21"
+// Dedicated management listener must never reuse the source GitHub relay
+// or the existing phase/control Service IP in the installed kind fixture.
+const installedManagementIP = "10.96.88.22"
+
+func TestInstalledManagementServiceAddressesDistinct(t *testing.T) {
+	if installedManagementIP == installedControlIP || installedManagementIP == installedGitHubIP || installedControlIP == installedGitHubIP {
+		t.Fatal("installed fixture Service addresses overlap")
+	}
+}
 
 type installedManagementFixture struct {
 	serviceIP, apiNamespace, binding string
