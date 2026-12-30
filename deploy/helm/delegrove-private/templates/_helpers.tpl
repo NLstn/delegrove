@@ -15,6 +15,11 @@ capabilities: {drop: [ALL]}
 {{- if not (regexMatch "^[a-z0-9][a-z0-9.:/_-]*@sha256:[a-f0-9]{64}$" .Values.image) }}{{ fail "immutable image digest required" }}{{ end -}}
 {{- if or (not .Values.trustedNodePool) (not .Values.observationsClaim) (not .Values.gatewayNamespace) (eq .Release.Namespace .Values.gatewayNamespace) (hasPrefix "kube-" .Values.gatewayNamespace) (hasPrefix "delegrove-sandbox-" .Values.gatewayNamespace) (hasPrefix "delegrove-workspace-control-" .Values.gatewayNamespace) }}{{ fail "separate trusted pool, existing observation claim and distinct protected gateway namespace required" }}{{ end -}}
 {{- if not (regexMatch "^(10\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|192\\.168\\.)" .Values.control.serviceIP) }}{{ fail "reserved private IPv4 control Service IP required" }}{{ end -}}
+{{- $management := .Values.ownerManagement -}}
+{{- if $management.enabled -}}
+{{- if or (ne .Values.agentRunMode "interactive-v1") (not $management.serviceIP) (not $management.apiNamespace) (not $management.apiRelease) (eq $management.serviceIP .Values.control.serviceIP) (eq $management.apiNamespace .Release.Namespace) (eq $management.apiNamespace .Values.gatewayNamespace) (hasPrefix "kube-" $management.apiNamespace) (hasPrefix "delegrove-sandbox-" $management.apiNamespace) (hasPrefix "delegrove-workspace-control-" $management.apiNamespace) (not (regexMatch "^(10\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|192\\.168\\.)" $management.serviceIP)) }}{{ fail "interactive-only separate private management Service and exact trusted API identity required" }}{{ end -}}
+{{- else if or $management.serviceIP $management.apiNamespace $management.apiRelease }}{{ fail "disabled owner management must not name a Service or API" }}
+{{- end -}}
 {{- $refs := list (required "control configuration Secret required" .Values.control.bundleSecretRef) (required "control DB Secret required" .Values.control.databaseSecretRef) -}}
 {{- if .Values.control.textCatalogSecretRef }}{{ $refs = append $refs .Values.control.textCatalogSecretRef }}{{ end -}}
 {{- if .Values.worker.enabled }}{{ $refs = append $refs (required "worker configuration Secret required" .Values.worker.bundleSecretRef) }}{{ $refs = append $refs (required "worker DB Secret required" .Values.worker.databaseSecretRef) }}{{ end -}}
