@@ -21,7 +21,7 @@ type InteractivePhasePlan struct {
 
 func (l *locked) interactivePlan(r Ref, policy kube.WorkspaceInteractivePolicy, rc *node.RuntimeClass, seconds int64) (InteractivePhasePlan, error) {
 	var out InteractivePhasePlan
-	if l.row == nil || l.row.AgentRunMode != env.WorkspaceInteractiveV1 || policy.RunMode != env.WorkspaceInteractiveV1 || policy.Installation != r.Binding || policy.JiraEnabled || seconds < 1 || seconds > 600 || time.Duration(seconds)*time.Second > l.lease.Deadline.Sub(l.now)+time.Second {
+	if l.row == nil || !l.initialExecution() || l.row.AgentRunMode != env.WorkspaceInteractiveV1 || policy.RunMode != env.WorkspaceInteractiveV1 || policy.Installation != r.Binding || policy.JiraEnabled || seconds < 1 || seconds > 600 || time.Duration(seconds)*time.Second > l.lease.Deadline.Sub(l.now)+time.Second {
 		return out, ErrUncertain
 	}
 	pin, e := PinnedAgentInput(*l.row)

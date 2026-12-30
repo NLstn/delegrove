@@ -455,6 +455,11 @@ func testSuspendedFullTreeCollector(t *testing.T, b *Broker, admin *gorm.DB, wor
 		if e := b.db.Create(&model.Execution{ID: uuid.New(), SessionID: ref.SessionID, OwnerID: &a, TeamID: &team, Status: model.Queued}).Error; e == nil {
 			t.Fatal("control gained arbitrary execution insert")
 		}
+		// A migration-owner fixture can simulate the exact successor's
+		// claimed starting lease and positively admitted synthetic stage
+		// Pod, without enabling real dispatch or bypassing the worker's
+		// production fail-closed resume guard.
+		testResumeSourceDestination(t, b, admin, authority, ca, keys, nativeKeys, cipher, f, ref, prepared, originalIntentTag, pin, tls.Certificate{Certificate: [][]byte{certificate.DER}, PrivateKey: key})
 	}
 
 }

@@ -60,6 +60,13 @@ func TestPrivateInteractivePhasePlan(t *testing.T) {
 		bad.InteractiveIssuerDigest = strings.Repeat("1", 64)
 		_, e = f.j.RequestInteractiveAgentCreate(f.ctx, f.ref, bad, rc, 60)
 		denied(t, e)
+		extra := model.Execution{ID: uuid.New(), SessionID: f.ref.SessionID, OwnerID: &f.scope.Owner, TeamID: &f.scope.Team, Status: model.Suspended}
+		ok(t, db.Create(&extra).Error)
+		_, e = f.j.PlanInteractiveAgentPhase(f.ctx, f.ref, policy, rc, 60)
+		denied(t, e)
+		_, e = f.j.RequestInteractiveAgentCreate(f.ctx, f.ref, policy, rc, 60)
+		denied(t, e)
+		ok(t, db.Delete(&extra).Error)
 		created, e := f.j.RequestInteractiveAgentCreate(f.ctx, f.ref, policy, rc, 60)
 		ok(t, e)
 		if created != plan {

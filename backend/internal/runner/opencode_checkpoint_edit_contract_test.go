@@ -3,8 +3,10 @@ package runner
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,6 +75,20 @@ func TestPinnedOpenCodeCheckpointEditContract(t *testing.T) {
 	if e := os.WriteFile(target, []byte("synthetic before\n"), 0600); e != nil {
 		t.Fatal(e)
 	}
+	sourceProof := func() artifact.TransferProof {
+		root, e := os.OpenRoot(mount)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer root.Close()
+		_, proof, e := artifact.CaptureWorkspaceTransfer(ctx, root, artifact.DefaultLimits(), nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return proof
+	}
+	baseProof := sourceProof()
+
 	capability := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32))
 	password := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
 	resumedCapability := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{6}, 32))
@@ -428,35 +444,43 @@ func TestPinnedOpenCodeCheckpointEditContract(t *testing.T) {
 	if e = os.WriteFile(target, actual, 0600); e != nil {
 		t.Fatal(e)
 	}
-	resumed, e := startWorkspaceInteractive(ctx, in, mount, t.TempDir(), binary, server.URL, resumedCapability, resumedPassword, 0)
-	if e != nil {
-		t.Fatal("fresh checkpoint runtime failed", e)
+	restoredProof := sourceProof()
+	if restoredProof == baseProof {
+		t.Fatal("restore fixture did not preserve actual edit")
 	}
-	defer resumed.stop()
-	local := filepath.Join(t.TempDir(), "checkpoint.json")
-	if e = os.WriteFile(local, opened, 0600); e != nil {
+	resumeBinding := environment.WorkspaceResumeBinding{SessionID: expected.Scope.Scope.SessionID, ExecutionID: uuid.New(), Fence: 1, PredecessorExecutionID: expected.Scope.Scope.ExecutionID, PredecessorFence: expected.Scope.Scope.Fence, CheckpointID: expected.CheckpointID, IntentTag: strings.Repeat("a", 64), StageID: uuid.New(), StageDigest: strings.Repeat("b", 64), BaseCommit: strings.Repeat("c", 40), BaseTree: baseProof.GitTree, RestoredTree: restoredProof.GitTree, RestoredWireSHA256: restoredProof.WireSHA256}
+	resumeBytes, resumeDigest, e := environment.EncodeWorkspaceResumeInput(environment.WorkspaceResumeInput{Kind: environment.WorkspaceResumeInputKind, Resolution: in.Resolution, Binding: resumeBinding})
+	if e != nil {
 		t.Fatal(e)
 	}
-	defer os.Remove(local)
-	imported, e := runCheckpointFixtureCLI(t, ctx, binary, resumedPassword, work, "session", "import", "--server", resumed.client.origin, "--directory", work, local)
-	if e != nil || !bytes.Contains(imported, []byte(native.id)) || calls.Load() != 3 {
-		t.Fatal("native restored session identity or import triggered inference", e)
+	defer clear(resumeBytes)
+	if _, e = DecodeWorkspaceAgentInput(resumeBytes, resumeDigest); e == nil {
+		t.Fatal("ordinary input decoder accepted restored input")
 	}
-	clear(imported)
+	resumed, e := startRestoredWorkspaceInteractive(ctx, resumeBytes, resumeDigest, mount, t.TempDir(), binary, server.URL, resumedCapability, resumedPassword, 0)
+	if e != nil {
+		t.Fatal("fresh restored native runtime failed", e)
+	}
+	defer resumed.stop()
+	restore, e := newPrivateNativeRestore(resumed.client, resumeBytes, resumeDigest, mount)
+	if e != nil {
+		t.Fatal(e)
+	}
+	checksum := sha256.Sum256(opened)
+	payload := nativeRestorePayload{Binding: resumeBinding, RuntimeID: native.id, Anchor: anchor, ExportSHA256: hex.EncodeToString(checksum[:]), Export: opened}
+	reExport, e := restore.importOnce(ctx, payload)
+	if e != nil || calls.Load() != 3 {
+		t.Fatal("direct native import or re-export triggered inference or failed", e)
+	}
+	defer clear(reExport)
+	if duplicate, e := restore.importOnce(ctx, payload); e == nil || len(duplicate) != 0 {
+		t.Fatal("native import replay accepted")
+	}
 	freshNative := &openCodeServerSession{client: resumed.client, id: native.id}
-	pending, e := freshNative.pending(ctx)
-	if e != nil || len(pending) != 0 {
-		t.Fatal("old grants were present after import", e)
-	}
 	snapshot, e := freshNative.recentMessages(ctx)
 	if e != nil || len(snapshot) == 0 || snapshot[0].id != anchor || snapshot[0].kind != "idle" || snapshot[0].outcome != "succeeded" {
 		t.Fatal("restored native idle anchor differed", e)
 	}
-	reExport, e := runCheckpointFixtureCLI(t, ctx, binary, resumedPassword, work, "session", "export", "--server", resumed.client.origin, native.id)
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer clear(reExport)
 	if !keys.VerifyRestoredNativeCheckpoint(record, reExport, expected, time.Now(), canaries) {
 		t.Fatal("restored native export differed from exact qualified payload")
 	}

@@ -38,7 +38,18 @@ type SourceStageReceipt struct {
 	WireSHA256           string    `gorm:"not null;default:'';size:64"`
 	Files                int       `gorm:"not null;default:0"`
 	ContentBytes         int64     `gorm:"not null;default:0"`
-	HandedOffAt          *time.Time
-	CreatedAt            time.Time
-	UpdatedAt            time.Time
+	// Resume linkage and delivered proof are separate from the original
+	// authorized Git base above. Existing ordinary rows have no linkage
+	// or restored fields. A resumed row can only stage a full restored
+	// frame for the unique old checkpoint and successor execution.
+	ResumePredecessorExecutionID *uuid.UUID `gorm:"type:uuid;uniqueIndex;check:source_stage_resume_shape,(resume_predecessor_execution_id IS NULL AND resume_checkpoint_id IS NULL AND resume_intent_tag = '' AND restored_git_tree = '' AND restored_wire_sha256 = '' AND restored_files = 0 AND restored_content_bytes = 0) OR (resume_predecessor_execution_id IS NOT NULL AND resume_predecessor_execution_id <> execution_id AND resume_checkpoint_id IS NOT NULL AND length(resume_intent_tag) = 64 AND ((state IN ('staging','failed') AND restored_git_tree = '' AND restored_wire_sha256 = '' AND restored_files = 0 AND restored_content_bytes = 0) OR (state IN ('ready','transferring','handed_off','failed') AND length(restored_git_tree) = 40 AND length(restored_wire_sha256) = 64 AND restored_files >= 0 AND restored_content_bytes >= 0)))"`
+	ResumeCheckpointID           *uuid.UUID `gorm:"type:uuid;uniqueIndex"`
+	ResumeIntentTag              string     `gorm:"not null;default:'';size:64"`
+	RestoredGitTree              string     `gorm:"not null;default:'';size:40"`
+	RestoredWireSHA256           string     `gorm:"not null;default:'';size:64"`
+	RestoredFiles                int        `gorm:"not null;default:0"`
+	RestoredContentBytes         int64      `gorm:"not null;default:0"`
+	HandedOffAt                  *time.Time
+	CreatedAt                    time.Time
+	UpdatedAt                    time.Time
 }

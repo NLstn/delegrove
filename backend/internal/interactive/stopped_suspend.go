@@ -61,14 +61,14 @@ func (j *Journal) VerifyStoppedSuspendForCollection(ctx context.Context, guard S
 // claimed terminal status. Verify every persisted phase and grant binding
 // and decrypt/requalify the exact candidate before returning provenance.
 func (k *Keyring) VerifyStoppedSuspendInTransaction(tx *gorm.DB, guard StoppedSuspendGuard, canaries [][]byte) (StoppedSuspendEvidence, error) {
-	return k.verifyStoppedSuspend(tx, guard, canaries, 0)
+	return k.verifyStoppedSuspend(tx, guard, canaries, 0, Scope{})
 }
 
 // VerifyReclaimedSuspendInTransaction additionally requires the durable
 // exact reclaim and prior cryptographic verification marker; current
 // settlement authentication is mandatory in the caller's guard.
 func (k *Keyring) VerifyReclaimedSuspendInTransaction(tx *gorm.DB, guard StoppedSuspendGuard, canaries [][]byte) (StoppedSuspendEvidence, error) {
-	return k.verifyStoppedSuspend(tx, guard, canaries, 1)
+	return k.verifyStoppedSuspend(tx, guard, canaries, 1, Scope{})
 }
 
 // VerifyRetainedSuspendInTransaction is only for independently authorized
@@ -77,11 +77,24 @@ func (k *Keyring) VerifyReclaimedSuspendInTransaction(tx *gorm.DB, guard Stopped
 // Historical lease expiry is expected; retained ciphertext expiry remains
 // strict. This never renews authority or admits a replacement execution.
 func (k *Keyring) VerifyRetainedSuspendInTransaction(tx *gorm.DB, guard StoppedSuspendGuard, canaries [][]byte) (StoppedSuspendEvidence, error) {
-	return k.verifyStoppedSuspend(tx, guard, canaries, 2)
+	return k.verifyStoppedSuspend(tx, guard, canaries, 2, Scope{})
 }
-func (k *Keyring) verifyStoppedSuspend(tx *gorm.DB, guard StoppedSuspendGuard, canaries [][]byte, mode int) (StoppedSuspendEvidence, error) {
-	retained := mode == 2
+
+// VerifyRetainedSuspendForSuccessorInTransaction allows historical
+// qualification ONLY for the current independently authenticated new
+// stage's exact starting execution. The caller must establish the actual
+// new stage credential, current source/policy and lease in this transaction.
+// This does not open the native plaintext to that stage or create a lease.
+func (k *Keyring) VerifyRetainedSuspendForSuccessorInTransaction(tx *gorm.DB, guard StoppedSuspendGuard, successor Scope, canaries [][]byte) (StoppedSuspendEvidence, error) {
+	if !successor.valid() {
+		return StoppedSuspendEvidence{}, ErrDenied
+	}
+	return k.verifyStoppedSuspend(tx, guard, canaries, 3, successor)
+}
+func (k *Keyring) verifyStoppedSuspend(tx *gorm.DB, guard StoppedSuspendGuard, canaries [][]byte, mode int, successor Scope) (StoppedSuspendEvidence, error) {
+	retained := mode >= 2
 	reclaimed := mode >= 1
+	forSuccessor := mode == 3
 	var out StoppedSuspendEvidence
 	if tx == nil || k == nil || guard == nil || len(canaries) == 0 {
 		return out, ErrDenied
@@ -97,8 +110,34 @@ func (k *Keyring) verifyStoppedSuspend(tx *gorm.DB, guard StoppedSuspendGuard, c
 	nowMS := now.UnixMilli()
 	owner := model.Scope{Owner: s.Scope.OwnerID, Team: s.Scope.TeamID}
 	session, e := scopedSession(tx, s.Scope.SessionID, owner, true)
-	if e != nil || (retained && session.Status != model.Suspended) || (!retained && session.Status != model.Running) {
+	if e != nil || (retained && !forSuccessor && session.Status != model.Suspended) || ((!retained || forSuccessor) && session.Status != model.Running) {
 		return out, ErrDenied
+	}
+	if forSuccessor {
+		if successor.SessionID != s.Scope.SessionID || successor.OwnerID != s.Scope.OwnerID || successor.TeamID != s.Scope.TeamID || successor.ExecutionID == s.Scope.ExecutionID {
+			return out, ErrDenied
+		}
+		var dest model.WorkerLease
+		if tx.Clauses(clause.Locking{Strength: "UPDATE"}).Take(&dest, "execution_id = ? AND session_id = ? AND owner_id = ? AND team_id = ? AND fence = ?", successor.ExecutionID, successor.SessionID, successor.OwnerID, successor.TeamID, successor.Fence).Error != nil || dest.HolderID == uuid.Nil || dest.Binding != session.ExecutionBinding || dest.Adapter != session.ExecutionAdapter || dest.Phase != "starting" || dest.WorkStartedAt != nil || dest.Result != "" || !now.Before(dest.ExpiresAt) || !now.Before(dest.Deadline) {
+			return out, ErrDenied
+		}
+		var next model.Execution
+		if tx.Take(&next, "id = ? AND session_id = ? AND owner_id = ? AND team_id = ?", successor.ExecutionID, successor.SessionID, successor.OwnerID, successor.TeamID).Error != nil || next.Status != model.Running || next.StartedAt == nil || next.FinishedAt != nil {
+			return out, ErrDenied
+		}
+		var n int64
+		if tx.Model(&model.Execution{}).Where("session_id = ? AND id NOT IN ?", s.Scope.SessionID, []uuid.UUID{s.Scope.ExecutionID, successor.ExecutionID}).Count(&n).Error != nil || n != 0 {
+			return out, ErrDenied
+		}
+		if tx.Model(&model.WorkerLease{}).Where("session_id = ? AND execution_id <> ? AND phase <> ?", s.Scope.SessionID, successor.ExecutionID, "terminal").Count(&n).Error != nil || n != 0 {
+			return out, ErrDenied
+		}
+		if tx.Model(&model.InteractiveRuntimeGrant{}).Where("execution_id = ?", successor.ExecutionID).Count(&n).Error != nil || n != 0 {
+			return out, ErrDenied
+		}
+		if tx.Model(&model.InteractiveCommand{}).Where("execution_id = ?", successor.ExecutionID).Count(&n).Error != nil || n != 0 {
+			return out, ErrDenied
+		}
 	}
 	var lease model.WorkerLease
 	if tx.Clauses(clause.Locking{Strength: "UPDATE"}).Take(&lease, "execution_id = ? AND session_id = ? AND owner_id = ? AND team_id = ?", s.Scope.ExecutionID, s.Scope.SessionID, s.Scope.OwnerID, s.Scope.TeamID).Error != nil ||
@@ -174,6 +213,19 @@ func (k *Keyring) verifyStoppedSuspend(tx *gorm.DB, guard StoppedSuspendGuard, c
 	c, e := scopedCursor(tx, s.Scope, false)
 	if e != nil || c.ExecutionID == nil || *c.ExecutionID != s.Scope.ExecutionID || c.LastCommandSequence != intent.CommandSequence || c.LastSequence != intent.EventSequence {
 		return out, ErrConflict
+	}
+	if forSuccessor {
+		// The exact prospective successor, not another same-owner task,
+		// must match the immutable keyed intent and reclaimed full receipt.
+		// This stage cannot use a retired/expired intent or a new watermark.
+		var resume model.InteractiveResumeIntent
+		if tx.Take(&resume, "predecessor_execution_id = ? AND successor_execution_id = ?", s.Scope.ExecutionID, successor.ExecutionID).Error != nil || !k.verifyResume(resume, grant.ModelPin()) || resumeScope(resume) != s || resume.CheckpointID != stop.CheckpointID || resume.ReceiptTag != w.SuspendReceiptTag || resume.ReservationTag != intent.IntentTag || resume.NativeContentTag != stop.NativeTag || resume.AccessEpoch != epoch || resume.Installation != w.Binding || resume.SegmentOrdinal != c.Ordinal || resume.EventSequence != c.LastSequence || resume.CommandSequence != c.LastCommandSequence || nowMS < resume.CreatedMillis || nowMS >= resume.ExpiresMillis {
+			return out, ErrDenied
+		}
+		var proof model.InteractiveWorkspaceCheckpointProof
+		if tx.Take(&proof, "execution_id = ?", s.Scope.ExecutionID).Error != nil || proof.ReceiptTag != resume.ReceiptTag || proof.SessionID != s.Scope.SessionID || proof.OwnerID != s.Scope.OwnerID || proof.TeamID != s.Scope.TeamID || proof.Fence != s.Scope.Fence || proof.GrantGeneration != s.Generation || proof.CheckpointID != resume.CheckpointID || proof.TerminalDigest != phase.TerminalDigest || proof.CollectorDigest != w.CollectorDigest || proof.ReservationTag != resume.ReservationTag || proof.NativeContentTag != resume.NativeContentTag || resume.ExpiresMillis != min(stop.RetainUntilMillis, proof.ExpiresMillis) {
+			return out, ErrDenied
+		}
 	}
 	native, e := nativeLookup(tx, s)
 	if e != nil || native.State != "bound" || native.Revision != intent.NativeRevision || native.PayloadTag != intent.CheckpointTag || native.LastEventSequence != intent.EventSequence || nowMS >= native.RetainUntilMillis {

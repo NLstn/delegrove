@@ -17,7 +17,7 @@ import (
 // identity, fingerprint or expiry.
 func (l *locked) interactiveIssuancePhase(id PhaseIdentity) (*model.WorkspacePhase, AgentInputPin, error) {
 	var zero AgentInputPin
-	if id.Phase != Agent || l.row == nil || l.row.AgentRunMode != env.WorkspaceInteractiveV1 {
+	if id.Phase != Agent || l.row == nil || l.row.AgentRunMode != env.WorkspaceInteractiveV1 || !l.initialExecution() {
 		return nil, zero, ErrStale
 	}
 	pin, e := PinnedAgentInput(*l.row)

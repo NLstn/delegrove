@@ -636,6 +636,28 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	if e := db.Model(&Execution{}).Where("status = ?", ResumePending).Count(&pendingCount).Error; e != nil || pendingCount != 0 {
 		t.Fatal("migration prepared execution", e)
 	}
+	// Revision 21 -> 22 keeps the original source handoff proof intact,
+	// and does not invent a restored frame/lineage for an ordinary stage.
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	oldStage := SourceStageReceipt{ExecutionID: ID(), SessionID: ID(), OwnerID: scope.Owner, TeamID: scope.Team, HolderID: ID(), Fence: 1, Binding: "sha256:" + strings.Repeat("a", 64), StageID: ID(), ConnectionID: ID(), GenerationID: ID(), ConnectionRevision: 1, State: "handed_off", Attempts: 1, ReservedUntil: now, GitTree: strings.Repeat("b", 40), WireSHA256: strings.Repeat("c", 64), Files: 2, ContentBytes: 10, HandedOffAt: &now}
+	if e := db.Create(&oldStage).Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("ALTER TABLE source_stage_receipts DROP COLUMN resume_predecessor_execution_id, DROP COLUMN resume_checkpoint_id, DROP COLUMN resume_intent_tag, DROP COLUMN restored_git_tree, DROP COLUMN restored_wire_sha256, DROP COLUMN restored_files, DROP COLUMN restored_content_bytes").Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=21 WHERE id=1").Error; e != nil || RequireManagedSchema(db) == nil {
+		t.Fatal("revision 21 accepted before proof split", e)
+	}
+	for range 2 {
+		if e := MigrateManaged(db); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var stage SourceStageReceipt
+	if e := db.Take(&stage, "execution_id = ?", oldStage.ExecutionID).Error; e != nil || stage.GitTree != oldStage.GitTree || stage.WireSHA256 != oldStage.WireSHA256 || stage.Files != oldStage.Files || stage.ContentBytes != oldStage.ContentBytes || stage.StageID != oldStage.StageID || stage.ResumePredecessorExecutionID != nil || stage.ResumeCheckpointID != nil || stage.ResumeIntentTag != "" || stage.RestoredGitTree != "" || stage.RestoredWireSHA256 != "" || stage.RestoredFiles != 0 || stage.RestoredContentBytes != 0 {
+		t.Fatal("migration changed original source proof or manufactured restore lineage", e)
+	}
 	if CheckManagedRuntimeRole(db) == nil {
 		t.Fatal("migration owner accepted as runtime")
 	}

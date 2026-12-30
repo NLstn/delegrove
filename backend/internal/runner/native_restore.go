@@ -1,0 +1,129 @@
+package runner
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"path/filepath"
+	"sync/atomic"
+	"time"
+
+	"github.com/nlstn/delegrove/backend/internal/environment"
+	"github.com/nlstn/delegrove/backend/internal/interactive"
+)
+
+// nativeRestorePayload must come from the separate, authenticated current
+// restore control route (not mounted yet). A hash is integrity metadata,
+// never authority to access or import retained private history.
+type nativeRestorePayload struct {
+	Binding                         environment.WorkspaceResumeBinding
+	RuntimeID, Anchor, ExportSHA256 string
+	Export                          []byte
+}
+
+func (nativeRestorePayload) String() string   { return "[private native restore payload]" }
+func (nativeRestorePayload) GoString() string { return "[private native restore payload]" }
+
+// privateNativeRestore owns one local import attempt. The trusted control
+// must also enforce durable one-use delivery/receipt across process
+// replacement. A successful local import is not permission for inference,
+// command admission or a new history segment.
+type privateNativeRestore struct {
+	client    *openCodeServerClient
+	binding   environment.WorkspaceResumeBinding
+	directory string
+	started   atomic.Bool
+}
+
+func newPrivateNativeRestore(client *openCodeServerClient, rawInput []byte, digest, root string) (*privateNativeRestore, error) {
+	in, e := environment.DecodeWorkspaceResumeInput(rawInput, digest)
+	if e != nil || client == nil || client.model != in.Resolution.Manifest.ModelAlias || !filepath.IsAbs(root) || filepath.Clean(root) != root || fixedSource(root) != nil {
+		return nil, errWorkspaceInteractive
+	}
+	actual, e := filepath.EvalSymlinks(root)
+	if e != nil || actual != root {
+		return nil, errWorkspaceInteractive
+	}
+	return &privateNativeRestore{client: client, binding: in.Binding, directory: filepath.Join(root, "source")}, nil
+}
+
+func (r *privateNativeRestore) importOnce(ctx context.Context, p nativeRestorePayload) ([]byte, error) {
+	if r == nil || !r.started.CompareAndSwap(false, true) || r.client == nil || p.Binding != r.binding || !validOpenCodeID(p.RuntimeID, "ses_") || !validOpenCodeID(p.Anchor, "msg_") || len(p.Export) == 0 || len(p.Export) > interactive.NativeCheckpointLimit {
+		return nil, errOpenCodeProtocol
+	}
+	sum := sha256.Sum256(p.Export)
+	if hex.EncodeToString(sum[:]) != p.ExportSHA256 {
+		return nil, errOpenCodeProtocol
+	}
+	body, e := interactive.PrepareNativeImportBody(p.Export, p.RuntimeID, p.Anchor, r.client.model, r.directory)
+	if e != nil {
+		return nil, errOpenCodeProtocol
+	}
+	defer clear(body)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	type sessionInfo struct {
+		ID, Outcome string
+		Model       struct{ ID, ProviderID string }
+		Location    struct{ Directory string }
+	}
+	var fresh struct{ Data []sessionInfo }
+	if e = r.client.jsonCall(ctx, http.MethodGet, "/api/session", nil, http.StatusOK, &fresh); e != nil || fresh.Data == nil || len(fresh.Data) != 0 {
+		return nil, errOpenCodeProtocol
+	}
+	// Exact pinned experimental import used by OpenCode CLI; send raw
+	// bounded canonical-derived bytes, no filesystem export or shell.
+	req, e := http.NewRequestWithContext(ctx, http.MethodPost, r.client.origin+"/api/experimental/session/import", bytes.NewReader(body))
+	if e != nil {
+		return nil, errOpenCodeProtocol
+	}
+	req.SetBasicAuth("opencode", r.client.password)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	res, e := r.client.http.Do(req)
+	if e != nil {
+		return nil, errOpenCodeProtocol
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK || !openCodeContentType(res, "application/json") || len(res.Header.Values("Content-Encoding")) != 0 || res.ContentLength > 64<<10 {
+		return nil, errOpenCodeProtocol
+	}
+	reply, e := io.ReadAll(io.LimitReader(res.Body, (64<<10)+1))
+	defer clear(reply)
+	var imported struct{ Data sessionInfo }
+	if e != nil || len(reply) > 64<<10 || json.Unmarshal(reply, &imported) != nil {
+		return nil, errOpenCodeProtocol
+	}
+	match := func(s sessionInfo) bool {
+		return s.ID == p.RuntimeID && s.Outcome == "succeeded" && s.Location.Directory == r.directory && s.Model.ProviderID == "delegrove" && s.Model.ID == r.client.model
+	}
+	if !match(imported.Data) {
+		return nil, errOpenCodeProtocol
+	}
+	var listed struct{ Data []sessionInfo }
+	if e = r.client.jsonCall(ctx, http.MethodGet, "/api/session", nil, http.StatusOK, &listed); e != nil || len(listed.Data) != 1 || !match(listed.Data[0]) {
+		return nil, errOpenCodeProtocol
+	}
+	native := &openCodeServerSession{client: r.client, id: p.RuntimeID}
+	pending, e := native.pending(ctx)
+	if e != nil || len(pending) != 0 {
+		return nil, errOpenCodeProtocol
+	}
+	messages, e := native.recentMessages(ctx)
+	if e != nil || len(messages) == 0 || messages[0].id != p.Anchor || messages[0].kind != "idle" || messages[0].outcome != "succeeded" {
+		return nil, errOpenCodeProtocol
+	}
+	// Return the independent exact export to trusted control for full
+	// cryptographic/history comparison. This result is private and caller
+	// must clear it; no model/prompt or permission decision was invoked.
+	raw, e := native.exportCheckpoint(ctx)
+	if e != nil || ctx.Err() != nil {
+		clear(raw)
+		return nil, errOpenCodeProtocol
+	}
+	return raw, nil
+}

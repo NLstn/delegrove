@@ -32,6 +32,14 @@ const (
 // plane scratch, never a workload path. No reusable source token enters the
 // helper. Collector/result processing will use the separate collector route.
 func (b *Broker) WorkspaceStageHandler(authority *workspace.PhaseVerifier, parent string) (http.Handler, error) {
+	return b.workspaceStageHandler(authority, parent, nil)
+}
+
+// A restore-capable handler is private and deliberately not mounted by
+// production control startup at this stage. Only a current stage mTLS leaf
+// may reach the qualified restore path; a successor cannot fall back to
+// the ordinary Git tree on any failure.
+func (b *Broker) workspaceStageHandler(authority *workspace.PhaseVerifier, parent string, resume *resumeStageKeys) (http.Handler, error) {
 	if b == nil || authority == nil || !filepath.IsAbs(parent) {
 		return nil, ErrInvalid
 	}
@@ -71,15 +79,47 @@ func (b *Broker) WorkspaceStageHandler(authority *workspace.PhaseVerifier, paren
 			return
 		}
 		ref := SourceStageRef{ExecutionID: grant.Ref.ExecutionID, SessionID: grant.Ref.SessionID, HolderID: grant.Ref.HolderID, Fence: grant.Ref.Fence, Binding: grant.Ref.Binding, phaseCredential: credential}
+		restore := false
+		if resume != nil {
+			// Identify only the presence of a predecessor. The actual
+			// successor entitlement is independently proved inside the
+			// restore resolver, never from untrusted request fields.
+			e = b.trustedTx(r.Context(), func(tx *gorm.DB) error {
+				var n int64
+				if err := tx.Model(&model.Execution{}).Where("session_id = ? AND id <> ?", ref.SessionID, ref.ExecutionID).Count(&n).Error; err != nil {
+					return ErrUnavailable
+				}
+				restore = n != 0
+				return nil
+			})
+			if e != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
 		if kind == workspace.ReceiverProof {
-			b.ackWorkspaceStage(w, r, credential, grant, ref)
+			if restore {
+				q, err := b.resumeSourceCheck(r.Context(), ref, resume, "")
+				if err != nil {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				b.ackWorkspaceStage(w, r, credential, grant, ref, b.restoreLocker(q))
+			} else {
+				b.ackWorkspaceStage(w, r, credential, grant, ref)
+			}
 			return
 		}
 		limits := artifact.DefaultLimits()
 		limits.TotalBytes = min(limits.TotalBytes, grant.ContentMiB<<20)
 		limits.FileBytes = min(limits.FileBytes, limits.TotalBytes)
 		limits.PatchBytes = min(limits.PatchBytes, limits.TotalBytes)
-		staged, e := b.StageGitHubSource(r.Context(), ref, parent, limits, nil)
+		var staged *StagedGitHubSource
+		if restore {
+			staged, e = b.StageRestoredGitHubSource(r.Context(), ref, parent, limits, resume, nil)
+		} else {
+			staged, e = b.StageGitHubSource(r.Context(), ref, parent, limits, nil)
+		}
 		if e != nil {
 			w.WriteHeader(workspaceStageStatus(e))
 			return
@@ -89,7 +129,12 @@ func (b *Broker) WorkspaceStageHandler(authority *workspace.PhaseVerifier, paren
 		w.Header().Set("Content-Type", workspaceMediaType)
 		w.Header().Set(workspaceProofHeader, encodeWorkspaceStageProof(proof))
 		w.WriteHeader(http.StatusOK)
-		got, e := b.WriteStagedSource(r.Context(), ref, staged, w, nil)
+		var got artifact.TransferProof
+		if restore {
+			got, e = b.WriteRestoredStagedSource(r.Context(), ref, staged, w, nil)
+		} else {
+			got, e = b.WriteStagedSource(r.Context(), ref, staged, w, nil)
+		}
 		if e != nil || got != proof {
 			// A partial or otherwise unconfirmed transfer must not look like
 			// a successful framed EOF to the receiver, even after headers.
@@ -99,7 +144,11 @@ func (b *Broker) WorkspaceStageHandler(authority *workspace.PhaseVerifier, paren
 			panic(http.ErrAbortHandler)
 		}
 		evidence := workspaceStageEvidence(grant.Identity, staged.stageID, proof)
-		e = j.RecordTransfer(r.Context(), grant.Ref, workspace.SenderProof, evidence, b.verifyWorkspaceSource(ref, proof))
+		if restore {
+			e = j.RecordTransfer(r.Context(), grant.Ref, workspace.SenderProof, evidence, b.verifyWorkspaceSource(ref, proof, b.restoreLocker(*staged.restoreQualification)))
+		} else {
+			e = j.RecordTransfer(r.Context(), grant.Ref, workspace.SenderProof, evidence, b.verifyWorkspaceSource(ref, proof))
+		}
 		if e != nil {
 			panic(http.ErrAbortHandler)
 		}
@@ -146,20 +195,20 @@ func workspaceStageEvidence(id workspace.PhaseIdentity, stage uuid.UUID, p artif
 // GitHub source identity, frozen commit, generation and proof. This verifier
 // runs inside the same journal transaction; it never trusts an ACK's digest
 // or a caller-provided source/transfer ID.
-func (b *Broker) verifyWorkspaceSource(ref SourceStageRef, proof artifact.TransferProof) workspace.TransferVerifier {
+func (b *Broker) verifyWorkspaceSource(ref SourceStageRef, proof artifact.TransferProof, checks ...sourceLocker) workspace.TransferVerifier {
 	return func(tx *gorm.DB, scope model.Scope, session uuid.UUID, kind string, e workspace.TransferEvidence) error {
-		auth, err := b.sourceLocked(tx, ref)
+		auth, err := b.chooseSourceLocked(tx, ref, checks)
 		if err != nil || auth.scope != scope || session != ref.SessionID || (kind != workspace.SenderProof && kind != workspace.ReceiverProof) || e != workspaceStageEvidence(e.Identity, e.TransferID, proof) {
 			return ErrDenied
 		}
-		receipt, _, err := b.activeSourceLocked(tx, auth, e.TransferID, sourceHandedOff)
-		if err != nil || receipt.HandedOffAt == nil || receiptProof(receipt) != proof {
+		receipt, _, err := b.activeSourceLocked(tx, auth, e.TransferID, sourceHandedOff, checks...)
+		if err != nil || receipt.HandedOffAt == nil || receiptDeliveredProof(receipt) != proof {
 			return ErrDenied
 		}
 		return nil
 	}
 }
-func (b *Broker) ackWorkspaceStage(w http.ResponseWriter, r *http.Request, c workspace.PhaseCredential, g workspace.PhaseGrant, ref SourceStageRef) {
+func (b *Broker) ackWorkspaceStage(w http.ResponseWriter, r *http.Request, c workspace.PhaseCredential, g workspace.PhaseGrant, ref SourceStageRef, checks ...sourceLocker) {
 	proof, e := decodeWorkspaceStageProof(r.Header.Values(workspaceProofHeader))
 	if e != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -173,14 +222,14 @@ func (b *Broker) ackWorkspaceStage(w http.ResponseWriter, r *http.Request, c wor
 	var receipt model.SourceStageReceipt
 	e = b.trustedTx(r.Context(), func(tx *gorm.DB) error {
 		var err error
-		auth, err = b.sourceLocked(tx, ref)
+		auth, err = b.chooseSourceLocked(tx, ref, checks)
 		if err != nil {
 			return err
 		}
-		if tx.Take(&receipt, "execution_id = ?", ref.ExecutionID).Error != nil || receipt.State != sourceHandedOff || receipt.HandedOffAt == nil || !sourceReceiptMatches(receipt, auth, receipt.StageID) || receiptProof(receipt) != proof {
+		if tx.Take(&receipt, "execution_id = ?", ref.ExecutionID).Error != nil || receipt.State != sourceHandedOff || receipt.HandedOffAt == nil || !sourceReceiptMatches(receipt, auth, receipt.StageID) || receiptDeliveredProof(receipt) != proof {
 			return ErrDenied
 		}
-		_, _, err = b.activeSourceLocked(tx, auth, receipt.StageID, sourceHandedOff)
+		_, _, err = b.activeSourceLocked(tx, auth, receipt.StageID, sourceHandedOff, checks...)
 		return err
 	})
 	if e != nil {
@@ -189,7 +238,7 @@ func (b *Broker) ackWorkspaceStage(w http.ResponseWriter, r *http.Request, c wor
 	}
 	work, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	guard := b.sourceStageGuard(auth, receipt.StageID, sourceHandedOff)
+	guard := b.sourceStageGuard(auth, receipt.StageID, sourceHandedOff, checks...)
 	if e = guard(work); e != nil {
 		w.WriteHeader(http.StatusForbidden)
 		return
@@ -200,12 +249,12 @@ func (b *Broker) ackWorkspaceStage(w http.ResponseWriter, r *http.Request, c wor
 		return
 	}
 	verified, e := b.github.AuthorizeChecked(work, auth.github.binding, auth.commit, token, guard)
-	if e != nil || verified.Commit() != auth.commit || verified.Tree() != proof.GitTree || guard(work) != nil {
+	if e != nil || verified.Commit() != auth.commit || verified.Tree() != receiptBaseProof(receipt).GitTree || guard(work) != nil {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
 	ev := workspaceStageEvidence(g.Identity, receipt.StageID, proof)
-	e = workspace.New(b.db).RecordAuthenticatedTransfer(work, c, workspace.ReceiverProof, ev, b.verifyWorkspaceSource(ref, proof))
+	e = workspace.New(b.db).RecordAuthenticatedTransfer(work, c, workspace.ReceiverProof, ev, b.verifyWorkspaceSource(ref, proof, checks...))
 	if e != nil {
 		w.WriteHeader(http.StatusForbidden)
 		return

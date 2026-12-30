@@ -63,10 +63,10 @@ func (b *Broker) collectorLocked(tx *gorm.DB, c workspace.PhaseCredential, grant
 		return out, e
 	}
 	auth := sourceAuthorization{ref: SourceStageRef{ExecutionID: grant.Ref.ExecutionID, SessionID: grant.Ref.SessionID, HolderID: grant.Ref.HolderID, Fence: grant.Ref.Fence, Binding: grant.Ref.Binding}, scope: scope, github: selected, repository: session.Repository, commit: session.RepositoryCommit, manifest: w.EnvironmentDigest, resolution: w.ResolutionDigest, revision: w.AccessRevision, scratchMiB: grant.ContentMiB}
-	if !sourceReceiptMatches(receipt, auth, receipt.StageID) {
+	if !sourceReceiptMatches(receipt, auth, receipt.StageID) || !sourceHandoffMatchesWorkspace(tx, w, receipt) {
 		return out, ErrDenied
 	}
-	out = collectorAuthorization{source: auth, stage: receipt.StageID, proof: receiptProof(receipt), grant: grant}
+	out = collectorAuthorization{source: auth, stage: receipt.StageID, proof: receiptBaseProof(receipt), grant: grant}
 	if w.AgentRunMode == env.WorkspaceInteractiveV1 {
 		if keys == nil {
 			return collectorAuthorization{}, ErrDenied
