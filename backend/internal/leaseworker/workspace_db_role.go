@@ -28,7 +28,7 @@ func CheckWorkspaceWorkerRole(ctx context.Context, db *gorm.DB) error {
 		return denied
 	}
 	var resumeAllowed bool
-	if e := tx.Raw("SELECT has_function_privilege(current_user, 'prepare_interactive_resume_execution(uuid,uuid,text)', 'EXECUTE')").Scan(&resumeAllowed).Error; e != nil || resumeAllowed {
+	if e := tx.Raw("SELECT has_function_privilege(current_user, 'prepare_interactive_resume_execution(uuid,uuid,text)', 'EXECUTE') OR has_function_privilege(current_user, 'admit_interactive_resume_execution(uuid,uuid,text)', 'EXECUTE')").Scan(&resumeAllowed).Error; e != nil || resumeAllowed {
 		return denied
 	}
 	// Require that the new schema actually exists and reject grants even
@@ -43,7 +43,7 @@ func CheckWorkspaceWorkerRole(ctx context.Context, db *gorm.DB) error {
 		}
 	}
 	// Only read the immutable nonsecret, control-authored lifecycle proofs.
-	for _, table := range []string{"interactive_finish_proofs", "interactive_suspend_stop_proofs", "interactive_workspace_checkpoint_proofs", "workspace_resume_plan_pins"} {
+	for _, table := range []string{"interactive_finish_proofs", "interactive_suspend_stop_proofs", "interactive_workspace_checkpoint_proofs", "workspace_resume_plan_pins", "workspace_resume_admissions"} {
 		var broadProof bool
 		if e := tx.Raw(`SELECT has_any_column_privilege(current_user, ?, 'INSERT,UPDATE,REFERENCES') OR has_table_privilege(current_user,?,'DELETE,TRUNCATE,TRIGGER') OR NOT has_table_privilege(current_user,?,'SELECT')`, table, table, table).Scan(&broadProof).Error; e != nil || broadProof {
 			return denied

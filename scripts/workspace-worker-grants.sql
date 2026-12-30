@@ -16,7 +16,7 @@ GRANT SELECT, INSERT, UPDATE (holder_id, fence, phase, expires_at, result, outpu
 GRANT SELECT, INSERT, UPDATE ON scheduling_cursors TO delegrove_workspace_worker;
 GRANT SELECT ON platform_quota, team_quota, user_quota, member_quota TO delegrove_workspace_worker;
 GRANT SELECT (id, suspended) ON users TO delegrove_workspace_worker;
-GRANT SELECT ON interactive_finish_proofs, interactive_suspend_stop_proofs, interactive_workspace_checkpoint_proofs, workspace_resume_plan_pins TO delegrove_workspace_worker;
+GRANT SELECT ON interactive_finish_proofs, interactive_suspend_stop_proofs, interactive_workspace_checkpoint_proofs, workspace_resume_plan_pins, workspace_resume_admissions TO delegrove_workspace_worker;
 GRANT SELECT ON access_epochs, memberships TO delegrove_workspace_worker;
 GRANT SELECT (id, revision), UPDATE (revision) ON access_policies TO delegrove_workspace_worker;
 GRANT SELECT ON profiles, environment_revisions, session_environments TO delegrove_workspace_worker;

@@ -47,7 +47,7 @@ type DisposableWorkspaceOptions struct {
 	// Optional distinct public issuer selects only the disposable reserved mode.
 	InteractiveIssuer *x509.Certificate
 	// RestoredInteractive is an explicit disposable installation capability.
-	// Scheduler admission remains separately gated.
+	// Scheduler admission requires an immutable qualified resume record.
 	RestoredInteractive bool
 }
 
@@ -154,6 +154,7 @@ func NewDisposableWorkspaceWorker(ctx context.Context, db *gorm.DB, o Disposable
 		agent.Interactive = &interactiveAgentConfig{IssuerDigest: hex.EncodeToString(issuerHash[:]), Provisioner: interactiveClient}
 		if o.RestoredInteractive {
 			agent.Interactive.RestoredProvisioner = interactiveClient
+			store.restoredWorkspace = true
 		}
 		agent.InputSource, agent.Provisioner, agent.BrokerCA = nil, nil, nil
 	}

@@ -43,6 +43,25 @@ func (b *Broker) resumeSourceLocked(tx *gorm.DB, ref SourceStageRef, keys *resum
 	return b.qualifyResumePredecessorLocked(tx, destination, keys, sourceToken)
 }
 
+// The installation's current worker claim is not by itself resume authority.
+// Every live restored source/issuer path also needs the immutable narrow
+// admission record, tied to the exact keyed intent and successor timestamp.
+// A missing or contradictory row cannot fall back to ordinary source staging.
+func resumeAdmissionMatches(tx *gorm.DB, destination sourceAuthorization, intent model.InteractiveResumeIntent) bool {
+	var a model.WorkspaceResumeAdmission
+	if tx.Take(&a, "execution_id = ? AND session_id = ? AND owner_id = ? AND team_id = ?", destination.ref.ExecutionID, destination.ref.SessionID, destination.scope.Owner, destination.scope.Team).Error != nil {
+		return false
+	}
+	if a.ExecutionID != intent.SuccessorExecutionID || a.PredecessorExecutionID != intent.PredecessorExecutionID || a.PredecessorFence != intent.PredecessorFence || a.CheckpointID != intent.CheckpointID || a.Installation != intent.Installation || a.AccessEpoch != intent.AccessEpoch || a.ExpiresMillis != intent.ExpiresMillis || a.CreatedAt.UnixMilli() < intent.CreatedMillis || a.CreatedAt.UnixMilli() >= intent.ExpiresMillis {
+		return false
+	}
+	var x model.Execution
+	if tx.Select("id", "session_id", "owner_id", "team_id", "created_at", "started_at").Take(&x, "id=? AND session_id=? AND owner_id=? AND team_id=?", a.ExecutionID, a.SessionID, a.OwnerID, a.TeamID).Error != nil || !x.CreatedAt.Equal(a.CreatedAt) || x.StartedAt == nil || x.StartedAt.Before(a.CreatedAt) {
+		return false
+	}
+	return true
+}
+
 // A trusted caller must first qualify the exact current successor stage
 // or its positive completed handoff. This common predecessor check has
 // no independent workload authentication or receipt minting authority.
@@ -69,7 +88,7 @@ func (b *Broker) qualifyResumePredecessorModeLocked(tx *gorm.DB, destination sou
 	}
 	ref := destination.ref
 	var intent model.InteractiveResumeIntent
-	if tx.Take(&intent, "successor_execution_id = ? AND session_id = ? AND owner_id = ? AND team_id = ?", ref.ExecutionID, ref.SessionID, destination.scope.Owner, destination.scope.Team).Error != nil || intent.AccessEpoch != destination.revision || intent.Installation != ref.Binding {
+	if tx.Take(&intent, "successor_execution_id = ? AND session_id = ? AND owner_id = ? AND team_id = ?", ref.ExecutionID, ref.SessionID, destination.scope.Owner, destination.scope.Team).Error != nil || intent.AccessEpoch != destination.revision || intent.Installation != ref.Binding || !resumeAdmissionMatches(tx, destination, intent) {
 		return out, ErrDenied
 	}
 	link := sourceResumeLink{intent.PredecessorExecutionID, intent.CheckpointID, intent.IntentTag}
@@ -176,7 +195,7 @@ func (b *Broker) restoreLocker(expected resumeSourceQualification) sourceLocker 
 			return empty, ErrDenied
 		}
 		var intent model.InteractiveResumeIntent
-		if tx.Take(&intent, "successor_execution_id = ?", ref.ExecutionID).Error != nil || intent != expected.intent {
+		if tx.Take(&intent, "successor_execution_id = ?", ref.ExecutionID).Error != nil || intent != expected.intent || !resumeAdmissionMatches(tx, current, intent) {
 			return empty, ErrDenied
 		}
 		old := expected.predecessor.source.pin.Binding.Scope

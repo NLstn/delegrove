@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -22,7 +23,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/access"
 	"github.com/nlstn/delegrove/backend/internal/artifact"
+	"github.com/nlstn/delegrove/backend/internal/capacity"
 	"github.com/nlstn/delegrove/backend/internal/interactive"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	"github.com/nlstn/delegrove/backend/internal/runtimegrant"
@@ -45,7 +48,7 @@ func (w dropSuspendedAck) WriteHeader(status int) {
 // The provider is synthetic; the complete current collector mTLS, fresh
 // upstream source, exact native proof, restricted DB roles and encrypted
 // tree/manifest/receipt persistence are real.
-func testSuspendedFullTreeCollector(t *testing.T, b *Broker, admin *gorm.DB, worker *workspace.Journal, ref workspace.Ref, stage workspace.PhaseIdentity, stageBytes []byte, stageProof artifact.TransferProof, ca workloadCA, authority *workspace.PhaseAuthority, controllerCA workloadCA, keys *runtimegrant.RuntimeCapabilityKeyring, nativeKeys *interactive.Keyring, secrets runtimegrant.RuntimeGrantSecrets, f *githubBrokerFixture, inference *inferenceFixture, interruptTransfer, typedRestore, denyDelivery bool) {
+func testSuspendedFullTreeCollector(t *testing.T, b *Broker, admin *gorm.DB, worker *workspace.Journal, ref workspace.Ref, stage workspace.PhaseIdentity, stageBytes []byte, stageProof artifact.TransferProof, ca workloadCA, authority *workspace.PhaseAuthority, controllerCA workloadCA, keys *runtimegrant.RuntimeCapabilityKeyring, nativeKeys *interactive.Keyring, secrets runtimegrant.RuntimeGrantSecrets, f *githubBrokerFixture, inference *inferenceFixture, interruptTransfer, typedRestore, denyDelivery, admissionCase bool) {
 	t.Helper()
 	ctx := t.Context()
 	must := func(e error) {
@@ -454,6 +457,97 @@ func testSuspendedFullTreeCollector(t *testing.T, b *Broker, admin *gorm.DB, wor
 		team := scopePin.TeamID
 		if e := b.db.Create(&model.Execution{ID: uuid.New(), SessionID: ref.SessionID, OwnerID: &a, TeamID: &team, Status: model.Queued}).Error; e == nil {
 			t.Fatal("control gained arbitrary execution insert")
+		}
+		if admissionCase {
+			// Actual restricted control may queue only after exact retained
+			// qualification. A competing call cannot admit another attempt.
+			if _, e := b.admitRetainedResumeExecution(ctx, foreign, keys, nativeKeys, cipher, parent, requestID); e == nil {
+				t.Fatal("foreign admission")
+			}
+			if _, e := b.admitRetainedResumeExecution(ctx, owner, keys, nativeKeys, cipher, parent, uuid.New()); e == nil {
+				t.Fatal("different request admitted")
+			}
+			f.mode.Store("revoked")
+			if _, e := b.admitRetainedResumeExecution(ctx, owner, keys, nativeKeys, cipher, parent, requestID); e == nil {
+				t.Fatal("revoked source admitted")
+			}
+			f.mode.Store("")
+			if e := b.db.Raw("SELECT admit_interactive_resume_execution(?,?,?)", ref.ExecutionID, requestID, strings.Repeat("0", 64)).Scan(&wrong).Error; e == nil {
+				t.Fatal("wrong intent admitted")
+			}
+			// Admission uses current queue/rate and immutable runner policy,
+			// without charging the prepared but not accepted successor.
+			original := model.PlatformQuota{ID: 1, Config: access.DefaultPlatformQuota()}
+			if e := admin.Take(&original, "id=1").Error; e != nil && !errors.Is(e, gorm.ErrRecordNotFound) {
+				t.Fatal(e)
+			}
+			disabled := original
+			zero := int64(0)
+			disabled.Config.UserCeiling.Queued = &zero
+			must(admin.Save(&disabled).Error)
+			var rejection *capacity.Rejection
+			if _, e := b.admitRetainedResumeExecution(ctx, owner, keys, nativeKeys, cipher, parent, requestID); !errors.As(e, &rejection) || rejection.Code != "SubmissionDisabled" {
+				t.Fatalf("quota-disabled resume admission: %v", e)
+			}
+			must(admin.Take(&logical, "id = ?", ref.SessionID).Error)
+			must(admin.Take(&x, "id = ?", prepared).Error)
+			if logical.Status != model.Suspended || x.Status != model.ResumePending {
+				t.Fatal("quota failure changed lifecycle")
+			}
+			must(admin.Save(&original).Error)
+			type result struct {
+				id  uuid.UUID
+				err error
+			}
+			ch := make(chan result, 2)
+			for range 2 {
+				go func() {
+					id, e := b.admitRetainedResumeExecution(ctx, owner, keys, nativeKeys, cipher, parent, requestID)
+					ch <- result{id, e}
+				}()
+			}
+			a, both := <-ch, <-ch
+			successes := 0
+			for _, v := range []result{a, both} {
+				if v.err == nil {
+					if v.id != prepared {
+						t.Fatal("another admitted successor")
+					}
+					successes++
+				}
+			}
+			if successes != 1 {
+				t.Fatalf("admission count %d: %v / %v", successes, a.err, both.err)
+			}
+			var admission model.WorkspaceResumeAdmission
+			must(admin.Take(&admission, "execution_id = ?", prepared).Error)
+			if admission.PredecessorExecutionID != ref.ExecutionID || admission.SessionID != ref.SessionID || admission.OwnerID != scopePin.OwnerID || admission.TeamID != scopePin.TeamID || admission.PredecessorFence != ref.Fence || admission.Installation != ref.Binding || admission.CheckpointID != receipt.CheckpointID || admission.ExpiresMillis != first.r.ExpiresMillis || admission.AccessEpoch != intent.AccessEpoch {
+				t.Fatal("admission pin mismatch")
+			}
+			must(admin.Take(&logical, "id = ?", ref.SessionID).Error)
+			must(admin.Take(&x, "id = ?", prepared).Error)
+			if logical.Status != model.Queued || x.Status != model.Queued || x.StartedAt != nil || x.FinishedAt != nil {
+				t.Fatal("not atomically queued")
+			}
+			for _, table := range []any{&model.WorkerLease{}, &model.InteractiveRuntimeGrant{}, &model.ExecutionUsage{}} {
+				must(admin.Model(table).Where("session_id = ?", ref.SessionID).Count(&count).Error)
+				if count != 1 {
+					t.Fatalf("admission allocated capability or capacity for %T", table)
+				}
+			}
+			must(admin.Model(&model.WorkspaceResumeAdmission{}).Where("session_id = ?", ref.SessionID).Count(&count).Error)
+			if count != 1 {
+				t.Fatal("multiple admission records")
+			}
+			if e := b.db.Model(&model.WorkspaceResumeAdmission{}).Where("execution_id = ?", prepared).Update("expires_millis", admission.ExpiresMillis+1).Error; e == nil {
+				t.Fatal("control amended admission")
+			}
+			return
+		}
+		admitted, e := b.admitRetainedResumeExecution(ctx, owner, keys, nativeKeys, cipher, parent, requestID)
+		must(e)
+		if admitted != prepared {
+			t.Fatal("wrong admitted successor")
 		}
 		// A migration-owner fixture can simulate the exact successor's
 		// claimed starting lease and positively admitted synthetic stage

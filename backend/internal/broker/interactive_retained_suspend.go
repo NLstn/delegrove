@@ -218,3 +218,49 @@ func (b *Broker) prepareRetainedResumeExecution(ctx context.Context, owner inter
 	}
 	return out, nil
 }
+
+// admitRetainedResumeExecution is only available to the disposable private
+// control implementation. It reopens both retained candidates and rechecks
+// the current owner, environment, model and GitHub source before atomically
+// queuing the prepared successor. It does not claim capacity or issue a grant.
+// A duplicate after the transaction commits cannot create another successor;
+// the caller should observe the current logical session status on retry.
+func (b *Broker) admitRetainedResumeExecution(ctx context.Context, owner interactiveOwnerProof, keys *runtimegrant.RuntimeCapabilityKeyring, nativeKeys *interactive.Keyring, cipher *artifact.WorkspaceCheckpointCipher, parent string, requestID uuid.UUID) (uuid.UUID, error) {
+	if b == nil || b.db == nil || b.db.Dialector.Name() != "postgres" || requestID == uuid.Nil {
+		return uuid.Nil, ErrDenied
+	}
+	var out uuid.UUID
+	var rejection *capacity.Rejection
+	_, e := b.withRetainedSuspension(ctx, owner, keys, nativeKeys, cipher, parent, func(tx *gorm.DB, current retainedSuspensionEvidence) error {
+		existing, err := nativeKeys.ExistingResumeInTransaction(tx, current.native, current.proof, requestID, current.source.modelPin, current.source.pin.Binding.AccessEpoch)
+		if err != nil {
+			return ErrDenied
+		}
+		var intent model.InteractiveResumeIntent
+		if tx.Take(&intent, "predecessor_execution_id = ? AND request_id = ? AND successor_execution_id = ?", owner.scope.ExecutionID, requestID, existing.SuccessorExecutionID).Error != nil {
+			return ErrDenied
+		}
+		if err := capacity.CheckResumeAdmission(tx, owner.scope.SessionID, current.source.source.scope); err != nil {
+			if errors.As(err, &rejection) {
+				return ErrConflict
+			}
+			return ErrUnavailable
+		}
+		var result string
+		if tx.Raw("SELECT admit_interactive_resume_execution(?,?,?)::text", owner.scope.ExecutionID, requestID, intent.IntentTag).Scan(&result).Error != nil {
+			return ErrDenied
+		}
+		out, err = uuid.Parse(result)
+		if err != nil || out != existing.SuccessorExecutionID {
+			return ErrDenied
+		}
+		return model.Event(tx, owner.scope.SessionID, out, "status", "Resume queued; waiting for authorized runner capacity")
+	})
+	if e != nil {
+		if rejection != nil {
+			return uuid.Nil, rejection
+		}
+		return uuid.Nil, e
+	}
+	return out, nil
+}

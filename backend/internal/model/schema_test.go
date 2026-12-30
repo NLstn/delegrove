@@ -786,6 +786,29 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 		t.Fatal("plan binding exposed through PUBLIC", e)
 	}
 
+	if e := db.Exec("DROP FUNCTION admit_interactive_resume_execution(uuid,uuid,text)").Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Migrator().DropTable(&WorkspaceResumeAdmission{}); e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=27 WHERE id=1").Error; e != nil || RequireManagedSchema(db) == nil {
+		t.Fatal("old schema accepted without admission", e)
+	}
+	for range 2 {
+		if e := MigrateManaged(db); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var admissions int64
+	if e := db.Model(&WorkspaceResumeAdmission{}).Count(&admissions).Error; e != nil || admissions != 0 {
+		t.Fatal("migration manufactured resume admission", e)
+	}
+	var publicAdmission bool
+	if e := db.Raw("SELECT has_any_column_privilege(?, 'workspace_resume_admissions', 'SELECT,INSERT,UPDATE,REFERENCES') OR has_function_privilege(?, 'admit_interactive_resume_execution(uuid,uuid,text)', 'EXECUTE')", reader, reader).Scan(&publicAdmission).Error; e != nil || publicAdmission {
+		t.Fatal("resume admission exposed to PUBLIC", e)
+	}
+
 	if CheckManagedRuntimeRole(db) == nil {
 		t.Fatal("migration owner accepted as runtime")
 	}
