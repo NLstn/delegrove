@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/artifact"
+	wire "github.com/nlstn/delegrove/backend/internal/interactivewire"
 	"github.com/nlstn/delegrove/backend/internal/runtimegrant"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
@@ -120,4 +121,66 @@ func TestPrivateInteractiveInstallationSeparation(t *testing.T) {
 			t.Fatal("non-interactive certificate reached runtime")
 		}
 	}
+	// Optional fourth listener is purpose-separated, only after the
+	// restricted management projection grant has explicitly been made.
+	controlDB, role := processControlDB(t, f.f.db)
+	private, e := newBroker(controlDB, b.vault, b.policy, b.http.Transport)
+	combinedMust(t, e)
+	private.github = b.github
+	managementCA := makeWorkloadCA(t)
+	mTLS, _ := workspaceControlTestIdentity(t)
+	withManagement := o
+	withManagement.OwnerManagement = &PrivateOwnerManagement{Listener: PrivateListener{"127.0.0.1:9445", mTLS}, ClientCA: managementCA.cert, DatabaseRole: role}
+	managedServices := services
+	managedServices.Broker = private
+	if _, e := NewPrivateInteractiveServers(managedServices, withManagement); e == nil {
+		t.Fatal("management listener started without dedicated login projection")
+	}
+	combinedMust(t, f.f.db.Exec("GRANT SELECT ON management_login_sessions TO "+role).Error)
+	four, e := NewPrivateInteractiveServers(managedServices, withManagement)
+	combinedMust(t, e)
+	if len(four) != 4 || !four[3].TLSConfig.ClientCAs.Equal(managementCA.pool) {
+		t.Fatal("management listener has wrong or shared trust")
+	}
+	for _, bad := range []func(*PrivateOwnerManagement){
+		func(x *PrivateOwnerManagement) { x.ClientCA = controller.cert },
+		func(x *PrivateOwnerManagement) { x.ClientCA = dedicated.cert },
+		func(x *PrivateOwnerManagement) { x.Listener.Address = o.Runtime.Address },
+		func(x *PrivateOwnerManagement) { x.Listener.TLS = o.Transfer.TLS },
+		func(x *PrivateOwnerManagement) { x.DatabaseRole = "wrong_role" },
+		func(x *PrivateOwnerManagement) { x.Listener.Address = "0.0.0.0:9445" },
+	} {
+		m := *withManagement.OwnerManagement
+		bad(&m)
+		changed := withManagement
+		changed.OwnerManagement = &m
+		if _, e = NewPrivateInteractiveServers(managedServices, changed); e == nil {
+			t.Fatal("ambiguous management authority accepted")
+		}
+	}
+	mServer := serve(four[3])
+	mCred := managementTestIdentity(t, managementCA, binding)
+	mClient := inferenceClient(t, mServer, mCred)
+	for _, path := range []string{"/v1/models", "/internal/workloads/provision", "/odata/Sessions", wire.ClaimPath} {
+		request(mClient, mServer.URL, path, 400)
+	}
+	for _, cred := range []tls.Certificate{controllerCred, mCred} {
+		// In either direction, a purpose-specific certificate must fail
+		// TLS before accessing the other listener.
+		target := mServer
+		if bytes.Equal(cred.Certificate[0], mCred.Certificate[0]) {
+			target = r
+		}
+		roots := x509.NewCertPool()
+		roots.AddCert(target.Certificate())
+		tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{cred}, MinVersion: tls.VersionTLS12}}
+		client := &http.Client{Transport: tr}
+		resp, e := client.Post(target.URL+"/internal/management/v1/replay", "application/json", strings.NewReader("{}"))
+		tr.CloseIdleConnections()
+		if e == nil {
+			resp.Body.Close()
+			t.Fatal("cross-purpose certificate authorized by TLS")
+		}
+	}
+
 }
