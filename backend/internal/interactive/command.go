@@ -115,6 +115,20 @@ type InitialMessageGuard func(*gorm.DB) (Scope, string, error)
 func InitialMessageID(scope Scope) uuid.UUID {
 	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("delegrove/initial-message/v1/"+scope.SessionID.String()+"/"+scope.ExecutionID.String()+"/"+scope.OwnerID.String()+"/"+scope.TeamID.String()+"/"+fmt.Sprint(scope.Fence)))
 }
+
+// CheckOwnerInitialAdmission is used only by the authenticated owner
+// management path under the journal transaction, before new activity.
+func CheckOwnerInitialAdmission(tx *gorm.DB, scope Scope) error {
+	if tx == nil || !scope.valid() {
+		return ErrDenied
+	}
+	row, err := commandLookup(tx, scope, InitialMessageID(scope))
+	if err != nil || !validCommand(row) || commandScope(row) != scope || row.Kind != messageKind || row.Sequence != 1 || row.State != "acknowledged" || row.AcknowledgedMillis <= 0 {
+		return ErrDenied
+	}
+	return nil
+}
+
 func (j *Journal) AdmitInitialMessage(ctx context.Context, guard InitialMessageGuard) (MessageStatus, error) {
 	if guard == nil {
 		return MessageStatus{}, ErrDenied
