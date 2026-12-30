@@ -54,6 +54,16 @@ capabilities:
 {{- $keyring := required "protected result keyring Secret required" .Values.results.keyringSecretRef -}}
 {{- if or (eq $keyring $migration) (eq $keyring $api) (eq $keyring $oidc) (eq $keyring .Values.database.workerSecretRef) (eq $keyring .Values.broker.vaultTokenSecretRef) (eq $keyring .Values.ingress.tlsSecretRef) }}{{ fail "result keyring must use a separate Secret" }}{{ end -}}
 {{- end -}}
+{{- $management := .Values.ownerManagement -}}
+{{- if $management.enabled -}}
+{{- if or (not .Values.api.enabled) (not $management.binding) (not $management.serviceIP) (not $management.clientSecretRef) (not $management.controlNamespace) (not $management.controlRelease) (not (hasPrefix "delegrove-trusted-" $management.controlNamespace)) (eq $management.controlNamespace .Release.Namespace) (hasPrefix "kube-" .Release.Namespace) (hasPrefix "delegrove-sandbox-" .Release.Namespace) (hasPrefix "delegrove-workspace-control-" .Release.Namespace) (not (regexMatch "^(10\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|192\\.168\\.)" $management.serviceIP)) }}{{ fail "explicit private owner management Service, installation binding, API and distinct trusted control identity required" }}{{ end -}}
+{{- $client := $management.clientSecretRef -}}
+{{- if or (eq $client $migration) (eq $client $api) (eq $client $oidc) (eq $client .Values.database.workerSecretRef) (eq $client .Values.broker.vaultTokenSecretRef) (eq $client .Values.results.keyringSecretRef) (eq $client .Values.ingress.tlsSecretRef) }}{{ fail "owner management must use a separate API-only client TLS Secret" }}{{ end -}}
+{{- range concat .Values.database.egress .Values.apiEgress -}}
+{{- if eq (int .port) 9445 }}{{ fail "owner management egress must use only the exact private control pod selector" }}{{ end -}}
+{{- end -}}
+{{- else if or $management.binding $management.serviceIP $management.clientSecretRef $management.controlNamespace $management.controlRelease }}{{ fail "disabled owner management must not name an installation, Secret or control identity" }}
+{{- end -}}
 {{- end -}}
 {{- define "delegrove.dbEnv" -}}
 - name: DATABASE_URL
