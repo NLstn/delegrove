@@ -72,7 +72,7 @@ func installedAPIRole(t *testing.T, admin *gorm.DB, migrationDSN string) string 
 	for _, stmt := range []string{"GRANT USAGE ON SCHEMA " + schema + " TO " + role,
 		"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA " + schema + " TO " + role,
 		"REVOKE INSERT, UPDATE, DELETE ON schema_revisions FROM " + role,
-		"REVOKE ALL ON interactive_cursors, interactive_events, interactive_commands, interactive_permissions, interactive_runtime_grants, interactive_native_sessions, interactive_finishes, interactive_finish_proofs FROM " + role,
+		"REVOKE ALL ON management_login_sessions, interactive_cursors, interactive_events, interactive_commands, interactive_permissions, interactive_runtime_grants, interactive_native_sessions, interactive_finishes, interactive_finish_proofs FROM " + role,
 		"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA " + schema + " TO " + role} {
 		combinedMust(t, admin.Exec(stmt).Error)
 	}
@@ -85,6 +85,12 @@ func installedAPIRole(t *testing.T, admin *gorm.DB, migrationDSN string) string 
 	pool, e := db.DB()
 	combinedMust(t, e)
 	defer pool.Close()
+	combinedMust(t, model.CheckManagedManagementRole(db))
+	combinedMust(t, admin.Exec("GRANT SELECT ON management_login_sessions TO "+role).Error)
+	if model.CheckManagedManagementRole(db) == nil {
+		t.Fatal("management API accepted private login projection access")
+	}
+	combinedMust(t, admin.Exec("REVOKE SELECT ON management_login_sessions FROM "+role).Error)
 	combinedMust(t, model.CheckManagedManagementRole(db))
 	return dsn.String()
 }
@@ -235,7 +241,43 @@ func TestInstalledAPIChartValues(t *testing.T) {
 	t.Log("Exact installed API values render in migration-only and API modes with unchanged TCP host egress.")
 }
 
-func startInstalledAPI(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, trustedNS, kubeconfig, kubeContext, helm, image string, providers *installedProviders, f *githubBrokerFixture, key []byte, upstreamEgress []map[string]any) *installedAPI {
+const installedManagementDisabled = "api.enabled=false,results.enabled=false,ownerManagement.enabled=false,ownerManagement.binding=,ownerManagement.serviceIP=,ownerManagement.clientSecretRef=,ownerManagement.controlNamespace=,ownerManagement.controlRelease="
+
+func installedManagementAPIValues(binding, serviceIP, trustedNS string) map[string]any {
+	return map[string]any{"enabled": true, "binding": binding, "serviceIP": serviceIP, "clientSecretRef": "management-client", "controlNamespace": trustedNS, "controlRelease": "installed-pilot"}
+}
+
+func TestInstalledManagementAPIChartValues(t *testing.T) {
+	helm := os.Getenv("DELEGROVE_WORKSPACE_LIVE_HELM")
+	if helm == "" {
+		t.Skip("requires checksum-verified local Helm")
+	}
+	image := "registry.example.test:5000/delegrove-platform@sha256:" + strings.Repeat("a", 64)
+	v, e := installedAPIChartValues(image, "https://172.18.0.1:12345", "https://172.18.0.1:8200", "172.18.0.2", []map[string]any{{"cidr": installedGitHubIP + "/32", "port": 443, "protocol": "TCP"}})
+	combinedMust(t, e)
+	v["ownerManagement"] = installedManagementAPIValues("sha256:"+strings.Repeat("b", 64), installedManagementIP, "delegrove-trusted-installed-fixture")
+	raw, e := json.Marshal(v)
+	combinedMust(t, e)
+	p := filepath.Join(t.TempDir(), "values.json")
+	combinedMust(t, os.WriteFile(p, raw, 0600))
+	chart, e := filepath.Abs("../../../deploy/helm/delegrove")
+	combinedMust(t, e)
+	for _, mode := range []bool{false, true} {
+		args := []string{"template", "installed-api", chart, "-n", "delegrove-api-installed-fixture", "-f", p}
+		if !mode {
+			args = append(args, "--set", installedManagementDisabled)
+		}
+		raw, e := exec.CommandContext(t.Context(), helm, args...).CombinedOutput()
+		if e != nil {
+			t.Fatalf("installed management chart render failed: %v: %s", e, raw)
+		}
+		if bytes.Contains(raw, []byte("OWNER_MANAGEMENT_ORIGIN")) != mode || bytes.Contains(raw, []byte("port: 9445")) != mode {
+			t.Fatal("management unexpectedly enabled/disabled in exact fixture values")
+		}
+	}
+}
+
+func startInstalledAPI(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, trustedNS, kubeconfig, kubeContext, helm, image string, providers *installedProviders, f *githubBrokerFixture, key []byte, upstreamEgress []map[string]any, management *installedManagementFixture) *installedAPI {
 	t.Helper()
 	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" || !strings.HasPrefix(trustedNS, "delegrove-trusted-installed-") || providers.oidc == nil || providers.migrationDSN == "" {
 		t.Fatal("not an installed API qualification")
@@ -268,6 +310,18 @@ func startInstalledAPI(t *testing.T, ctx context.Context, admin *kubernetes.Clie
 	combinedMust(t, e)
 	values, e := installedAPIChartValues(image, providers.oidc.server.URL, providers.vaultEndpoint.URL, os.Getenv("DELEGROVE_WORKSPACE_LIVE_PG_IP"), upstreamEgress)
 	combinedMust(t, e)
+	if management != nil {
+		if management.apiNamespace != ns {
+			t.Fatal("wrong management API namespace")
+		}
+		installedFixtureSecret(t, ctx, admin, ns, "management-client", management.clientFiles)
+		values["ownerManagement"] = installedManagementAPIValues(management.binding, management.serviceIP, trustedNS)
+	}
+	migrationOverrides := "api.enabled=false,results.enabled=false"
+	if management != nil {
+		migrationOverrides = installedManagementDisabled
+	}
+
 	raw, e := json.Marshal(values)
 	combinedMust(t, e)
 	vfile := filepath.Join(t.TempDir(), "values.json")
@@ -275,8 +329,8 @@ func startInstalledAPI(t *testing.T, ctx context.Context, admin *kubernetes.Clie
 	chart, e := filepath.Abs("../../../deploy/helm/delegrove")
 	combinedMust(t, e)
 	// Validate the exact dynamic values in both chart modes before installing.
-	for _, args := range [][]string{{"--set", "api.enabled=false,results.enabled=false"}, nil} {
-		cmd := exec.CommandContext(ctx, helm, append([]string{"template", "installed-api", chart, "-f", vfile}, args...)...)
+	for _, args := range [][]string{{"--set", migrationOverrides}, nil} {
+		cmd := exec.CommandContext(ctx, helm, append([]string{"template", "installed-api", chart, "-n", ns, "-f", vfile}, args...)...)
 		if _, e := cmd.Output(); e != nil {
 			// Template values contain only synthetic destinations and Secret
 			// names. The chart does not contain any Secret values.
@@ -327,7 +381,7 @@ func startInstalledAPI(t *testing.T, ctx context.Context, admin *kubernetes.Clie
 			t.Error("installed API chart cleanup failed")
 		}
 	})
-	combinedMust(t, helmRun(ctx, "upgrade", "--install", "installed-api", chart, "-f", vfile, "--set", "api.enabled=false,results.enabled=false", "--wait", "--wait-for-jobs", "--timeout", "5m"))
+	combinedMust(t, helmRun(ctx, "upgrade", "--install", "installed-api", chart, "-f", vfile, "--set", migrationOverrides, "--wait", "--wait-for-jobs", "--timeout", "5m"))
 	combinedMust(t, helmRun(ctx, "upgrade", "installed-api", chart, "-f", vfile, "--wait", "--wait-for-jobs", "--timeout", "5m"))
 	// Ensure no public ingress or demo worker is deployed by this fixture.
 	workers, e := admin.AppsV1().Deployments(ns).List(ctx, meta.ListOptions{LabelSelector: "app.kubernetes.io/component=worker"})
@@ -363,7 +417,11 @@ func startInstalledAPI(t *testing.T, ctx context.Context, admin *kubernetes.Clie
 			}
 		}
 	}()
-	api := &installedAPI{client: &http.Client{Timeout: 25 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	timeout := 25 * time.Second
+	if management != nil {
+		timeout = 100 * time.Second
+	}
+	api := &installedAPI{client: &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	select {
 	case api.base = <-address:
 	case <-time.After(30 * time.Second):
@@ -391,6 +449,16 @@ func (a *installedAPI) request(t *testing.T, method, path string, cookie *http.C
 
 func (a *installedAPI) requestBody(t *testing.T, method, path string, cookie *http.Cookie, team uuid.UUID, body []byte, want int) ([]byte, *http.Response) {
 	t.Helper()
+	data, res := a.requestRaw(t, method, path, cookie, team, body)
+	if res.StatusCode != want {
+		t.Fatalf("installed API %s returned %d, want %d", method, res.StatusCode, want)
+	}
+	return data, res
+}
+
+func (a *installedAPI) requestRaw(t *testing.T, method, path string, cookie *http.Cookie, team uuid.UUID, body []byte) ([]byte, *http.Response) {
+
+	t.Helper()
 	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") {
 		t.Fatal("not a local installed API path")
 	}
@@ -414,9 +482,6 @@ func (a *installedAPI) requestBody(t *testing.T, method, path string, cookie *ht
 	// Synthetic fixtures are bounded; never dump response bodies/cookies.
 	data, e := io.ReadAll(io.LimitReader(res.Body, 4<<20))
 	combinedMust(t, e)
-	if res.StatusCode != want {
-		t.Fatalf("installed API %s returned %d, want %d", method, res.StatusCode, want)
-	}
 	return data, res
 }
 
@@ -554,7 +619,9 @@ func (a *installedAPI) logout(t *testing.T, second liveTeamCase) {
 // Exercise the exact server executable and managed migration/API roles on
 // loopback without a cluster. Hosted CI separately verifies the Helm topology,
 // real OpenBao and actual collected artifact downloads.
-func TestInstalledAPIIdentityLocal(t *testing.T) {
+func TestInstalledAPIIdentityLocal(t *testing.T)           { testInstalledAPIIdentityLocal(t, false) }
+func TestInstalledManagementAPIIdentityLocal(t *testing.T) { testInstalledAPIIdentityLocal(t, true) }
+func testInstalledAPIIdentityLocal(t *testing.T, managementEnabled bool) {
 	binary := os.Getenv("DELEGROVE_TEST_INSTALLED_API_BINARY")
 	if binary == "" || os.Getenv("DELEGROVE_TEST_POSTGRES") == "" {
 		t.Skip("requires disposable PostgreSQL and locally built server")
@@ -570,7 +637,7 @@ func TestInstalledAPIIdentityLocal(t *testing.T) {
 	base := makeBrokerFixtureWithDB(t, nil, db, oidc.server.URL)
 	// Match the hosted installation order: controller grants and managed
 	// schema recheck precede the separately installed API migration.
-	_, _, _ = processControlDBWithDSN(t, db)
+	control, controlRole, _ := processControlDBWithDSN(t, db)
 	_ = processRole(t, db)
 	apiDSN := installedAPIRole(t, db, migrationDSN)
 	// Same actual executable migration entry point, restricted owner, no
@@ -599,6 +666,12 @@ func TestInstalledAPIIdentityLocal(t *testing.T) {
 	combinedMust(t, listener.Close())
 	cmd := exec.CommandContext(ctx, binary)
 	cmd.Env = []string{"DATABASE_URL=" + apiDSN, "SCHEMA_MANAGED_EXTERNALLY=1", "RUNNER_MODE=demo", "LISTEN_ADDR=" + addr, "OIDC_ISSUER_URL=" + oidc.server.URL, "OIDC_CLIENT_ID=" + installedOIDCClient, "OIDC_CLIENT_SECRET=" + oidc.secret, "OIDC_ALLOWED_EMAILS=alice@example.test,bob@example.test", "PUBLIC_ORIGIN=" + installedPublicOrigin, "SSL_CERT_FILE=" + ca, "FRONTEND_DIR=" + dir}
+	var management *compiledManagementFixture
+	if managementEnabled {
+		management = setupCompiledManagementFixture(t, db, control, controlRole, base.alice, dir)
+		cmd.Env = append(cmd.Env, management.env...)
+	}
+
 	logfile, e := os.OpenFile(filepath.Join(dir, "server.log"), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
 	combinedMust(t, e)
 	defer logfile.Close()
@@ -639,5 +712,11 @@ func TestInstalledAPIIdentityLocal(t *testing.T) {
 		a.requestBody(t, "POST", path+"/Delegrove.Cancel", own, c.Scope.Team, []byte("{}"), 204)
 		a.request(t, "GET", path, nil, c.Scope.Team, 401)
 	}
+	if management != nil {
+		management.verify(t, a, db, base.alice, base.bob, alice)
+	} else {
+		a.request(t, "GET", "/interactive/sessions/"+uuid.NewString()+"/executions/"+uuid.NewString()+"/replay", a.alice, base.alice.Team, 404)
+	}
+
 	a.logout(t, liveTeamCase{Scope: base.bob, Ref: workspace.Ref{ExecutionID: uuid.New()}})
 }
