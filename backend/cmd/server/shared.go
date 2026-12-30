@@ -123,7 +123,11 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 		artifactHandler.ServeHTTP(w, r.WithContext(work))
 	}))
 	if ownerManagement != nil {
-		managementHandler, e := service.InteractiveOwnerHandler(managementBinding, ownerManagement)
+		factory := service.InteractiveOwnerHandler
+		if os.Getenv(managementRestorableEnv) == "1" {
+			factory = service.RestorableInteractiveOwnerHandler
+		}
+		managementHandler, e := factory(managementBinding, ownerManagement)
 		if e != nil {
 			_ = frontend.Close()
 			return nil, nil, e

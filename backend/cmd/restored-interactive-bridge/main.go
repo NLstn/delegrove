@@ -21,8 +21,8 @@ import (
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if run(ctx) != nil {
-		log.Fatal("private restored interactive bridge could not continue")
+	if e := run(ctx); e != nil {
+		log.Fatal("private restored interactive bridge failed code=" + runner.RestoredRuntimeFailureCode(e))
 	}
 }
 func run(ctx context.Context) error {

@@ -20,8 +20,8 @@ func main() {
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, 600*time.Second)
 	defer cancel()
-	if run(ctx) != nil {
-		log.Fatal("private restored interactive agent stopped without successful completion")
+	if e := run(ctx); e != nil {
+		log.Fatal("private restored interactive agent failed code=" + runner.RestoredRuntimeFailureCode(e))
 	}
 }
 

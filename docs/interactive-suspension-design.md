@@ -1034,3 +1034,13 @@ workspace. A resumed task enters the fairness order at its new admission time;
 ordinary installations still cannot claim it. Invalid or expired provenance
 leaves a visible queue block and no lease or workload. This does not enable
 resume in an ordinary public deployment.
+
+The explicitly restorable private management listener accepts signed typed
+Suspend and Resume operations for the current authorized owner only. Suspend
+acknowledges the existing frozen quiet capture request without claiming that
+the workload stopped. Resume reopens the retained candidates once and commits
+reserve, prepare, current quota checks and queue admission in one transaction.
+It returns only the new execution ID and queued acknowledgement, not checkpoint
+identifiers, plaintext, source credentials or a live grant. A failed quota or
+source check creates no partial intent. The ordinary owner listener does not
+implement these operations. The browser-facing routes remain separately gated.

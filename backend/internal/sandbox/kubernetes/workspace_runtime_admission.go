@@ -52,10 +52,10 @@ func WorkspaceRuntimeAdmissionObjects(sandbox Policy, images WorkspaceRuntimeIma
 	return workspaceRuntimeAdmissionObjects(sandbox, images, template, controlNamespace, controlUID, probeNamespace, probeAccount, false)
 }
 
-// WorkspaceRestoredRuntimeAdmissionObjects describes the reserved future
+// WorkspaceRestoredRuntimeAdmissionObjects describes the explicitly reserved
 // private restored-capable installation. Ordinary and restored interactive
-// plans have distinct exact shape branches. No existing installer invokes
-// this constructor; enabling it alone provides no dispatch authority.
+// plans have distinct exact shape branches. The disposable installer calls
+// this only in restore-capable mode; it provides no dispatch authority.
 func WorkspaceRestoredRuntimeAdmissionObjects(sandbox Policy, images WorkspaceRuntimeImages, template WorkspacePlan, controlNamespace string, controlUID types.UID, probeNamespace, probeAccount string) ([]runtime.Object, error) {
 	if images.RunMode != env.WorkspaceInteractiveV1 {
 		return nil, ErrUncertain

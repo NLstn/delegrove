@@ -38,7 +38,7 @@ func setupManagementNativeFixture(t *testing.T, admin *gorm.DB, b *Broker, role,
 	combinedMust(t, e)
 	cipher, e := artifact.NewWorkspaceCheckpointCipher(artifact.ResultKeyring{Active: "result", Keys: map[string][]byte{"result": bytes.Repeat([]byte{39}, 32)}})
 	combinedMust(t, e)
-	handler, e := b.newResumeCapableManagementOwnerHandler(role, v, &resumeStageKeys{runtime: keys, native: journalKeys, workspace: cipher})
+	handler, e := b.newResumeCapableManagementOwnerHandler(role, v, &resumeStageKeys{runtime: keys, native: journalKeys, workspace: cipher}, t.TempDir())
 	combinedMust(t, e)
 	server := httptest.NewUnstartedServer(handler)
 	server.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: mgmt.pool}

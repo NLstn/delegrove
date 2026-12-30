@@ -270,7 +270,7 @@ func TestInstalledAPIChartValues(t *testing.T) {
 	t.Log("Exact installed API values render in migration-only and API modes with unchanged TCP host egress.")
 }
 
-const installedManagementDisabled = "api.enabled=false,results.enabled=false,ownerManagement.enabled=false,ownerManagement.binding=,ownerManagement.serviceIP=,ownerManagement.clientSecretRef=,ownerManagement.controlNamespace=,ownerManagement.controlRelease="
+const installedManagementDisabled = "api.enabled=false,results.enabled=false,ownerManagement.enabled=false,ownerManagement.restorable=false,ownerManagement.binding=,ownerManagement.serviceIP=,ownerManagement.clientSecretRef=,ownerManagement.controlNamespace=,ownerManagement.controlRelease="
 
 func installedManagementAPIValues(binding, serviceIP, trustedNS string) map[string]any {
 	return map[string]any{"enabled": true, "binding": binding, "serviceIP": serviceIP, "clientSecretRef": "management-client", "controlNamespace": trustedNS, "controlRelease": "installed-pilot"}
@@ -292,7 +292,7 @@ func TestInstalledManagementAPIChartValues(t *testing.T) {
 	chart, e := filepath.Abs("../../../deploy/helm/delegrove")
 	combinedMust(t, e)
 	for _, mode := range []bool{false, true} {
-		args := []string{"template", "installed-api", chart, "-n", "delegrove-api-installed-fixture", "-f", p}
+		args := []string{"template", "installed-api", chart, "-n", "delegrove-api-installed-fixture", "-f", p, "--set", "ownerManagement.restorable=true"}
 		if !mode {
 			args = append(args, "--set", installedManagementDisabled)
 		}
@@ -300,7 +300,7 @@ func TestInstalledManagementAPIChartValues(t *testing.T) {
 		if e != nil {
 			t.Fatalf("installed management chart render failed: %v: %s", e, raw)
 		}
-		if bytes.Contains(raw, []byte("OWNER_MANAGEMENT_ORIGIN")) != mode || bytes.Contains(raw, []byte("port: 9445")) != mode {
+		if bytes.Contains(raw, []byte("OWNER_MANAGEMENT_ORIGIN")) != mode || bytes.Contains(raw, []byte("OWNER_MANAGEMENT_RESTORABLE")) != mode || bytes.Contains(raw, []byte("port: 9445")) != mode {
 			t.Fatal("management unexpectedly enabled/disabled in exact fixture values")
 		}
 	}
@@ -345,6 +345,9 @@ func startInstalledAPI(t *testing.T, ctx context.Context, admin *kubernetes.Clie
 		}
 		installedFixtureSecret(t, ctx, admin, ns, "management-client", management.clientFiles)
 		values["ownerManagement"] = installedManagementAPIValues(management.binding, management.serviceIP, trustedNS)
+		if management.restorable {
+			values["ownerManagement"].(map[string]any)["restorable"] = true
+		}
 	}
 	migrationOverrides := "api.enabled=false,results.enabled=false"
 	if management != nil {

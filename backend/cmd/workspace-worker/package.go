@@ -42,13 +42,20 @@ func preparePackage(source, parent, observations, controllerOrigin, gatewayNames
 		return errConfig
 	}
 	mode := ""
-	if len(expectedMode) > 1 {
+	if len(expectedMode) > 2 {
 		return errConfig
 	}
-	if len(expectedMode) == 1 {
+	if len(expectedMode) >= 1 {
 		mode = expectedMode[0]
 	}
 	if mode != "" && mode != env.WorkspaceInteractiveV1 || c.RunMode != mode {
+		return errConfig
+	}
+	flag := ""
+	if len(expectedMode) == 2 {
+		flag = expectedMode[1]
+	}
+	if (flag != "" && flag != "1") || c.RestoredInteractive != (flag == "1") {
 		return errConfig
 	}
 	if e = c.validate(); e != nil {

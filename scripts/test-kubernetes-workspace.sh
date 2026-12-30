@@ -548,8 +548,9 @@ if [[ "$fixture_mode" == interactive ]]; then
   "$DELEGROVE_WORKSPACE_LIVE_CHROME" --version
   node --version
   export DELEGROVE_WORKSPACE_LIVE_INTERACTIVE=1
+  export DELEGROVE_WORKSPACE_LIVE_RESTORABLE=1
   go test -v ./internal/broker -run '^TestWorkspaceLiveInstalledInteractive$' -count=1 -timeout=29m
-  expected_receipts=11
+  expected_receipts=19
 else
   go test -v ./internal/broker -run '^TestWorkspaceLiveInstalledPilot$' -count=1 -timeout=29m
   expected_receipts=14
@@ -564,7 +565,7 @@ while read -r container; do
 done < "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS"
 kill -0 "$pid_observer"
 if [[ "$fixture_mode" == interactive ]]; then
-  echo "Verified actual chart-installed interactive two-team sessions and eleven exact runsc IDs, including active revocation"
+  echo "Verified actual chart-installed interactive two-team sessions, native suspend/resume and nineteen exact runsc IDs, including active revocation"
 else
   echo "Verified actual chart-installed two-team sessions and fourteen exact runsc IDs including active revocation and installed worker loss"
 fi

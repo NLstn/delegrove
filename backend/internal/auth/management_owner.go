@@ -26,7 +26,15 @@ func (s *Service) InteractiveOwnerHandler(binding string, client *mw.Client) (ht
 	return s.interactiveOwnerHandler(binding, client, newOwnerStreamGate(ownerStreamPoll, ownerStreamLifetime))
 }
 
+// RestorableInteractiveOwnerHandler is an explicit disposable installation
+// adapter. The ordinary server never mounts these additional operations.
+func (s *Service) RestorableInteractiveOwnerHandler(binding string, client *mw.Client) (http.Handler, error) {
+	return s.interactiveOwnerHandlerWithResume(binding, client, newOwnerStreamGate(ownerStreamPoll, ownerStreamLifetime), true)
+}
 func (s *Service) interactiveOwnerHandler(binding string, client *mw.Client, stream *ownerStreamGate) (http.Handler, error) {
+	return s.interactiveOwnerHandlerWithResume(binding, client, stream, false)
+}
+func (s *Service) interactiveOwnerHandlerWithResume(binding string, client *mw.Client, stream *ownerStreamGate, restorable bool) (http.Handler, error) {
 	if s == nil || client == nil || stream == nil || !model.ValidExecutionBinding(binding) {
 		return nil, mw.ErrInvalid
 	}
@@ -46,14 +54,22 @@ func (s *Service) interactiveOwnerHandler(binding string, client *mw.Client, str
 			s.handleManagementOwner(w, r, binding, client, rule.path)
 		})
 	}
-	mux.HandleFunc("GET /interactive/sessions/{session}/availability", func(w http.ResponseWriter, r *http.Request) { s.managementAvailability(w, r, binding) })
+	if restorable {
+		mux.HandleFunc("POST /interactive/sessions/{session}/executions/{execution}/suspend", func(w http.ResponseWriter, r *http.Request) {
+			s.handleManagementOwner(w, r, binding, client, mw.SuspendPath)
+		})
+		mux.HandleFunc("POST /interactive/sessions/{session}/executions/{execution}/resume", func(w http.ResponseWriter, r *http.Request) {
+			s.handleManagementOwner(w, r, binding, client, mw.ResumePath)
+		})
+	}
+	mux.HandleFunc("GET /interactive/sessions/{session}/availability", func(w http.ResponseWriter, r *http.Request) { s.managementAvailability(w, r, binding, restorable) })
 
 	return s.Tasks(mux), nil
 }
 
 // Availability is a local, inexpensive routing discovery only. It never
 // reads a journal, calls a source provider, or grants access to output.
-func (s *Service) managementAvailability(w http.ResponseWriter, r *http.Request, binding string) {
+func (s *Service) managementAvailability(w http.ResponseWriter, r *http.Request, binding string, restorable bool) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -70,6 +86,8 @@ func (s *Service) managementAvailability(w http.ResponseWriter, r *http.Request,
 	type availability struct {
 		Available   bool       `json:"available"`
 		ExecutionID *uuid.UUID `json:"executionId,omitempty"`
+		CanSuspend  bool       `json:"canSuspend,omitempty"`
+		CanResume   bool       `json:"canResume,omitempty"`
 	}
 	var out availability
 	e = s.db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
@@ -77,7 +95,7 @@ func (s *Service) managementAvailability(w http.ResponseWriter, r *http.Request,
 			return interactive.ErrDenied
 		}
 		var session model.Session
-		if e := o.Rows(tx).Select("id", "owner_id", "team_id", "execution_adapter", "execution_binding", "runner_mode").Take(&session, "id = ?", id).Error; e != nil {
+		if e := o.Rows(tx).Select("id", "owner_id", "team_id", "execution_adapter", "execution_binding", "runner_mode", "status").Take(&session, "id = ?", id).Error; e != nil {
 			return interactive.ErrDenied
 		}
 		if session.ExecutionAdapter != model.WorkspaceAdapter || session.ExecutionBinding != binding || session.RunnerMode != "shared" {
@@ -86,7 +104,7 @@ func (s *Service) managementAvailability(w http.ResponseWriter, r *http.Request,
 		// Choose only the latest scoped execution. Never fall back to an
 		// older retained workspace when a new execution exists.
 		var ex model.Execution
-		e := o.Rows(tx).Select("id", "session_id", "owner_id", "team_id").Where("session_id = ?", id).Order("created_at desc, id desc").Take(&ex).Error
+		e := o.Rows(tx).Select("id", "session_id", "owner_id", "team_id", "status").Where("session_id = ?", id).Order("created_at desc, id desc").Take(&ex).Error
 		if errors.Is(e, gorm.ErrRecordNotFound) {
 			return nil
 		}
@@ -105,6 +123,18 @@ func (s *Service) managementAvailability(w http.ResponseWriter, r *http.Request,
 			return nil
 		}
 		out = availability{Available: true, ExecutionID: &ex.ID}
+		if restorable {
+			// Only the first interactive segment can currently suspend/resume.
+			// These are UI routing hints, not retained source/authorization proof.
+			var count int64
+			if e := o.Rows(tx.Model(&model.Execution{})).Where("session_id = ?", id).Count(&count).Error; e != nil {
+				return interactive.ErrUnavailable
+			}
+			if count == 1 {
+				out.CanSuspend = session.Status == model.Running && ex.Status == model.Running
+				out.CanResume = session.Status == model.Suspended && ex.Status == model.Suspended
+			}
+		}
 		return nil
 	})
 	if e != nil {
@@ -263,6 +293,18 @@ func (s *Service) handleManagementOwner(w http.ResponseWriter, r *http.Request, 
 				payload = mw.MessageRequest{ID: u, Text: text}
 			}
 		}
+	case mw.ResumePath:
+		var fields map[string]json.RawMessage
+		fields, e = browserObject(w, r, "id")
+		if e == nil {
+			var raw string
+			raw, e = stringField(fields, "id")
+			if e == nil {
+				var id uuid.UUID
+				id, e = parseCanonicalID(raw)
+				payload = mw.IDRequest{ID: id}
+			}
+		}
 	case mw.MessageStatusPath, mw.ReadPermissionPath:
 		var id uuid.UUID
 		id, e = parseCanonicalID(r.PathValue("id"))
@@ -287,7 +329,7 @@ func (s *Service) handleManagementOwner(w http.ResponseWriter, r *http.Request, 
 				payload = mw.DecisionRequest{ID: command, PermissionID: permission, Decision: decision}
 			}
 		}
-	case mw.FinishPath:
+	case mw.FinishPath, mw.SuspendPath:
 		var fields map[string]json.RawMessage
 		fields, e = browserObject(w, r, "id", "readyId")
 		if e == nil {
@@ -345,7 +387,9 @@ func (s *Service) handleManagementOwner(w http.ResponseWriter, r *http.Request, 
 	case mw.MessageRequest:
 		out, e = c.Message(ctx, login, scope, p.ID, p.Text)
 	case mw.IDRequest:
-		if path == mw.MessageStatusPath {
+		if path == mw.ResumePath {
+			out, e = c.Resume(ctx, login, scope, p.ID)
+		} else if path == mw.MessageStatusPath {
 			out, e = c.MessageStatus(ctx, login, scope, p.ID)
 		} else {
 			out, e = c.Permission(ctx, login, scope, p.ID)
@@ -359,7 +403,11 @@ func (s *Service) handleManagementOwner(w http.ResponseWriter, r *http.Request, 
 	case mw.DecisionRequest:
 		out, e = c.DecidePermission(ctx, login, scope, p.PermissionID, p.ID, p.Decision)
 	case mw.FinishRequest:
-		out, e = c.Finish(ctx, login, scope, p.ReadyID, p.ID)
+		if path == mw.SuspendPath {
+			out, e = c.Suspend(ctx, login, scope, p.ReadyID, p.ID)
+		} else {
+			out, e = c.Finish(ctx, login, scope, p.ReadyID, p.ID)
+		}
 	default:
 		e = mw.ErrInvalid
 	}

@@ -18,6 +18,7 @@ export type ReplayItem = { sequence: number; kind: "assistant.completed"; text: 
 export type Replay = { replayFloor: number; lastSequence: number; gap: boolean; items: ReplayItem[] };
 export type Permission = { id: string; action: "read"; resources: string[] | null; expiresMillis: number; state: string; decisionId: string | null };
 export type MessageStatus = { id: string; sequence: number; state: string; expiresMillis: number };
+export type Availability = {executionId?: string; canSuspend: boolean; canResume: boolean};
 export type Finish = { readyId: string; requestId: string | null; state: "ready" | "requested" | "accepted"; expiresMillis: number };
 function permission(p: any, expected?: string): p is Permission {
   if (!object(p) || !id(p.id) || (expected && p.id !== expected) || p.action !== "read" || !integer(p.expiresMillis) || p.expiresMillis <= 0) return false;
@@ -115,13 +116,16 @@ export function interactiveClient(session: string, team: string, fetcher: typeof
     } catch { return invalid(); } finally { await reader.cancel().catch(() => {}); }
   };
   const status = (v: any, expected: string): MessageStatus => object(v) && v.id === expected && integer(v.sequence) && v.sequence > 0 && commandState(v.state) && integer(v.expiresMillis) && v.expiresMillis > 0 ? v : invalid();
+  const availabilityDetails = async (signal: AbortSignal): Promise<Availability> => {
+    const v = await request(root + "/availability", signal);
+    if (!object(v) || (v.canSuspend !== undefined && typeof v.canSuspend !== "boolean") || (v.canResume !== undefined && typeof v.canResume !== "boolean") || (v.canSuspend && v.canResume)) return invalid();
+    if (v.available === false && v.executionId === undefined && !v.canSuspend && !v.canResume) return {canSuspend:false,canResume:false};
+    if (v.available === true && id(v.executionId)) return {executionId:v.executionId,canSuspend:v.canSuspend===true,canResume:v.canResume===true};
+    return invalid();
+  };
   return {
-    async availability(signal: AbortSignal): Promise<string | undefined> {
-      const v = await request(root + "/availability", signal);
-      if (object(v) && v.available === false && v.executionId === undefined) return undefined;
-      if (object(v) && v.available === true && id(v.executionId)) return v.executionId;
-      return invalid();
-    },
+    availabilityDetails,
+    async availability(signal: AbortSignal): Promise<string | undefined> { return (await availabilityDetails(signal)).executionId; },
     async replay(execution: string, after: number, signal: AbortSignal): Promise<Replay> {
       if (!integer(after)) invalid();
       const v = await request(`${base(execution)}/replay?after=${after}`, signal);
@@ -159,6 +163,14 @@ export function interactiveClient(session: string, team: string, fetcher: typeof
     async finishStatus(execution: string, signal: AbortSignal): Promise<Finish | null> {
       const v = await request(base(execution) + "/finish", signal);
       return object(v) && (v.status === null || finish(v.status)) ? v.status : invalid();
+    },
+    async suspend(execution: string, readyId: string, command: string, signal: AbortSignal): Promise<void> {
+      const v = await request(base(execution)+"/suspend",signal,{id:required(command),readyId:required(readyId)});
+      if (!object(v) || v.id!==command || v.state!=="requested") invalid();
+    },
+    async resume(execution: string, command: string, signal: AbortSignal): Promise<string> {
+      const v = await request(base(execution)+"/resume",signal,{id:required(command)});
+      return object(v) && v.id===command && v.state==="queued" && id(v.executionId) && v.executionId!==execution ? v.executionId : invalid();
     },
     async finish(execution: string, readyId: string, command: string, signal: AbortSignal): Promise<Finish> {
       const v = await request(base(execution) + "/finish", signal, {id: required(command), readyId: required(readyId)});

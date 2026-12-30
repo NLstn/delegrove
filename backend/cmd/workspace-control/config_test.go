@@ -288,6 +288,27 @@ func TestControlExplicitInteractiveConfiguration(t *testing.T) {
 	}
 	configured := c
 	configured.OwnerManagement = &management
+	restored := configured
+	restored.RestoredInteractive = true
+	if e := restored.validate(); e != nil {
+		t.Fatal(e)
+	}
+	a, e := configured.runtimeAdmissionObjects()
+	must(t, e)
+	b, e := restored.runtimeAdmissionObjects()
+	must(t, e)
+	ordinaryJSON, e := json.Marshal(a)
+	must(t, e)
+	restoredJSON, e := json.Marshal(b)
+	must(t, e)
+	if bytes.Contains(ordinaryJSON, []byte("/restored-interactive-agent")) || !bytes.Contains(restoredJSON, []byte("/restored-interactive-agent")) {
+		t.Fatal("restored admission shape not independently pinned")
+	}
+	restored.OwnerManagement = nil
+	if restored.validate() == nil {
+		t.Fatal("restored mode without owner management accepted")
+	}
+
 	ms, e := configured.load()
 	must(t, e)
 	defer ms.clearKeys()

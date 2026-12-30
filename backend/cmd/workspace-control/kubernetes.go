@@ -191,7 +191,7 @@ func preflightClients(ctx context.Context, c config, s startup) (*kubernetes.Cli
 	if e != nil {
 		return nil, zero, nil, errKubernetes
 	}
-	runtimeExpected, e := kube.WorkspaceRuntimeAdmissionObjects(c.Sandbox, c.RuntimeImages, c.StorageTemplate, c.ControlNamespace, c.ControlNamespaceUID, c.ProbeAccount.Namespace, c.ProbeAccount.Name)
+	runtimeExpected, e := c.runtimeAdmissionObjects()
 	if e != nil {
 		return nil, zero, nil, errKubernetes
 	}
@@ -210,4 +210,16 @@ func preflightClients(ctx context.Context, c config, s startup) (*kubernetes.Cli
 		return nil, zero, nil, errKubernetes
 	}
 	return mgr, storage, checkAdmission, nil
+}
+
+// Render and live preflight use exactly the same explicit installation shape.
+// A restored-capable control refuses ordinary policies (and vice versa).
+func (c config) runtimeAdmissionObjects() ([]runtime.Object, error) {
+	if c.RestoredInteractive {
+		if c.OwnerManagement == nil {
+			return nil, invalid
+		}
+		return kube.WorkspaceRestoredRuntimeAdmissionObjects(c.Sandbox, c.RuntimeImages, c.StorageTemplate, c.ControlNamespace, c.ControlNamespaceUID, c.ProbeAccount.Namespace, c.ProbeAccount.Name)
+	}
+	return kube.WorkspaceRuntimeAdmissionObjects(c.Sandbox, c.RuntimeImages, c.StorageTemplate, c.ControlNamespace, c.ControlNamespaceUID, c.ProbeAccount.Namespace, c.ProbeAccount.Name)
 }

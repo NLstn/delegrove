@@ -111,10 +111,16 @@ func runInteractiveBridge(ctx context.Context, handler http.Handler, control *wi
 	go func() { defer close(stopped); _ = server.Serve(listener) }()
 	defer func() { _ = server.Close(); <-stopped }()
 	if e = WaitNativeReady(ctx, InteractiveReadyOrigin, digest, local); e != nil {
+		if restored {
+			return restoredFailure("bridge-local-ready", e)
+		}
 		return e
 	}
 	bridge, e := start(ctx)
 	if e != nil {
+		if restored {
+			return restoredFailure("bridge-start", e)
+		}
 		return e
 	}
 	if bridge == nil {
@@ -204,7 +210,7 @@ func runInteractiveBridge(ctx context.Context, handler http.Handler, control *wi
 				continue
 			}
 			if restored {
-				return e
+				return restoredFailure("bridge-loop-denied", e)
 			}
 			// A suspend reservation intentionally freezes ordinary
 			// admission. Only the exact authenticated capture and a
@@ -249,6 +255,9 @@ func runInteractiveBridge(ctx context.Context, handler http.Handler, control *wi
 			}
 			failures++
 			if failures >= 3 {
+				if restored {
+					return restoredFailure("bridge-loop", e)
+				}
 				return e
 			}
 		} else {

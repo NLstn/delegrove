@@ -164,3 +164,18 @@ assert len(ingress)==1 and ingress[0]['from']==[{'namespaceSelector':{'matchLabe
 assert '9445' not in str(policies['fixture-private-worker'])
 render('--set', 'agentRunMode=interactive-v1', '--set', 'control.textCatalogSecretRef=', *management, '--set', 'ownerManagement.apiNamespace=delegrove-gateways-fixture', success=False)
 render('--set', 'agentRunMode=interactive-v1', '--set', 'control.textCatalogSecretRef=', *management, '--set', 'ownerManagement.serviceIP=10.96.1.40', success=False)
+
+# Restore capability must be explicit, consistent across the two private
+# package preparations, and cannot be selected without owner management.
+render('--set','restorableInteractive=true',success=False)
+render('--set','agentRunMode=interactive-v1','--set','control.textCatalogSecretRef=','--set','restorableInteractive=true',success=False)
+restored=render('--set','agentRunMode=interactive-v1','--set','control.textCatalogSecretRef=',*management,'--set','restorableInteractive=true')
+for d in restored:
+    if d['kind']=='Deployment':
+        assert {'name':'DELEGROVE_WORKSPACE_RESTORABLE','value':'1'} in d['spec']['template']['spec']['initContainers'][0]['env']
+for d in with_management:
+    if d['kind']=='Deployment':
+        assert not any(e['name']=='DELEGROVE_WORKSPACE_RESTORABLE' for e in d['spec']['template']['spec']['initContainers'][0]['env'])
+assert [d for d in restored if d['kind']=='NetworkPolicy']==[d for d in with_management if d['kind']=='NetworkPolicy']
+control_only=render('--set','agentRunMode=interactive-v1','--set','control.textCatalogSecretRef=',*management,'--set','restorableInteractive=true','--set','worker.enabled=false')
+assert {d['spec']['template']['metadata']['labels']['app.kubernetes.io/component'] for d in control_only if d['kind']=='Deployment'}=={'control'}

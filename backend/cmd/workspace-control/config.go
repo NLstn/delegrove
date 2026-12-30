@@ -80,6 +80,9 @@ type config struct {
 	WorkspaceTextCatalogDir                                                      string
 	InteractiveCAFile, InteractiveKeyFile, InteractiveRuntimeKeyringFile         string
 	OwnerManagement                                                              *ownerManagementConfig
+	// RestoredInteractive requires an explicit disposable installation with
+	// matching admission objects and dedicated owner management. Default off.
+	RestoredInteractive bool `json:",omitempty"`
 }
 
 func boundedFile(path string, limit int64, secret bool) ([]byte, error) {
@@ -202,6 +205,9 @@ func (c config) validate() error {
 		required = append(required, c.WorkloadKeyFile)
 	}
 
+	if c.RestoredInteractive && (c.RuntimeImages.RunMode != env.WorkspaceInteractiveV1 || c.OwnerManagement == nil) {
+		return invalid
+	}
 	if m := c.OwnerManagement; m != nil {
 		if c.RuntimeImages.RunMode != env.WorkspaceInteractiveV1 || !privateAddress(m.Listener.Address) {
 			return invalid

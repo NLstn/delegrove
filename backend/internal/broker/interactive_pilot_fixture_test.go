@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,10 +25,14 @@ import (
 const interactivePilotFollowUp = "Synthetic follow-up: report the completed edit without using tools."
 const interactivePilotEdited = "Synthetic interactive read and edit verified."
 const interactivePilotFinished = "Synthetic interactive follow-up verified."
+const interactivePilotResumeFollowUp = "Synthetic resumed follow-up: read the previous edit, append the second marker, and report both."
+const interactivePilotResumed = "Synthetic restored history and second edit verified."
 
 type interactivePilotModel struct {
 	initial, path, source, edit                      string
 	reads, writes, initialCalls, followups, failures atomic.Int32
+	resumeEdit                                       string
+	resumeStarts, resumeReads, resumeWrites          atomic.Int32
 }
 
 func (m *interactivePilotModel) hook(w http.ResponseWriter, doc map[string]json.RawMessage, target string) {
@@ -48,7 +53,14 @@ func (m *interactivePilotModel) hook(w http.ResponseWriter, doc map[string]json.
 	}
 	var prompt string
 	var outputs []string
+	sawOrigin, sawEdit := false, false
 	for _, msg := range messages {
+		if msg.Role == "user" && strings.Contains(string(msg.Content), m.initial) {
+			sawOrigin = true
+		}
+		if msg.Role == "assistant" && strings.Contains(string(msg.Content), interactivePilotEdited) {
+			sawEdit = true
+		}
 		if msg.Role == "user" {
 			prompt = string(msg.Content)
 			outputs = nil
@@ -79,7 +91,39 @@ func (m *interactivePilotModel) hook(w http.ResponseWriter, doc map[string]json.
 		}
 		return false
 	}
-	if strings.Contains(prompt, interactivePilotFollowUp) {
+	if strings.Contains(prompt, interactivePilotResumeFollowUp) {
+		// The actual provider request must see the imported prior user and
+		// assistant history, but the latest owner request must be the new one.
+		// The new read tool must observe the old physical workspace edit.
+		if m.resumeEdit == "" || !sawOrigin || !sawEdit {
+			deny()
+			return
+		}
+		switch len(outputs) {
+		case 0:
+			if !tool("read", map[string]string{}) {
+				deny()
+				return
+			}
+			m.resumeStarts.Add(1)
+		case 1:
+			if !strings.Contains(outputs[0], strings.TrimSpace(m.edit)) || !tool("write", map[string]string{"content": m.resumeEdit}) {
+				deny()
+				return
+			}
+			m.resumeReads.Add(1)
+		case 2:
+			if !strings.Contains(outputs[0], strings.TrimSpace(m.edit)) || strings.Contains(strings.ToLower(outputs[1]), "error") {
+				deny()
+				return
+			}
+			m.resumeWrites.Add(1)
+			delta = map[string]any{"role": "assistant", "content": interactivePilotResumed}
+		default:
+			deny()
+			return
+		}
+	} else if strings.Contains(prompt, interactivePilotFollowUp) {
 		if len(outputs) != 0 {
 			deny()
 			return
@@ -122,6 +166,45 @@ func (m *interactivePilotModel) hook(w http.ResponseWriter, doc map[string]json.
 	}
 	fmt.Fprint(w, "data: [DONE]\n\n")
 	w.(http.Flusher).Flush()
+}
+
+// Qualify the restored hosted model test oracle independently of Kubernetes.
+// A resumed request without imported history or the prior edit must fail.
+func TestInteractiveRestoredPilotModelOracle(t *testing.T) {
+	m := &interactivePilotModel{initial: "synthetic original prompt", path: "/workspace/source/nested/source.txt", edit: "BEFORE\n", resumeEdit: "BEFORE\nAFTER\n"}
+	type message struct {
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	}
+	history := []message{{"user", m.initial}, {"assistant", interactivePilotEdited}, {"user", interactivePilotResumeFollowUp}}
+	tools := []map[string]any{{"function": map[string]any{"name": "read", "parameters": map[string]any{"properties": map[string]any{"path": map[string]string{"type": "string"}}}}}, {"function": map[string]any{"name": "write", "parameters": map[string]any{"properties": map[string]any{"path": map[string]string{"type": "string"}, "content": map[string]string{"type": "string"}}}}}}
+	call := func(messages []message) *httptest.ResponseRecorder {
+		r := httptest.NewRecorder()
+		a, e := json.Marshal(messages)
+		combinedMust(t, e)
+		b, e := json.Marshal(tools)
+		combinedMust(t, e)
+		m.hook(r, map[string]json.RawMessage{"messages": a, "tools": b}, "synthetic-model")
+		return r
+	}
+	if v := call(history[2:]); v.Code != 422 {
+		t.Fatal("missing prior native history accepted")
+	}
+	if v := call(history); v.Code != 200 || !strings.Contains(v.Body.String(), "call_interactive_read") {
+		t.Fatal("restored model first read missing")
+	}
+	if v := call(append(append([]message(nil), history...), message{"tool", "WRONG FILE"})); v.Code != 422 {
+		t.Fatal("wrong restored file accepted")
+	}
+	if v := call(append(append([]message(nil), history...), message{"tool", "1: BEFORE"})); v.Code != 200 || !strings.Contains(v.Body.String(), "call_interactive_write") || !strings.Contains(v.Body.String(), "AFTER") {
+		t.Fatal("restored model second edit missing")
+	}
+	if v := call(append(append([]message(nil), history...), message{"tool", "1: BEFORE"}, message{"tool", "write complete"})); v.Code != 200 || !strings.Contains(v.Body.String(), interactivePilotResumed) {
+		t.Fatal("restored final output missing")
+	}
+	if m.resumeStarts.Load() != 1 || m.resumeReads.Load() != 1 || m.resumeWrites.Load() != 1 || m.failures.Load() != 2 || m.initialCalls.Load() != 0 {
+		t.Fatal("incorrect model oracle counters")
+	}
 }
 
 type interactiveFixtureOwnerDrive struct {
