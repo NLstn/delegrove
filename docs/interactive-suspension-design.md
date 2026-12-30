@@ -380,3 +380,119 @@ original admitted prompt and permissions must not be replayed. Cancellation,
 revocation and expiry before activation or during transfer must not produce
 a live successor or release an uncertain allocation. A pending successor
 requires an explicit terminal abandonment path before public controls ship.
+
+
+### Private source receipt proof split (managed schema revision 22)
+
+The durable stage receipt now distinguishes the original Git proof and the
+actual delivered snapshot proof. A normal stage has no restore lineage and
+cannot record different delivered bytes. The reserved restore form binds
+an exact predecessor execution, checkpoint and immutable intent tag from
+the independently authenticated successor resolver; unique constraints
+prohibit reusing the predecessor or checkpoint for another execution.
+Both original and restored proofs must be present before the receipt can
+be ready, and sender/receiver checks compare the delivered proof, not the
+Git base. Collector/native historical checks reconstruct the committed
+stage digest from the stored stage Pod identity and delivered proof,
+while later patch construction retains the original base. The migration
+preserves old ordinary receipt fields and leaves new fields empty.
+The ordinary stage authorization also rejects a workspace session with
+any other execution before accessing the upstream source. No installed
+resolver can yet admit a restored stage; it cannot silently fall back.
+
+### Authenticated restored source handoff
+
+The isolated restore-aware stage handler can now qualify an actual new
+stage mTLS certificate and exact current successor lease against the
+keyed predecessor intent and positive terminal/reclaimed native evidence.
+The ordinary handler still refuses a successor. The private control
+stages the exact freshly authorized original Git base, verifies both
+retained ciphertexts and opens the bounded restored frame. It commits
+both original and delivered proofs before streaming. Current successor
+scope, immutable intent, old stopped lineage, model/epoch and repository
+checks remain in the transport guard; actual upstream access and the
+full historical native proof are requalified before and after transfer.
+The frame is bound to the exact source credential generation and cannot
+be reused after partial delivery, revocation or failure. An ACK must use
+the actual restored proof, not the original Git proof, and match the
+positive sender and current upstream authorization. No failure falls
+back to the original tree. The installed control configuration still
+uses the ordinary handler until native resume is fully qualified.
+
+The disposable real TLS/DB fixture prepares a synthetic successor lease
+and Stage credential, restores the pre-suspension file edit into a fresh
+receiver and verifies exact durable sender/receiver proof. It rejects
+old/foreign leaf, stale model, changed intent, revoked initial source,
+revocation during the actual body write, original-base ACK and revoked
+ACK. An interrupted or transparently retried GET spends its bounded
+attempt and cannot obtain a positive receipt. The worker's production
+resume dispatch guard remains disabled for this path; the test uses
+only synthetic provider lifecycle rows and no real credentials.
+
+### Completed successor stage qualification
+
+Before a successor agent can be considered, the private controller must
+independently qualify the current starting lease after the restored stage
+has positively terminated, removed its exact phase secret, and been
+observed absent. The durable source receipt must match the stage's
+actual provider identity, sender and receiver evidence, and separate
+original and restored proofs. Current membership, workspace epoch, frozen
+environment, model connection, keyed predecessor intent and retained
+native proof are checked again, then current upstream access and the
+original Git tree are verified outside the database transaction. A final
+local transaction rechecks the same qualification. An old controller,
+unobserved terminal, pending cleanup, revoked source, or changed restored
+proof cannot qualify. This operation creates no agent, grant, cursor or
+usage and remains unmounted until the distinct native import path exists.
+
+Ordinary workspace agent-input preparation and interactive runtime
+credential issuance/authorization reject sessions with another execution.
+A restored stage therefore cannot cause the original prompt to be encoded,
+or authorize an existing ordinary bearer as a continuation. A distinct
+resume-aware input and grant path is required before dispatch.
+
+### Dedicated restored input pin
+
+A private controller-only resume-input endpoint is implemented but not
+mounted by the installed management or runtime service. It authenticates
+the exact current controller leaf and request reference, rechecks
+completed restored stage evidence and current upstream access, and pins
+a separate canonical workspace-resume-v1 input. Its schema has no prompt,
+permission replay, native export, credentials, or caller-selected path.
+The input includes the exact new execution/fence, prior checkpoint and
+intent, original Git base, restored wire/tree, stage identity and durable
+stage receipt digest, and the frozen authorized environment. Selected
+assets not already supported by the interactive runtime remain denied.
+The original prompt is never queried by this preparation path. The
+ordinary input decoder, planner, create and credential paths remain
+fail-closed for a successor; the separate input is not executable yet.
+A retry before activation returns exactly the same bytes and pin only
+after current authorization; late revocation cannot return an input.
+The disposable mTLS/PostgreSQL test exercises an actual restored stage,
+denied old stage leaf, foreign controller, unknown prompt field, upstream
+revocation, positive exact input and positive identical retry.
+
+### Prompt-free fresh native start and direct import
+
+The reserved restored launcher decodes the distinct input and prepares a
+fresh isolated HOME, fixed source and version-pinned native server with
+no original or placeholder prompt. It does not signal the ordinary bridge
+readiness or start a model turn. A private, one-attempt local import gate
+checks the bound input, expected native identity, exact qualified export
+digest, same fixed workspace and successful idle anchor. The pinned
+OpenCode 2.2.0 CLI was observed using the experimental import POST; the
+direct local transport adds only its required top-level location to the
+canonical qualified payload. It uses no shell, native export file or
+external endpoint and rejects an occupied native runtime. After import,
+it checks exact listed session/model/directory, no outstanding permission
+and exact idle anchor, then obtains the independent bounded native
+re-export. It cannot grant model, command or permission admission. An
+ambiguous import is never retried by this process; durable delivery and
+receipt fencing across processes are still required before installation.
+
+The actual checksum-verified pinned CLI read/write fixture restores the
+pre-suspension edit to a fresh fixed mount, launches via the prompt-free
+input, imports directly, rejects duplicate import, and verifies the
+independently re-exported prior history under the original keyed
+checkpoint. Only a new synthetic follow-up after that verification calls
+the model. No real credentials or hosted dispatch are used.

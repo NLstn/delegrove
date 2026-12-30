@@ -21,7 +21,17 @@ func (b *Broker) interactiveOwnerReplayLocked(tx *gorm.DB, proof interactiveOwne
 	if b == nil || b.github == nil || proof.check == nil || proof.check(tx) != nil {
 		return out, ErrDenied
 	}
-	s := proof.scope
+	return b.interactiveHistoricalSourceLocked(tx, proof.scope)
+}
+
+// This common historical source check is not an owner authenticator. Only
+// call after independently proving either the current management owner or
+// the exact new resume stage credential and keyed predecessor lineage.
+func (b *Broker) interactiveHistoricalSourceLocked(tx *gorm.DB, s runtimegrant.Scope) (interactiveSourceDelivery, error) {
+	var out interactiveSourceDelivery
+	if b == nil || b.github == nil {
+		return out, ErrDenied
+	}
 	scope := model.Scope{Owner: s.OwnerID, Team: s.TeamID}
 	if scope.Local() || !scope.Valid() || s.SessionID == uuid.Nil || s.ExecutionID == uuid.Nil || s.Fence < 1 || scope.CheckMembership(tx, false) != nil {
 		return out, ErrDenied

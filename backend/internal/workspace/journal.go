@@ -204,6 +204,16 @@ func (j *Journal) transaction(ctx context.Context, r Ref, requireRow bool, fn fu
 func (l *locked) original() bool {
 	return l.row != nil && l.lease.Fence == l.row.LaunchFence && l.lease.HolderID == l.row.LaunchHolderID
 }
+
+// An ordinary agent input or runtime grant must never silently become
+// the authorization for a different execution in the same session.
+// A resumed execution requires its own restored-source and import
+// proof path, even if the original prompt remains in the session.
+func (l *locked) initialExecution() bool {
+	var others int64
+	return l.tx.Model(&model.Execution{}).Where("session_id = ? AND id <> ?", l.session.ID, l.execution.ID).Count(&others).Error == nil && others == 0
+}
+
 func (l *locked) authorize() error {
 	// Only cleanup observations are allowed once access changes, a deadline
 	// expires, cancellation is requested, or the original holder is gone.

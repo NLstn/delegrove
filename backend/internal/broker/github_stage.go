@@ -35,6 +35,7 @@ type sourceAuthorization struct {
 	scratchMiB                               int64
 	revision                                 uint64
 	deadline                                 time.Time
+	resume                                   sourceResumeLink
 }
 
 // A staged directory and its proof live only in trusted service memory. It
@@ -42,16 +43,27 @@ type sourceAuthorization struct {
 // requires new authorization/staging; this is not yet a durable launch
 // receipt or an authenticated workload endpoint.
 type StagedGitHubSource struct {
-	auth      sourceAuthorization
-	source    *artifact.GitHubSource
-	proof     artifact.TransferProof
-	limits    artifact.Limits
-	stageID   uuid.UUID
-	handedOff atomic.Bool
+	auth                    sourceAuthorization
+	source                  *artifact.GitHubSource
+	proof                   artifact.TransferProof
+	baseProof               artifact.TransferProof
+	limits                  artifact.Limits
+	stageID                 uuid.UUID
+	handedOff               atomic.Bool
+	restored                *artifact.RestoredWorkspaceFrame
+	restoreQualification    *resumeSourceQualification
+	restoreKeys             *resumeStageKeys
+	restoreTokenFingerprint [32]byte
 }
 
 func (s *StagedGitHubSource) Close() error {
-	if s == nil || s.source == nil {
+	if s == nil {
+		return nil
+	}
+	if s.restored != nil {
+		s.restored.Close()
+	}
+	if s.source == nil {
 		return nil
 	}
 	return s.source.Close()
@@ -74,6 +86,13 @@ func (s *StagedGitHubSource) Proof() artifact.TransferProof {
 }
 
 func (b *Broker) sourceLocked(tx *gorm.DB, ref SourceStageRef) (sourceAuthorization, error) {
+	return b.sourceDestinationLocked(tx, ref, false)
+}
+
+// Source destination qualification alone is not resumed source authority.
+// The only caller selecting the restore form must also verify the exact
+// immutable predecessor intent, stopped native proof and retained ciphertext.
+func (b *Broker) sourceDestinationLocked(tx *gorm.DB, ref SourceStageRef, restore bool) (sourceAuthorization, error) {
 	var empty sourceAuthorization
 	if ref.ExecutionID == uuid.Nil || ref.SessionID == uuid.Nil || ref.HolderID == uuid.Nil || ref.Fence < 1 || !model.ValidExecutionBinding(ref.Binding) {
 		return empty, ErrDenied
@@ -122,12 +141,19 @@ func (b *Broker) sourceLocked(tx *gorm.DB, ref SourceStageRef) (sourceAuthorizat
 	// reserved adapter. Never extend the public shared assignment predicate.
 	contentMiB := session.ScratchMiB
 	if session.ExecutionAdapter == model.WorkspaceAdapter {
+		// Until an independently qualified resume-stage resolver is wired,
+		// no successor may fall back to ordinary Git source staging even
+		// if a worker were accidentally admitted. Preserve the old tree.
+		var predecessors int64
+		if tx.Model(&model.Execution{}).Where("session_id = ? AND id <> ?", ref.SessionID, ref.ExecutionID).Count(&predecessors).Error != nil || (!restore && predecessors != 0) || (restore && predecessors != 1) {
+			return empty, ErrDenied
+		}
 		grant, e := workspace.New(tx).AuthorizePhase(tx.Statement.Context, ref.phaseCredential, workspace.SenderProof)
 		if e != nil || grant.Ref != (workspace.Ref{ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, HolderID: ref.HolderID, Fence: ref.Fence, Binding: ref.Binding}) || grant.Identity.Phase != workspace.Stage {
 			return empty, ErrDenied
 		}
 		contentMiB = grant.ContentMiB
-	} else if !model.ValidSharedAssignment(session.ExecutionAdapter, session.ExecutionBinding) || ref.phaseCredential != (workspace.PhaseCredential{}) {
+	} else if restore || !model.ValidSharedAssignment(session.ExecutionAdapter, session.ExecutionBinding) || ref.phaseCredential != (workspace.PhaseCredential{}) {
 		return empty, ErrDenied
 	}
 	// Current policy and immutable environment/session repository commitment.
@@ -199,12 +225,12 @@ func (b *Broker) StageGitHubSource(ctx context.Context, ref SourceStageRef, pare
 	if e = guard(work); e != nil {
 		return nil, e
 	}
-	if e = b.markSourceReady(work, auth, stage, proof); e != nil {
+	if e = b.markSourceReady(work, auth, stage, proof, proof); e != nil {
 		return nil, e
 	}
 	success = true
 	completed = true
-	return &StagedGitHubSource{auth: auth, source: source, proof: proof, limits: limits, stageID: stage}, nil
+	return &StagedGitHubSource{auth: auth, source: source, proof: proof, baseProof: proof, limits: limits, stageID: stage}, nil
 }
 
 type sourceGuardedWriter struct {
@@ -229,7 +255,7 @@ func (w sourceGuardedWriter) Write(data []byte) (int, error) {
 // is never an authorization, even if some bytes reached the receiver.
 func (b *Broker) WriteStagedSource(ctx context.Context, ref SourceStageRef, staged *StagedGitHubSource, dest io.Writer, canaries [][]byte) (artifact.TransferProof, error) {
 	var empty artifact.TransferProof
-	if staged == nil || staged.source == nil || staged.auth.ref != ref || dest == nil {
+	if staged == nil || staged.source == nil || staged.auth.ref != ref || dest == nil || !staged.auth.resume.empty() || staged.restored != nil {
 		return empty, ErrDenied
 	}
 	until, e := b.beginSourceHandoff(ctx, staged.auth, staged.stageID, staged.proof)
@@ -342,7 +368,7 @@ func (b *Broker) SaveStagedExecutionArtifact(ctx context.Context, store *artifac
 		if e := tx.Take(&receipt, "execution_id = ?", ref.ExecutionID).Error; e != nil {
 			return ErrDenied
 		}
-		if !sourceReceiptMatches(receipt, staged.auth, staged.stageID) || receipt.State != sourceHandedOff || receipt.HandedOffAt == nil || receiptProof(receipt) != staged.proof {
+		if !sourceReceiptMatches(receipt, staged.auth, staged.stageID) || receipt.State != sourceHandedOff || receipt.HandedOffAt == nil || receiptDeliveredProof(receipt) != staged.proof || receiptBaseProof(receipt) != staged.baseProof {
 			return ErrDenied
 		}
 		// A later worker may finalize cleanup with a larger lease fence, but

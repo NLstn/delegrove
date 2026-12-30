@@ -65,7 +65,7 @@ func runtimeGrantPin(row model.InteractiveRuntimeGrant) runtimegrant.RuntimeGran
 // a secret creation intent.
 func (l *locked) currentInteractiveRuntimeBinding(ref Ref, issue bool) (runtimegrant.RuntimeBinding, time.Time, time.Time, error) {
 	var out runtimegrant.RuntimeBinding
-	if l.row == nil || l.row.AgentRunMode != env.WorkspaceInteractiveV1 {
+	if l.row == nil || l.row.AgentRunMode != env.WorkspaceInteractiveV1 || !l.initialExecution() {
 		return out, time.Time{}, time.Time{}, runtimegrant.ErrDenied
 	}
 	pin, err := PinnedAgentInput(*l.row)

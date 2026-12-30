@@ -39,10 +39,18 @@ type WorkspaceAgentInput struct {
 
 func agentInputDigest(raw []byte) string { d := sha256.Sum256(raw); return hex.EncodeToString(d[:]) }
 func (in WorkspaceAgentInput) validate() error {
-	if !environment.ValidWorkspaceRunMode(in.RunMode) {
+	if strings.TrimSpace(in.Prompt) == "" || len(in.Prompt) > 16000 || strings.ContainsRune(in.Prompt, 0) || !utf8.ValidString(in.Prompt) {
 		return errWorkspaceAgent
 	}
-	if strings.TrimSpace(in.Prompt) == "" || len(in.Prompt) > 16000 || strings.ContainsRune(in.Prompt, 0) || !utf8.ValidString(in.Prompt) {
+	return in.validateConfig()
+}
+
+// validateConfig checks only the frozen environment configuration, not
+// authorization to admit a prompt. Ordinary input decoding and process
+// entrypoints still require validate, while a distinct restored runtime
+// may render only configuration after its separate resume input check.
+func (in WorkspaceAgentInput) validateConfig() error {
+	if !environment.ValidWorkspaceRunMode(in.RunMode) {
 		return errWorkspaceAgent
 	}
 	m := in.Resolution.Manifest
@@ -110,6 +118,12 @@ func RenderWorkspaceAgentConfig(in WorkspaceAgentInput, origin string) ([]byte, 
 
 func renderWorkspaceAgentConfig(in WorkspaceAgentInput, origin, materialized string) ([]byte, error) {
 	if e := in.validate(); e != nil {
+		return nil, e
+	}
+	return renderWorkspaceAgentConfigFields(in, origin, materialized)
+}
+func renderWorkspaceAgentConfigFields(in WorkspaceAgentInput, origin, materialized string) ([]byte, error) {
+	if e := in.validateConfig(); e != nil {
 		return nil, e
 	}
 	if len(in.TextAssets) > 0 && (!filepath.IsAbs(materialized) || filepath.Clean(materialized) != materialized) {
@@ -431,8 +445,16 @@ func prepareWorkspaceAgentProcess(ctx context.Context, in WorkspaceAgentInput, r
 	}
 	config, e := renderWorkspaceAgentConfig(in, origin, managed)
 	if e != nil {
+		return nil, e
+	}
+	return prepareWorkspaceProcessEnvironment(ctx, config, in.Resolution.Manifest.ModelAlias, root, scratch, binary, capability, origin)
+}
+
+func prepareWorkspaceProcessEnvironment(ctx context.Context, config []byte, modelAlias, root, scratch, binary, capability, origin string) ([]string, error) {
+	if !filepath.IsAbs(root) || !filepath.IsAbs(scratch) || !filepath.IsAbs(binary) || !validCapability(capability) || fixedSource(root) != nil {
 		return nil, errWorkspaceAgent
 	}
+	var e error
 	home := filepath.Join(scratch, "home")
 	for _, p := range []string{home, filepath.Join(home, "config"), filepath.Join(home, "data"), filepath.Join(home, "cache"), filepath.Join(home, "state"), filepath.Join(scratch, "tmp")} {
 		if e = os.MkdirAll(p, 0700); e != nil {
@@ -460,7 +482,7 @@ func prepareWorkspaceAgentProcess(ctx context.Context, in WorkspaceAgentInput, r
 	if e != nil || strings.TrimSpace(string(ver)) != "opencode v"+environment.OpenCodeVersion {
 		return nil, errWorkspaceAgent
 	}
-	if e = waitWorkspaceInference(ctx, origin, capability, in.Resolution.Manifest.ModelAlias); e != nil {
+	if e = waitWorkspaceInference(ctx, origin, capability, modelAlias); e != nil {
 		return nil, e
 	}
 	if e = fixedSource(root); e != nil {
