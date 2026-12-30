@@ -12,7 +12,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -27,6 +31,7 @@ import (
 	"github.com/nlstn/delegrove/backend/internal/interactive"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
+	"github.com/nlstn/delegrove/backend/internal/testbrowser"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
 	"gorm.io/gorm"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -176,10 +181,37 @@ func verifyInstalledInteractivePilot(t *testing.T, ctx context.Context, admin *k
 	first, idsA := run(first, second, false)
 	second, idsB := run(second, first, true)
 	browserAPI.verifyCompleted(t, first, second, results, ctx)
+	// Both separate synthetic browser profiles render the actual installed
+	// compiled application through its real OIDC cookie and scoped API.
+	// The loopback TLS gateway forwards only to the fixture port-forward.
+	chrome := os.Getenv("DELEGROVE_WORKSPACE_LIVE_CHROME")
+	if !filepath.IsAbs(chrome) {
+		t.Fatal("missing pinned synthetic Chromium binary")
+	}
+	upstream, e := url.Parse(browserAPI.base)
+	if e != nil || upstream.Scheme != "http" || net.ParseIP(upstream.Hostname()) == nil || !net.ParseIP(upstream.Hostname()).IsLoopback() || upstream.User != nil || upstream.Path != "" || upstream.RawQuery != "" {
+		t.Fatal("browser fixture upstream must be exact installed loopback gateway")
+	}
+	proxy := httputil.NewSingleHostReverseProxy(upstream)
+	for _, c := range []liveTeamCase{first, second} {
+		testbrowser.Run(t, ctx, proxy, chrome, browserAPI.ownerCookie(c), c.Scope.Team, c.Ref.SessionID, []string{interactivePilotEdited, interactivePilotFinished}, "retained")
+	}
 	// Current upstream repository entitlement is checked for retained
 	// plaintext, not just for active model requests. Revoke synthetic
 	// source access, restore it, then prove a freshly authorized replay.
+	streamPath := managementBrowserPath(first) + "/stream"
+	browserAPI.request(t, http.MethodGet, streamPath, browserAPI.bob, second.Scope.Team, 403)
+	firstPage, firstStream, closeFirst := browserAPI.openInstalledManagementStream(t, ctx, first, 0)
+	if len(firstPage.Items) != 2 || firstPage.Items[0].Text != interactivePilotEdited || firstPage.Items[1].Text != interactivePilotFinished {
+		closeFirst()
+		t.Fatal("wrong installed SSE output")
+	}
 	f.mode.Store("revoked")
+	if tail, err := io.ReadAll(firstStream); err != nil || len(tail) != 0 {
+		closeFirst()
+		t.Fatal("revoked source delivered another SSE frame", err)
+	}
+	closeFirst()
 	raw, _ := browserAPI.request(t, http.MethodGet, managementBrowserPath(first)+"/replay", browserAPI.alice, first.Scope.Team, 403)
 	if bytes.Contains(raw, []byte(interactivePilotEdited)) {
 		t.Fatal("revoked source exposed browser output")
@@ -188,6 +220,13 @@ func verifyInstalledInteractivePilot(t *testing.T, ctx context.Context, admin *k
 	if page := browserAPI.installedManagementReplay(t, first, 0); len(page.Items) != 2 {
 		t.Fatal("fresh reauthorized browser replay missing")
 	}
+	resumed, _, closeResume := browserAPI.openInstalledManagementStream(t, ctx, first, 1)
+	if len(resumed.Items) != 1 || resumed.Items[0].Sequence != 2 || resumed.Items[0].Text != interactivePilotFinished {
+		closeResume()
+		t.Fatal("installed SSE reconnect duplicated or skipped output")
+	}
+	closeResume()
+	t.Log("Actual installed OIDC SSE source revocation and last-ID replay verified")
 
 	// Active revocation during a synthetic gateway stream is a separate
 	// installed execution; never replace the exact runtime or collect it.
@@ -227,15 +266,21 @@ func verifyInstalledInteractivePilot(t *testing.T, ctx context.Context, admin *k
 		resp.Body.Close()
 		logoutOK.Store(resp.StatusCode == 303)
 	}
+	beforeLogout, logoutStream, closeLogout := browserAPI.openInstalledManagementStream(t, ctx, second, 0)
+	if len(beforeLogout.Items) != 2 {
+		closeLogout()
+		t.Fatal("missing authorized stream before logout")
+	}
 	f.onPath.Store(&hook)
-	raw, resp := browserAPI.requestRaw(t, http.MethodGet, managementBrowserPath(second)+"/replay", browserAPI.bob, second.Scope.Team, nil)
+	tail, err := io.ReadAll(logoutStream)
 	f.onPath.Store(nil)
-	if !logoutOK.Load() || (resp.StatusCode != 401 && resp.StatusCode != 403) || bytes.Contains(raw, []byte(interactivePilotEdited)) {
-		t.Fatal("actual browser logout during retained delivery failed closed incorrectly", resp.StatusCode)
+	closeLogout()
+	if !logoutOK.Load() || err != nil || len(tail) != 0 {
+		t.Fatal("actual logout during SSE delivery did not fail closed", err)
 	}
 	browserAPI.request(t, http.MethodGet, managementBrowserPath(second)+"/replay", browserAPI.bob, second.Scope.Team, 401)
 	browserAPI.request(t, http.MethodGet, "/artifacts/"+second.Ref.ExecutionID.String()+"/patch", browserAPI.bob, second.Scope.Team, 401)
-	t.Log("Actual installed OIDC owner replay, source revocation and logout during delivery verified")
+	t.Log("Actual installed OIDC owner replay, SSE source revocation, reconnect and logout during open stream verified")
 
 	ready()
 	var count int64
