@@ -53,7 +53,7 @@ func (b *Broker) newInteractiveWorkloadHandler(verifier *interactiveWorkloadVeri
 		}
 		var payload any
 		switch r.URL.Path {
-		case wire.NativeBeginPath, wire.NativeReadPath, wire.NativeAnchorPath, wire.FinishProbePath:
+		case wire.NativeBeginPath, wire.NativeReadPath, wire.NativeAnchorPath, wire.FinishProbePath, wire.SuspendProbePath:
 			payload = &wire.Empty{}
 		case wire.NativeBindPath:
 			payload = &wire.Binding{}
@@ -63,6 +63,12 @@ func (b *Broker) newInteractiveWorkloadHandler(verifier *interactiveWorkloadVeri
 			payload = &wire.FinishChallenge{}
 		case wire.FinishAcceptPath:
 			payload = &wire.FinishAcceptance{}
+		case wire.SuspendStopPath:
+			payload = &wire.SuspendStopRequest{}
+		case wire.SuspendCapturePath:
+			capture := &wire.SuspendCapture{}
+			defer func() { clear(capture.Export) }()
+			payload = capture
 		case wire.CompletedPath:
 			payload = &wire.Completed{}
 		case wire.InitialMessagePath, wire.ClaimPath, wire.ClaimedMessagePath:
@@ -87,7 +93,11 @@ func (b *Broker) newInteractiveWorkloadHandler(verifier *interactiveWorkloadVeri
 			privateInteractiveFailure(w, 400, "invalid")
 			return
 		}
-		if r.ContentLength > wire.MaxBody {
+		bodyLimit := wire.MaxBody
+		if r.URL.Path == wire.SuspendCapturePath {
+			bodyLimit = wire.MaxCaptureBody
+		}
+		if r.ContentLength > int64(bodyLimit) {
 			privateInteractiveFailure(w, 413, "invalid")
 			return
 		}
@@ -109,7 +119,11 @@ func (b *Broker) newInteractiveWorkloadHandler(verifier *interactiveWorkloadVeri
 			e = wire.DecodeCanonical(http.MaxBytesReader(w, r.Body, wire.MaxBody), payload)
 		default:
 			bound := wire.Bound{Request: payload}
-			e = wire.DecodeCanonical(http.MaxBytesReader(w, r.Body, wire.MaxBody), &bound)
+			if r.URL.Path == wire.SuspendCapturePath {
+				e = wire.DecodeCaptureCanonical(http.MaxBytesReader(w, r.Body, int64(bodyLimit)), &bound)
+			} else {
+				e = wire.DecodeCanonical(http.MaxBytesReader(w, r.Body, wire.MaxBody), &bound)
+			}
 			if e == nil && !bound.Valid() {
 				e = wire.ErrInvalid
 			}
@@ -160,6 +174,18 @@ func (b *Broker) newInteractiveWorkloadHandler(verifier *interactiveWorkloadVeri
 			if e == nil {
 				result = wire.ProjectFinishStatus(v)
 			}
+		case *wire.SuspendCapture:
+			var v interactive.SuspendCaptureReceipt
+			v, e = journal.CaptureSuspendCheckpoint(ctx, ng, runtimeID, p.RequestID, p.CheckpointID, p.Export, authorized.canaries)
+			if e == nil {
+				result = wire.ProjectSuspendCapture(v)
+			}
+		case *wire.SuspendStopRequest:
+			var v interactive.SuspendStopAuthorization
+			v, e = journal.AuthorizeSuspendStop(ctx, ng, runtimeID, p.RequestID, p.Capture.Journal(), p.Challenge.Journal(), authorized.canaries)
+			if e == nil {
+				result = wire.ProjectSuspendStop(v)
+			}
 		case *wire.FinishAcceptance:
 			var v interactive.FinishStatus
 			v, e = journal.AcceptFinish(ctx, ng, runtimeID, p.Challenge.Journal(), p.ReadyID, p.RequestID)
@@ -186,6 +212,12 @@ func (b *Broker) newInteractiveWorkloadHandler(verifier *interactiveWorkloadVeri
 					state.Session = &projected
 				}
 				result = state
+			} else if r.URL.Path == wire.SuspendProbePath {
+				var v *interactive.SuspendProbe
+				v, e = journal.ProbeSuspend(ctx, ng, runtimeID)
+				if e == nil {
+					result = wire.ProjectSuspendProbe(v)
+				}
 			} else if r.URL.Path == wire.FinishProbePath {
 				var v *interactive.FinishProbe
 				v, e = journal.ProbeFinish(ctx, ng, runtimeID)
@@ -280,6 +312,17 @@ func (b *Broker) newInteractiveWorkloadHandler(verifier *interactiveWorkloadVeri
 			privateInteractiveFailure(w, 403, "denied")
 			return
 		}
+		// The provider recheck can consume the short stop window. Reopen
+		// the exact immutable proof under the fresh live authorization,
+		// including candidate integrity; never send a stale positive grant.
+		if request, ok := payload.(*wire.SuspendStopRequest); ok {
+			fresh, err := journal.AuthorizeSuspendStop(ctx, nativeGuard(current.auth), runtimeID, request.RequestID, request.Capture.Journal(), request.Challenge.Journal(), current.canaries)
+			original, ok := result.(wire.SuspendStopAuthorization)
+			if err != nil || !ok || wire.ProjectSuspendStop(fresh) != original || time.Now().UnixMilli() >= original.StopByMillis {
+				privateInteractiveFailure(w, 403, "denied")
+				return
+			}
+		}
 		privateInteractiveJSON(w, 200, result)
 	}), nil
 }
@@ -291,6 +334,10 @@ func validInteractivePayload(p any) bool {
 	case *wire.FinishChallenge:
 		return v.Valid()
 	case *wire.FinishAcceptance:
+		return v.Valid()
+	case *wire.SuspendCapture:
+		return v.Valid()
+	case *wire.SuspendStopRequest:
 		return v.Valid()
 	case *wire.Advance:
 		return v.Revision >= 2 && len(v.Receipts) <= 32

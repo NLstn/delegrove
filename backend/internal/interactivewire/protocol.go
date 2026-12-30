@@ -33,12 +33,26 @@ var nativeMessage = regexp.MustCompile("^msg_[a-zA-Z0-9_-]{1,124}$")
 // versioned Go encoder is used on either side. Duplicate/unknown fields,
 // alternate number spellings, trailing values and ambiguous encodings are
 // rejected, not silently interpreted. Never log the body.
-func DecodeCanonical(r io.Reader, dst any) error {
-	raw, err := io.ReadAll(io.LimitReader(r, MaxBody+1))
-	if err != nil || len(raw) > MaxBody || len(raw) == 0 {
+func DecodeCanonical(r io.Reader, dst any) error { return decodeCanonical(r, dst, MaxBody) }
+
+// DecodeCaptureCanonical is restricted to the dedicated checkpoint
+// capture request; it does not broaden other protocol endpoints.
+func DecodeCaptureCanonical(r io.Reader, dst *Bound) error {
+	if dst == nil {
 		return ErrInvalid
 	}
+	if _, ok := dst.Request.(*SuspendCapture); !ok {
+		return ErrInvalid
+	}
+	return decodeCanonical(r, dst, MaxCaptureBody)
+}
+
+func decodeCanonical(r io.Reader, dst any, limit int) error {
+	raw, err := io.ReadAll(io.LimitReader(r, int64(limit)+1))
 	defer clear(raw)
+	if err != nil || len(raw) > limit || len(raw) == 0 {
+		return ErrInvalid
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if dec.Decode(dst) != nil || dec.Decode(new(any)) != io.EOF {

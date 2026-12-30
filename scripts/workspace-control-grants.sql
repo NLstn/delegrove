@@ -37,6 +37,9 @@ GRANT SELECT, INSERT, DELETE, UPDATE (state, revision, last_event_sequence, key_
 GRANT SELECT, INSERT, DELETE, UPDATE (ready_id, request_id, state, native_revision, event_sequence, command_sequence, checkpoint_tag, ready_millis, expires_millis, requested_millis, accepted_millis, accept_digest) ON interactive_finishes TO delegrove_workspace_control;
 -- Immutable nonsecret positive finish proof, never authored by the worker.
 GRANT SELECT, INSERT ON interactive_finish_proofs TO delegrove_workspace_control;
+GRANT SELECT, INSERT ON interactive_suspend_intents TO delegrove_workspace_control;
+GRANT SELECT, INSERT ON interactive_suspend_stop_proofs TO delegrove_workspace_control;
+GRANT SELECT, INSERT ON interactive_native_checkpoints TO delegrove_workspace_control;
 GRANT INSERT, SELECT (id) ON session_events TO delegrove_workspace_control;
 GRANT INSERT, SELECT (execution_id) ON execution_usage TO delegrove_workspace_control;
 COMMIT;

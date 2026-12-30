@@ -43,15 +43,18 @@ import (
 // grant persistence, real native GitHub fixture and encrypted journal. Its
 // synthetic reserved agent receipt is NOT an installed runtime attestation.
 func TestPrivateInteractiveSourceAuthorization(t *testing.T) {
-	t.Run("typed", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, "", false, false, false) })
+	t.Run("typed", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, "", false, false, false, false) })
 	if binary := os.Getenv("DELEGROVE_TEST_OPENCODE"); binary != "" {
-		t.Run("native", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, binary, false, false, false) })
-		t.Run("lost-native-create", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, binary, true, false, false) })
-		t.Run("native-finish", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, binary, false, true, false) })
-		t.Run("native-process-loop", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, binary, false, true, true) })
+		t.Run("native", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, binary, false, false, false, false) })
+		t.Run("lost-native-create", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, binary, true, false, false, false) })
+		t.Run("native-finish", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, binary, false, true, false, false) })
+		t.Run("native-process-loop", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, binary, false, true, true, false) })
 	}
 }
-func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lostCreate, finishCase, processCase bool) {
+func TestPrivateInteractiveSourceSuspendCapture(t *testing.T) {
+	testPrivateInteractiveSourceAuthorization(t, "", false, false, false, true)
+}
+func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lostCreate, finishCase, processCase, suspendCase bool) {
 	x := makeInferenceFixture(t)
 	x.f.b = x.broker
 	f := makeGitHubBrokerFixtureOn(t, x.f)
@@ -487,14 +490,14 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 	must(e)
 	// Synthetic one-response loss hooks. Real typed handler is otherwise
 	// used unchanged. A lost receipt may be retried, never the native action.
-	var dropMessageReceipt, dropPermissionReceipt, dropCompletedReceipt, dropAdvanceReceipt, dropFinishReceipt atomic.Bool
+	var dropMessageReceipt, dropPermissionReceipt, dropCompletedReceipt, dropAdvanceReceipt, dropFinishReceipt, dropSuspendReceipt atomic.Bool
 	typedServer := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == wire.MessageReceiptPath && dropMessageReceipt.Swap(false) {
 			privateInteractiveFailure(rw, 503, "unavailable")
 			return
 		}
 		if r.URL.Path == wire.PermissionReceiptPath && dropPermissionReceipt.Swap(false) ||
-			r.URL.Path == wire.CompletedPath && dropCompletedReceipt.Swap(false) || r.URL.Path == wire.NativeAdvancePath && dropAdvanceReceipt.Swap(false) || r.URL.Path == wire.FinishAcceptPath && dropFinishReceipt.Swap(false) {
+			r.URL.Path == wire.CompletedPath && dropCompletedReceipt.Swap(false) || r.URL.Path == wire.NativeAdvancePath && dropAdvanceReceipt.Swap(false) || r.URL.Path == wire.FinishAcceptPath && dropFinishReceipt.Swap(false) || (r.URL.Path == wire.SuspendCapturePath || r.URL.Path == wire.SuspendStopPath) && dropSuspendReceipt.Swap(false) {
 			// Commit the actual journal write, but lose only its response.
 			rec := httptest.NewRecorder()
 			actual.ServeHTTP(rec, r)
@@ -561,6 +564,10 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 	}
 	scope := interactive.Scope{SessionID: ref.SessionID, ExecutionID: ref.ExecutionID, OwnerID: f.f.alice.Owner, TeamID: f.f.alice.Team, Fence: ref.Fence}
 	ownerGuard := fixtureMessageOwner(scope)
+	if suspendCase {
+		testTypedSuspendCapture(t, bridge, journal, b, keys, ownerProof, scope, f, admin, &dropSuspendReceipt)
+		return
+	}
 	var management *managementNativeFixture
 	if processCase && controlRole != "" {
 		management = setupManagementNativeFixture(t, admin, b, controlRole, ref.Binding, scope, f.f.bob, controllerCA, legacyCA, phaseCA, interactiveCA, keys, journalKeys)

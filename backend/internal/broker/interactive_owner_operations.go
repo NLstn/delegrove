@@ -109,3 +109,14 @@ func (b *Broker) ownerMessageStatus(ctx context.Context, j *interactive.Journal,
 	}
 	return status, nil
 }
+
+// This trusted owner-side operation is deliberately not exposed by the
+// installed management API until positive stop/reclaim/settlement exists.
+func (b *Broker) ownerReserveSuspend(ctx context.Context, j *interactive.Journal, keys *runtimegrant.RuntimeCapabilityKeyring, proof interactiveOwnerProof, ready, id uuid.UUID) (interactive.SuspendReservation, error) {
+	if j == nil || ready == uuid.Nil || id == uuid.Nil {
+		return interactive.SuspendReservation{}, interactive.ErrDenied
+	}
+	return ownerLiveOperation(ctx, b, keys, proof, func(g interactive.MessageOwnerGuard, _ [][]byte) (interactive.SuspendReservation, error) {
+		return j.ReserveSuspend(ctx, g, ready, id)
+	})
+}

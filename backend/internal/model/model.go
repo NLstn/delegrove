@@ -8,9 +8,12 @@ import (
 )
 
 const (
-	Queued          = "queued"
-	Running         = "running"
-	Succeeded       = "succeeded"
+	Queued    = "queued"
+	Running   = "running"
+	Succeeded = "succeeded"
+	// Suspended is reserved for an independently stopped, collected and reclaimed interactive execution.
+	// No installed transition or resume path emits it yet.
+	Suspended       = "suspended"
 	Failed          = "failed"
 	CancelRequested = "cancel_requested"
 	Cancelled       = "cancelled"
@@ -98,7 +101,7 @@ type Credential struct {
 
 func Migrate(db *gorm.DB) error {
 	if err := db.AutoMigrate(&Profile{}, &Session{}, &Execution{}, &SessionEvent{}, &Credential{}, &User{},
-		&BrowserSession{}, &LoginAttempt{}, &Team{}, &Membership{}, &AccessPolicy{}, &AccessEpoch{}, &AccessEvent{}, &WorkerLease{}, &ExternalWorkload{}, &ExecutionWorkspace{}, &WorkspacePhase{}, &WorkspaceCapabilityGrant{}, &PlatformQuota{}, &TeamQuota{}, &UserQuota{}, &MemberQuota{}, &SchedulingCursor{}, &EnvironmentRevision{}, &SessionEnvironment{}, &ExecutionUsage{}, &ExecutionArtifact{}, &InteractiveCursor{}, &InteractiveEvent{}, &InteractiveCommand{}, &InteractivePermission{}, &InteractiveRuntimeGrant{}, &InteractiveNativeSession{}, &InteractiveFinish{}, &InteractiveFinishProof{}, &InteractiveNativeCheckpoint{}, &SourceStageReceipt{}, &Connection{}, &VaultGeneration{}, &ConnectionGrant{}, &InferenceTicket{}, &InferenceAttempt{}, &InferenceUsage{}, &MCPBudget{}, &MCPInvocation{}); err != nil {
+		&BrowserSession{}, &LoginAttempt{}, &Team{}, &Membership{}, &AccessPolicy{}, &AccessEpoch{}, &AccessEvent{}, &WorkerLease{}, &ExternalWorkload{}, &ExecutionWorkspace{}, &WorkspacePhase{}, &WorkspaceCapabilityGrant{}, &PlatformQuota{}, &TeamQuota{}, &UserQuota{}, &MemberQuota{}, &SchedulingCursor{}, &EnvironmentRevision{}, &SessionEnvironment{}, &ExecutionUsage{}, &ExecutionArtifact{}, &InteractiveCursor{}, &InteractiveEvent{}, &InteractiveCommand{}, &InteractivePermission{}, &InteractiveRuntimeGrant{}, &InteractiveNativeSession{}, &InteractiveFinish{}, &InteractiveFinishProof{}, &InteractiveNativeCheckpoint{}, &InteractiveSuspendIntent{}, &InteractiveWorkspaceCheckpoint{}, &InteractiveSuspendStopProof{}, &SourceStageReceipt{}, &Connection{}, &VaultGeneration{}, &ConnectionGrant{}, &InferenceTicket{}, &InferenceAttempt{}, &InferenceUsage{}, &MCPBudget{}, &MCPInvocation{}); err != nil {
 		return err
 	}
 	return initAccessEpoch(db)

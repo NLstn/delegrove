@@ -73,10 +73,14 @@ func (c *Client) call(ctx context.Context, path string, p, out any) error {
 		p = Bound{SessionID: c.sessionID, Request: p}
 	}
 	raw, e := json.Marshal(p)
-	if e != nil || len(raw) > MaxBody {
+	defer clear(raw)
+	limit := MaxBody
+	if path == SuspendCapturePath {
+		limit = MaxCaptureBody
+	}
+	if e != nil || len(raw) > limit {
 		return ErrInvalid
 	}
-	defer clear(raw)
 	req, e := http.NewRequestWithContext(ctx, http.MethodPost, c.origin+path, bytes.NewReader(raw))
 	if e != nil {
 		return ErrInvalid
