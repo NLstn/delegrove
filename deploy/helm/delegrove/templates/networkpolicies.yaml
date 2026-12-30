@@ -34,6 +34,18 @@ spec:
       ports:
         - {protocol: UDP, port: 53}
         - {protocol: TCP, port: 53}
+    {{- if and (eq $component "api") $.Values.ownerManagement.enabled }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{ $.Values.ownerManagement.controlNamespace | quote }}}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: delegrove-private
+              app.kubernetes.io/instance: {{ $.Values.ownerManagement.controlRelease | quote }}
+              app.kubernetes.io/component: control
+      ports:
+        - {protocol: TCP, port: 9445}
+    {{- end }}
     {{- $destinations := $.Values.database.egress }}
     {{- if eq $component "api" }}{{ $destinations = concat $destinations $.Values.apiEgress }}{{ end }}
     {{- range $destinations }}
