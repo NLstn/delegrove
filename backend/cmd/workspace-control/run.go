@@ -121,9 +121,13 @@ func runControl(ctx context.Context, db *gorm.DB, c config, s startup) error {
 	}
 	services := broker.WorkspaceControlServices{Binding: c.ExpectedBinding, ControllerCA: s.controllerCA, PhaseAuthority: phase, Journal: j, Broker: b, ResultStore: result, Capabilities: authority, WorkloadProvisioner: provisioner, TextCatalog: catalog}
 	if c.RuntimeImages.RunMode == env.WorkspaceInteractiveV1 {
+		var management *broker.PrivateOwnerManagement
+		if c.OwnerManagement != nil {
+			management = &broker.PrivateOwnerManagement{Listener: broker.PrivateListener{Address: c.OwnerManagement.Listener.Address, TLS: s.ownerManagementTLS}, ClientCA: s.ownerManagementCA, DatabaseRole: c.DatabaseRole}
+		}
 		servers, e := broker.NewPrivateInteractiveServers(services, broker.PrivateInteractiveInstallation{
 			Controller: broker.PrivateListener{Address: c.Controller.Address, TLS: s.controllerTLS}, Transfer: broker.PrivateListener{Address: c.Transfer.Address, TLS: s.transferTLS}, Runtime: broker.PrivateListener{Address: c.Inference.Address, TLS: s.inferenceTLS},
-			PhaseCA: s.phaseCA, LegacyWorkloadCA: s.workloadCA, InteractiveCA: s.interactiveCA, InteractiveKey: s.interactiveKey, RuntimeKeys: s.runtimeKeys, ResultKeys: s.keyring, ModelConnection: c.InferenceConnection, TransferParent: c.TransferParent,
+			PhaseCA: s.phaseCA, LegacyWorkloadCA: s.workloadCA, InteractiveCA: s.interactiveCA, InteractiveKey: s.interactiveKey, RuntimeKeys: s.runtimeKeys, ResultKeys: s.keyring, ModelConnection: c.InferenceConnection, TransferParent: c.TransferParent, OwnerManagement: management,
 		})
 		s.clearKeys()
 		if e != nil {
@@ -149,7 +153,7 @@ func runControl(ctx context.Context, db *gorm.DB, c config, s startup) error {
 	return servePrivate(ctx, []*http.Server{cserver, tserver, iserver}, result)
 }
 func servePrivate(ctx context.Context, servers []*http.Server, results *artifact.ResultStore) error {
-	if len(servers) != 3 || results == nil || ctx.Err() != nil {
+	if (len(servers) != 3 && len(servers) != 4) || results == nil || ctx.Err() != nil {
 		return invalid
 	}
 	listeners := make([]net.Listener, 0, len(servers))
