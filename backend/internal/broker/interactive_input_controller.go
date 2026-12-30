@@ -100,14 +100,32 @@ func (b *Broker) privateInteractiveInputHandler(controller *x509.Certificate, bi
 // the same pinned controller origin as issuance. It cannot retrieve
 // ordinary input or arbitrary private session details.
 func (c *InteractiveIssuerClient) WorkspaceInteractiveInput(ctx context.Context, ref workspace.Ref) ([]byte, error) {
-	if c == nil || c.transport == nil || ref.ExecutionID == uuid.Nil || ref.SessionID == uuid.Nil || ref.Fence < 1 || ref.HolderID != c.controller.HolderID || ref.Binding != c.controller.Binding || !time.Now().Before(c.controller.ExpiresAt) {
+	return c.workspaceInteractiveInput(ctx, ref, privateInteractiveInputPath, func(raw []byte, digest string) bool {
+		parsed, e := runner.DecodeWorkspaceAgentInput(raw, digest)
+		return e == nil && parsed.RunMode == env.WorkspaceInteractiveV1 && !parsed.JiraEnabled
+	})
+}
+
+// WorkspaceRestoredInteractiveInput is the separate fixed controller
+// route for the exact canonical prompt-free successor input. The client
+// verifies its requested execution/session/fence, not simply the hash of
+// an arbitrary response, before returning private bytes to the worker.
+func (c *InteractiveIssuerClient) WorkspaceRestoredInteractiveInput(ctx context.Context, ref workspace.Ref) ([]byte, error) {
+	return c.workspaceInteractiveInput(ctx, ref, privateResumeInputPath, func(raw []byte, digest string) bool {
+		in, e := env.DecodeWorkspaceResumeInput(raw, digest)
+		return e == nil && in.Binding.ExecutionID == ref.ExecutionID && in.Binding.SessionID == ref.SessionID && in.Binding.Fence == ref.Fence
+	})
+}
+
+func (c *InteractiveIssuerClient) workspaceInteractiveInput(ctx context.Context, ref workspace.Ref, path string, validate func([]byte, string) bool) ([]byte, error) {
+	if validate == nil || c == nil || c.transport == nil || ref.ExecutionID == uuid.Nil || ref.SessionID == uuid.Nil || ref.Fence < 1 || ref.HolderID != c.controller.HolderID || ref.Binding != c.controller.Binding || !time.Now().Before(c.controller.ExpiresAt) {
 		return nil, ErrDenied
 	}
 	body, e := json.Marshal(workspaceResultRequest{ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, Fence: ref.Fence})
 	if e != nil {
 		return nil, ErrInvalid
 	}
-	req, e := http.NewRequestWithContext(ctx, http.MethodPost, c.transport.origin+privateInteractiveInputPath, bytes.NewReader(body))
+	req, e := http.NewRequestWithContext(ctx, http.MethodPost, c.transport.origin+path, bytes.NewReader(body))
 	if e != nil {
 		return nil, ErrInvalid
 	}
@@ -128,8 +146,7 @@ func (c *InteractiveIssuerClient) WorkspaceInteractiveInput(ctx context.Context,
 		clear(raw)
 		return nil, ErrUnavailable
 	}
-	parsed, e := runner.DecodeWorkspaceAgentInput(raw, res.Header.Get(workspaceInputDigestHeader))
-	if e != nil || parsed.RunMode != env.WorkspaceInteractiveV1 || parsed.JiraEnabled || ctx.Err() != nil {
+	if !validate(raw, res.Header.Get(workspaceInputDigestHeader)) || ctx.Err() != nil {
 		clear(raw)
 		return nil, ErrDenied
 	}

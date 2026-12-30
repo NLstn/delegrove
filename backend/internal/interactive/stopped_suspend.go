@@ -156,11 +156,36 @@ func (k *Keyring) VerifyRetainedSuspendForActivatedSuccessorInTransaction(tx *go
 	return k.verifyStoppedSuspend(tx, guard, canaries, 6, Scope(pin.Binding.Scope), pin, modelPin, nil, nil)
 }
 
+// VerifyRetainedSuspendForIssuingSuccessorInTransaction proves the
+// reclaimed predecessor while the exact successor's active Pod awaits
+// its one grant. Its private caller must independently verify controller,
+// active Pod and issuance intent. No native export is returned.
+func (k *Keyring) VerifyRetainedSuspendForIssuingSuccessorInTransaction(tx *gorm.DB, guard StoppedSuspendGuard, successor Scope, canaries [][]byte) (StoppedSuspendEvidence, error) {
+	if !successor.valid() {
+		return StoppedSuspendEvidence{}, ErrDenied
+	}
+	return k.verifyStoppedSuspend(tx, guard, canaries, 7, successor, runtimegrant.RuntimeGrantPin{}, model.InteractiveModelPin{}, nil, nil)
+}
+
+// VerifyRetainedSuspendForIssuedSuccessorInTransaction is only for
+// verifying the exact newly issued generation before its first Secret
+// projection. It is not a live runtime or import authorization.
+func (k *Keyring) VerifyRetainedSuspendForIssuedSuccessorInTransaction(tx *gorm.DB, guard StoppedSuspendGuard, pin runtimegrant.RuntimeGrantPin, modelPin model.InteractiveModelPin, canaries [][]byte) (StoppedSuspendEvidence, error) {
+	if !pin.Valid() || !modelPin.Valid() {
+		return StoppedSuspendEvidence{}, ErrDenied
+	}
+	return k.verifyStoppedSuspend(tx, guard, canaries, 8, Scope(pin.Binding.Scope), pin, modelPin, nil, nil)
+}
+
 func (k *Keyring) verifyStoppedSuspend(tx *gorm.DB, guard StoppedSuspendGuard, canaries [][]byte, mode int, successor Scope, livePin runtimegrant.RuntimeGrantPin, liveModel model.InteractiveModelPin, visit RetainedNativeExportVisitor, imported []byte) (StoppedSuspendEvidence, error) {
 	retained := mode >= 2
 	reclaimed := mode >= 1
-	forSuccessor := mode == 3 || mode == 4 || mode == 5 || mode == 6
+	forSuccessor := mode == 3 || mode == 4 || mode == 5 || mode == 6 || mode == 7 || mode == 8
 	liveSuccessor := mode == 4 || mode == 5 || mode == 6
+	issuing := mode == 7
+	issued := mode == 8
+	activeSuccessor := liveSuccessor || issuing || issued
+	grantSuccessor := liveSuccessor || issued
 	initialized := mode == 5
 	activated := mode == 6
 	var out StoppedSuspendEvidence
@@ -186,7 +211,7 @@ func (k *Keyring) verifyStoppedSuspend(tx *gorm.DB, guard StoppedSuspendGuard, c
 			return out, ErrDenied
 		}
 		var dest model.WorkerLease
-		if tx.Clauses(clause.Locking{Strength: "UPDATE"}).Take(&dest, "execution_id = ? AND session_id = ? AND owner_id = ? AND team_id = ? AND fence = ?", successor.ExecutionID, successor.SessionID, successor.OwnerID, successor.TeamID, successor.Fence).Error != nil || dest.HolderID == uuid.Nil || dest.Binding != session.ExecutionBinding || dest.Adapter != session.ExecutionAdapter || (!liveSuccessor && (dest.Phase != "starting" || dest.WorkStartedAt != nil)) || (liveSuccessor && (dest.Phase != "executing" || dest.WorkStartedAt == nil || !livePin.Live(now) || livePin.Binding.HolderID != dest.HolderID || livePin.Binding.Installation != dest.Binding)) || dest.Result != "" || !now.Before(dest.ExpiresAt) || !now.Before(dest.Deadline) {
+		if tx.Clauses(clause.Locking{Strength: "UPDATE"}).Take(&dest, "execution_id = ? AND session_id = ? AND owner_id = ? AND team_id = ? AND fence = ?", successor.ExecutionID, successor.SessionID, successor.OwnerID, successor.TeamID, successor.Fence).Error != nil || dest.HolderID == uuid.Nil || dest.Binding != session.ExecutionBinding || dest.Adapter != session.ExecutionAdapter || (!activeSuccessor && (dest.Phase != "starting" || dest.WorkStartedAt != nil)) || (activeSuccessor && (dest.Phase != "executing" || dest.WorkStartedAt == nil)) || (grantSuccessor && (!livePin.Live(now) || livePin.Binding.HolderID != dest.HolderID || livePin.Binding.Installation != dest.Binding)) || dest.Result != "" || !now.Before(dest.ExpiresAt) || !now.Before(dest.Deadline) {
 			return out, ErrDenied
 		}
 		var next model.Execution
@@ -200,7 +225,7 @@ func (k *Keyring) verifyStoppedSuspend(tx *gorm.DB, guard StoppedSuspendGuard, c
 		if tx.Model(&model.WorkerLease{}).Where("session_id = ? AND execution_id <> ? AND phase <> ?", s.Scope.SessionID, successor.ExecutionID, "terminal").Count(&n).Error != nil || n != 0 {
 			return out, ErrDenied
 		}
-		if liveSuccessor {
+		if grantSuccessor {
 			var g model.InteractiveRuntimeGrant
 			if tx.Take(&g, "execution_id = ? AND session_id = ? AND owner_id = ? AND team_id = ? AND fence = ?", successor.ExecutionID, successor.SessionID, successor.OwnerID, successor.TeamID, successor.Fence).Error != nil {
 				return out, ErrDenied
@@ -210,11 +235,26 @@ func (k *Keyring) verifyStoppedSuspend(tx *gorm.DB, guard StoppedSuspendGuard, c
 				return out, ErrDenied
 			}
 			var p model.WorkspacePhase
-			if tx.Take(&p, "execution_id = ? AND phase = ?", successor.ExecutionID, "agent").Error != nil || p.PodUID != b.PodID.String() || p.PlanDigest != b.PhasePlanDigest || p.CredentialDigest != b.CertificateDigest || p.ActivatedAt == nil || p.CredentialIssuedAt == nil || p.CredentialExpiresAt == nil || p.CredentialExpiresAt.UnixMilli() != livePin.ExpiresMillis || p.SecretObservedAt == nil || p.SecretDeleteRequestedAt != nil || p.SecretRemovedAt != nil || p.TerminalObservedAt != nil || p.AbsentAt != nil {
+			if tx.Take(&p, "execution_id = ? AND phase = ?", successor.ExecutionID, "agent").Error != nil || p.PodUID != b.PodID.String() || p.PlanDigest != b.PhasePlanDigest || p.CredentialDigest != b.CertificateDigest || p.ActivatedAt == nil || p.CredentialIssuedAt == nil || p.CredentialExpiresAt == nil || p.CredentialExpiresAt.UnixMilli() != livePin.ExpiresMillis || (liveSuccessor && p.SecretObservedAt == nil) || (issued && (p.AgentCredentialRequestedAt == nil || p.SecretCreateRequestedAt != nil || p.SecretObservedAt != nil || p.SecretUID != "" || p.SecretDataDigest != "")) || p.SecretDeleteRequestedAt != nil || p.SecretRemovedAt != nil || p.TerminalObservedAt != nil || p.AbsentAt != nil {
 				return out, ErrDenied
 			}
 		} else if tx.Model(&model.InteractiveRuntimeGrant{}).Where("execution_id = ?", successor.ExecutionID).Count(&n).Error != nil || n != 0 {
 			return out, ErrDenied
+		}
+		if issuing || issued {
+			// A not-yet-projected issuer is a different state from a
+			// live bridge. No successor transport/import or history may
+			// already be present, even if an old proof is still valid.
+			var p model.WorkspacePhase
+			if tx.Take(&p, "execution_id = ? AND phase = ?", successor.ExecutionID, "agent").Error != nil || p.LaunchFence != successor.Fence || p.ActivatedAt == nil || p.AgentCredentialRequestedAt == nil || p.SecretCreateRequestedAt != nil || p.SecretObservedAt != nil || p.SecretDeleteRequestedAt != nil || p.SecretRemovedAt != nil || p.TerminalObservedAt != nil || p.NeverActivatedAt != nil || p.AbsentAt != nil ||
+				(issuing && (p.CredentialIssuedAt != nil || p.CredentialExpiresAt != nil || p.CredentialDigest != "")) {
+				return out, ErrDenied
+			}
+			for _, table := range []any{&model.InteractiveCursor{}, &model.InteractiveResumeDelivery{}, &model.InteractiveResumeDeliverySent{}, &model.InteractiveResumeImportProof{}, &model.InteractiveResumeActivationProof{}} {
+				if tx.Model(table).Where("execution_id = ?", successor.ExecutionID).Count(&n).Error != nil || n != 0 {
+					return out, ErrDenied
+				}
+			}
 		}
 		if activated {
 			lineage, e := k.InspectActivatedResumeLineageInTransaction(tx, livePin, liveModel)
@@ -294,7 +334,7 @@ func (k *Keyring) verifyStoppedSuspend(tx *gorm.DB, guard StoppedSuspendGuard, c
 		grant.ExpiresMillis != phase.CredentialExpiresAt.UnixMilli() || !grant.ModelPin().Valid() {
 		return out, ErrDenied
 	}
-	if liveSuccessor && (liveModel != grant.ModelPin() || livePin.Generation == grant.Generation || livePin.Binding.AccessEpoch != epoch) {
+	if grantSuccessor && (liveModel != grant.ModelPin() || livePin.Generation == grant.Generation || livePin.Binding.AccessEpoch != epoch) {
 		return out, ErrDenied
 	}
 	var stop model.InteractiveSuspendStopProof

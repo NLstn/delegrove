@@ -891,3 +891,96 @@ and a six-minute synthetic lease for that end-to-end sequence. The actual
 expired-lease denial is independently asserted through the real mTLS
 listener. Production capability, command/transfer expiry and source
 reauthorization deadlines are unchanged.
+
+### Reserved restored Pod and Secret projection (not installed)
+
+A distinct restored workload plan is constructed only from the canonical
+resume input whose exact digest, frozen manifest, model and image match
+the private installation policy. Its identity additionally includes the
+specific successor execution/fence, checkpoint, positively restored source
+binding, input kind and full rendered Pod. The agent and bridge have fixed
+separate restored entrypoint names. The bridge only gains a read-only
+projection of the same single `input.json` key, never a PVC or scratch
+mount; the untrusted agent still has no bridge certificate or bearer.
+Container identities, restricted runtime, resource limits and the five
+volumes remain unchanged. The ordinary admission policy does not allow
+this Pod shape.
+
+The reserved restored provider separately qualifies the canonical input
+and exact binding before installing credentials and again on read-only
+recovery and cleanup. Ordinary interactive and one-shot credential
+entrypoints cannot install its Secret. No installed scheduler selects
+this provider, no existing admission policy accepts it, and this section
+does not authorize a live restored workload.
+
+### Reserved restored executables (not dispatched)
+
+The separate restored agent and bridge commands independently read and
+validate the same exact, bounded canonical resume projection. The bridge
+uses its own read-only workload certificate and interactive capability;
+agent output is only the fixed Finish marker, never native history.
+Their image build includes both ordinary and restored commands so future
+resumable sessions can retain their frozen agent image. Existing image
+entrypoints and ordinary worker/admission behavior are unchanged. The new
+commands are reachable only with a future exact restored plan, guarded
+issuer, runtime listener and matching admission policy; no current
+scheduler is authorized to select them.
+
+### Reserved restored-capable admission (not installed)
+
+A separate private admission constructor allows ordinary interactive and
+restored Pod shapes only with the same pinned images, dedicated namespace,
+runtime, isolation and exact authorized principal. The immutable
+`workspace-resume-v1` input-kind annotation selects both restored commands
+and the additional single read-only bridge input mount. Missing/unknown
+kind, mixed commands, extra or writable mounts, and ordinary admission of
+a restored Pod are denied. Update/Secret policies and ordinary installation
+construction are unchanged. No current installer selects this reserved
+admission constructor; it cannot by itself authorize a restored workload.
+
+### Reserved restored credential journal (not installed)
+
+The distinct worker request reconstructs the exact immutable previously
+pinned resume input and only records its one-time credential intent. The
+private signer must independently supply a current locked retained-source
+authorization callback, and the same exact historical model generation,
+connection and approval must still be authorized. Leaf and grant commit
+atomically, and the post-issuance check again requires the restored source
+and model pins before first delivery. Ordinary interactive issuance cannot
+authorize the successor. This journal primitive requires a separate broker
+issuer that independently proves the current upstream source both before
+and after issuance; no installed endpoint or scheduler selects it yet.
+
+The separate typed controller input client uses the fixed private restored
+input route, verifies the returned canonical digest and exact requested
+execution/session/fence, and never falls back to the ordinary prompt input
+route. This is a private client primitive, not an installed scheduler or
+credential issuer.
+
+### Reserved restored issuer source proof (not installed)
+
+Before issuance and after the exact immutable grant is recorded but not
+yet projected, distinct trusted controller qualification verifies the
+complete retained native checkpoint and current upstream source. The
+positive active successor's precise Pod, phase and external receipt
+must agree with the restored input and independent issuance intent.
+Pre-issuance qualification denies an already-issued grant; first
+delivery qualification binds the precise issued generation and denies
+any Secret projection, transport/import proof or successor activity.
+Neither qualifier admits a runtime operation or returns native history.
+The ordinary live-runtime path does not automatically select either mode.
+The separate broker issuer and controller route still must invoke these
+proofs around actual signing and delivery.
+
+### Reserved restored signing endpoint (not mounted)
+
+The dedicated controller-only restored issuer route verifies the pinned
+controller leaf and fixed CSR request, then the current restored source
+and active exact Pod before signing. It rechecks the full locked source
+and retained model pin inside the restored grant transaction, and freshly
+qualifies the exact issued-but-not-projected generation and source before
+delivering private credential material. Lost or denied results do not
+reauthorize issuance. The separate typed client validates the canonical
+restored input and its frozen policy before requesting the fixed route.
+The ordinary issuer retains the initial-execution journal path. This
+endpoint is not part of any installed control listener.

@@ -45,7 +45,7 @@ func (w dropSuspendedAck) WriteHeader(status int) {
 // The provider is synthetic; the complete current collector mTLS, fresh
 // upstream source, exact native proof, restricted DB roles and encrypted
 // tree/manifest/receipt persistence are real.
-func testSuspendedFullTreeCollector(t *testing.T, b *Broker, admin *gorm.DB, worker *workspace.Journal, ref workspace.Ref, stage workspace.PhaseIdentity, stageBytes []byte, stageProof artifact.TransferProof, ca workloadCA, authority *workspace.PhaseAuthority, controllerCA workloadCA, keys *runtimegrant.RuntimeCapabilityKeyring, nativeKeys *interactive.Keyring, secrets runtimegrant.RuntimeGrantSecrets, f *githubBrokerFixture, inference *inferenceFixture, interruptTransfer, typedRestore bool) {
+func testSuspendedFullTreeCollector(t *testing.T, b *Broker, admin *gorm.DB, worker *workspace.Journal, ref workspace.Ref, stage workspace.PhaseIdentity, stageBytes []byte, stageProof artifact.TransferProof, ca workloadCA, authority *workspace.PhaseAuthority, controllerCA workloadCA, keys *runtimegrant.RuntimeCapabilityKeyring, nativeKeys *interactive.Keyring, secrets runtimegrant.RuntimeGrantSecrets, f *githubBrokerFixture, inference *inferenceFixture, interruptTransfer, typedRestore, denyDelivery bool) {
 	t.Helper()
 	ctx := t.Context()
 	must := func(e error) {
@@ -459,7 +459,7 @@ func testSuspendedFullTreeCollector(t *testing.T, b *Broker, admin *gorm.DB, wor
 		// claimed starting lease and positively admitted synthetic stage
 		// Pod, without enabling real dispatch or bypassing the worker's
 		// production fail-closed resume guard.
-		testResumeSourceDestination(t, b, admin, authority, ca, keys, nativeKeys, cipher, f, ref, prepared, originalIntentTag, pin, tls.Certificate{Certificate: [][]byte{certificate.DER}, PrivateKey: key}, inference, interruptTransfer, typedRestore)
+		testResumeSourceDestination(t, b, admin, authority, ca, keys, nativeKeys, cipher, f, ref, prepared, originalIntentTag, pin, tls.Certificate{Certificate: [][]byte{certificate.DER}, PrivateKey: key}, inference, interruptTransfer, typedRestore, denyDelivery)
 	}
 
 }

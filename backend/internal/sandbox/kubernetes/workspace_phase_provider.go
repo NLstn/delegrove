@@ -32,17 +32,18 @@ type PhaseSecretAPI interface {
 // guard; the provider checks it and the exact CSI binding around operations.
 // This is not a public dispatch adapter or an authorization implementation.
 type WorkspacePhaseProvider struct {
-	pods              PodAPI
-	secrets           PhaseSecretAPI
-	storage           WorkspaceAPI
-	expected          *core.Pod
-	rc                *node.RuntimeClass
-	allocation        WorkspacePlan
-	bound             BoundWorkspace
-	phase             string
-	digest            string
-	agentPolicy       *WorkspaceAgentPolicy
-	interactivePolicy *WorkspaceInteractivePolicy
+	pods                      PodAPI
+	secrets                   PhaseSecretAPI
+	storage                   WorkspaceAPI
+	expected                  *core.Pod
+	rc                        *node.RuntimeClass
+	allocation                WorkspacePlan
+	bound                     BoundWorkspace
+	phase                     string
+	digest                    string
+	agentPolicy               *WorkspaceAgentPolicy
+	interactivePolicy         *WorkspaceInteractivePolicy
+	restoredInteractivePolicy *WorkspaceRestoredInteractivePolicy
 }
 
 type PhaseGuard func(context.Context) error
@@ -202,11 +203,17 @@ func (p *WorkspacePhaseProvider) secretReceipt(s *core.Secret, h Handle, fingerp
 	}
 	var data map[string][]byte
 	var e error
-	if p.phase == "agent" && p.interactivePolicy != nil {
-		if len(s.Data) != 7 || p.agentPolicy != nil {
+	if p.phase == "agent" && (p.interactivePolicy != nil || p.restoredInteractivePolicy != nil) {
+		if len(s.Data) != 7 || p.agentPolicy != nil || (p.interactivePolicy != nil && p.restoredInteractivePolicy != nil) {
 			return out, ErrUncertain
 		}
-		interactiveData, e := interactiveCredentialData(WorkspaceInteractiveCredentials{BrokerCA: s.Data["broker-ca.pem"], Certificate: s.Data["workload-cert.pem"], PrivateKey: s.Data["workload-key.pem"], Bearer: string(s.Data["interactive-bearer"]), LocalCapability: string(s.Data["local-capability"]), NativePassword: string(s.Data["native-password"]), Input: s.Data["input.json"]}, fingerprint, *p.interactivePolicy, p.allocation.ExecutionID, h)
+		credentials := WorkspaceInteractiveCredentials{BrokerCA: s.Data["broker-ca.pem"], Certificate: s.Data["workload-cert.pem"], PrivateKey: s.Data["workload-key.pem"], Bearer: string(s.Data["interactive-bearer"]), LocalCapability: string(s.Data["local-capability"]), NativePassword: string(s.Data["native-password"]), Input: s.Data["input.json"]}
+		var interactiveData map[string][]byte
+		if p.restoredInteractivePolicy != nil {
+			interactiveData, e = restoredInteractiveCredentialData(credentials, fingerprint, *p.restoredInteractivePolicy, p.allocation.ExecutionID, h)
+		} else {
+			interactiveData, e = interactiveCredentialData(credentials, fingerprint, *p.interactivePolicy, p.allocation.ExecutionID, h)
+		}
 		if e != nil || !reflect.DeepEqual(interactiveData, s.Data) {
 			return out, ErrUncertain
 		}

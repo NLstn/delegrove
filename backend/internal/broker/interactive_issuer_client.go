@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	env "github.com/nlstn/delegrove/backend/internal/environment"
 	wire "github.com/nlstn/delegrove/backend/internal/interactivewire"
 	"github.com/nlstn/delegrove/backend/internal/runtimegrant"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
@@ -82,6 +83,23 @@ func (c *InteractiveIssuerClient) Close() {
 // separate issuance intent and validate the positive durable receipt before
 // projecting this exact material.
 func (c *InteractiveIssuerClient) Provision(ctx context.Context, ref ExecutionRef, policy kube.WorkspaceInteractivePolicy, input []byte, deadline time.Time) (InteractiveIssuedCredential, error) {
+	return c.provision(ctx, ref, policy, input, deadline, privateInteractiveIssuePath)
+}
+
+// ProvisionRestored selects only the fixed reserved restored issuer route
+// and verifies the exact canonical resume binding before any request.
+func (c *InteractiveIssuerClient) ProvisionRestored(ctx context.Context, ref ExecutionRef, policy kube.WorkspaceInteractivePolicy, input []byte, deadline time.Time) (InteractiveIssuedCredential, error) {
+	in, e := env.DecodeWorkspaceResumeInput(input, policy.InputDigest)
+	if e != nil || in.Binding.ExecutionID != ref.ExecutionID || in.Binding.SessionID != ref.SessionID || in.Binding.Fence != ref.Fence {
+		return InteractiveIssuedCredential{}, ErrDenied
+	}
+	if _, e = kube.NewWorkspaceRestoredInteractivePolicy(policy, input); e != nil {
+		return InteractiveIssuedCredential{}, ErrDenied
+	}
+	return c.provision(ctx, ref, policy, input, deadline, privateRestoredInteractiveIssuePath)
+}
+
+func (c *InteractiveIssuerClient) provision(ctx context.Context, ref ExecutionRef, policy kube.WorkspaceInteractivePolicy, input []byte, deadline time.Time, path string) (InteractiveIssuedCredential, error) {
 	var zero InteractiveIssuedCredential
 	if c == nil || c.transport == nil || c.issuer == nil || policy.Validate() != nil || ref.ExecutionID == uuid.Nil || ref.SessionID == uuid.Nil || ref.Fence < 1 || ref.HolderID != c.controller.HolderID || ref.Binding != c.controller.Binding || policy.Installation != ref.Binding || len(input) == 0 || len(input) > 1<<20 || !time.Now().Before(deadline) || !time.Now().Before(c.controller.ExpiresAt) {
 		return zero, ErrDenied
@@ -108,7 +126,7 @@ func (c *InteractiveIssuerClient) Provision(ctx context.Context, ref ExecutionRe
 		return zero, ErrUnavailable
 	}
 	defer clear(body)
-	req, e := http.NewRequestWithContext(ctx, http.MethodPost, c.transport.origin+privateInteractiveIssuePath, bytes.NewReader(body))
+	req, e := http.NewRequestWithContext(ctx, http.MethodPost, c.transport.origin+path, bytes.NewReader(body))
 	if e != nil {
 		return zero, ErrInvalid
 	}

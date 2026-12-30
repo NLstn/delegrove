@@ -283,7 +283,7 @@ printf '[host."http://%s:5000"]\n' "$registry" | docker exec -i "$control" cp /d
 mkdir "$tmp/workspace-images"
 commands=(workspace-transfer opencode-relay-fixture)
 if [[ "$fixture_mode" == interactive ]]; then
-  commands+=(interactive-agent interactive-bridge)
+  commands+=(interactive-agent interactive-bridge restored-interactive-agent restored-interactive-bridge)
 else
   commands+=(workspace-agent inference-bridge)
 fi

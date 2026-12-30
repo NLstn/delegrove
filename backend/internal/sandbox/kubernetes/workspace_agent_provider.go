@@ -62,7 +62,7 @@ func agentCredentialData(c WorkspaceAgentCredentials, fingerprint, inputDigest s
 	return map[string][]byte{"broker-ca.pem": c.BrokerCA, "workload-cert.pem": c.Certificate, "workload-key.pem": c.PrivateKey, "broker-ticket": []byte(c.Ticket), "local-capability": []byte(c.LocalCapability), "input.json": c.Input}, nil
 }
 func (p *WorkspacePhaseProvider) InstallAgentCredential(ctx context.Context, h Handle, c WorkspaceAgentCredentials, fingerprint string, g PhaseGuard) (WorkspacePhaseSecretReceipt, error) {
-	if p.phase != "agent" || p.agentPolicy == nil {
+	if p == nil || p.phase != "agent" || p.agentPolicy == nil || p.interactivePolicy != nil || p.restoredInteractivePolicy != nil {
 		return WorkspacePhaseSecretReceipt{}, ErrUncertain
 	}
 	data, e := agentCredentialData(c, fingerprint, p.agentPolicy.InputDigest)

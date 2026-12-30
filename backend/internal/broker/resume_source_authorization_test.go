@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -31,7 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-func testResumeSourceDestination(t *testing.T, b *Broker, admin *gorm.DB, authority *workspace.PhaseAuthority, ca workloadCA, keys *runtimegrant.RuntimeCapabilityKeyring, nativeKeys *interactive.Keyring, cipher *artifact.WorkspaceCheckpointCipher, f *githubBrokerFixture, old workspace.Ref, successor uuid.UUID, intentTag string, modelPin model.InteractiveModelPin, foreignLeaf tls.Certificate, x *inferenceFixture, interruptTransfer, typedRestore bool) {
+func testResumeSourceDestination(t *testing.T, b *Broker, admin *gorm.DB, authority *workspace.PhaseAuthority, ca workloadCA, keys *runtimegrant.RuntimeCapabilityKeyring, nativeKeys *interactive.Keyring, cipher *artifact.WorkspaceCheckpointCipher, f *githubBrokerFixture, old workspace.Ref, successor uuid.UUID, intentTag string, modelPin model.InteractiveModelPin, foreignLeaf tls.Certificate, x *inferenceFixture, interruptTransfer, typedRestore, denyDelivery bool) {
 	t.Helper()
 	ctx := t.Context()
 	must := func(e error) {
@@ -337,7 +338,8 @@ func testResumeSourceDestination(t *testing.T, b *Broker, admin *gorm.DB, author
 	inputServer.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: clientCAs}
 	inputServer.StartTLS()
 	defer inputServer.Close()
-	controllerClient := inferenceClient(t, inputServer, controllerCredential(t, controllerCA, newRef.Binding, newRef.HolderID))
+	controllerIdentity := controllerCredential(t, controllerCA, newRef.Binding, newRef.HolderID)
+	controllerClient := inferenceClient(t, inputServer, controllerIdentity)
 	request, e := json.Marshal(workspaceResultRequest{ExecutionID: newRef.ExecutionID, SessionID: newRef.SessionID, Fence: newRef.Fence})
 	must(e)
 	inputCall := func(client *http.Client, raw []byte, want int) ([]byte, string) {
@@ -380,10 +382,30 @@ func testResumeSourceDestination(t *testing.T, b *Broker, admin *gorm.DB, author
 	if _, e = runner.DecodeWorkspaceAgentInput(inputBytes, inputDigest); e == nil {
 		t.Fatal("resume input accepted by ordinary launcher decoder")
 	}
-	repeat, repeatDigest := inputCall(controllerClient, request, 200)
+	// The actual typed controller client must select the distinct route,
+	// validate the digest and exact requested scope, and reject ordinary
+	// fallback or a foreign holder. This remains a synthetic input route.
+	serverRoots := x509.NewCertPool()
+	serverRoots.AddCert(inputServer.Certificate())
+	issuerCA := makeWorkloadCA(t)
+	issuerClient, e := NewInteractiveIssuerClient(inputServer.URL, serverRoots, controllerIdentity, controllerCA.cert, issuerCA.cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: inputServer.Certificate().Raw}))
+	must(e)
+	defer issuerClient.Close()
+	repeat, e := issuerClient.WorkspaceRestoredInteractiveInput(ctx, newRef)
+	must(e)
 	defer clear(repeat)
-	if !bytes.Equal(inputBytes, repeat) || repeatDigest != inputDigest {
-		t.Fatal("resume input retry changed exact canonical bytes")
+	if !bytes.Equal(inputBytes, repeat) {
+		t.Fatal("typed resume input retry changed exact canonical bytes")
+	}
+	badRef := newRef
+	badRef.HolderID = uuid.New()
+	if data, e := issuerClient.WorkspaceRestoredInteractiveInput(ctx, badRef); e == nil || len(data) != 0 {
+		clear(data)
+		t.Fatal("typed restored client accepted wrong holder")
+	}
+	if data, e := issuerClient.WorkspaceInteractiveInput(ctx, newRef); e == nil || len(data) != 0 {
+		clear(data)
+		t.Fatal("ordinary input client accepted restored route")
 	}
 	must(admin.Take(&wrow, "execution_id = ?", successor).Error)
 	if wrow.AgentInputDigest != inputDigest || wrow.AgentRunMode != env.WorkspaceInteractiveV1 {
@@ -391,6 +413,10 @@ func testResumeSourceDestination(t *testing.T, b *Broker, admin *gorm.DB, author
 	}
 	f.mode.Store("revoked")
 	inputCall(controllerClient, request, 403)
+	if data, e := issuerClient.WorkspaceRestoredInteractiveInput(ctx, newRef); e == nil || len(data) != 0 {
+		clear(data)
+		t.Fatal("typed input returned revoked source")
+	}
 	f.mode.Store("")
 	for _, table := range []any{&model.InteractiveRuntimeGrant{}, &model.InteractiveCursor{}, &model.ExecutionUsage{}, &model.ExternalWorkload{}} {
 		var n int64
@@ -399,7 +425,7 @@ func testResumeSourceDestination(t *testing.T, b *Broker, admin *gorm.DB, author
 			t.Fatal("completed stage qualification created new authority")
 		}
 	}
-	testResumeLiveRuntime(t, b, admin, worker, f, newRef, resumeKeys, modelPin, ca, cert, q, x, interruptTransfer, typedRestore)
+	testResumeLiveRuntime(t, b, admin, worker, f, newRef, resumeKeys, modelPin, ca, cert, q, inputBytes, x, interruptTransfer, typedRestore, denyDelivery)
 	if entries, e := os.ReadDir(parent); e != nil || len(entries) != 0 {
 		t.Fatal("restore left private staging directory", e)
 	}
