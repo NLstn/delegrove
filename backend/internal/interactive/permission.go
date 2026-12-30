@@ -242,6 +242,55 @@ func (j *Journal) GetReadPermission(ctx context.Context, guard MessageOwnerGuard
 	return out, nil
 }
 
+// ListPendingReadPermissions returns only bounded qualified, still pending
+// projections for the exact authorized live execution. Acknowledged,
+// decided, and expired resources are never listed. There is no generic
+// native tool-argument or runtime-ID relay.
+func (j *Journal) ListPendingReadPermissions(ctx context.Context, guard MessageOwnerGuard, canaries [][]byte) ([]PermissionView, error) {
+	if guard == nil {
+		return nil, ErrDenied
+	}
+	var out []PermissionView
+	err := j.transaction(ctx, func(tx *gorm.DB) error {
+		scope, err := guard(tx)
+		if err != nil || !scope.valid() {
+			return ErrDenied
+		}
+		now, err := capacity.Now(tx)
+		if err != nil {
+			return ErrUnavailable
+		}
+		if err = checkLiveScope(tx, scope, now); err != nil {
+			return err
+		}
+		if _, err = cursor(tx, scope.SessionID, model.Scope{Owner: scope.OwnerID, Team: scope.TeamID}, false); err != nil {
+			return err
+		}
+		var rows []model.InteractivePermission
+		if tx.Where("session_id = ? AND execution_id = ? AND owner_id = ? AND team_id = ? AND fence = ? AND decision_id IS NULL AND expires_millis > ?", scope.SessionID, scope.ExecutionID, scope.OwnerID, scope.TeamID, scope.Fence, now.UnixMilli()).Order("created_millis, id").Limit(permissionSessionLimit+1).Find(&rows).Error != nil || len(rows) > permissionSessionLimit {
+			return ErrUnavailable
+		}
+		var size int64
+		for _, row := range rows {
+			r, err := permissionFromModel(row)
+			if err != nil || r.Scope != scope || row.CipherBytes > permissionSessionBytes-size {
+				return ErrUnavailable
+			}
+			size += row.CipherBytes
+			view, err := j.permissionView(tx, row, r, now, canaries)
+			if err != nil || view.State != "pending" {
+				return ErrUnavailable
+			}
+			out = append(out, view)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AdmitPermissionDecision atomically binds one exact pending request and one
 // command, ordered with message commands. A duplicate exact idempotency
 // token returns metadata, never extends or resets the request or command.
