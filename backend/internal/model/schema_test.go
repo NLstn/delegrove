@@ -809,6 +809,30 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 		t.Fatal("resume admission exposed to PUBLIC", e)
 	}
 
+	// Upgrade revision 28 to the dormant, private publication tables. No
+	// old execution becomes a publication approval merely because it exists.
+	if e := db.Migrator().DropTable(&PublicationOperation{}, &PublicationApproval{}); e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=28 WHERE id=1").Error; e != nil || RequireManagedSchema(db) == nil {
+		t.Fatal("revision 28 accepted without publication tables", e)
+	}
+	for range 2 {
+		if e := MigrateManaged(db); e != nil {
+			t.Fatal(e)
+		}
+	}
+	for _, table := range []string{"publication_approvals", "publication_operations"} {
+		var count int64
+		if e := db.Table(table).Count(&count).Error; e != nil || count != 0 {
+			t.Fatal("migration manufactured publication authority", e)
+		}
+		var public bool
+		if e := db.Raw("SELECT has_any_column_privilege(?, ?, 'SELECT,INSERT,UPDATE,REFERENCES') OR has_table_privilege(?, ?, 'DELETE,TRUNCATE,TRIGGER')", reader, table, reader, table).Scan(&public).Error; e != nil || public {
+			t.Fatal("publication table exposed to PUBLIC", e)
+		}
+	}
+
 	if CheckManagedRuntimeRole(db) == nil {
 		t.Fatal("migration owner accepted as runtime")
 	}

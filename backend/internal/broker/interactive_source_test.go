@@ -43,8 +43,8 @@ import (
 // grant persistence, real native GitHub fixture and encrypted journal. Its
 // synthetic reserved agent receipt is NOT an installed runtime attestation.
 type privateInteractiveFixtureOptions struct {
-	binary                                                                                                                                      string
-	lostCreate, finishCase, processCase, suspendCase, interruptTransfer, typedRestore, denyDelivery, admissionCase, managementCase, abandonCase bool
+	binary                                                                                                                                                      string
+	lostCreate, finishCase, processCase, suspendCase, interruptTransfer, typedRestore, denyDelivery, admissionCase, managementCase, abandonCase, cancelToolCase bool
 }
 
 func TestPrivateInteractiveSourceAuthorization(t *testing.T) {
@@ -87,6 +87,13 @@ func TestPrivateInteractiveOwnerAbandonSuspended(t *testing.T) {
 		t.Skip("requires disposable PostgreSQL")
 	}
 	testPrivateInteractiveSourceAuthorization(t, privateInteractiveFixtureOptions{suspendCase: true, abandonCase: true})
+}
+func TestPrivateInteractiveNativeToolCancellation(t *testing.T) {
+	binary := os.Getenv("DELEGROVE_TEST_OPENCODE")
+	if binary == "" || os.Getenv("DELEGROVE_TEST_POSTGRES") == "" {
+		t.Skip("requires pinned native process and disposable PostgreSQL")
+	}
+	testPrivateInteractiveSourceAuthorization(t, privateInteractiveFixtureOptions{binary: binary, processCase: true, cancelToolCase: true})
 }
 func testPrivateInteractiveSourceAuthorization(t *testing.T, opts privateInteractiveFixtureOptions) {
 	binary, lostCreate, finishCase, processCase, suspendCase := opts.binary, opts.lostCreate, opts.finishCase, opts.processCase, opts.suspendCase
@@ -658,6 +665,10 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, opts privateInterac
 		defer tr.CloseIdleConnections()
 		localInference, e := runner.InteractiveInferenceBridge(inferenceServer.URL, tr, secrets.LocalCapability, secrets.InteractiveBearer)
 		must(e)
+		if opts.cancelToolCase {
+			testActualInteractiveToolCancellation(t, binary, actualInput, bridge, scope, secrets, x, localInference, management, workspace.New(workerDB), ref)
+			return
+		}
 		if processCase {
 			testActualInteractiveProcessLoop(t, binary, actualInput, bridge, journal, scope, secrets, x, localInference, b, keys, ownerProof, management)
 		} else {

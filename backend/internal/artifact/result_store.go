@@ -156,7 +156,7 @@ func (s *ResultStore) completedLocked(tx *gorm.DB, scope model.Scope, id uuid.UU
 		return out, ErrArtifactDenied
 	}
 	var session model.Session
-	if e := scope.Rows(tx).Take(&session, "id = ?", exec.SessionID).Error; e != nil || !scope.Owns(&session) || session.RunnerMode != "shared" || session.RepositoryCommit != commit || !model.ValidExecutionBinding(session.ExecutionBinding) {
+	if e := scope.Rows(tx).Select("id", "owner_id", "team_id", "runner_mode", "repository_commit", "execution_binding", "repository", "status", "execution_adapter").Take(&session, "id = ?", exec.SessionID).Error; e != nil || !scope.Owns(&session) || session.RunnerMode != "shared" || session.RepositoryCommit != commit || !model.ValidExecutionBinding(session.ExecutionBinding) {
 		return out, ErrArtifactDenied
 	}
 	repo := "https://github.com/" + binding.Owner + "/" + binding.Repository
@@ -406,6 +406,13 @@ func sameArtifact(a, b model.ExecutionArtifact) bool {
 // repository/installation access and a currently approved credential. No
 // cached authorization, download URL, or retained old token grants access.
 func (s *ResultStore) Get(ctx context.Context, scope model.Scope, id uuid.UUID) (ExecutionResult, error) {
+	result, _, e := s.getAuthorized(ctx, scope, id)
+	return result, e
+}
+
+// getAuthorized returns the binding from the very same authenticated encrypted
+// payload as the result, exclusively to other trusted artifact operations.
+func (s *ResultStore) getAuthorized(ctx context.Context, scope model.Scope, id uuid.UUID) (ExecutionResult, GitHubBinding, error) {
 	var empty ExecutionResult
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
@@ -431,11 +438,11 @@ func (s *ResultStore) Get(ctx context.Context, scope model.Scope, id uuid.UUID) 
 		return e
 	})
 	if e != nil {
-		return empty, e
+		return empty, GitHubBinding{}, e
 	}
 	a := GitHubAuthorization{binding: payload.Binding, commit: payload.BaseCommit, tree: payload.BaseTree}
 	if _, e = s.authorizedToken(ctx, scope, id, a, finished, ref); e != nil {
-		return empty, e
+		return empty, GitHubBinding{}, e
 	}
 	// Expiry, local membership, execution evidence, credential reference and
 	// ciphertext identity must still match immediately before delivery.
@@ -455,9 +462,9 @@ func (s *ResultStore) Get(ctx context.Context, scope model.Scope, id uuid.UUID) 
 		return nil
 	})
 	if e != nil {
-		return empty, e
+		return empty, GitHubBinding{}, e
 	}
-	return artifactResult(row, payload), nil
+	return artifactResult(row, payload), payload.Binding, nil
 }
 
 // PurgeExpired is a bounded trusted maintenance operation with no scope or

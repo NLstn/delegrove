@@ -343,6 +343,12 @@ func (m *GitHubMaterializer) VerifyRepository(ctx context.Context, b GitHubBindi
 	return e
 }
 func (m *GitHubMaterializer) verifyRepository(ctx context.Context, b GitHubBinding, token string) error {
+	return m.verifyRepositoryMode(ctx, b, token, false)
+}
+
+// The only write-permission verification caller is the separate, read-only
+// publication entitlement check. Source staging always selects false.
+func (m *GitHubMaterializer) verifyRepositoryMode(ctx context.Context, b GitHubBinding, token string, publication bool) error {
 	if m == nil || !b.valid() || !validGithubToken(token) {
 		return ErrRepositoryAccess
 	}
@@ -367,15 +373,8 @@ func (m *GitHubMaterializer) verifyRepository(ctx context.Context, b GitHubBindi
 		}
 		for _, i := range list.Items {
 			if i.ID == b.InstallationID {
-				if installed || i.AppID != b.AppID || i.Account.ID != b.OwnerID || i.TargetID != b.OwnerID || !bytes.Equal(bytes.TrimSpace(i.Suspended), []byte("null")) || i.Permissions["contents"] != "read" || i.Permissions["metadata"] != "read" {
+				if installed || i.AppID != b.AppID || i.Account.ID != b.OwnerID || i.TargetID != b.OwnerID || !bytes.Equal(bytes.TrimSpace(i.Suspended), []byte("null")) || !installationPermissions(i.Permissions, publication) {
 					return ErrRepositoryAccess
-				}
-				// Source App should not have a write-capable permission;
-				// a later publication App is a separate trusted boundary.
-				for _, permission := range i.Permissions {
-					if permission != "read" && permission != "none" {
-						return ErrRepositoryAccess
-					}
 				}
 				installed = true
 			}
@@ -402,7 +401,7 @@ func (m *GitHubMaterializer) verifyRepository(ctx context.Context, b GitHubBindi
 		}
 		for _, repo := range list.Items {
 			if repo.ID == b.RepositoryID {
-				if allowed || !repositoryMatches(b, repo) || !repo.Permissions["pull"] {
+				if allowed || !repositoryMatches(b, repo) || !repo.Permissions["pull"] || (publication && !repo.Permissions["push"]) {
 					return ErrRepositoryAccess
 				}
 				allowed = true
@@ -421,7 +420,7 @@ func (m *GitHubMaterializer) verifyRepository(ctx context.Context, b GitHubBindi
 	if e := m.get(ctx, token, b.repositoryPath(), 2<<20, &repo); e != nil {
 		return e
 	}
-	if !repositoryMatches(b, repo) || !repo.Permissions["pull"] {
+	if !repositoryMatches(b, repo) || !repo.Permissions["pull"] || (publication && !repo.Permissions["push"]) {
 		return ErrRepositoryAccess
 	}
 	return nil

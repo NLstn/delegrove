@@ -72,7 +72,7 @@ func installedAPIRole(t *testing.T, admin *gorm.DB, migrationDSN string) string 
 	for _, stmt := range []string{"GRANT USAGE ON SCHEMA " + schema + " TO " + role,
 		"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA " + schema + " TO " + role,
 		"REVOKE INSERT, UPDATE, DELETE ON schema_revisions FROM " + role,
-		"REVOKE ALL ON management_login_sessions, interactive_cursors, interactive_segment_cursors, interactive_events, interactive_commands, interactive_permissions, interactive_runtime_grants, interactive_native_sessions, interactive_native_checkpoints, interactive_suspend_intents, interactive_resume_intents, interactive_resume_deliveries, interactive_resume_delivery_sents, interactive_resume_import_proofs, interactive_resume_activation_proofs, workspace_resume_plan_pins, workspace_resume_admissions, interactive_workspace_checkpoints, interactive_workspace_checkpoint_proofs, interactive_suspend_stop_proofs, interactive_finishes, interactive_finish_proofs FROM " + role,
+		"REVOKE ALL ON publication_approvals, publication_operations, management_login_sessions, interactive_cursors, interactive_segment_cursors, interactive_events, interactive_commands, interactive_permissions, interactive_runtime_grants, interactive_native_sessions, interactive_native_checkpoints, interactive_suspend_intents, interactive_resume_intents, interactive_resume_deliveries, interactive_resume_delivery_sents, interactive_resume_import_proofs, interactive_resume_activation_proofs, workspace_resume_plan_pins, workspace_resume_admissions, interactive_workspace_checkpoints, interactive_workspace_checkpoint_proofs, interactive_suspend_stop_proofs, interactive_finishes, interactive_finish_proofs FROM " + role,
 		"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA " + schema + " TO " + role} {
 		combinedMust(t, admin.Exec(stmt).Error)
 	}
@@ -86,6 +86,14 @@ func installedAPIRole(t *testing.T, admin *gorm.DB, migrationDSN string) string 
 	combinedMust(t, e)
 	defer pool.Close()
 	combinedMust(t, model.CheckManagedManagementRole(db))
+	for _, grant := range []string{"SELECT (intent_json) ON publication_approvals", "INSERT ON publication_operations"} {
+		combinedMust(t, admin.Exec("GRANT "+grant+" TO "+role).Error)
+		if model.CheckManagedManagementRole(db) == nil {
+			t.Fatal("managed API accepted publication privilege")
+		}
+		combinedMust(t, admin.Exec("REVOKE "+grant+" FROM "+role).Error)
+		combinedMust(t, model.CheckManagedManagementRole(db))
+	}
 	combinedMust(t, admin.Exec("GRANT SELECT ON management_login_sessions TO "+role).Error)
 	if model.CheckManagedManagementRole(db) == nil {
 		t.Fatal("management API accepted private login projection access")
