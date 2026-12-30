@@ -203,11 +203,37 @@ func verifyInstalledInteractivePilot(t *testing.T, ctx context.Context, admin *k
 		t.Fatal("browser fixture upstream must be exact installed loopback gateway")
 	}
 	proxy := httputil.NewSingleHostReverseProxy(upstream)
+	// Qualify the exact current discovery and replay endpoints immediately
+	// before Chromium. This distinguishes a server regression/expiry from
+	// a browser state or transport problem without printing private content.
+	browserReplay := func(c liveTeamCase, expected []string) {
+		t.Helper()
+		raw, _ := browserAPI.request(t, http.MethodGet, "/interactive/sessions/"+c.Ref.SessionID.String()+"/availability", browserAPI.ownerCookie(c), c.Scope.Team, 200)
+		var a struct {
+			Available bool      `json:"available"`
+			Execution uuid.UUID `json:"executionId"`
+		}
+		combinedMust(t, json.Unmarshal(raw, &a))
+		if !a.Available || a.Execution != c.Ref.ExecutionID {
+			t.Fatal("installed browser preflight selected the wrong execution")
+		}
+		page := browserAPI.installedManagementReplay(t, c, 0)
+		if page.Gap || len(page.Items) != len(expected) {
+			t.Fatal("installed browser preflight replay count or gap changed")
+		}
+		for i, text := range expected {
+			if page.Items[i].Text != text {
+				t.Fatal("installed browser preflight replay content changed")
+			}
+		}
+		t.Log("Installed browser preflight exact owner discovery and replay passed")
+		testbrowser.Run(t, ctx, proxy, chrome, browserAPI.ownerCookie(c), c.Scope.Team, c.Ref.SessionID, expected, "retained")
+	}
 	for _, c := range []liveTeamCase{first, second} {
-		testbrowser.Run(t, ctx, proxy, chrome, browserAPI.ownerCookie(c), c.Scope.Team, c.Ref.SessionID, []string{interactivePilotEdited, interactivePilotFinished}, "retained")
+		browserReplay(c, []string{interactivePilotEdited, interactivePilotFinished})
 	}
 	if paused != nil {
-		testbrowser.Run(t, ctx, proxy, chrome, browserAPI.ownerCookie(resumedCase), resumedCase.Scope.Team, resumedCase.Ref.SessionID, []string{interactivePilotEdited, interactivePilotResumed}, "retained")
+		browserReplay(resumedCase, []string{interactivePilotEdited, interactivePilotResumed})
 	}
 	// Current upstream repository entitlement is checked for retained
 	// plaintext, not just for active model requests. Revoke synthetic

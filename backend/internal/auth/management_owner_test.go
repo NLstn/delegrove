@@ -573,6 +573,19 @@ func TestInteractiveOwnerBrowserProxy(t *testing.T) {
 		if err = db.Model(&model.Execution{}).Where("id = ?", execution).Update("status", model.Succeeded).Error; err != nil {
 			t.Fatal(err)
 		}
+		// The installed pilot can have a newer interactive session selected
+		// by default. Exercise switching to the older target rather than
+		// treating any visible conversation panel as the requested one.
+		decoy, decoyExecution := uuid.New(), uuid.New()
+		if err = rows.Create(&model.Session{ID: decoy, ProfileID: profile.ID, ProfileVersion: 1, OwnerID: &aid, TeamID: &team.ID, RunnerMode: "shared", ExecutionAdapter: model.WorkspaceAdapter, ExecutionBinding: binding, Title: "newer synthetic session", Status: model.Succeeded}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err = rows.Create(&model.Execution{ID: decoyExecution, SessionID: decoy, OwnerID: &aid, TeamID: &team.ID, Status: model.Succeeded}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err = rows.Create(&model.ExecutionWorkspace{ExecutionID: decoyExecution, SessionID: decoy, OwnerID: aid, TeamID: team.ID, Binding: binding, LaunchHolderID: uuid.New(), LaunchFence: 3, AgentRunMode: env.WorkspaceInteractiveV1, ClaimName: "decoy-fixture", NamespaceUID: "fixture"}).Error; err != nil {
+			t.Fatal(err)
+		}
 		up := httptest.NewServer(mux)
 		defer up.Close()
 		target, err := url.Parse(up.URL)
