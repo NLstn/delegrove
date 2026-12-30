@@ -10,6 +10,7 @@ export type RetainedResult = {
   changes: { path: string; kind: "added" | "modified" | "deleted" }[];
   testOutput: string;
   testOutputRedacted: boolean;
+  publicationEnabled?: boolean;
 };
 
 const uuid =
@@ -89,7 +90,11 @@ export async function fetchRetainedResult(
     typeof result.testOutput !== "string"
   )
     throw new Error("Invalid result response.");
-  return result;
+  // Capability is advertised by the server, not by arbitrary JSON fields.
+  const { publicationEnabled: _ignored, ...safeResult } = result;
+  return response.headers.get("X-Delegrove-Publication") === "draft"
+    ? { ...safeResult, publicationEnabled: true }
+    : safeResult;
 }
 
 // The patch is independently reauthorized even when metadata was already

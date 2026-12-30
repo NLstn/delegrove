@@ -111,25 +111,25 @@ func (v PublicationApprovalView) valid(id, request uuid.UUID, digest string, now
 	return id != uuid.Nil && request != uuid.Nil && v.ExecutionID == id && v.RequestID == request && validSHA256Digest(digest) && v.ReviewDigest == digest && v.State == "approval_recorded" && v.ExpiresAt.After(now) && !v.ExpiresAt.After(now.Add(publicationApprovalWindow))
 }
 func (v PublicationStatus) valid(now time.Time) bool {
+	if v.CanInspect && (v.CanApprove || (v.State != "reconciliation_required" && v.State != "approval_expired" && v.State != "approval_revoked")) {
+		return false
+	}
 	if v.State == "draft_created" {
-		if v.ApprovalExpiresAt != nil || v.ObservedAt == nil || v.ObservedAt.IsZero() || v.ObservedAt.After(now.Add(2*time.Second)) || v.PullNumber <= 0 || !hashPattern.MatchString(v.CommitSHA) {
+		if v.CanApprove || v.ApprovalExpiresAt != nil || v.ObservedAt == nil || v.ObservedAt.IsZero() || v.ObservedAt.After(now.Add(2*time.Second)) || v.PullNumber <= 0 || !hashPattern.MatchString(v.CommitSHA) {
 			return false
 		}
-		u, e := url.Parse(v.PullURL)
-		if e != nil || u.Scheme != "https" || u.Host != "github.com" || u.User != nil || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
-			return false
-		}
-		p := strings.Split(u.Path, "/")
-		return len(p) == 5 && p[0] == "" && validPublicationRepoName(p[1]+"/"+p[2]) && p[3] == "pull" && p[4] == strconv.FormatInt(v.PullNumber, 10) && u.String() == v.PullURL
+		return validPublicationPullURL(v.PullURL, v.PullNumber)
 	}
 	if v.ObservedAt != nil || v.PullNumber != 0 || v.PullURL != "" || v.CommitSHA != "" {
 		return false
 	}
 	switch v.State {
 	case "awaiting_approval":
-		return v.ApprovalExpiresAt == nil
-	case "approval_recorded", "claimed", "publishing", "approval_expired", "approval_revoked", "reconciliation_required":
+		return v.CanApprove && v.ApprovalExpiresAt == nil
+	case "approval_expired", "approval_revoked":
 		return v.ApprovalExpiresAt != nil && !v.ApprovalExpiresAt.IsZero()
+	case "approval_recorded", "claimed", "publishing", "reconciliation_required":
+		return !v.CanApprove && v.ApprovalExpiresAt != nil && !v.ApprovalExpiresAt.IsZero()
 	default:
 		return false
 	}
@@ -161,6 +161,40 @@ func (c *PublicationOwnerClient) Status(ctx context.Context, login model.Managem
 	}
 	if !out.valid(time.Now()) {
 		return PublicationStatus{}, ErrArtifactUnavailable
+	}
+	return out, nil
+}
+
+func validPublicationPullURL(raw string, number int64) bool {
+	u, e := url.Parse(raw)
+	if number <= 0 || e != nil || u.Scheme != "https" || u.Host != "github.com" || u.User != nil || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return false
+	}
+	p := strings.Split(u.Path, "/")
+	return len(p) == 5 && p[0] == "" && validPublicationRepoName(p[1]+"/"+p[2]) && p[3] == "pull" && p[4] == strconv.FormatInt(number, 10) && u.String() == raw
+}
+func (v PublicationInspection) valid(now time.Time) bool {
+	if v.ObservedAt.IsZero() || v.ObservedAt.After(now.Add(2*time.Second)) {
+		return false
+	}
+	switch v.State {
+	case "draft_observed":
+		return hashPattern.MatchString(v.CommitSHA) && validPublicationPullURL(v.PullURL, v.PullNumber)
+	case "branch_observed":
+		return hashPattern.MatchString(v.CommitSHA) && v.PullURL == "" && v.PullNumber == 0
+	case "not_confirmed", "different_remote_state":
+		return v.CommitSHA == "" && v.PullURL == "" && v.PullNumber == 0
+	default:
+		return false
+	}
+}
+func (c *PublicationOwnerClient) Inspect(ctx context.Context, login model.ManagementLogin, scope publicationwire.Scope) (PublicationInspection, error) {
+	var out PublicationInspection
+	if e := c.call(ctx, login, scope, publicationwire.InspectPath, publicationwire.Empty{}, &out); e != nil {
+		return PublicationInspection{}, e
+	}
+	if !out.valid(time.Now()) {
+		return PublicationInspection{}, ErrArtifactUnavailable
 	}
 	return out, nil
 }

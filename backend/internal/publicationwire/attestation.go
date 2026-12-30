@@ -28,6 +28,7 @@ const (
 	ReviewPath  = "/internal/publication/v1/review"
 	ApprovePath = "/internal/publication/v1/approve"
 	StatusPath  = "/internal/publication/v1/status"
+	InspectPath = "/internal/publication/v1/inspect"
 	MaxBody     = 4096
 	Lifetime    = 100 * time.Second
 )
@@ -40,7 +41,7 @@ func validRole(role model.PublicationRole) bool {
 	return role == model.PublicationApprover || role == model.PublicationPublisher
 }
 func ValidPath(role model.PublicationRole, path string) bool {
-	return (role == model.PublicationApprover && (path == ReviewPath || path == ApprovePath)) || (role == model.PublicationPublisher && path == StatusPath)
+	return (role == model.PublicationApprover && (path == ReviewPath || path == ApprovePath)) || (role == model.PublicationPublisher && (path == StatusPath || path == InspectPath))
 }
 
 type Scope struct {

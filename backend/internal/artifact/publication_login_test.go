@@ -130,3 +130,53 @@ func TestPublicationLogoutDuringProviderWriteStopsFurtherSteps(t *testing.T) {
 		t.Fatal("new login must see uncertainty without publishing", status, e)
 	}
 }
+
+func TestPublicationCanReviewAgainOnlyWithoutLiveApprovalOrClaim(t *testing.T) {
+	p := makePublicationFixture(t)
+	if p.f.db.Dialector.Name() != "postgres" {
+		t.Skip("requires disposable PostgreSQL live login")
+	}
+	if e := model.MigrateManaged(p.f.db); e != nil {
+		t.Fatal(e)
+	}
+	ctx := t.Context()
+	status, e := p.store.Status(ctx, p.f.alice, p.review.ExecutionID)
+	if e != nil || status.State != "awaiting_approval" || !status.CanApprove {
+		t.Fatal("new result cannot review", status, e)
+	}
+	first, login1 := newPublicationBrowserLogin(t, p)
+	second, login2 := newPublicationBrowserLogin(t, p)
+	firstID, secondID := uuid.New(), uuid.New()
+	if _, e = p.store.Approve(first, p.f.alice, p.review.ExecutionID, firstID, p.review.Digest()); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = p.store.Approve(second, p.f.alice, p.review.ExecutionID, secondID, p.review.Digest()); e != nil {
+		t.Fatal(e)
+	}
+	deletePublicationLogin(t, p, login2)
+	status, e = p.store.Status(ctx, p.f.alice, p.review.ExecutionID)
+	if e != nil || status.State != "approval_recorded" || status.CanApprove {
+		t.Fatal("newest revoked approval masked still-live approval", status, e)
+	}
+	deletePublicationLogin(t, p, login1)
+	status, e = p.store.Status(ctx, p.f.alice, p.review.ExecutionID)
+	if e != nil || status.State != "approval_revoked" || !status.CanApprove {
+		t.Fatal("unclaimed revoked approval cannot review again", status, e)
+	}
+	fresh, login3 := newPublicationBrowserLogin(t, p)
+	freshID := uuid.New()
+	if _, e = p.store.Approve(fresh, p.f.alice, p.review.ExecutionID, freshID, p.review.Digest()); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = p.store.Claim(ctx, p.f.alice, p.review.ExecutionID, freshID); e != nil {
+		t.Fatal(e)
+	}
+	deletePublicationLogin(t, p, login3)
+	status, e = p.store.Status(ctx, p.f.alice, p.review.ExecutionID)
+	if e != nil || status.State != "approval_revoked" || status.CanApprove {
+		t.Fatal("claimed revoked result offers another write approval", status, e)
+	}
+	if _, e = p.store.Approve(ctx, p.f.alice, p.review.ExecutionID, uuid.New(), p.review.Digest()); !errors.Is(e, ErrPublicationClaimed) {
+		t.Fatal("claimed result accepted another approval", e)
+	}
+}

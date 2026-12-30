@@ -55,7 +55,28 @@ func TestPublicationOwnerResponseValidation(t *testing.T) {
 			t.Fatal("valid pending state rejected", state)
 		}
 	}
-	if !(PublicationStatus{State: "awaiting_approval"}).valid(now) || (PublicationStatus{State: "unexpected", ApprovalExpiresAt: &expiry}).valid(now) {
+	if !(PublicationStatus{State: "awaiting_approval", CanApprove: true}).valid(now) || (PublicationStatus{State: "unexpected", ApprovalExpiresAt: &expiry}).valid(now) {
 		t.Fatal("unexpected state accepted")
+	}
+}
+
+func TestPublicationInspectionResponseValidation(t *testing.T) {
+	now := time.Now().UTC()
+	v := PublicationInspection{State: "draft_observed", ObservedAt: now, CommitSHA: strings.Repeat("b", 40), PullNumber: 3, PullURL: "https://github.com/fixture/project/pull/3"}
+	if !v.valid(now) {
+		t.Fatal("valid draft observation denied")
+	}
+	bad := v
+	bad.PullURL = "https://github.com.evil.example/fixture/project/pull/3"
+	if bad.valid(now) {
+		t.Fatal("unsafe inspected URL accepted")
+	}
+	bad = v
+	bad.State = "not_confirmed"
+	if bad.valid(now) {
+		t.Fatal("unconfirmed observation returned a link")
+	}
+	if !(PublicationInspection{State: "not_confirmed", ObservedAt: now}).valid(now) {
+		t.Fatal("safe uncertainty denied")
 	}
 }

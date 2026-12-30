@@ -138,6 +138,30 @@ func TestPublicationManagedRoleSeparation(t *testing.T) {
 	if _, e = NewManagedPublicationStore(f.store, p.store.writeGitHub, p.creds, model.PublicationApprover, approverName); e == nil {
 		t.Fatal("migration role accepted")
 	}
+	// Dedicated publisher's actual restricted login can coordinate an exact
+	// execution on two distinct PostgreSQL sessions. The advisory lock is
+	// not used as write authority and never persists after release.
+	pubDB, e := dbs[1].DB()
+	if e != nil {
+		t.Fatal(e)
+	}
+	unlock, locked, e := publicationWorkerLock(t.Context(), pubDB, f.aliceExec)
+	if e != nil || !locked {
+		t.Fatal("restricted publisher cannot acquire coordination lock", e)
+	}
+	if competing, ok, e := publicationWorkerLock(t.Context(), pubDB, f.aliceExec); e != nil || ok {
+		if ok {
+			competing()
+		}
+		unlock()
+		t.Fatal("competing publisher obtained lock", e)
+	}
+	unlock()
+	reacquired, ok, e := publicationWorkerLock(t.Context(), pubDB, f.aliceExec)
+	if e != nil || !ok {
+		t.Fatal("publisher lock leaked", e)
+	}
+	reacquired()
 	// Both actors can verify only the narrow login projection, even though
 	// direct browser-session reads remain denied by the database itself.
 	loginID := uuid.New()

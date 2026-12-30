@@ -133,7 +133,9 @@ func TestPublicationBrowserProxyAuthenticatesExactReviewAndExplicitApproval(t *t
 				approvals.Add(1)
 				out = artifact.PublicationApprovalView{RequestID: reqID, ExecutionID: execution, ReviewDigest: digest, ExpiresAt: now.Add(time.Minute), State: "approval_recorded"}
 			case publicationwire.StatusPath:
-				out = artifact.PublicationStatus{State: "awaiting_approval"}
+				out = artifact.PublicationStatus{State: "awaiting_approval", CanApprove: true}
+			case publicationwire.InspectPath:
+				out = artifact.PublicationInspection{State: "branch_observed", ObservedAt: time.Now().UTC(), CommitSHA: strings.Repeat("b", 40)}
 			default:
 				t.Error("unexpected operation")
 				w.WriteHeader(400)
@@ -225,6 +227,11 @@ func TestPublicationBrowserProxyAuthenticatesExactReviewAndExplicitApproval(t *t
 		t.Fatal("approval not sent exactly once")
 	}
 	call(h, "GET", base+"/status", "", "", alice, team.ID, 200)
+	var inspected artifact.PublicationInspection
+	if e = json.Unmarshal(call(h, "GET", base+"/inspect", "", "", alice, team.ID, 200), &inspected); e != nil || inspected.State != "branch_observed" {
+		t.Fatal("wrong inspection projection", e)
+	}
+	call(h, "GET", base+"/inspect", "", "", bob, team.ID, 404)
 	logoutOnReply.Store(true)
 	call(h, "GET", base, "", "", alice, team.ID, 401)
 	call(h, "GET", base, "", "", alice, team.ID, 401)
