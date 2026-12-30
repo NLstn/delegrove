@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/interactive"
 	"github.com/nlstn/delegrove/backend/internal/model"
+	"github.com/nlstn/delegrove/backend/internal/runtimegrant"
 	"gorm.io/gorm"
 )
 
@@ -209,6 +210,110 @@ func (d *interactiveFixtureOwnerDrive) step(t *testing.T, ctx context.Context, a
 		combinedMust(t, e)
 		if requested.State != "requested" {
 			t.Fatal("explicit owner finish not admitted")
+		}
+		d.finish = id
+	}
+}
+
+// This local pinned-native witness uses the real private owner operations.
+// Its trusted identity callback and readiness polling are test fixtures,
+// not an installed OIDC management authenticator.
+func (d *interactiveFixtureOwnerDrive) stepAuthorized(t *testing.T, ctx context.Context, admin *gorm.DB, j *interactive.Journal, b *Broker, keys *runtimegrant.RuntimeCapabilityKeyring, proof interactiveOwnerProof, foreign model.Scope) {
+	t.Helper()
+	s := proof.scope
+	bad := proof
+	bad.scope.OwnerID, bad.scope.TeamID = foreign.Owner, foreign.Team
+	if d.decision == uuid.Nil {
+		var pending int64
+		combinedMust(t, admin.Model(&model.InteractivePermission{}).Where("execution_id = ? AND decision_id IS NULL", s.ExecutionID).Count(&pending).Error)
+		if pending == 0 {
+			return
+		}
+		list, e := b.ownerPendingPermissions(ctx, j, keys, proof)
+		if errors.Is(e, interactive.ErrDenied) {
+			return
+		} // exact initial acknowledgement may still be in flight
+		combinedMust(t, e)
+		if len(list) != 1 || list[0].State != "pending" || list[0].Action != "read" || len(list[0].Resources) != 1 || list[0].Resources[0] != "nested/source.txt" {
+			t.Fatal("incorrect bounded owner permission list")
+		}
+		if list, e := b.ownerPendingPermissions(ctx, j, keys, bad); !errors.Is(e, interactive.ErrDenied) || len(list) != 0 {
+			t.Fatal("foreign owner permission list", e)
+		}
+		p, e := b.ownerReadPermission(ctx, j, keys, proof, list[0].ID)
+		combinedMust(t, e)
+		if p.ID != list[0].ID || len(p.Resources) != 1 || p.Resources[0] != list[0].Resources[0] {
+			t.Fatal("permission projection differs")
+		}
+		if _, e = b.ownerDecidePermission(ctx, j, keys, bad, p.ID, uuid.New(), "once"); !errors.Is(e, interactive.ErrDenied) {
+			t.Fatal("foreign owner permission decision", e)
+		}
+		id := uuid.New()
+		decision, e := b.ownerDecidePermission(ctx, j, keys, proof, p.ID, id, "once")
+		combinedMust(t, e)
+		if decision.Sequence != 2 || decision.State != "queued" {
+			t.Fatal("actual owner permission not queued in order")
+		}
+		d.decision = id
+		return
+	}
+	var ready model.InteractiveFinish
+	e := admin.Where("execution_id = ? AND state = ?", s.ExecutionID, "ready").Take(&ready).Error
+	if errors.Is(e, gorm.ErrRecordNotFound) {
+		return
+	}
+	combinedMust(t, e)
+	if d.followup != uuid.Nil && ready.ReadyID == d.firstReady {
+		return
+	}
+	status, e := b.ownerReadFinish(ctx, j, keys, proof)
+	if errors.Is(e, interactive.ErrDenied) || errors.Is(e, interactive.ErrConflict) {
+		return
+	}
+	combinedMust(t, e)
+	if status == nil || status.State != "ready" {
+		return
+	}
+	replay, e := b.replayInteractiveOwner(ctx, j, proof, 0)
+	combinedMust(t, e)
+	if replay.Gap || len(replay.Items) == 0 {
+		t.Fatal("owner checkpoint has no durable assistant output")
+	}
+	last := replay.Items[len(replay.Items)-1].Event.Text
+	if d.followup == uuid.Nil {
+		if last != interactivePilotEdited {
+			t.Fatal("wrong owner initial response")
+		}
+		d.firstReady = status.ReadyID
+		id := uuid.New()
+		message, e := b.admitInteractiveOwnerMessage(ctx, j, keys, proof, id, interactivePilotFollowUp)
+		combinedMust(t, e)
+		if message.Sequence != 3 || message.State != "queued" {
+			t.Fatal("wrong owner followup order")
+		}
+		d.followup = id
+		return
+	}
+	if status.ReadyID != d.firstReady {
+		if last != interactivePilotFinished {
+			t.Fatal("wrong owner followup response")
+		}
+		msg, e := b.ownerMessageStatus(ctx, j, proof, d.followup)
+		combinedMust(t, e)
+		if msg.Sequence != 3 || msg.State != "acknowledged" {
+			t.Fatal("exact owner command status missing")
+		}
+		if _, e = b.ownerMessageStatus(ctx, j, bad, d.followup); !errors.Is(e, interactive.ErrDenied) {
+			t.Fatal("foreign owner command status", e)
+		}
+		if _, e = b.ownerRequestFinish(ctx, j, keys, bad, status.ReadyID, uuid.New()); !errors.Is(e, interactive.ErrDenied) {
+			t.Fatal("foreign owner finish", e)
+		}
+		id := uuid.New()
+		requested, e := b.ownerRequestFinish(ctx, j, keys, proof, status.ReadyID, id)
+		combinedMust(t, e)
+		if requested.State != "requested" {
+			t.Fatal("actual owner finish not admitted")
 		}
 		d.finish = id
 	}
