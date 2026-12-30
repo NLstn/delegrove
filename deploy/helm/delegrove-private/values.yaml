@@ -24,6 +24,11 @@ control:
   systemTrustBundleConfigMap: ""
   # Additional approved control-only Vault and provider upstream endpoints.
   upstreamEgress: []
+ownerManagement:
+  enabled: false
+  serviceIP: ""
+  apiNamespace: ""
+  apiRelease: ""
 worker:
   enabled: false
   bundleSecretRef: ""
