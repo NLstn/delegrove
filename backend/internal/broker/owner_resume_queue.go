@@ -6,6 +6,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/capacity"
 	"github.com/nlstn/delegrove/backend/internal/interactive"
+	wire "github.com/nlstn/delegrove/backend/internal/managementwire"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	"gorm.io/gorm"
 )
@@ -54,6 +55,9 @@ func (b *Broker) ownerQueueResume(ctx context.Context, owner interactiveOwnerPro
 		return out, nil
 	}
 	if rejection != nil {
+		if block := resumeQuotaBlock(rejection); block != nil {
+			return uuid.Nil, block
+		}
 		if rejection.Status == 429 {
 			return uuid.Nil, interactive.ErrCapacity
 		}
@@ -69,4 +73,23 @@ func (b *Broker) ownerQueueResume(ctx context.Context, owner interactiveOwnerPro
 		return uuid.Nil, interactive.ErrConflict
 	}
 	return uuid.Nil, interactive.ErrUnavailable
+}
+
+// Only fixed quota codes produced by the trusted local policy check map
+// to the corresponding owner-visible status; raw messages never cross wire.
+func resumeQuotaBlock(r *capacity.Rejection) *wire.ResumeBlock {
+	if r == nil {
+		return nil
+	}
+	switch r.Code {
+	case "QueueFull":
+		return wire.NewResumeBlock(429, wire.ResumeQueueFull)
+	case "RateLimit":
+		return wire.NewResumeBlock(429, wire.ResumeRateLimit)
+	case "SubmissionDisabled", "RuntimeDisabled", "NoRunnerSize", "RunnerSizeDenied":
+		return wire.NewResumeBlock(403, wire.ResumePolicyDisabled)
+	case "RunnerSizeChanged", "UnknownRunnerSize":
+		return wire.NewResumeBlock(409, wire.ResumeSizeChanged)
+	}
+	return nil
 }

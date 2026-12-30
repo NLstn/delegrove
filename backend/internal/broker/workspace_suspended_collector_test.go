@@ -24,6 +24,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/access"
+	"github.com/nlstn/delegrove/backend/internal/api"
 	"github.com/nlstn/delegrove/backend/internal/artifact"
 	"github.com/nlstn/delegrove/backend/internal/capacity"
 	"github.com/nlstn/delegrove/backend/internal/interactive"
@@ -49,7 +50,8 @@ func (w dropSuspendedAck) WriteHeader(status int) {
 // The provider is synthetic; the complete current collector mTLS, fresh
 // upstream source, exact native proof, restricted DB roles and encrypted
 // tree/manifest/receipt persistence are real.
-func testSuspendedFullTreeCollector(t *testing.T, b *Broker, admin *gorm.DB, worker *workspace.Journal, ref workspace.Ref, stage workspace.PhaseIdentity, stageBytes []byte, stageProof artifact.TransferProof, ca workloadCA, authority *workspace.PhaseAuthority, controllerCA workloadCA, keys *runtimegrant.RuntimeCapabilityKeyring, nativeKeys *interactive.Keyring, secrets runtimegrant.RuntimeGrantSecrets, f *githubBrokerFixture, inference *inferenceFixture, interruptTransfer, typedRestore, denyDelivery, admissionCase bool, lifecycle *managementNativeFixture) {
+func testSuspendedFullTreeCollector(t *testing.T, b *Broker, admin *gorm.DB, worker *workspace.Journal, ref workspace.Ref, stage workspace.PhaseIdentity, stageBytes []byte, stageProof artifact.TransferProof, ca workloadCA, authority *workspace.PhaseAuthority, controllerCA workloadCA, keys *runtimegrant.RuntimeCapabilityKeyring, nativeKeys *interactive.Keyring, secrets runtimegrant.RuntimeGrantSecrets, f *githubBrokerFixture, inference *inferenceFixture, opts privateInteractiveFixtureOptions, lifecycle *managementNativeFixture) {
+	interruptTransfer, typedRestore, denyDelivery, admissionCase := opts.interruptTransfer, opts.typedRestore, opts.denyDelivery, opts.admissionCase
 	t.Helper()
 	ctx := t.Context()
 	must := func(e error) {
@@ -344,6 +346,49 @@ func testSuspendedFullTreeCollector(t *testing.T, b *Broker, admin *gorm.DB, wor
 	if count != 1 {
 		t.Fatal("read-only retained proof admitted replacement execution")
 	}
+	if lifecycle != nil && opts.abandonCase {
+		// Public OData Cancel is owner-scoped and uses the same policy lock as
+		// the actual signed private resume route. No lifecycle rows are forged.
+		gateway, e := api.NewShared(admin)
+		must(e)
+		path := "/odata/Sessions(" + ref.SessionID.String() + ")/Delegrove.Cancel"
+		cancel := func(owner model.Scope, want int) {
+			t.Helper()
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader("{}"))
+			req = req.WithContext(model.WithScope(req.Context(), owner))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			gateway.ServeHTTP(w, req)
+			if w.Code != want {
+				t.Fatalf("suspended cancellation status %d want %d", w.Code, want)
+			}
+		}
+		cancel(f.f.bob, 404)
+		cancel(f.f.alice, 204)
+		cancel(f.f.alice, 204)
+		if _, e := lifecycle.client.Resume(ctx, lifecycle.login, lifecycle.scope, uuid.New()); !errors.Is(e, interactive.ErrDenied) {
+			t.Fatal("cancelled suspended session resumed", e)
+		}
+		page, e := lifecycle.client.Replay(ctx, lifecycle.login, lifecycle.scope, 0)
+		must(e)
+		if len(page.Items) == 0 {
+			t.Fatal("cancelled retained history lost")
+		}
+		var logical model.Session
+		var historic model.Execution
+		var after model.ExecutionUsage
+		must(admin.Take(&logical, "id=?", ref.SessionID).Error)
+		must(admin.Take(&historic, "id=?", ref.ExecutionID).Error)
+		must(admin.Take(&after, "execution_id=?", ref.ExecutionID).Error)
+		if logical.Status != model.Cancelled || historic.Status != model.Suspended || after.Outcome != usage.Outcome || after.EndReason != usage.EndReason || after.AllocatedMicros == nil || *after.AllocatedMicros != *usage.AllocatedMicros {
+			t.Fatal("cancellation rewrote old settlement")
+		}
+		must(admin.Model(&model.InteractiveResumeIntent{}).Where("session_id=?", ref.SessionID).Count(&count).Error)
+		if count != 0 {
+			t.Fatal("cancelled session retained new resume intent")
+		}
+		return
+	}
 	if lifecycle != nil {
 		m := lifecycle
 		req := uuid.New()
@@ -363,8 +408,9 @@ func testSuspendedFullTreeCollector(t *testing.T, b *Broker, admin *gorm.DB, wor
 		zero := int64(0)
 		disabled.Config.UserCeiling.Queued = &zero
 		must(admin.Save(&disabled).Error)
-		if _, e := m.client.Resume(ctx, m.login, m.scope, req); !errors.Is(e, interactive.ErrDenied) {
-			t.Fatal("quota-disabled resume", e)
+		var blocked *mw.ResumeBlock
+		if _, e := m.client.Resume(ctx, m.login, m.scope, req); !errors.As(e, &blocked) || blocked.Code() != mw.ResumePolicyDisabled || !errors.Is(e, interactive.ErrDenied) {
+			t.Fatal("wrong safe quota-disabled resume explanation", e)
 		}
 		must(admin.Save(&original).Error)
 		must(admin.Model(&model.InteractiveResumeIntent{}).Where("session_id=?", ref.SessionID).Count(&count).Error)

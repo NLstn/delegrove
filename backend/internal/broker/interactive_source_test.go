@@ -42,44 +42,54 @@ import (
 // This test-only HTTPS endpoint joins actual dedicated TLS, real restricted
 // grant persistence, real native GitHub fixture and encrypted journal. Its
 // synthetic reserved agent receipt is NOT an installed runtime attestation.
+type privateInteractiveFixtureOptions struct {
+	binary                                                                                                                                      string
+	lostCreate, finishCase, processCase, suspendCase, interruptTransfer, typedRestore, denyDelivery, admissionCase, managementCase, abandonCase bool
+}
+
 func TestPrivateInteractiveSourceAuthorization(t *testing.T) {
-	t.Run("typed", func(t *testing.T) {
-		testPrivateInteractiveSourceAuthorization(t, "", false, false, false, false, false, false, false, false, false)
-	})
+	t.Run("typed", func(t *testing.T) { testPrivateInteractiveSourceAuthorization(t, privateInteractiveFixtureOptions{}) })
 	if binary := os.Getenv("DELEGROVE_TEST_OPENCODE"); binary != "" {
 		t.Run("native", func(t *testing.T) {
-			testPrivateInteractiveSourceAuthorization(t, binary, false, false, false, false, false, false, false, false, false)
+			testPrivateInteractiveSourceAuthorization(t, privateInteractiveFixtureOptions{binary: binary})
 		})
 		t.Run("lost-native-create", func(t *testing.T) {
-			testPrivateInteractiveSourceAuthorization(t, binary, true, false, false, false, false, false, false, false, false)
+			testPrivateInteractiveSourceAuthorization(t, privateInteractiveFixtureOptions{binary: binary, lostCreate: true})
 		})
 		t.Run("native-finish", func(t *testing.T) {
-			testPrivateInteractiveSourceAuthorization(t, binary, false, true, false, false, false, false, false, false, false)
+			testPrivateInteractiveSourceAuthorization(t, privateInteractiveFixtureOptions{binary: binary, finishCase: true})
 		})
 		t.Run("native-process-loop", func(t *testing.T) {
-			testPrivateInteractiveSourceAuthorization(t, binary, false, true, true, false, false, false, false, false, false)
+			testPrivateInteractiveSourceAuthorization(t, privateInteractiveFixtureOptions{binary: binary, finishCase: true, processCase: true})
 		})
 	}
 }
 func TestPrivateInteractiveSourceSuspendCapture(t *testing.T) {
-	testPrivateInteractiveSourceAuthorization(t, "", false, false, false, true, false, false, false, false, false)
+	testPrivateInteractiveSourceAuthorization(t, privateInteractiveFixtureOptions{suspendCase: true})
 }
 func TestPrivateInteractiveSourceSuspendTransferInterrupted(t *testing.T) {
-	testPrivateInteractiveSourceAuthorization(t, "", false, false, false, true, true, false, false, false, false)
+	testPrivateInteractiveSourceAuthorization(t, privateInteractiveFixtureOptions{suspendCase: true, interruptTransfer: true})
 }
 func TestPrivateInteractiveSourceTypedRestore(t *testing.T) {
-	testPrivateInteractiveSourceAuthorization(t, "", false, false, false, true, false, true, false, false, false)
+	testPrivateInteractiveSourceAuthorization(t, privateInteractiveFixtureOptions{suspendCase: true, typedRestore: true})
 }
 func TestPrivateRestoredIssuerRevokedBeforeDelivery(t *testing.T) {
-	testPrivateInteractiveSourceAuthorization(t, "", false, false, false, true, false, true, true, false, false)
+	testPrivateInteractiveSourceAuthorization(t, privateInteractiveFixtureOptions{suspendCase: true, typedRestore: true, denyDelivery: true})
 }
 func TestPrivateInteractiveResumeAdmission(t *testing.T) {
-	testPrivateInteractiveSourceAuthorization(t, "", false, false, false, true, false, false, false, true, false)
+	testPrivateInteractiveSourceAuthorization(t, privateInteractiveFixtureOptions{suspendCase: true, admissionCase: true})
 }
 func TestPrivateInteractiveOwnerLifecycle(t *testing.T) {
-	testPrivateInteractiveSourceAuthorization(t, "", false, false, false, true, false, false, false, false, true)
+	testPrivateInteractiveSourceAuthorization(t, privateInteractiveFixtureOptions{suspendCase: true, managementCase: true})
 }
-func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lostCreate, finishCase, processCase, suspendCase, interruptTransfer, typedRestore, denyDelivery, admissionCase, managementCase bool) {
+func TestPrivateInteractiveOwnerAbandonSuspended(t *testing.T) {
+	if os.Getenv("DELEGROVE_TEST_POSTGRES") == "" {
+		t.Skip("requires disposable PostgreSQL")
+	}
+	testPrivateInteractiveSourceAuthorization(t, privateInteractiveFixtureOptions{suspendCase: true, abandonCase: true})
+}
+func testPrivateInteractiveSourceAuthorization(t *testing.T, opts privateInteractiveFixtureOptions) {
+	binary, lostCreate, finishCase, processCase, suspendCase := opts.binary, opts.lostCreate, opts.finishCase, opts.processCase, opts.suspendCase
 	x := makeInferenceFixture(t)
 	x.f.b = x.broker
 	f := makeGitHubBrokerFixtureOn(t, x.f)
@@ -597,7 +607,7 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 	ownerGuard := fixtureMessageOwner(scope)
 	if suspendCase {
 		var lifecycle *managementNativeFixture
-		if managementCase && controlRole != "" {
+		if (opts.managementCase || opts.abandonCase) && controlRole != "" {
 			lifecycle = setupManagementNativeFixture(t, admin, b, controlRole, ref.Binding, scope, f.f.bob, controllerCA, legacyCA, phaseCA, interactiveCA, keys, journalKeys)
 			if _, e := lifecycle.client.Resume(ctx, lifecycle.login, lifecycle.scope, uuid.New()); !errors.Is(e, interactive.ErrDenied) {
 				t.Fatal("live root resumed", e)
@@ -625,7 +635,7 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 		must(workerJournal.RequestPhaseSecretRemoval(ctx, ref, id, stop, agentSecret))
 		must(workerJournal.ObservePhaseSecretRemoved(ctx, ref, id, stop, agentSecret))
 		must(workerJournal.ObserveAbsent(ctx, ref, id, stopDigest))
-		testSuspendedFullTreeCollector(t, b, admin, workerJournal, ref, stage, stageBytes, transfer, phaseCA, phaseAuthority, controllerCA, keys, journalKeys, secrets, f, x, interruptTransfer, typedRestore, denyDelivery, admissionCase, lifecycle)
+		testSuspendedFullTreeCollector(t, b, admin, workerJournal, ref, stage, stageBytes, transfer, phaseCA, phaseAuthority, controllerCA, keys, journalKeys, secrets, f, x, opts, lifecycle)
 		return
 	}
 	var management *managementNativeFixture

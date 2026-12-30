@@ -44,3 +44,22 @@ func TestBoundedManagementReplay(t *testing.T) {
 		t.Fatal("unsafe resource accepted")
 	}
 }
+
+func TestResumeBlockProtocolIsBounded(t *testing.T) {
+	for _, v := range []struct {
+		status int
+		code   string
+	}{{429, ResumeQueueFull}, {429, ResumeRateLimit}, {403, ResumePolicyDisabled}, {409, ResumeSizeChanged}} {
+		if b := NewResumeBlock(v.status, v.code); b == nil || b.Status() != v.status || b.Code() != v.code || b.Error() == v.code {
+			t.Fatal("lost bounded policy explanation")
+		}
+	}
+	for _, v := range []struct {
+		status int
+		code   string
+	}{{403, ResumeQueueFull}, {500, ResumeSizeChanged}, {429, "private arbitrary text"}, {200, ResumeRateLimit}} {
+		if NewResumeBlock(v.status, v.code) != nil {
+			t.Fatal("untrusted resume code accepted")
+		}
+	}
+}

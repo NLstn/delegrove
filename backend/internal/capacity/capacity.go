@@ -212,7 +212,7 @@ func checkQueueAndRate(tx *gorm.DB, scope model.Scope, q access.EffectiveQuota, 
      WHERE runner_mode='shared' AND created_at > ?
      UNION ALL SELECT e.id,e.owner_id,e.team_id,e.created_at FROM executions e
      JOIN sessions s ON s.id=e.session_id AND s.owner_id=e.owner_id AND s.team_id=e.team_id
-     WHERE s.runner_mode='shared' AND e.status<>'resume_pending' AND e.created_at > ?
+     WHERE s.runner_mode='shared' AND e.status NOT IN ('resume_pending','resume_abandoned') AND e.created_at > ?
        AND EXISTS (SELECT 1 FROM executions p WHERE p.session_id=e.session_id AND p.owner_id=e.owner_id AND p.team_id=e.team_id
          AND p.id<>e.id AND p.status='suspended' AND p.finished_at IS NOT NULL AND p.finished_at<=e.created_at AND p.created_at<e.created_at)`, window, window)
 			return restriction(tx.Session(&gorm.Session{NewDB: true}).Table("(?) AS accepted_submissions", history), scope, v.kind)

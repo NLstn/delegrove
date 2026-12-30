@@ -498,3 +498,98 @@ func TestWorkspaceSchedulerRequiresExactResumeAdmission(t *testing.T) {
 		t.Fatal("scheduler created runtime grant")
 	}
 }
+
+func TestCancelledSuspendedSessionPreservesOldUsage(t *testing.T) {
+	for _, withPending := range []bool{false, true} {
+		name := "root-only"
+		if withPending {
+			name = "prepared-successor"
+		}
+		t.Run(name, func(t *testing.T) {
+			db, dsn := pgDB(t)
+			f, plan := workspaceFixture(t, db)
+			binding := "sha256:" + strings.Repeat("a", 64)
+			store := wsStore(t, restrictedWorkspaceDB(t, db, dsn), binding, plan)
+			sn, old := queueWorkspace(t, f, binding)
+			c, g, e := store.claimWorkspace(t.Context())
+			if e != nil {
+				t.Fatal(e)
+			}
+			g.Close()
+			must := func(e error) {
+				t.Helper()
+				if e != nil {
+					t.Fatal(e)
+				}
+			}
+			now := time.Now().UTC().Truncate(time.Microsecond)
+			started := now.Add(-time.Millisecond)
+			must(db.Model(&model.Session{}).Where("id=?", sn.ID).Update("status", model.Suspended).Error)
+			must(db.Model(&model.Execution{}).Where("id=?", old.ID).Updates(map[string]any{"status": model.Suspended, "finished_at": now}).Error)
+			cancelPath := "/odata/Sessions(" + sn.ID.String() + ")/Delegrove.Cancel"
+			// A misleading logical state must not release an active reservation.
+			f.request(t, "POST", cancelPath, `{}`, 409)
+			must(db.Model(&model.WorkerLease{}).Where("execution_id=?", old.ID).Updates(map[string]any{"phase": Terminal, "result": model.Suspended, "work_started_at": started}).Error)
+			// Terminal alone is not enough; require positive stopped collection and reclaim.
+			f.request(t, "POST", cancelPath, `{}`, 409)
+			must(db.Model(&model.ExecutionWorkspace{}).Where("execution_id=?", old.ID).Updates(map[string]any{"suspend_verified_at": now, "reclaimed_at": now, "finalized_at": now, "reclaim_proof_digest": strings.Repeat("f", 64), "suspend_receipt_tag": strings.Repeat("e", 64)}).Error)
+			must(db.Take(&sn, "id=?", sn.ID).Error)
+			must(db.Take(&old, "id=?", old.ID).Error)
+			end := now.Add(time.Millisecond)
+			must(db.Transaction(func(tx *gorm.DB) error {
+				return model.RecordExecutionUsage(tx, sn, old, model.UsageEnd{Reserved: true, WorkStartedAt: &started, At: end, Outcome: model.Suspended, Reason: model.UsageSuspended})
+			}))
+			var usage model.ExecutionUsage
+			must(db.Take(&usage, "execution_id=?", old.ID).Error)
+			if usage.AllocatedMicros == nil {
+				t.Fatal("fixture usage not settled")
+			}
+			var pending model.Execution
+			if withPending {
+				pending = model.Execution{ID: uuid.New(), SessionID: sn.ID, OwnerID: sn.OwnerID, TeamID: sn.TeamID, Status: model.ResumePending}
+				must(db.Create(&pending).Error)
+			}
+			foreign := newScopeFixture(t, f, uuid.Nil, f.scope.Team)
+			foreign.request(t, "POST", cancelPath, `{}`, 404)
+			f.request(t, "POST", cancelPath, `{}`, 204)
+			f.request(t, "POST", cancelPath, `{}`, 204)
+			var logical model.Session
+			var history model.Execution
+			var after model.ExecutionUsage
+			must(db.Take(&logical, "id=?", sn.ID).Error)
+			must(db.Take(&history, "id=?", old.ID).Error)
+			must(db.Take(&after, "execution_id=?", old.ID).Error)
+			if logical.Status != model.Cancelled || history.Status != model.Suspended || history.FinishedAt == nil || !history.FinishedAt.Equal(*old.FinishedAt) || after.Outcome != usage.Outcome || after.EndReason != usage.EndReason || after.AllocatedMicros == nil || *after.AllocatedMicros != *usage.AllocatedMicros || !after.ReleasedAt.Equal(usage.ReleasedAt) {
+				t.Fatal("cancel rewrote historical suspension or usage")
+			}
+			var n int64
+			must(db.Model(&model.ExecutionUsage{}).Where("session_id=?", sn.ID).Count(&n).Error)
+			if n != 1 {
+				t.Fatal("cancel charged again")
+			}
+			must(db.Model(&model.SessionEvent{}).Where("session_id=? AND message=?", sn.ID, "Suspended session cancelled; no compute reserved").Count(&n).Error)
+			if n != 1 {
+				t.Fatal("cancellation audit duplicated")
+			}
+			if withPending {
+				var abandoned model.Execution
+				must(db.Take(&abandoned, "id=?", pending.ID).Error)
+				if abandoned.Status != model.ResumeAbandoned || abandoned.FinishedAt == nil || abandoned.StartedAt != nil {
+					t.Fatal("pending successor was not safely abandoned")
+				}
+				must(db.Model(&model.WorkerLease{}).Where("execution_id=?", pending.ID).Count(&n).Error)
+				if n != 0 {
+					t.Fatal("abandoned successor acquired lease")
+				}
+				// Abandonment was never admitted: after the original request expires
+				// from the rate window, it cannot consume a new submission allowance.
+				must(db.Model(&model.Session{}).Where("id=?", sn.ID).Update("created_at", now.Add(-2*time.Minute)).Error)
+				setPlatform(t, db, func(p *model.PlatformQuotaConfig) { one := int64(1); p.UserCeiling.RatePerMinute = &one })
+				queuedSize(t, f, "submission after unadmitted abandon", "small")
+			}
+			if c.Lease.ExecutionID != old.ID {
+				t.Fatal("wrong old lease")
+			}
+		})
+	}
+}

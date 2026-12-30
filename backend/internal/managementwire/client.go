@@ -79,6 +79,11 @@ func (c *Client) call(ctx context.Context, login model.ManagementLogin, scope Sc
 		if DecodeCanonical(res.Body, &fail, MaxBody) != nil {
 			return interactive.ErrUnavailable
 		}
+		if path == ResumePath {
+			if block := NewResumeBlock(res.StatusCode, fail.Code); block != nil {
+				return block
+			}
+		}
 		switch {
 		case res.StatusCode == 403 && fail.Code == "denied":
 			return interactive.ErrDenied

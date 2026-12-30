@@ -104,7 +104,15 @@ func (s *Service) managementAvailability(w http.ResponseWriter, r *http.Request,
 		// Choose only the latest scoped execution. Never fall back to an
 		// older retained workspace when a new execution exists.
 		var ex model.Execution
-		e := o.Rows(tx).Select("id", "session_id", "owner_id", "team_id", "status").Where("session_id = ?", id).Order("created_at desc, id desc").Take(&ex).Error
+		latest := o.Rows(tx.Model(&model.Execution{})).Select("id", "session_id", "owner_id", "team_id", "status").Where("session_id = ?", id)
+		// An explicitly abandoned, never-admitted private pending row has no
+		// runtime or history. After logical cancellation only, keep the old
+		// positively suspended owner transcript discoverable. Never fall back
+		// from an actually queued, run, cancelled or failed successor.
+		if session.Status == model.Cancelled {
+			latest = latest.Where("status <> ?", model.ResumeAbandoned)
+		}
+		e := latest.Order("created_at desc, id desc").Take(&ex).Error
 		if errors.Is(e, gorm.ErrRecordNotFound) {
 			return nil
 		}
@@ -412,6 +420,21 @@ func (s *Service) handleManagementOwner(w http.ResponseWriter, r *http.Request, 
 		e = mw.ErrInvalid
 	}
 	if e != nil {
+		// Even the bounded authenticated quota explanation is owner-only.
+		// A concurrent logout or membership/target change withholds it.
+		var block *mw.ResumeBlock
+		if path == mw.ResumePath && errors.As(e, &block) {
+			current, err := s.CurrentManagementLogin(r.WithContext(ctx))
+			if err != nil || current.ID != login.ID || current.UserID != login.UserID || current.SessionVersion != login.SessionVersion {
+				browserManagementFailure(w, model.ErrManagementLogin)
+				return
+			}
+			currentScope, err := s.managementTarget(ctx, binding, session, execution)
+			if err != nil || currentScope != scope || ctx.Err() != nil {
+				browserManagementFailure(w, interactive.ErrDenied)
+				return
+			}
+		}
 		browserManagementFailure(w, e)
 		return
 	}
@@ -439,7 +462,10 @@ func (s *Service) handleManagementOwner(w http.ResponseWriter, r *http.Request, 
 
 func browserManagementFailure(w http.ResponseWriter, e error) {
 	status, code := 503, "unavailable"
+	var block *mw.ResumeBlock
 	switch {
+	case errors.As(e, &block) && mw.NewResumeBlock(block.Status(), block.Code()) != nil:
+		status, code = block.Status(), block.Code()
 	case errors.Is(e, model.ErrManagementLogin):
 		status, code = 401, "sign-in-required"
 	case errors.Is(e, mw.ErrInvalid):

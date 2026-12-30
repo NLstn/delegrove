@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { interactiveClient, validMessage, InteractiveError } from "../src/interactive-client.ts";
+import { interactiveClient, validMessage, InteractiveError, resumeFailureMessage } from "../src/interactive-client.ts";
 const id = n => `a0000000-0000-4000-8000-${String(n).padStart(12,"0")}`;
 const [session, team, execution, command, permission, ready] = [1,2,3,4,5,6].map(id);
 const signal = new AbortController().signal;
@@ -97,4 +97,15 @@ test("lifecycle hints and typed suspend/resume acknowledgements are bounded and 
  await assert.rejects(malformed({available:true,executionId:execution,canResume:true,canSuspend:true}).availabilityDetails(signal),InteractiveError);
  await assert.rejects(malformed({id:command,state:"suspended"}).suspend(execution,ready,command,signal),InteractiveError);
  await assert.rejects(malformed({id:command,state:"queued",executionId:execution}).resume(execution,command,signal),InteractiveError);
+});
+
+
+test("resume explains only bounded authenticated policy codes",async()=>{
+ for(const [code,status,text] of [["resume-queue-full",429,"queue is full"],["resume-rate-limit",429,"rate limit"],["resume-policy-disabled",403,"Current policy"],["resume-size-changed",409,"frozen runner size"]]){
+  const c=interactiveClient(session,team,async()=>json({code},status));await assert.rejects(c.resume(execution,command,signal),e=>e.status===status&&e.resumeBlock===code&&resumeFailureMessage(e).includes(text));
+ }
+ for(const body of [{code:"private key"},{code:"resume-queue-full",secret:"private"},{code:"resume-policy-disabled"}]){
+  const c=interactiveClient(session,team,async()=>json(body,429));await assert.rejects(c.resume(execution,command,signal),e=>e.status===429&&e.resumeBlock===undefined&&!resumeFailureMessage(e).includes("private"));
+ }
+ const c=interactiveClient(session,team,async()=>json({code:"resume-queue-full"},429));await assert.rejects(c.suspend(execution,ready,command,signal),e=>e.resumeBlock===undefined);
 });
