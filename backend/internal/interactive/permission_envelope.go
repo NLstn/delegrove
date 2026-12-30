@@ -45,12 +45,18 @@ func QualifyReadPermission(id, action string, resources []string, canaries [][]b
 }
 
 func (p ReadPermission) valid() bool {
-	if !permissionIDChars.MatchString(p.RuntimeID) || len(p.Resources) == 0 || len(p.Resources) > 16 {
+	return permissionIDChars.MatchString(p.RuntimeID) && ValidReadResources(p.Resources)
+}
+
+// ValidReadResources validates only the safe resource-name projection, not
+// a native identity, a permission grant or path confinement.
+func ValidReadResources(resources []string) bool {
+	if len(resources) == 0 || len(resources) > 16 {
 		return false
 	}
 	seen := map[string]bool{}
 	total := 0
-	for _, resource := range p.Resources {
+	for _, resource := range resources {
 		if !safeReadResource(resource) || seen[resource] {
 			return false
 		}
