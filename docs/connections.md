@@ -335,7 +335,18 @@ and the App installation's permissions; see
 [GitHub App user access tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app)
 and [installation repositories](https://docs.github.com/en/rest/apps/installations).
 The provider has no generic MCP operation, user-defined URL, or write route.
-A separately isolated publication App is a future feature.
+The dormant draft-publication service has a distinct
+`github-publication-app` credential type; it is not a source or tool grant,
+and no installed service yet creates a draft PR. An operator mapping must
+pair each publication repository with the exact source user, repository,
+owner and branch, under the same Delegrove owner/team. The App and installation
+must be distinct from all configured source Apps/installations. Enrollment
+checks current user push access, App contents and pull request write plus
+metadata read, with no additional permissions except none. It performs only
+GET requests. The write credential is unavailable to the source resolver and
+generic execution grants. The dedicated trusted publisher must separately
+prove the approved artifact, immutable plan and current rights before any
+mutation; connecting the App alone does not approve any publication.
 
 An operator-approved mapping is bound to the exact Delegrove owner/team,
 immutable numeric GitHub user and App IDs and a bounded list of repository/

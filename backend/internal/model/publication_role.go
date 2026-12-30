@@ -48,7 +48,7 @@ func CheckPublicationRole(db *gorm.DB, role PublicationRole, expectedLogin strin
 	if e != nil || len(cols) == 0 {
 		return denied
 	}
-	fullRead := map[string]bool{"schema_revisions": true, "access_epochs": true, "memberships": true, "connections": true, "vault_generations": true, "executions": true, "worker_leases": true, "external_workloads": true, "execution_workspaces": true, "workspace_phases": true, "source_stage_receipts": true, "execution_artifacts": true, "publication_approvals": true, "publication_operations": true}
+	fullRead := map[string]bool{"schema_revisions": true, "access_epochs": true, "memberships": true, "connections": true, "vault_generations": true, "executions": true, "worker_leases": true, "external_workloads": true, "execution_workspaces": true, "workspace_phases": true, "source_stage_receipts": true, "execution_artifacts": true, "publication_approvals": true, "publication_operations": true, "management_login_sessions": true}
 	privateSteps := map[string]bool{"publication_plan_pins": true, "publication_step_intents": true, "publication_step_receipts": true}
 	if role == PublicationPublisher {
 		for table := range privateSteps {
@@ -57,7 +57,7 @@ func CheckPublicationRole(db *gorm.DB, role PublicationRole, expectedLogin strin
 	}
 	partialRead := map[string]map[string]bool{
 		"access_policies": {"id": true, "revision": true},
-		"users":           {"id": true, "suspended": true},
+		"users":           {"id": true, "suspended": true, "session_version": true},
 		"sessions":        {"id": true, "owner_id": true, "team_id": true, "runner_mode": true, "repository_commit": true, "execution_binding": true, "repository": true, "status": true, "execution_adapter": true},
 	}
 	seen := map[string]bool{}

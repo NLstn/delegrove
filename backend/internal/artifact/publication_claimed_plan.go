@@ -32,6 +32,9 @@ func readPublicationOperation(tx *gorm.DB, scope model.Scope, intent Publication
 }
 
 func (s *PublicationStore) checkClaimedLocked(ctx context.Context, tx *gorm.DB, p claimedPublicationPlan) error {
+	if e := p.intent.checkDurableLoginLocked(tx); e != nil {
+		return e
+	}
 	if e := s.checkLocked(ctx, tx, p.qualification); e != nil {
 		return e
 	}
@@ -87,9 +90,16 @@ func (s *PublicationStore) prepareClaimedPublication(ctx context.Context, scope 
 		if e != nil {
 			return e
 		}
+		if e = p.intent.checkDurableLoginLocked(tx); e != nil {
+			return e
+		}
 		p.operation, e = readPublicationOperation(tx, scope, p.intent)
 		return e
 	})
+	if e != nil {
+		return empty, e
+	}
+	ctx, e = p.intent.withDurableLogin(ctx)
 	if e != nil {
 		return empty, e
 	}

@@ -124,7 +124,13 @@ func (s *ResultStore) tx(ctx context.Context, scope model.Scope, f func(*gorm.DB
 			}
 			return ErrArtifactUnavailable
 		}
-		return f(tx)
+		if e := publicationLoginLocked(ctx, tx, scope); e != nil {
+			return e
+		}
+		if e := f(tx); e != nil {
+			return e
+		}
+		return publicationLoginLocked(ctx, tx, scope)
 	})
 }
 func refFor(ctx context.Context, tx *gorm.DB, s *ResultStore, scope model.Scope, b GitHubBinding) (RepositoryCredentialRef, error) {

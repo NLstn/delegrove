@@ -342,12 +342,30 @@ func (m *GitHubMaterializer) VerifyRepository(ctx context.Context, b GitHubBindi
 	_, e := m.branchHead(ctx, b, token)
 	return e
 }
+
+// VerifyPublicationRepository checks enrollment of the independent write App
+// through the same bounded GET-only endpoints. It never grants a publication,
+// authorizes a particular artifact, issues an installation token or writes.
+func (m *GitHubMaterializer) VerifyPublicationRepository(ctx context.Context, b GitHubBinding, token string, guard func(context.Context) error) error {
+	if m == nil || guard == nil {
+		return ErrRepositoryAccess
+	}
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	m = m.withGuard(guard)
+	if e := m.verifyRepositoryMode(ctx, b, token, true); e != nil {
+		return e
+	}
+	_, e := m.branchHead(ctx, b, token)
+	return e
+}
+
 func (m *GitHubMaterializer) verifyRepository(ctx context.Context, b GitHubBinding, token string) error {
 	return m.verifyRepositoryMode(ctx, b, token, false)
 }
 
-// The only write-permission verification caller is the separate, read-only
-// publication entitlement check. Source staging always selects false.
+// Write-permission verification is only for the separate, GET-only publication
+// enrollment and entitlement paths. Source staging always selects false.
 func (m *GitHubMaterializer) verifyRepositoryMode(ctx context.Context, b GitHubBinding, token string, publication bool) error {
 	if m == nil || !b.valid() || !validGithubToken(token) {
 		return ErrRepositoryAccess

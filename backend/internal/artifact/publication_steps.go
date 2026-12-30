@@ -255,7 +255,7 @@ func buildPublicationExecutionPlan(claim claimedPublicationPlan, installation pu
 	// Fixed pull metadata deliberately excludes task prompts, native output,
 	// private history or arbitrary caller text. The exact head/base and draft
 	// flag must later be verified in provider receipts.
-	pull := publicationPullRequest{Title: "Delegrove: reviewed changes", Body: fmt.Sprintf("Requested by GitHub user ID %d and published by GitHub App ID %d.\n\nReviewed patch SHA-256: `%s`\n\nDelegrove approval: `%s`", b.UserID, b.AppID, intent.Review.PatchDigest, intent.RequestID), Head: intent.Review.HeadBranch, Base: intent.Review.Source.Branch, Draft: true, MaintainerCanModify: false}
+	pull := publicationPullRequest{Title: publicationDraftTitle, Body: fmt.Sprintf("Requested by GitHub user ID %d and published by GitHub App ID %d.\n\nReviewed patch SHA-256: `%s`\n\nDelegrove approval: `%s`", b.UserID, b.AppID, intent.Review.PatchDigest, intent.RequestID), Head: intent.Review.HeadBranch, Base: intent.Review.Source.Branch, Draft: true, MaintainerCanModify: false}
 	if e = add(pubPull, commit.SHA, pull); e != nil {
 		return empty, e
 	}

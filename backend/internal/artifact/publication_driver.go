@@ -19,6 +19,10 @@ type PublicationResult struct {
 }
 
 func (s *PublicationStore) requalifyClaimed(ctx context.Context, claim claimedPublicationPlan) error {
+	ctx, e := claim.intent.withDurableLogin(ctx)
+	if e != nil {
+		return e
+	}
 	if e := s.recheckClaimed(ctx, claim); e != nil {
 		return e
 	}
@@ -44,6 +48,10 @@ func (s *PublicationStore) executeClaimedPublication(ctx context.Context, claim 
 	var empty PublicationResult
 	if s == nil || (s.role != "" && s.role != model.PublicationPublisher) || provider == nil || !plan.valid() || plan.intent != claim.intent || !installation.valid(time.Now(), claim.intent.Write) || installation.actor != plan.actor {
 		return empty, ErrArtifactDenied
+	}
+	ctx, e := claim.intent.withDurableLogin(ctx)
+	if e != nil {
+		return empty, e
 	}
 	ctx, cancel := context.WithDeadline(ctx, installation.until)
 	defer cancel()

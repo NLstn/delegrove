@@ -237,7 +237,7 @@ func (b *Broker) Put(ctx context.Context, scope model.Scope, name string, expect
 	work, cancel := context.WithTimeout(ctx, b.connectionTimeout(a, 10*time.Second))
 	defer cancel()
 	var guard func(context.Context) error
-	if a.binding.Provider == "github-app" {
+	if githubProvider(a.binding.Provider) {
 		guard = func(checkCtx context.Context) error {
 			return b.tx(checkCtx, scope, func(tx *gorm.DB) error {
 				current, e := loadConnection(tx, scope, name)

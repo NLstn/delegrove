@@ -113,7 +113,14 @@ func (p Policy) validate() error {
 		return ErrInvalid
 	}
 	seen := map[string]bool{}
-	githubScopes := map[model.Scope]map[string]bool{}
+	type repoScope struct {
+		scope    model.Scope
+		provider string
+	}
+	githubScopes := map[repoScope]map[string]artifact.GitHubBinding{}
+	githubIDs := map[repoScope]map[int64]bool{}
+	sourceApps, publicationApps := map[int64]bool{}, map[int64]bool{}
+	sourceInstallations, publicationInstallations := map[int64]bool{}, map[int64]bool{}
 	for _, b := range p.Bindings {
 		if !namePattern.MatchString(b.Name) || seen[b.Name] || !validText(b.Label, 100) || !origin(b.Audience) || len(b.Mappings) > 500 {
 			return ErrInvalid
@@ -152,8 +159,8 @@ func (p Policy) validate() error {
 			if !namePattern.MatchString(b.MCPBinding) || b.IdentityPath != "" || len(b.Operations) != 0 || len(b.ModelAliases) != 0 || (b.JiraContextPath != "" && !pathPattern.MatchString(b.JiraContextPath)) || len(b.JiraContextPath) > 100 {
 				return ErrInvalid
 			}
-		case "github-app":
-			// Fixed official API and a source-only credential connection.
+		case "github-app", "github-publication-app":
+			// Distinct source and publication connections, fixed official API.
 			// Never advertise this as an arbitrary MCP operation.
 			if b.Audience != "https://api.github.com" || b.MCPBinding != "" || b.IdentityPath != "" || len(b.Operations) != 0 || len(b.Mappings) == 0 || len(b.ModelAliases) != 0 || b.JiraContextPath != "" {
 				return ErrInvalid
@@ -173,26 +180,55 @@ func (p Policy) validate() error {
 				if m.Team != "" || !validJiraProjects(m.JiraProjects) || len(m.GitHubRepositories) != 0 {
 					return ErrInvalid
 				}
-			} else if b.Provider == "github-app" {
+			} else if githubProvider(b.Provider) {
 				if m.Team != "" || len(m.JiraProjects) != 0 || !validGitHubMappings(m.Subject, m.GitHubRepositories) {
 					return ErrInvalid
 				}
-				repos := githubScopes[scope]
+				key := repoScope{scope, b.Provider}
+				repos := githubScopes[key]
+				ids := githubIDs[key]
 				if repos == nil {
-					repos = map[string]bool{}
-					githubScopes[scope] = repos
+					repos = map[string]artifact.GitHubBinding{}
+					ids = map[int64]bool{}
+					githubScopes[key], githubIDs[key] = repos, ids
 				}
 				for _, repo := range m.GitHubRepositories {
 					name := strings.TrimSuffix(strings.ToLower(repo.Owner+"/"+repo.Repository), ".git")
-					if repos[name] {
+					if _, exists := repos[name]; exists || ids[repo.RepositoryID] {
 						return ErrInvalid
 					}
-					repos[name] = true
+					repos[name], ids[repo.RepositoryID] = repo, true
+					if b.Provider == "github-app" {
+						sourceApps[repo.AppID], sourceInstallations[repo.InstallationID] = true, true
+					} else {
+						publicationApps[repo.AppID], publicationInstallations[repo.InstallationID] = true, true
+					}
 				}
 			} else if !validText(m.Team, 256) || len(m.GitHubRepositories) != 0 || len(m.JiraProjects) != 0 {
 				return ErrInvalid
 			}
 			scopes[scope] = true
+		}
+	}
+	for id := range publicationApps {
+		if sourceApps[id] {
+			return ErrInvalid
+		}
+	}
+	for id := range publicationInstallations {
+		if sourceInstallations[id] {
+			return ErrInvalid
+		}
+	}
+	for key, repos := range githubScopes {
+		if key.provider != "github-publication-app" {
+			continue
+		}
+		for name, write := range repos {
+			source := githubScopes[repoScope{key.scope, "github-app"}][name]
+			if !pairedPublication(source, write) {
+				return ErrInvalid
+			}
 		}
 	}
 	return nil
