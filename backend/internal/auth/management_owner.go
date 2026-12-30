@@ -1,0 +1,335 @@
+package auth
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/google/uuid"
+	env "github.com/nlstn/delegrove/backend/internal/environment"
+	"github.com/nlstn/delegrove/backend/internal/interactive"
+	mw "github.com/nlstn/delegrove/backend/internal/managementwire"
+	"github.com/nlstn/delegrove/backend/internal/model"
+	"gorm.io/gorm"
+)
+
+// InteractiveOwnerHandler is an explicit OIDC-authenticated adapter to the
+// dedicated private management control client. It is not mounted by default,
+// exposes no raw workload/native or broker operations, accepts no caller
+// identity/fence/installation, and never reads the private journal tables.
+func (s *Service) InteractiveOwnerHandler(binding string, client *mw.Client) (http.Handler, error) {
+	if s == nil || client == nil || !model.ValidExecutionBinding(binding) {
+		return nil, mw.ErrInvalid
+	}
+	mux := http.NewServeMux()
+	for _, rule := range []struct{ pattern, path string }{
+		{"GET /interactive/sessions/{session}/executions/{execution}/replay", mw.ReplayPath},
+		{"POST /interactive/sessions/{session}/executions/{execution}/messages", mw.MessagePath},
+		{"GET /interactive/sessions/{session}/executions/{execution}/messages/{id}", mw.MessageStatusPath},
+		{"GET /interactive/sessions/{session}/executions/{execution}/permissions", mw.PendingPermissionsPath},
+		{"GET /interactive/sessions/{session}/executions/{execution}/permissions/{id}", mw.ReadPermissionPath},
+		{"POST /interactive/sessions/{session}/executions/{execution}/permissions/{id}/decision", mw.DecidePermissionPath},
+		{"GET /interactive/sessions/{session}/executions/{execution}/finish", mw.FinishStatusPath},
+		{"POST /interactive/sessions/{session}/executions/{execution}/finish", mw.FinishPath},
+	} {
+		mux.HandleFunc(rule.pattern, func(w http.ResponseWriter, r *http.Request) {
+			s.handleManagementOwner(w, r, binding, client, rule.path)
+		})
+	}
+	return s.Tasks(mux), nil
+}
+
+func parseCanonicalID(v string) (uuid.UUID, error) {
+	id, e := uuid.Parse(v)
+	if e != nil || id == uuid.Nil || id.String() != v {
+		return uuid.Nil, mw.ErrInvalid
+	}
+	return id, nil
+}
+
+func (s *Service) managementTarget(ctx context.Context, binding string, sessionID, executionID uuid.UUID) (mw.Scope, error) {
+	o, ok := model.RequestScope(ctx)
+	if !ok || !o.Valid() || o.Local() || !model.ValidExecutionBinding(binding) || sessionID == uuid.Nil || executionID == uuid.Nil {
+		return mw.Scope{}, interactive.ErrDenied
+	}
+	var out mw.Scope
+	e := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if e := o.CheckMembership(tx, true); e != nil {
+			return interactive.ErrDenied
+		}
+		var session model.Session
+		if e := o.Rows(tx).Select("id", "owner_id", "team_id", "execution_adapter", "execution_binding", "runner_mode").Take(&session, "id = ?", sessionID).Error; e != nil ||
+			session.ExecutionAdapter != model.WorkspaceAdapter || session.ExecutionBinding != binding || session.RunnerMode != "shared" {
+			return interactive.ErrDenied
+		}
+		var x model.Execution
+		if e := o.Rows(tx).Select("id", "session_id", "owner_id", "team_id").Take(&x, "id = ? AND session_id = ?", executionID, sessionID).Error; e != nil {
+			return interactive.ErrDenied
+		}
+		var w model.ExecutionWorkspace
+		if e := o.Rows(tx).Select("execution_id", "session_id", "owner_id", "team_id", "binding", "launch_fence", "agent_run_mode").Take(&w, "execution_id = ? AND session_id = ?", executionID, sessionID).Error; e != nil ||
+			w.Binding != binding || w.AgentRunMode != env.WorkspaceInteractiveV1 || w.LaunchFence < 1 {
+			return interactive.ErrDenied
+		}
+		out = mw.Scope{OwnerID: o.Owner, TeamID: o.Team, SessionID: session.ID, ExecutionID: x.ID, Fence: w.LaunchFence}
+		return nil
+	})
+	if e != nil || !out.Valid() {
+		return mw.Scope{}, interactive.ErrDenied
+	}
+	return out, nil
+}
+
+// Browser input may use normal JSON whitespace and order, but no duplicate
+// keys, unknown fields, arbitrary nested data or alternate identity fields.
+// The separate private wire always has its exact canonical encoding.
+func browserObject(w http.ResponseWriter, r *http.Request, allowed ...string) (map[string]json.RawMessage, error) {
+	if len(r.Header.Values("Content-Type")) != 1 || r.Header.Get("Content-Type") != "application/json" || len(r.Header.Values("Content-Encoding")) != 0 || r.Body == nil {
+		return nil, mw.ErrInvalid
+	}
+	raw, e := io.ReadAll(http.MaxBytesReader(w, r.Body, mw.MaxBody))
+	defer clear(raw)
+	if e != nil || len(raw) == 0 {
+		return nil, mw.ErrInvalid
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	token, e := d.Token()
+	if e != nil || token != json.Delim('{') {
+		return nil, mw.ErrInvalid
+	}
+	seen := map[string]json.RawMessage{}
+	for d.More() {
+		t, e := d.Token()
+		k, ok := t.(string)
+		if e != nil || !ok {
+			return nil, mw.ErrInvalid
+		}
+		valid := false
+		for _, a := range allowed {
+			if k == a {
+				valid = true
+				break
+			}
+		}
+		if !valid || seen[k] != nil {
+			return nil, mw.ErrInvalid
+		}
+		var raw json.RawMessage
+		if d.Decode(&raw) != nil || len(raw) == 0 || raw[0] != '"' {
+			return nil, mw.ErrInvalid
+		}
+		seen[k] = raw
+	}
+	token, e = d.Token()
+	if e != nil || token != json.Delim('}') || d.Decode(new(any)) != io.EOF || len(seen) != len(allowed) {
+		return nil, mw.ErrInvalid
+	}
+	return seen, nil
+}
+func stringField(fields map[string]json.RawMessage, k string) (string, error) {
+	var out string
+	if e := json.Unmarshal(fields[k], &out); e != nil {
+		return "", mw.ErrInvalid
+	}
+	return out, nil
+}
+
+func (s *Service) handleManagementOwner(w http.ResponseWriter, r *http.Request, binding string, c *mw.Client, path string) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.URL.RawPath != "" || r.URL.ForceQuery || ((r.Method == http.MethodGet) && (r.ContentLength != 0 || len(r.TransferEncoding) != 0)) || len(r.Header.Values("Content-Encoding")) != 0 {
+		browserManagementFailure(w, mw.ErrInvalid)
+		return
+	}
+	session, e1 := parseCanonicalID(r.PathValue("session"))
+	execution, e2 := parseCanonicalID(r.PathValue("execution"))
+	if e1 != nil || e2 != nil {
+		browserManagementFailure(w, mw.ErrInvalid)
+		return
+	}
+	// Bounded request parsing precedes upstream or private control access.
+	var payload any
+	var e error
+	switch path {
+	case mw.ReplayPath:
+		after := int64(0)
+		if r.URL.RawQuery != "" {
+			q, err := r.URL.Query()["after"]
+			if !err || len(q) != 1 || len(r.URL.Query()) != 1 {
+				browserManagementFailure(w, mw.ErrInvalid)
+				return
+			}
+			after, e = strconv.ParseInt(q[0], 10, 64)
+			if e != nil || after < 0 || strconv.FormatInt(after, 10) != q[0] || r.URL.RawQuery != "after="+q[0] {
+				browserManagementFailure(w, mw.ErrInvalid)
+				return
+			}
+		}
+		payload = mw.ReplayRequest{After: after}
+	case mw.MessagePath:
+		var fields map[string]json.RawMessage
+		fields, e = browserObject(w, r, "id", "text")
+		if e == nil {
+			var id, text string
+			id, e = stringField(fields, "id")
+			if e == nil {
+				text, e = stringField(fields, "text")
+			}
+			if e == nil {
+				var u uuid.UUID
+				u, e = parseCanonicalID(id)
+				payload = mw.MessageRequest{ID: u, Text: text}
+			}
+		}
+	case mw.MessageStatusPath, mw.ReadPermissionPath:
+		var id uuid.UUID
+		id, e = parseCanonicalID(r.PathValue("id"))
+		payload = mw.IDRequest{ID: id}
+	case mw.PendingPermissionsPath, mw.FinishStatusPath:
+		payload = mw.Empty{}
+	case mw.DecidePermissionPath:
+		var fields map[string]json.RawMessage
+		fields, e = browserObject(w, r, "id", "decision")
+		if e == nil {
+			var id, decision string
+			id, e = stringField(fields, "id")
+			if e == nil {
+				decision, e = stringField(fields, "decision")
+			}
+			if e == nil {
+				var command, permission uuid.UUID
+				command, e = parseCanonicalID(id)
+				if e == nil {
+					permission, e = parseCanonicalID(r.PathValue("id"))
+				}
+				payload = mw.DecisionRequest{ID: command, PermissionID: permission, Decision: decision}
+			}
+		}
+	case mw.FinishPath:
+		var fields map[string]json.RawMessage
+		fields, e = browserObject(w, r, "id", "readyId")
+		if e == nil {
+			var id, ready string
+			id, e = stringField(fields, "id")
+			if e == nil {
+				ready, e = stringField(fields, "readyId")
+			}
+			if e == nil {
+				var command, checkpoint uuid.UUID
+				command, e = parseCanonicalID(id)
+				if e == nil {
+					checkpoint, e = parseCanonicalID(ready)
+				}
+				payload = mw.FinishRequest{ReadyID: checkpoint, ID: command}
+			}
+		}
+	default:
+		e = mw.ErrInvalid
+	}
+	if e != nil || (path != mw.ReplayPath && r.URL.RawQuery != "") || payload == nil {
+		browserManagementFailure(w, mw.ErrInvalid)
+		return
+	}
+	raw, e := json.Marshal(payload)
+	if e != nil {
+		browserManagementFailure(w, mw.ErrInvalid)
+		return
+	}
+	_, e = mw.DecodeOperation(path, raw)
+	clear(raw)
+	if e != nil {
+		browserManagementFailure(w, mw.ErrInvalid)
+		return
+	}
+	login, e := s.CurrentManagementLogin(r)
+	if e != nil {
+		browserManagementFailure(w, model.ErrManagementLogin)
+		return
+	}
+	scope, e := s.managementTarget(r.Context(), binding, session, execution)
+	if e != nil {
+		browserManagementFailure(w, e)
+		return
+	}
+	// Limit the API side, independently of the signed claim lifetime. On
+	// a slow or lost reply the command ID remains the idempotency key.
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(95 * time.Second))
+	var out any
+	switch p := payload.(type) {
+	case mw.ReplayRequest:
+		out, e = c.Replay(ctx, login, scope, p.After)
+	case mw.MessageRequest:
+		out, e = c.Message(ctx, login, scope, p.ID, p.Text)
+	case mw.IDRequest:
+		if path == mw.MessageStatusPath {
+			out, e = c.MessageStatus(ctx, login, scope, p.ID)
+		} else {
+			out, e = c.Permission(ctx, login, scope, p.ID)
+		}
+	case mw.Empty:
+		if path == mw.PendingPermissionsPath {
+			out, e = c.PendingPermissions(ctx, login, scope)
+		} else {
+			out, e = c.FinishStatus(ctx, login, scope)
+		}
+	case mw.DecisionRequest:
+		out, e = c.DecidePermission(ctx, login, scope, p.PermissionID, p.ID, p.Decision)
+	case mw.FinishRequest:
+		out, e = c.Finish(ctx, login, scope, p.ReadyID, p.ID)
+	default:
+		e = mw.ErrInvalid
+	}
+	if e != nil {
+		browserManagementFailure(w, e)
+		return
+	}
+	// Never deliver control content after this browser login or target
+	// changed. No database lock is held across HTTP or output delivery.
+	current, e := s.CurrentManagementLogin(r.WithContext(ctx))
+	if e != nil || current.ID != login.ID || current.UserID != login.UserID || current.SessionVersion != login.SessionVersion {
+		browserManagementFailure(w, model.ErrManagementLogin)
+		return
+	}
+	currentScope, e := s.managementTarget(ctx, binding, session, execution)
+	if e != nil || currentScope != scope || ctx.Err() != nil {
+		browserManagementFailure(w, interactive.ErrDenied)
+		return
+	}
+	outRaw, e := json.Marshal(out)
+	defer clear(outRaw)
+	if e != nil || len(outRaw) > mw.MaxBody {
+		browserManagementFailure(w, interactive.ErrUnavailable)
+		return
+	}
+	w.WriteHeader(200)
+	_, _ = w.Write(outRaw)
+}
+
+func browserManagementFailure(w http.ResponseWriter, e error) {
+	status, code := 503, "unavailable"
+	switch {
+	case errors.Is(e, model.ErrManagementLogin):
+		status, code = 401, "sign-in-required"
+	case errors.Is(e, mw.ErrInvalid):
+		status, code = 400, "invalid"
+	case errors.Is(e, mw.ErrDenied) || errors.Is(e, interactive.ErrDenied):
+		status, code = 403, "denied"
+	case errors.Is(e, interactive.ErrConflict):
+		status, code = 409, "conflict"
+	case errors.Is(e, interactive.ErrAmbiguous):
+		status, code = 409, "ambiguous"
+	case errors.Is(e, interactive.ErrCapacity):
+		status, code = 429, "capacity"
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(mw.Failure{Code: code})
+}
