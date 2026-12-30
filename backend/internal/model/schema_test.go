@@ -1,6 +1,7 @@
 package model
 
 import (
+	"bytes"
 	"net/url"
 	"os"
 	"reflect"
@@ -833,6 +834,45 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 		}
 	}
 
+	// The next migration adds only an empty private write journal. Retained
+	// approvals and claims keep their exact identity, not a fabricated receipt.
+	marker := PublicationApproval{RequestID: uuid.New(), ExecutionID: uuid.New(), SessionID: uuid.New(), OwnerID: scope.Owner, TeamID: scope.Team, IntentDigest: strings.Repeat("d", 64), IntentJSON: []byte(`{"synthetic":"migration witness"}`), CreatedMillis: 100, ExpiresMillis: 200}
+	operationMarker := PublicationOperation{ExecutionID: marker.ExecutionID, RequestID: marker.RequestID, SessionID: marker.SessionID, OwnerID: marker.OwnerID, TeamID: marker.TeamID, IntentDigest: marker.IntentDigest, ClaimedMillis: 150}
+	if e := db.Create(&marker).Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Create(&operationMarker).Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Migrator().DropTable(&PublicationStepReceipt{}, &PublicationStepIntent{}, &PublicationPlanPin{}); e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=29 WHERE id=1").Error; e != nil || RequireManagedSchema(db) == nil {
+		t.Fatal("revision 29 accepted without publication journal", e)
+	}
+	for range 2 {
+		if e := MigrateManaged(db); e != nil {
+			t.Fatal(e)
+		}
+	}
+	for _, table := range []string{"publication_plan_pins", "publication_step_intents", "publication_step_receipts"} {
+		var count int64
+		if e := db.Table(table).Count(&count).Error; e != nil || count != 0 {
+			t.Fatal("migration manufactured provider evidence", e)
+		}
+		var access bool
+		if e := db.Raw("SELECT has_any_column_privilege(?, ?, 'SELECT,INSERT,UPDATE,REFERENCES') OR has_table_privilege(?, ?, 'DELETE,TRUNCATE,TRIGGER')", reader, table, reader, table).Scan(&access).Error; e != nil || access {
+			t.Fatal("publication journal exposed to PUBLIC", e)
+		}
+	}
+	var preservedApproval PublicationApproval
+	var preservedOperation PublicationOperation
+	if e := db.Take(&preservedApproval, "request_id=?", marker.RequestID).Error; e != nil || preservedApproval.IntentDigest != marker.IntentDigest || !bytes.Equal(preservedApproval.IntentJSON, marker.IntentJSON) || preservedApproval.ExpiresMillis != marker.ExpiresMillis {
+		t.Fatal("migration changed approval", e)
+	}
+	if e := db.Take(&preservedOperation, "execution_id=?", marker.ExecutionID).Error; e != nil || preservedOperation != operationMarker {
+		t.Fatal("migration changed claim", e)
+	}
 	if CheckManagedRuntimeRole(db) == nil {
 		t.Fatal("migration owner accepted as runtime")
 	}

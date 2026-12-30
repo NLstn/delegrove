@@ -180,7 +180,7 @@ func TestWorkspaceRoleRejectsAccidentalBroadGrant(t *testing.T) {
 	for _, grant := range []string{
 		"SELECT (prompt) ON sessions",
 		"SELECT ON workspace_capability_grants",
-		"SELECT (intent_json) ON publication_approvals", "INSERT ON publication_operations",
+		"SELECT (intent_json) ON publication_approvals", "INSERT ON publication_operations", "SELECT ON publication_step_intents",
 		"SELECT ON interactive_events",
 		"SELECT ON management_login_sessions", "EXECUTE ON FUNCTION prepare_interactive_resume_execution(uuid,uuid,text)", "EXECUTE ON FUNCTION admit_interactive_resume_execution(uuid,uuid,text)", "INSERT ON workspace_resume_admissions", "UPDATE (expires_millis) ON workspace_resume_admissions", "DELETE ON workspace_resume_admissions", "SELECT ON interactive_resume_intents", "SELECT ON interactive_resume_deliveries", "SELECT ON interactive_resume_delivery_sents", "SELECT ON interactive_resume_import_proofs", "SELECT ON interactive_resume_activation_proofs",
 		"UPDATE (last_sequence) ON interactive_cursors", "UPDATE (last_sequence) ON interactive_segment_cursors",

@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/model"
@@ -113,9 +114,9 @@ func TestPublicationManagedRoleSeparation(t *testing.T) {
 				t.Fatal("unexpected private grant", statement)
 			}
 		}
-		grants := []string{"SELECT (prompt) ON sessions", "SELECT (email) ON users", "SELECT ON browser_sessions", "UPDATE (intent_json) ON publication_approvals", "DELETE ON publication_operations", "INSERT ON profiles", "EXECUTE ON FUNCTION prepare_interactive_resume_execution(uuid,uuid,text)"}
+		grants := []string{"SELECT (prompt) ON sessions", "SELECT (email) ON users", "SELECT ON browser_sessions", "UPDATE (intent_json) ON publication_approvals", "DELETE ON publication_operations", "UPDATE (request_digest) ON publication_step_intents", "DELETE ON publication_step_receipts", "INSERT ON profiles", "EXECUTE ON FUNCTION prepare_interactive_resume_execution(uuid,uuid,text)"}
 		if roles[n] == model.PublicationApprover {
-			grants = append(grants, "INSERT ON publication_operations")
+			grants = append(grants, "INSERT ON publication_operations", "SELECT ON publication_plan_pins", "INSERT ON publication_step_intents")
 		} else {
 			grants = append(grants, "INSERT ON publication_approvals")
 		}
@@ -171,6 +172,41 @@ func TestPublicationManagedRoleSeparation(t *testing.T) {
 	var claim model.PublicationOperation
 	if e = f.db.Take(&claim, "execution_id=?", f.aliceExec).Error; e != nil || claim.IntentDigest != intent.Digest() {
 		t.Fatal("missing claim", e)
+	}
+	plan, e := stores[1].prepareClaimedPublication(ctx, f.alice, f.aliceExec, request)
+	if e != nil || plan.intent != intent || plan.objects.Review != p.review {
+		t.Fatal("restricted publisher could not prepare approved objects", e)
+	}
+	if _, e = stores[0].prepareClaimedPublication(ctx, f.alice, f.aliceExec, request); !errors.Is(e, ErrArtifactDenied) {
+		t.Fatal("approver prepared publication", e)
+	}
+	token := publicationInstallation{token: syntheticInstallationToken, binding: intent.Write, actor: publicationAppIdentity{intent.Write.AppID, intent.Write.UserID + 500, "fixture-publisher"}, until: time.UnixMilli(intent.ExpiresMillis)}
+	executionPlan, e := buildPublicationExecutionPlan(plan, token)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = stores[0].pinPublicationPlan(ctx, plan, executionPlan, token); !errors.Is(e, ErrArtifactDenied) {
+		t.Fatal("approver pinned publication plan", e)
+	}
+	providerFixture, provider := newPublicationWriteFixture(t, executionPlan, token)
+	providerFixture.lose(pubPull)
+	published, e := stores[1].executeClaimedPublication(ctx, plan, executionPlan, token, provider)
+	if e != nil || published.PullNumber != 42 || published.CommitSHA != executionPlan.commit.SHA {
+		t.Fatal("restricted publisher could not execute synthetic TLS publication", e)
+	}
+	status, e := stores[1].Status(ctx, f.alice, f.aliceExec)
+	if e != nil || status.State != "draft_created" || status.PullURL != published.URL {
+		t.Fatal("restricted publisher cannot read historical draft", status, e)
+	}
+	if _, e = stores[0].Status(ctx, f.alice, f.aliceExec); !errors.Is(e, ErrArtifactDenied) {
+		t.Fatal("approver read publisher status", e)
+	}
+	posts, unexpected := providerFixture.counts()
+	if unexpected != 0 || len(posts) != len(executionPlan.steps) {
+		t.Fatal("unexpected synthetic provider requests", posts)
+	}
+	if e = dbs[1].Exec("UPDATE publication_step_receipts SET observed_millis=1 WHERE false").Error; e == nil {
+		t.Fatal("publisher can overwrite provider receipt")
 	}
 	if _, e = stores[1].Claim(ctx, f.alice, f.aliceExec, request); !errors.Is(e, ErrPublicationClaimed) {
 		t.Fatal("replay reacquired claim", e)

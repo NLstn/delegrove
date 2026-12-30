@@ -10,7 +10,7 @@ import (
 // ManagedSchemaRevision is the deployment schema contract. Bump it with every
 // incompatible or additive PostgreSQL model change after the pilot baseline.
 // A migration job owns DDL; the API only reads the committed revision.
-const ManagedSchemaRevision = 29
+const ManagedSchemaRevision = 30
 
 type schemaRevision struct {
 	ID       int `gorm:"primaryKey;autoIncrement:false"`
@@ -49,7 +49,7 @@ func MigrateManaged(db *gorm.DB) error {
 		}
 		// The private checkpoint tables remain unavailable to PUBLIC. The control
 		// role has only the explicit independently checked grants.
-		if err := tx.Exec("REVOKE ALL ON interactive_cursors, interactive_segment_cursors, interactive_native_checkpoints, interactive_suspend_intents, interactive_resume_intents, interactive_resume_deliveries, interactive_resume_delivery_sents, interactive_resume_import_proofs, interactive_resume_activation_proofs, interactive_workspace_checkpoints, interactive_suspend_stop_proofs, interactive_workspace_checkpoint_proofs, workspace_resume_plan_pins, workspace_resume_admissions, publication_approvals, publication_operations FROM PUBLIC").Error; err != nil {
+		if err := tx.Exec("REVOKE ALL ON interactive_cursors, interactive_segment_cursors, interactive_native_checkpoints, interactive_suspend_intents, interactive_resume_intents, interactive_resume_deliveries, interactive_resume_delivery_sents, interactive_resume_import_proofs, interactive_resume_activation_proofs, interactive_workspace_checkpoints, interactive_suspend_stop_proofs, interactive_workspace_checkpoint_proofs, workspace_resume_plan_pins, workspace_resume_admissions, publication_approvals, publication_operations, publication_plan_pins, publication_step_intents, publication_step_receipts FROM PUBLIC").Error; err != nil {
 			return ErrManagedSchema
 		}
 		// Perform the legacy binding exactly once; a later retention

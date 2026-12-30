@@ -49,6 +49,12 @@ func CheckPublicationRole(db *gorm.DB, role PublicationRole, expectedLogin strin
 		return denied
 	}
 	fullRead := map[string]bool{"schema_revisions": true, "access_epochs": true, "memberships": true, "connections": true, "vault_generations": true, "executions": true, "worker_leases": true, "external_workloads": true, "execution_workspaces": true, "workspace_phases": true, "source_stage_receipts": true, "execution_artifacts": true, "publication_approvals": true, "publication_operations": true}
+	privateSteps := map[string]bool{"publication_plan_pins": true, "publication_step_intents": true, "publication_step_receipts": true}
+	if role == PublicationPublisher {
+		for table := range privateSteps {
+			fullRead[table] = true
+		}
+	}
 	partialRead := map[string]map[string]bool{
 		"access_policies": {"id": true, "revision": true},
 		"users":           {"id": true, "suspended": true},
@@ -58,7 +64,7 @@ func CheckPublicationRole(db *gorm.DB, role PublicationRole, expectedLogin strin
 	for _, c := range cols {
 		seen[c.TableName] = true
 		wantRead := fullRead[c.TableName] || partialRead[c.TableName][c.ColumnName]
-		wantInsert := (role == PublicationApprover && c.TableName == "publication_approvals") || (role == PublicationPublisher && c.TableName == "publication_operations")
+		wantInsert := (role == PublicationApprover && c.TableName == "publication_approvals") || (role == PublicationPublisher && (c.TableName == "publication_operations" || privateSteps[c.TableName]))
 		wantUpdate := c.TableName == "access_policies" && c.ColumnName == "revision"
 		if c.ReadAllowed != wantRead || c.InsertAllowed != wantInsert || c.UpdateAllowed != wantUpdate || c.ReferenceAllowed || c.MutationAllowed {
 			return denied

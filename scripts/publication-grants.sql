@@ -16,4 +16,5 @@ GRANT SELECT (id,owner_id,team_id,runner_mode,repository_commit,execution_bindin
  TO delegrove_publication_approver, delegrove_publication_publisher;
 GRANT INSERT ON publication_approvals TO delegrove_publication_approver;
 GRANT INSERT ON publication_operations TO delegrove_publication_publisher;
+GRANT SELECT, INSERT ON publication_plan_pins, publication_step_intents, publication_step_receipts TO delegrove_publication_publisher;
 COMMIT;
