@@ -25,8 +25,9 @@ spec:
       nodeSelector:
         {{- toYaml .Values.nodeSelector | nindent 8 }}
       terminationGracePeriodSeconds: 30
-      {{- if .Values.broker.enabled }}
+      {{- if or .Values.broker.enabled .Values.ownerManagement.enabled }}
       initContainers:
+        {{- if .Values.broker.enabled }}
         - name: prepare-vault-token
           image: {{ .Values.image | quote }}
           command: [/bin/sh, -ec]
@@ -52,6 +53,21 @@ spec:
           volumeMounts:
             - {name: result-bootstrap, mountPath: /bootstrap, readOnly: true}
             - {name: result-runtime, mountPath: /runtime}
+        {{- end }}
+        {{- end }}
+        {{- if .Values.ownerManagement.enabled }}
+        - name: prepare-owner-management
+          image: {{ .Values.image | quote }}
+          command: [/bin/sh, -ec]
+          args: ['umask 077; for file in client.pem client.key server-ca.pem; do test -s "/bootstrap/$file"; test "$(wc -c <"/bootstrap/$file")" -le 65536; cp "/bootstrap/$file" "/runtime/$file"; chmod 600 "/runtime/$file"; done']
+          securityContext:
+            {{- include "delegrove.containerSecurity" . | nindent 12 }}
+          resources:
+            requests: {cpu: "10m", memory: "16Mi"}
+            limits: {cpu: "100m", memory: "32Mi"}
+          volumeMounts:
+            - {name: management-bootstrap, mountPath: /bootstrap, readOnly: true}
+            - {name: management-runtime, mountPath: /runtime}
         {{- end }}
       {{- end }}
       containers:
@@ -92,6 +108,14 @@ spec:
             - {name: BROKER_RECONCILE_USAGE, value: "1"}
             {{- end }}
             {{- end }}
+            {{- if .Values.ownerManagement.enabled }}
+            - {name: OWNER_MANAGEMENT_CONFIRM_DISPOSABLE, value: "1"}
+            - {name: OWNER_MANAGEMENT_ORIGIN, value: {{ printf "https://%s:9445" .Values.ownerManagement.serviceIP | quote }}}
+            - {name: OWNER_MANAGEMENT_BINDING, value: {{ .Values.ownerManagement.binding | quote }}}
+            - {name: OWNER_MANAGEMENT_CLIENT_CERT_FILE, value: /run/owner-management/client.pem}
+            - {name: OWNER_MANAGEMENT_CLIENT_KEY_FILE, value: /run/owner-management/client.key}
+            - {name: OWNER_MANAGEMENT_SERVER_CA_FILE, value: /run/owner-management/server-ca.pem}
+            {{- end }}
           startupProbe:
             httpGet: {path: /readyz, port: http}
             failureThreshold: 60
@@ -115,6 +139,9 @@ spec:
             {{- if .Values.results.enabled }}
             - {name: result-runtime, mountPath: /run/results, readOnly: true}
             {{- end }}
+            {{- end }}
+            {{- if .Values.ownerManagement.enabled }}
+            - {name: management-runtime, mountPath: /run/owner-management, readOnly: true}
             {{- end }}
       volumes:
         - name: tmp
@@ -146,6 +173,18 @@ spec:
         - name: result-runtime
           emptyDir: {medium: Memory, sizeLimit: 1Mi}
         {{- end }}
+        {{- end }}
+        {{- if .Values.ownerManagement.enabled }}
+        - name: management-bootstrap
+          secret:
+            secretName: {{ .Values.ownerManagement.clientSecretRef | quote }}
+            defaultMode: 0440
+            items:
+              - {key: client.pem, path: client.pem}
+              - {key: client.key, path: client.key}
+              - {key: server-ca.pem, path: server-ca.pem}
+        - name: management-runtime
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
         {{- end }}
 ---
 apiVersion: v1
