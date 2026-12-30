@@ -507,6 +507,12 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 	// reserved interactive runtime, source identity and restricted DB.
 	actual, e := b.newInteractiveWorkloadHandler(verifier, keys, journalKeys)
 	must(e)
+	if binary == "" && !suspendCase {
+		cipher, e := artifact.NewWorkspaceCheckpointCipher(artifact.ResultKeyring{Active: "result", Keys: map[string][]byte{"result": bytes.Repeat([]byte{39}, 32)}})
+		must(e)
+		actual, e = b.newResumeCapableInteractiveRuntimeHandler(verifier, &resumeStageKeys{runtime: keys, native: journalKeys, workspace: cipher})
+		must(e)
+	}
 	// Synthetic one-response loss hooks. Real typed handler is otherwise
 	// used unchanged. A lost receipt may be retried, never the native action.
 	var dropMessageReceipt, dropPermissionReceipt, dropCompletedReceipt, dropAdvanceReceipt, dropFinishReceipt, dropSuspendReceipt atomic.Bool

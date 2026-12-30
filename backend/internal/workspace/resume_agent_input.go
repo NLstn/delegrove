@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"encoding/json"
 
 	env "github.com/nlstn/delegrove/backend/internal/environment"
 	"github.com/nlstn/delegrove/backend/internal/model"
@@ -52,9 +53,22 @@ func (j *Journal) PrepareResumeAgentInput(ctx context.Context, r Ref, authorize 
 				clear(raw)
 				return ErrStale
 			}
-		} else if e = l.update(map[string]any{"agent_input_digest": pin.Digest, "agent_image": pin.Image, "agent_model_alias": pin.ModelAlias, "agent_jira_enabled": false, "agent_run_mode": pin.RunMode}); e != nil {
-			clear(raw)
-			return e
+		} else {
+			bindingJSON, e := json.Marshal(bound)
+			if e != nil || len(bindingJSON) > 2048 {
+				clear(raw)
+				return ErrUncertain
+			}
+			record := model.WorkspaceResumePlanPin{ExecutionID: r.ExecutionID, SessionID: r.SessionID, OwnerID: l.scope.Owner, TeamID: l.scope.Team, LaunchFence: r.Fence, Installation: r.Binding, InputDigest: pin.Digest, BindingJSON: string(bindingJSON), CreatedAt: l.now}
+			// No upsert: a preexisting unexpected binding blocks this input.
+			if e = l.tx.Create(&record).Error; e != nil {
+				clear(raw)
+				return ErrUncertain
+			}
+			if e = l.update(map[string]any{"agent_input_digest": pin.Digest, "agent_image": pin.Image, "agent_model_alias": pin.ModelAlias, "agent_jira_enabled": false, "agent_run_mode": pin.RunMode}); e != nil {
+				clear(raw)
+				return e
+			}
 		}
 		out = PreparedAgentInput{Pin: pin, Data: raw}
 		return nil
@@ -74,6 +88,12 @@ func (l *locked) resumeInputPin(r Ref, bound env.WorkspaceResumeBinding) (Prepar
 	var zero PreparedAgentInput
 	if l.row == nil || !bound.Valid() || bound.SessionID != r.SessionID || bound.ExecutionID != r.ExecutionID || bound.Fence != r.Fence || bound.StageDigest != l.row.StageSenderDigest || bound.BaseCommit != l.row.RepositoryCommit || l.row.StageSenderDigest != l.row.StageReceiverDigest {
 		return zero, ErrStale
+	}
+	if l.row.AgentInputDigest != "" {
+		stored, e := l.restoredPlanBinding()
+		if e != nil || stored != bound {
+			return zero, ErrStale
+		}
 	}
 	all, e := l.phases()
 	if e != nil || all[Stage] == nil || VerifyCompletedProviderPhase(l.identity(all[Stage]), *all[Stage], l.now) != nil {

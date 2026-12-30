@@ -79,11 +79,14 @@ func (p *syntheticAgentProvisioner) Provision(ctx context.Context, r broker.Exec
 }
 
 type syntheticInteractiveProvisioner struct {
-	journal       *workspace.Journal
-	ca            *x509.Certificate
-	key           *ecdsa.PrivateKey
-	roots         *runtimegrant.RuntimeCapabilityKeyring
-	calls, inputs int
+	journal                       *workspace.Journal
+	ca                            *x509.Certificate
+	key                           *ecdsa.PrivateKey
+	roots                         *runtimegrant.RuntimeCapabilityKeyring
+	calls, inputs                 int
+	restoredCalls, restoredInputs int
+	resume                        *env.WorkspaceResumeBinding
+	modelPin                      model.InteractiveModelPin
 }
 
 func (p *syntheticInteractiveProvisioner) WorkspaceInteractiveInput(ctx context.Context, r workspace.Ref) ([]byte, error) {
@@ -93,8 +96,28 @@ func (p *syntheticInteractiveProvisioner) WorkspaceInteractiveInput(ctx context.
 	}, func(*gorm.DB, model.Scope, env.Resolution) error { return nil })
 	return input.Data, e
 }
+func (p *syntheticInteractiveProvisioner) WorkspaceRestoredInteractiveInput(ctx context.Context, r workspace.Ref) ([]byte, error) {
+	p.restoredInputs++
+	if p.resume == nil {
+		return nil, workspace.ErrUncertain
+	}
+	v, e := p.journal.PrepareResumeAgentInput(ctx, r, func(*gorm.DB) (env.WorkspaceResumeBinding, error) { return *p.resume, nil })
+	return v.Data, e
+}
 func (p *syntheticInteractiveProvisioner) Provision(ctx context.Context, r broker.ExecutionRef, policy kube.WorkspaceInteractivePolicy, input []byte, deadline time.Time) (broker.InteractiveIssuedCredential, error) {
 	p.calls++
+	return p.issue(ctx, r, policy, input, deadline, false)
+}
+func (p *syntheticInteractiveProvisioner) ProvisionRestored(ctx context.Context, r broker.ExecutionRef, policy kube.WorkspaceInteractivePolicy, input []byte, deadline time.Time) (broker.InteractiveIssuedCredential, error) {
+	p.restoredCalls++
+	decoded, e := env.DecodeWorkspaceResumeInput(input, policy.InputDigest)
+	if e != nil || p.resume == nil || decoded.Binding != *p.resume {
+		return broker.InteractiveIssuedCredential{}, workspace.ErrUncertain
+	}
+	return p.issue(ctx, r, policy, input, deadline, true)
+}
+func (p *syntheticInteractiveProvisioner) issue(ctx context.Context, r broker.ExecutionRef, policy kube.WorkspaceInteractivePolicy, input []byte, deadline time.Time, restored bool) (broker.InteractiveIssuedCredential, error) {
+
 	var zero broker.InteractiveIssuedCredential
 	ref := workspace.Ref{ExecutionID: r.ExecutionID, SessionID: r.SessionID, HolderID: r.HolderID, Fence: r.Fence, Binding: r.Binding}
 	w, rows, e := p.journal.Inspect(ctx, ref)
@@ -115,9 +138,16 @@ func (p *syntheticInteractiveProvisioner) Provision(ctx context.Context, r broke
 	if p.ca.NotAfter.Before(deadline) {
 		deadline = p.ca.NotAfter
 	}
-	grant, secrets, e := p.journal.IssueInteractiveCredential(ctx, ref, id, p.roots, deadline, func(_ *gorm.DB, _ model.Scope, alias string) (model.InteractiveModelPin, error) {
+	modelAuth := func(_ *gorm.DB, _ model.Scope, alias string) (model.InteractiveModelPin, error) {
+		if restored {
+			if p.modelPin.Alias != alias {
+				return model.InteractiveModelPin{}, workspace.ErrUncertain
+			}
+			return p.modelPin, nil
+		}
 		return model.InteractiveModelPin{ConnectionID: uuid.New(), GenerationID: uuid.New(), ConnectionRevision: 1, PolicyDigest: strings.Repeat("a", 64), Alias: alias}, nil
-	}, func(binding runtimegrant.RuntimeBinding, now, expires time.Time) (string, error) {
+	}
+	sign := func(binding runtimegrant.RuntimeBinding, now, expires time.Time) (string, error) {
 		uri, _ := url.Parse("spiffe://delegrove/installation/" + strings.TrimPrefix(binding.Installation, "sha256:") + "/pod/" + binding.PodID.String() + "/execution/" + binding.Scope.ExecutionID.String() + "/interactive/v1")
 		leaf := &x509.Certificate{SerialNumber: big.NewInt(2), NotBefore: now.Add(-time.Minute), NotAfter: expires, URIs: []*url.URL{uri}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, BasicConstraintsValid: true}
 		der, e = x509.CreateCertificate(rand.Reader, leaf, p.ca, &key.PublicKey, p.key)
@@ -126,7 +156,14 @@ func (p *syntheticInteractiveProvisioner) Provision(ctx context.Context, r broke
 		}
 		sum := sha256.Sum256(der)
 		return hex.EncodeToString(sum[:]), nil
-	})
+	}
+	var grant runtimegrant.RuntimeGrantPin
+	var secrets runtimegrant.RuntimeGrantSecrets
+	if restored {
+		grant, secrets, e = p.journal.IssueRestoredInteractiveCredential(ctx, ref, id, p.roots, deadline, func(*gorm.DB) (env.WorkspaceResumeBinding, error) { return *p.resume, nil }, modelAuth, sign)
+	} else {
+		grant, secrets, e = p.journal.IssueInteractiveCredential(ctx, ref, id, p.roots, deadline, modelAuth, sign)
+	}
 	if e != nil {
 		return zero, e
 	}
@@ -138,14 +175,19 @@ func (p *syntheticInteractiveProvisioner) Provision(ctx context.Context, r broke
 	return broker.InteractiveIssuedCredential{Fingerprint: grant.Binding.CertificateDigest, Generation: grant.Generation, ExpiresAt: time.UnixMilli(grant.ExpiresMillis).UTC(), Material: kube.WorkspaceInteractiveCredentials{BrokerCA: caPEM, Certificate: append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), caPEM...), PrivateKey: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw}), Bearer: secrets.InteractiveBearer, LocalCapability: secrets.LocalCapability, NativePassword: secrets.ServerPassword, Input: bytes.Clone(input)}}, nil
 }
 func TestWorkspaceSchedulerAgentController(t *testing.T) {
-	t.Run("one-shot", func(t *testing.T) { testWorkspaceSchedulerAgentController(t, false) })
-	t.Run("interactive", func(t *testing.T) { testWorkspaceSchedulerAgentController(t, true) })
+	t.Run("one-shot", func(t *testing.T) { testWorkspaceSchedulerAgentController(t, false, false) })
+	t.Run("interactive", func(t *testing.T) { testWorkspaceSchedulerAgentController(t, true, false) })
+	t.Run("restored", func(t *testing.T) { testWorkspaceSchedulerAgentController(t, true, true) })
 }
-func testWorkspaceSchedulerAgentController(t *testing.T, private bool) {
-	db, _ := pgDB(t)
+func testWorkspaceSchedulerAgentController(t *testing.T, private, restored bool) {
+	db, dsn := pgDB(t)
 	f, template := workspaceFixture(t, db)
 	binding := "sha256:" + strings.Repeat("a", 64)
-	a := wsStore(t, db, binding, template)
+	workerDB := db
+	if restored {
+		workerDB = restrictedWorkspaceDB(t, db, dsn)
+	}
+	a := wsStore(t, workerDB, binding, template)
 	session, x := queueWorkspace(t, f, binding)
 	ctx := t.Context()
 	c, g, e := a.claimWorkspace(ctx)
@@ -231,6 +273,39 @@ func testWorkspaceSchedulerAgentController(t *testing.T, private bool) {
 		cfg.Provisioner, cfg.InputSource, cfg.BrokerCA = nil, nil, nil
 		inputCalls = func() int { return interactiveProvisioner.inputs }
 		provisionCalls = func() int { return interactiveProvisioner.calls }
+		if restored {
+			staged, _, e := j.Inspect(ctx, r)
+			must(e)
+			old := uuid.New()
+			oldTime := time.Now().UTC().Add(-time.Minute)
+			owner, team := f.scope.Owner, f.scope.Team
+			// Synthetic historical metadata only: exercise the worker's
+			// typed input and provider lifecycle; real predecessor/source
+			// qualification is separately covered by the broker mTLS tests.
+			must(db.Create(&model.Execution{ID: old, SessionID: r.SessionID, OwnerID: &owner, TeamID: &team, Status: model.Suspended, StartedAt: &oldTime, FinishedAt: &oldTime}).Error)
+			oldHolder := uuid.New()
+			must(db.Create(&model.WorkerLease{ExecutionID: old, SessionID: r.SessionID, HolderID: oldHolder, Fence: 1, Adapter: model.WorkspaceAdapter, Binding: r.Binding, OwnerID: &owner, TeamID: &team, Phase: "terminal", Result: model.Suspended, ExpiresAt: oldTime, Deadline: oldTime}).Error)
+			alias := c.Session.Model
+			if alias == "" {
+				must(db.Model(&model.Session{}).Where("id = ?", r.SessionID).Pluck("model", &alias).Error)
+			}
+			interactiveProvisioner.modelPin = model.InteractiveModelPin{ConnectionID: uuid.New(), GenerationID: uuid.New(), ConnectionRevision: 1, PolicyDigest: strings.Repeat("a", 64), Alias: alias}
+			prior := model.InteractiveRuntimeGrant{ExecutionID: old, SessionID: r.SessionID, OwnerID: owner, TeamID: team, HolderID: oldHolder, PodID: uuid.New(), Fence: 1, Installation: r.Binding, InputDigest: strings.Repeat("a", 64), PhasePlanDigest: strings.Repeat("b", 64), CertificateDigest: strings.Repeat("c", 64), AccessEpoch: staged.AccessRevision, Mode: env.WorkspaceInteractiveV1, Generation: uuid.New(), KeyID: "fixture", IssuedMillis: oldTime.Add(-time.Minute).UnixMilli(), ExpiresMillis: oldTime.UnixMilli()}
+			prior.BindModel(interactiveProvisioner.modelPin)
+			must(db.Create(&prior).Error)
+			provenance := env.WorkspaceResumeBinding{SessionID: r.SessionID, ExecutionID: r.ExecutionID, Fence: r.Fence, PredecessorExecutionID: old, PredecessorFence: 1, CheckpointID: uuid.New(), IntentTag: strings.Repeat("a", 64), StageID: ev.TransferID, StageDigest: staged.StageSenderDigest, BaseCommit: staged.RepositoryCommit, BaseTree: strings.Repeat("b", 40), RestoredTree: ev.GitTree, RestoredWireSHA256: ev.WireSHA256}
+			interactiveProvisioner.resume = &provenance
+			if _, _, e = a.agentPhaseState(ctx, c, g, cfg, true); e == nil {
+				t.Fatal("ordinary installation selected restored path")
+			}
+			if interactiveProvisioner.inputs != 0 || interactiveProvisioner.calls != 0 {
+				t.Fatal("ordinary route called for successor")
+			}
+			cfg.Interactive.RestoredProvisioner = interactiveProvisioner
+			inputCalls = func() int { return interactiveProvisioner.restoredInputs }
+			provisionCalls = func() int { return interactiveProvisioner.restoredCalls }
+		}
+
 	}
 	driver.agent = cfg
 	// Actual Kubernetes admission and guarded reads consume session time.
@@ -252,11 +327,18 @@ func testWorkspaceSchedulerAgentController(t *testing.T, private bool) {
 		t.Fatal("different recovered agent")
 	}
 	raw, _ := json.Marshal(pods.pod)
-	if bytes.Contains(raw, []byte("Synthetic only")) || !bytes.Contains(secrets.secret.Data["input.json"], []byte("Synthetic only")) || len(secrets.secret.Data) != map[bool]int{false: 6, true: 7}[private] {
+	if bytes.Contains(raw, []byte("Synthetic only")) || bytes.Contains(secrets.secret.Data["input.json"], []byte("Synthetic only")) == restored || len(secrets.secret.Data) != map[bool]int{false: 6, true: 7}[private] {
 		t.Fatal("session input not confined")
 	}
-	if private && (len(secrets.secret.Data["broker-ticket"]) != 0 || len(secrets.secret.Data["interactive-bearer"]) != 43 || len(secrets.secret.Data["native-password"]) != 43 || bytes.Equal(secrets.secret.Data["interactive-bearer"], secrets.secret.Data["local-capability"]) || pods.pod.Spec.Containers[0].Command[0] != "/interactive-agent" || pods.pod.Spec.InitContainers[0].Command[0] != "/interactive-bridge") {
+	if private && (len(secrets.secret.Data["broker-ticket"]) != 0 || len(secrets.secret.Data["interactive-bearer"]) != 43 || len(secrets.secret.Data["native-password"]) != 43 || bytes.Equal(secrets.secret.Data["interactive-bearer"], secrets.secret.Data["local-capability"]) || pods.pod.Spec.Containers[0].Command[0] != map[bool]string{false: "/interactive-agent", true: "/restored-interactive-agent"}[restored] || pods.pod.Spec.InitContainers[0].Command[0] != map[bool]string{false: "/interactive-bridge", true: "/restored-interactive-bridge"}[restored]) {
 		t.Fatal("incorrect private projection")
+	}
+	if restored {
+		in, e := env.DecodeWorkspaceResumeInput(secrets.secret.Data["input.json"], agentState.interactivePolicy.InputDigest)
+		must(e)
+		if in.Binding != *interactiveProvisioner.resume || agentState.resumeBinding == nil || *agentState.resumeBinding != in.Binding || interactiveProvisioner.inputs != 0 || interactiveProvisioner.calls != 0 {
+			t.Fatal("restored provider lost lineage or used ordinary path")
+		}
 	}
 	if bytes.Equal(secrets.secret.Data["broker-ticket"], secrets.secret.Data["local-capability"]) {
 		t.Fatal("local and broker capability same")

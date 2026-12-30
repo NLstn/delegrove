@@ -984,3 +984,20 @@ reauthorize issuance. The separate typed client validates the canonical
 restored input and its frozen policy before requesting the fixed route.
 The ordinary issuer retains the initial-execution journal path. This
 endpoint is not part of any installed control listener.
+
+### Immutable restored Pod provenance (managed schema revision 27)
+
+The private control commits a canonical, nonsecret restore binding and exact
+input digest in `workspace_resume_plan_pins` atomically with the existing
+input pin. The restricted coordinator has SELECT only, while private control
+has SELECT and INSERT only. Browser/API, preview worker, and PUBLIC have no
+access. No original prompt, native export, model key, source token, or raw
+workspace is stored there. A legacy migration creates an empty table and
+never invents a restored plan.
+
+Cleanup can read the original binding after source revocation or worker
+takeover; exact stored launch fence, completed stage digests, scope, immutable
+input pin and Pod plan digest must still match. This does not reauthorize a
+new launch, issue or restore: the live path continues to require independently
+qualified current source and keyed predecessor proof. This revision does not
+enable restored worker dispatch.

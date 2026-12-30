@@ -19,9 +19,9 @@ type InteractivePhasePlan struct {
 	Attempt kube.Attempt
 }
 
-func (l *locked) interactivePlan(r Ref, policy kube.WorkspaceInteractivePolicy, rc *node.RuntimeClass, seconds int64) (InteractivePhasePlan, error) {
+func (l *locked) interactivePlan(r Ref, policy kube.WorkspaceInteractivePolicy, rc *node.RuntimeClass, seconds int64, restored bool) (InteractivePhasePlan, error) {
 	var out InteractivePhasePlan
-	if l.row == nil || !l.initialExecution() || l.row.AgentRunMode != env.WorkspaceInteractiveV1 || policy.RunMode != env.WorkspaceInteractiveV1 || policy.Installation != r.Binding || policy.JiraEnabled || seconds < 1 || seconds > 600 || time.Duration(seconds)*time.Second > l.lease.Deadline.Sub(l.now)+time.Second {
+	if l.row == nil || l.initialExecution() == restored || l.row.AgentRunMode != env.WorkspaceInteractiveV1 || policy.RunMode != env.WorkspaceInteractiveV1 || policy.Installation != r.Binding || policy.JiraEnabled || seconds < 1 || seconds > 600 || time.Duration(seconds)*time.Second > l.lease.Deadline.Sub(l.now)+time.Second {
 		return out, ErrUncertain
 	}
 	pin, e := PinnedAgentInput(*l.row)
@@ -43,7 +43,28 @@ func (l *locked) interactivePlan(r Ref, policy kube.WorkspaceInteractivePolicy, 
 		return out, ErrUncertain
 	}
 	a := kube.Attempt{ExecutionID: r.ExecutionID, Fence: l.row.LaunchFence, CPUMilli: l.session.CPUMilli, MemoryMiB: l.session.MemoryMiB, ScratchMiB: l.session.ScratchMiB, Processes: l.session.Processes, Seconds: seconds}
-	name, d, e := kube.WorkspaceInteractivePlanIdentity(policy, a, l.plan, bound, rc)
+	var name, d string
+	if restored {
+		provenance, e := l.restoredPlanBinding()
+		if e != nil {
+			return out, e
+		}
+		prepared, e := l.resumeInputPin(r, provenance)
+		defer clear(prepared.Data)
+		if e != nil || prepared.Pin != pin {
+			return out, ErrStale
+		}
+		restoredPolicy, e := kube.NewWorkspaceRestoredInteractivePolicy(policy, prepared.Data)
+		if e != nil {
+			return out, ErrStale
+		}
+		name, d, e = kube.WorkspaceRestoredInteractivePlanIdentity(restoredPolicy, a, l.plan, bound, rc)
+		if e != nil {
+			return out, e
+		}
+	} else {
+		name, d, e = kube.WorkspaceInteractivePlanIdentity(policy, a, l.plan, bound, rc)
+	}
 	if e != nil || name != phaseName(r.ExecutionID, l.row.LaunchFence, Agent) || !hashValid(d, 32) {
 		return out, ErrUncertain
 	}
@@ -54,9 +75,18 @@ func (l *locked) interactivePlan(r Ref, policy kube.WorkspaceInteractivePolicy, 
 // It derives the exact dedicated Pod digest instead of admitting a
 // generic caller-supplied digest for the reserved run mode.
 func (j *Journal) PlanInteractiveAgentPhase(ctx context.Context, r Ref, policy kube.WorkspaceInteractivePolicy, rc *node.RuntimeClass, seconds int64) (InteractivePhasePlan, error) {
+	return j.planInteractiveAgentPhase(ctx, r, policy, rc, seconds, false)
+}
+
+// PlanRestoredInteractiveAgentPhase requires the immutable controller pin
+// and reconstructs the exact prompt-free input at the plan boundary.
+func (j *Journal) PlanRestoredInteractiveAgentPhase(ctx context.Context, r Ref, policy kube.WorkspaceInteractivePolicy, rc *node.RuntimeClass, seconds int64) (InteractivePhasePlan, error) {
+	return j.planInteractiveAgentPhase(ctx, r, policy, rc, seconds, true)
+}
+func (j *Journal) planInteractiveAgentPhase(ctx context.Context, r Ref, policy kube.WorkspaceInteractivePolicy, rc *node.RuntimeClass, seconds int64, restored bool) (InteractivePhasePlan, error) {
 	var out InteractivePhasePlan
 	e := j.transaction(ctx, r, true, func(l *locked) error {
-		plan, e := l.interactivePlan(r, policy, rc, seconds)
+		plan, e := l.interactivePlan(r, policy, rc, seconds, restored)
 		if e != nil {
 			return e
 		}
@@ -91,9 +121,20 @@ func (j *Journal) PlanInteractiveAgentPhase(ctx context.Context, r Ref, policy k
 // derivation under current locked authorization. The old one-shot create
 // intent path still rejects interactive mode.
 func (j *Journal) RequestInteractiveAgentCreate(ctx context.Context, r Ref, policy kube.WorkspaceInteractivePolicy, rc *node.RuntimeClass, seconds int64) (InteractivePhasePlan, error) {
+	return j.requestInteractiveAgentCreate(ctx, r, policy, rc, seconds, false)
+}
+
+// RequestRestoredInteractiveAgentCreate independently reconstructs the
+// exact restored plan from current local access, frozen input and persisted
+// provenance before committing the once-only create intent. Upstream source
+// reauthorization for restored credential issuance remains separate.
+func (j *Journal) RequestRestoredInteractiveAgentCreate(ctx context.Context, r Ref, policy kube.WorkspaceInteractivePolicy, rc *node.RuntimeClass, seconds int64) (InteractivePhasePlan, error) {
+	return j.requestInteractiveAgentCreate(ctx, r, policy, rc, seconds, true)
+}
+func (j *Journal) requestInteractiveAgentCreate(ctx context.Context, r Ref, policy kube.WorkspaceInteractivePolicy, rc *node.RuntimeClass, seconds int64, restored bool) (InteractivePhasePlan, error) {
 	var out InteractivePhasePlan
 	e := j.transaction(ctx, r, true, func(l *locked) error {
-		plan, e := l.interactivePlan(r, policy, rc, seconds)
+		plan, e := l.interactivePlan(r, policy, rc, seconds, restored)
 		if e != nil {
 			return e
 		}

@@ -104,6 +104,35 @@ func TestPrivateInteractiveInstallationSeparation(t *testing.T) {
 	}
 	request(controlClient, c.URL, privateInteractiveInputPath, 400)
 	request(controlClient, c.URL, privateInteractiveIssuePath, 400)
+	request(controlClient, c.URL, privateResumeInputPath, 404)
+	request(controlClient, c.URL, privateRestoredInteractiveIssuePath, 404)
+	restored, e := NewPrivateRestorableInteractiveServers(services, o)
+	combinedMust(t, e)
+	if len(restored) != 3 || !restored[0].TLSConfig.ClientCAs.Equal(controller.pool) || !restored[1].TLSConfig.ClientCAs.Equal(phase.pool) || !restored[2].TLSConfig.ClientCAs.Equal(dedicated.pool) {
+		t.Fatal("restore-capable listeners mixed trust")
+	}
+	restoredControl, restoredTransfer, restoredRuntime := serve(restored[0]), serve(restored[1]), serve(restored[2])
+	restoreClient := inferenceClient(t, restoredControl, controllerCred)
+	for _, path := range []string{privateResumeInputPath, privateRestoredInteractiveIssuePath, privateInteractiveInputPath, privateInteractiveIssuePath} {
+		request(restoreClient, restoredControl.URL, path, 400)
+	}
+	for _, path := range []string{workspaceAgentInputPath, "/internal/workloads/provision", "/odata/Sessions", wire.NativeResumeTransferPath} {
+		request(restoreClient, restoredControl.URL, path, 404)
+	}
+	// The controller identity is still rejected by both other real TLS
+	// servers before any route can disclose source or native bytes.
+	for _, target := range []*httptest.Server{restoredTransfer, restoredRuntime} {
+		roots := x509.NewCertPool()
+		roots.AddCert(target.Certificate())
+		tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{controllerCred}, MinVersion: tls.VersionTLS12}}
+		client := &http.Client{Transport: tr}
+		response, err := client.Get(target.URL + "/v1/models")
+		tr.CloseIdleConnections()
+		if err == nil {
+			response.Body.Close()
+			t.Fatal("controller reached restored non-control listener")
+		}
+	}
 	// The runtime accepts a different direct authority (controller/legacy
 	// roots do not appear in its TLS trust even if their leaf is well formed).
 	if !servers[2].TLSConfig.ClientCAs.Equal(dedicated.pool) || !servers[0].TLSConfig.ClientCAs.Equal(controller.pool) || !servers[1].TLSConfig.ClientCAs.Equal(phase.pool) {
@@ -157,6 +186,16 @@ func TestPrivateInteractiveInstallationSeparation(t *testing.T) {
 		if _, e = NewPrivateInteractiveServers(managedServices, changed); e == nil {
 			t.Fatal("ambiguous management authority accepted")
 		}
+	}
+	restoredFour, e := NewPrivateRestorableInteractiveServers(managedServices, withManagement)
+	combinedMust(t, e)
+	if len(restoredFour) != 4 || !restoredFour[3].TLSConfig.ClientCAs.Equal(managementCA.pool) {
+		t.Fatal("restored management mixed trust")
+	}
+	restoredManagement := serve(restoredFour[3])
+	restoredMgmtClient := inferenceClient(t, restoredManagement, managementTestIdentity(t, managementCA, binding))
+	for _, path := range []string{privateResumeInputPath, privateRestoredInteractiveIssuePath, "/v1/models", "/odata/Sessions"} {
+		request(restoredMgmtClient, restoredManagement.URL, path, 400)
 	}
 	mServer := serve(four[3])
 	mCred := managementTestIdentity(t, managementCA, binding)

@@ -47,6 +47,10 @@ func TestPrivateInteractivePhasePlan(t *testing.T) {
 		bad.Installation = "sha256:" + strings.Repeat("0", 64)
 		_, e = f.j.PlanInteractiveAgentPhase(f.ctx, f.ref, bad, rc, 60)
 		denied(t, e)
+		_, e = f.j.PlanRestoredInteractiveAgentPhase(f.ctx, f.ref, policy, rc, 60)
+		denied(t, e)
+		_, e = f.j.RequestRestoredInteractiveAgentCreate(f.ctx, f.ref, policy, rc, 60)
+		denied(t, e)
 		plan, e := f.j.PlanInteractiveAgentPhase(f.ctx, f.ref, policy, rc, 60)
 		ok(t, e)
 		if plan.Attempt.CPUMilli != session.CPUMilli || plan.Attempt.MemoryMiB != session.MemoryMiB || plan.Attempt.ScratchMiB != session.ScratchMiB || plan.Attempt.Processes != session.Processes {

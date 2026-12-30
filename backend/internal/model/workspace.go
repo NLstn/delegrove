@@ -59,6 +59,26 @@ type ExecutionWorkspace struct {
 	UpdatedAt          time.Time
 }
 
+// WorkspaceResumePlanPin is the immutable, nonsecret controller-authored
+// provenance required to reconstruct a restored Pod after revocation or
+// worker loss. It holds no native/prompt bytes or reusable credential.
+// Only the restricted coordinator may read it; the private controller may
+// insert exactly one row with the separately verified input transaction.
+type WorkspaceResumePlanPin struct {
+	ExecutionID  uuid.UUID `gorm:"type:uuid;primaryKey" json:"-"`
+	SessionID    uuid.UUID `gorm:"type:uuid;not null;index" json:"-"`
+	OwnerID      uuid.UUID `gorm:"type:uuid;not null" json:"-"`
+	TeamID       uuid.UUID `gorm:"type:uuid;not null" json:"-"`
+	LaunchFence  int64     `gorm:"not null;check:resume_plan_fence,launch_fence > 0" json:"-"`
+	Installation string    `gorm:"size:71;not null" json:"-"`
+	InputDigest  string    `gorm:"size:64;not null" json:"-"`
+	BindingJSON  string    `gorm:"size:2048;not null;check:resume_plan_binding_size,length(binding_json) > 0 AND length(binding_json) <= 2048" json:"-"`
+	CreatedAt    time.Time `json:"-"`
+}
+
+func (WorkspaceResumePlanPin) String() string   { return "[private workspace resume plan pin]" }
+func (WorkspaceResumePlanPin) GoString() string { return "[private workspace resume plan pin]" }
+
 type WorkspacePhase struct {
 	ExecutionID                uuid.UUID `gorm:"type:uuid;primaryKey"`
 	Phase                      string    `gorm:"primaryKey;size:16"`

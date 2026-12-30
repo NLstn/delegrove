@@ -2,6 +2,7 @@ package kubernetes
 
 import (
 	"context"
+	"slices"
 
 	"github.com/google/uuid"
 	env "github.com/nlstn/delegrove/backend/internal/environment"
@@ -26,6 +27,29 @@ func NewWorkspaceRestoredInteractiveProvider(pods PodAPI, secrets PhaseSecretAPI
 	return &WorkspacePhaseProvider{pods: pods, secrets: secrets, storage: storage, expected: p, rc: rc.DeepCopy(), allocation: allocation, bound: bound, phase: "agent", digest: d, restoredInteractivePolicy: &policy}, nil
 }
 
+// NewWorkspaceRestoredInteractiveRecoveryProvider reconstructs ONLY a
+// previously journaled plan from the trusted immutable nonsecret
+// provenance. It cannot prepare or activate a Pod or install a credential.
+// The worker must compare to the exact durable original plan, not a
+// newly derived digest supplied by a task. Provider reads and cleanup
+// retain all existing operation-specific journal and storage guards.
+func NewWorkspaceRestoredInteractiveRecoveryProvider(pods PodAPI, secrets PhaseSecretAPI, storage WorkspaceAPI, policy WorkspaceInteractivePolicy, provenance env.WorkspaceResumeBinding, a Attempt, allocation WorkspacePlan, bound BoundWorkspace, rc *node.RuntimeClass, expectedName, expectedDigest string) (*WorkspacePhaseProvider, error) {
+	if policy.Validate() != nil || !provenance.Valid() || !exactSHA256(expectedDigest) {
+		return nil, ErrUncertain
+	}
+	policy.Sandbox.Routes = slices.Clone(policy.Sandbox.Routes)
+	p, e := NewWorkspaceRestoredInteractiveProvider(pods, secrets, storage, WorkspaceRestoredInteractivePolicy{interactive: policy, resume: provenance}, a, allocation, bound, rc)
+	if e != nil {
+		return nil, e
+	}
+	name, digest := p.PlanIdentity()
+	if name != expectedName || digest != expectedDigest {
+		return nil, ErrUncertain
+	}
+	p.cleanupOnly = true
+	return p, nil
+}
+
 // Validate the same exact input kind and restored binding on both the
 // guarded Secret installation and read-only recovery/cleanup. The
 // underlying interactive credential proof still requires the exact
@@ -43,7 +67,7 @@ func restoredInteractiveCredentialData(c WorkspaceInteractiveCredentials, finger
 }
 
 func (p *WorkspacePhaseProvider) InstallRestoredInteractiveCredential(ctx context.Context, h Handle, c WorkspaceInteractiveCredentials, fingerprint string, g PhaseGuard) (WorkspacePhaseSecretReceipt, error) {
-	if p == nil || p.phase != "agent" || p.restoredInteractivePolicy == nil || p.interactivePolicy != nil || p.agentPolicy != nil {
+	if p == nil || p.cleanupOnly || p.phase != "agent" || p.restoredInteractivePolicy == nil || p.interactivePolicy != nil || p.agentPolicy != nil {
 		return WorkspacePhaseSecretReceipt{}, ErrUncertain
 	}
 	data, e := restoredInteractiveCredentialData(c, fingerprint, *p.restoredInteractivePolicy, p.allocation.ExecutionID, h)

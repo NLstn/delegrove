@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"time"
 
 	"github.com/nlstn/delegrove/backend/internal/interactive"
 	wire "github.com/nlstn/delegrove/backend/internal/managementwire"
@@ -19,24 +18,14 @@ func (b *Broker) newActivatedResumeOwnerHandler(role string, verifier *wire.Veri
 	if b == nil || b.github == nil || verifier == nil || keys == nil || keys.runtime == nil || keys.native == nil || keys.workspace == nil || CheckManagementLoginRole(b.db, role) != nil {
 		return nil, ErrInvalid
 	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		proof, body, e := verifier.Verify(r)
-		if e != nil {
-			if errors.Is(e, wire.ErrDenied) {
-				managementFailure(w, 403, "denied")
-			} else {
-				managementFailure(w, 400, "invalid")
-			}
-			return
-		}
-		deadline := minTime(time.Now().Add(privateManagementRequestTime), proof.ExpiresAt())
-		ctx, cancel := context.WithDeadline(r.Context(), deadline)
-		defer cancel()
-		owner := managementOwnerProof(proof, r.URL.Path)
+	return verifiedManagementHandler(verifier, b.restoredManagementOperation(keys)), nil
+}
+
+func (b *Broker) restoredManagementOperation(keys *resumeStageKeys) managementOwnerOperation {
+	return func(ctx context.Context, owner interactiveOwnerProof, path string, body any) (any, error) {
 		var out any
-		switch r.URL.Path {
+		var e error
+		switch path {
 		case wire.ReplayPath:
 			p := body.(wire.ReplayRequest)
 			var page interactive.ReplayPage
@@ -99,25 +88,9 @@ func (b *Broker) newActivatedResumeOwnerHandler(role string, verifier *wire.Veri
 		default:
 			e = interactive.ErrDenied
 		}
-		if e != nil {
-			switch {
-			case errors.Is(e, interactive.ErrDenied), errors.Is(e, ErrDenied):
-				managementFailure(w, 403, "denied")
-			case errors.Is(e, interactive.ErrConflict):
-				managementFailure(w, 409, "conflict")
-			case errors.Is(e, interactive.ErrAmbiguous):
-				managementFailure(w, 409, "ambiguous")
-			case errors.Is(e, interactive.ErrCapacity):
-				managementFailure(w, 429, "capacity")
-			default:
-				managementFailure(w, 503, "unavailable")
-			}
-			return
+		if errors.Is(e, ErrDenied) {
+			return nil, interactive.ErrDenied
 		}
-		if ctx.Err() != nil || out == nil || !proof.CurrentAt(time.Now()) {
-			managementFailure(w, 403, "denied")
-			return
-		}
-		managementJSON(w, 200, out)
-	}), nil
+		return out, e
+	}
 }

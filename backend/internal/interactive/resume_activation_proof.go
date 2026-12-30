@@ -89,7 +89,34 @@ func (k *Keyring) RecordNativeResumeActivationInTransaction(tx *gorm.DB, native 
 // command or inference right. An ongoing guard must independently qualify
 // the current source, exact live grant and activity-aware lineage before
 // using this merely as one prerequisite.
+type resumeActivationEvidence uint8
+
+const (
+	resumeEvidenceLive resumeActivationEvidence = iota
+	resumeEvidenceStopped
+	resumeEvidenceFinalized
+)
+
 func (k *Keyring) CheckNativeResumeActivationProofInTransaction(tx *gorm.DB, live runtimegrant.RuntimeGrantPin, pin model.InteractiveModelPin) (model.InteractiveResumeActivationProof, error) {
+	return k.checkResumeActivationProof(tx, live, pin, resumeEvidenceLive)
+}
+
+// CheckStoppedResumeActivationProofInTransaction is historical evidence
+// for the separately authenticated collector. It never gives a stopped
+// workload permission to read, execute, spend or import. The accepting
+// Finish proof and exact positive provider stop must precede collection.
+func (k *Keyring) CheckStoppedResumeActivationProofInTransaction(tx *gorm.DB, stopped runtimegrant.RuntimeGrantPin, pin model.InteractiveModelPin) (model.InteractiveResumeActivationProof, error) {
+	return k.checkResumeActivationProof(tx, stopped, pin, resumeEvidenceStopped)
+}
+
+// CheckFinalizedResumeActivationProofInTransaction supplies retained
+// replay metadata only after the positive terminal result and cleanup.
+// It can never extend a grant or authorize a runtime operation.
+func (k *Keyring) CheckFinalizedResumeActivationProofInTransaction(tx *gorm.DB, stopped runtimegrant.RuntimeGrantPin, pin model.InteractiveModelPin) (model.InteractiveResumeActivationProof, error) {
+	return k.checkResumeActivationProof(tx, stopped, pin, resumeEvidenceFinalized)
+}
+
+func (k *Keyring) checkResumeActivationProof(tx *gorm.DB, live runtimegrant.RuntimeGrantPin, pin model.InteractiveModelPin, mode resumeActivationEvidence) (model.InteractiveResumeActivationProof, error) {
 	var r model.InteractiveResumeActivationProof
 	deny := func() (model.InteractiveResumeActivationProof, error) {
 		return model.InteractiveResumeActivationProof{}, ErrDenied
@@ -99,7 +126,19 @@ func (k *Keyring) CheckNativeResumeActivationProofInTransaction(tx *gorm.DB, liv
 	}
 	scope := Scope(live.Binding.Scope)
 	now, e := capacity.Now(tx)
-	if e != nil || !live.Live(now) || checkLiveScope(tx, scope, now) != nil {
+	if e != nil {
+		return deny()
+	}
+	switch mode {
+	case resumeEvidenceLive:
+		if !live.Live(now) || checkLiveScope(tx, scope, now) != nil {
+			return deny()
+		}
+	case resumeEvidenceStopped, resumeEvidenceFinalized:
+		if k.checkStoppedResumeFinish(tx, live, now, mode == resumeEvidenceFinalized) != nil {
+			return deny()
+		}
+	default:
 		return deny()
 	}
 	b := live.Binding
@@ -109,7 +148,7 @@ func (k *Keyring) CheckNativeResumeActivationProofInTransaction(tx *gorm.DB, liv
 	}
 	var lease model.WorkerLease
 	var grant model.InteractiveRuntimeGrant
-	if tx.Take(&lease, "execution_id = ?", scope.ExecutionID).Error != nil || lease.HolderID != b.HolderID || lease.Binding != b.Installation ||
+	if tx.Take(&lease, "execution_id = ?", scope.ExecutionID).Error != nil || (mode != resumeEvidenceFinalized && lease.HolderID != b.HolderID) || lease.Binding != b.Installation ||
 		tx.Take(&grant, "execution_id = ? AND session_id = ? AND owner_id = ? AND team_id = ? AND fence = ?", scope.ExecutionID, scope.SessionID, scope.OwnerID, scope.TeamID, scope.Fence).Error != nil ||
 		grant.Generation != live.Generation || grant.KeyID != live.KeyID || grant.IssuedMillis != live.IssuedMillis || grant.ExpiresMillis != live.ExpiresMillis || grant.HolderID != b.HolderID || grant.PodID != b.PodID || grant.Installation != b.Installation || grant.InputDigest != b.InputDigest || grant.PhasePlanDigest != b.PhasePlanDigest || grant.CertificateDigest != b.CertificateDigest || grant.AccessEpoch != b.AccessEpoch || grant.Mode != b.Mode || grant.ModelPin() != pin {
 		return deny()
