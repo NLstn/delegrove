@@ -538,6 +538,15 @@ export DELEGROVE_WORKSPACE_LIVE_RECEIPTS="$tmp/installed-receipts"
 ) &
 observer=$!
 if [[ "$fixture_mode" == interactive ]]; then
+  # Pin the official test browser archive and use a fully disposable profile;
+  # the Go fixture provides only a synthetic OIDC cookie over a loopback TLS
+  # gateway. No browser binary or browser capability enters the runner Pods.
+  download https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/linux64/chrome-headless-shell-linux64.zip \
+    698e182d4e1144476a76e1453057a7cd8b4a5532270ff8813942df620b02a802 "$tmp/chrome.zip"
+  unzip -q "$tmp/chrome.zip" -d "$tmp"
+  export DELEGROVE_WORKSPACE_LIVE_CHROME="$tmp/chrome-headless-shell-linux64/chrome-headless-shell"
+  "$DELEGROVE_WORKSPACE_LIVE_CHROME" --version
+  node --version
   export DELEGROVE_WORKSPACE_LIVE_INTERACTIVE=1
   go test -v ./internal/broker -run '^TestWorkspaceLiveInstalledInteractive$' -count=1 -timeout=29m
   expected_receipts=11
