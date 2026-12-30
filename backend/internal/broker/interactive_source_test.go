@@ -122,8 +122,9 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 	must(j.ObserveAbsent(ctx, ref, stage, digest))
 	interactiveCA, legacyCA, controllerCA := makeWorkloadCA(t), makeWorkloadCA(t), makeWorkloadCA(t)
 	controlDB := admin
+	var controlRole string
 	if os.Getenv("DELEGROVE_TEST_POSTGRES") != "" {
-		controlDB, _ = processControlDB(t, admin)
+		controlDB, controlRole = processControlDB(t, admin)
 		private, e := newBroker(controlDB, b.vault, b.policy, b.http.Transport)
 		must(e)
 		private.github = b.github
@@ -307,6 +308,18 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 		_, e := workspace.New(controlDB).AuthorizeInteractiveRuntime(ctx, ref, keys, func(*gorm.DB) (runtimegrant.RuntimeBinding, time.Time, error) { return binding, certificateExpiry, nil }, secrets.InteractiveBearer)
 		return e
 	}
+	var ownerActive atomic.Bool
+	ownerActive.Store(true)
+	ownerProof := interactiveOwnerProof{scope: binding.Scope, check: func(*gorm.DB) error {
+		if !ownerActive.Load() {
+			return ErrDenied
+		}
+		return nil
+	}}
+	if result, err := b.authorizeInteractiveOwnerSource(ctx, keys, ownerProof); err == nil {
+		result.clear()
+		t.Fatal("owner accepted unobserved interactive Secret")
+	}
 	if e = authBefore(); e == nil {
 		t.Fatal("unobserved interactive Secret accepted")
 	}
@@ -398,6 +411,75 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 	call(client, secrets.InteractiveBearer, 403)
 	must(admin.Model(&model.SourceStageReceipt{}).Where("execution_id = ?", ref.ExecutionID).Update("git_tree", originalSource.GitTree).Error)
 
+	if binary == "" {
+		// This is a trusted synthetic owner proof, not an actual OIDC or
+		// management certificate. No runtime bearer is passed on this path.
+		before := f.reads.Load()
+		bad := ownerProof
+		bad.scope.OwnerID = f.f.bob.Owner
+		if result, err := b.authorizeInteractiveOwnerSource(ctx, keys, bad); !errors.Is(err, ErrDenied) {
+			result.clear()
+			t.Fatal("foreign owner accepted", err)
+		}
+		bad = ownerProof
+		bad.scope.TeamID = f.f.bob.Team
+		if result, err := b.authorizeInteractiveOwnerSource(ctx, keys, bad); !errors.Is(err, ErrDenied) {
+			result.clear()
+			t.Fatal("foreign team accepted", err)
+		}
+		bad = ownerProof
+		bad.scope.Fence++
+		if result, err := b.authorizeInteractiveOwnerSource(ctx, keys, bad); !errors.Is(err, ErrDenied) {
+			result.clear()
+			t.Fatal("stale fence accepted", err)
+		}
+		bad = ownerProof
+		bad.check = nil
+		if result, err := b.authorizeInteractiveOwnerSource(ctx, keys, bad); !errors.Is(err, ErrDenied) {
+			result.clear()
+			t.Fatal("unverified owner accepted", err)
+		}
+		if f.reads.Load() != before {
+			t.Fatal("foreign owner proof touched upstream")
+		}
+		result, err := b.authorizeInteractiveOwnerSource(ctx, keys, ownerProof)
+		must(err)
+		defer result.clear()
+		if result.auth.pin.Generation != issued.Generation || result.auth.pin.Binding.Scope != binding.Scope || f.reads.Load() <= before {
+			t.Fatal("exact owner source evidence absent")
+		}
+		guard := b.interactiveOwnerJournalGuard(result.auth, keys, ownerProof)
+		must(b.trustedTx(ctx, func(tx *gorm.DB) error {
+			actualScope, err := guard(tx)
+			if err != nil || actualScope.OwnerID != binding.Scope.OwnerID || actualScope.ExecutionID != binding.Scope.ExecutionID {
+				return ErrDenied
+			}
+			return nil
+		}))
+		commandGuard := b.interactiveOwnerCommandGuard(result.auth, keys, ownerProof)
+		if _, err := journal.AdmitMessage(ctx, commandGuard, uuid.New(), "too early"); !errors.Is(err, interactive.ErrDenied) {
+			t.Fatal("owner follow-up inserted before initial acknowledgement", err)
+		}
+		ownerActive.Store(false)
+		if err = b.trustedTx(ctx, func(tx *gorm.DB) error { _, e := guard(tx); return e }); !errors.Is(err, ErrDenied) {
+			t.Fatal("stale owner callback accepted in transaction", err)
+		}
+		ownerActive.Store(true)
+		f.mode.Store("revoked")
+		if result, err := b.authorizeInteractiveOwnerSource(ctx, keys, ownerProof); !errors.Is(err, ErrDenied) {
+			result.clear()
+			t.Fatal("revoked owner source accepted", err)
+		}
+		f.mode.Store("")
+		// An authorization obtained before policy/receipt changes cannot
+		// be used in the journal even with a still-valid owner proof.
+		must(admin.Model(&model.SourceStageReceipt{}).Where("execution_id = ?", ref.ExecutionID).Update("policy_digest", strings.Repeat("0", 64)).Error)
+		if err = b.trustedTx(ctx, func(tx *gorm.DB) error { _, e := guard(tx); return e }); !errors.Is(err, ErrDenied) {
+			t.Fatal("stale source accepted in owner transaction", err)
+		}
+		must(admin.Model(&model.SourceStageReceipt{}).Where("execution_id = ?", ref.ExecutionID).Update("policy_digest", originalSource.PolicyDigest).Error)
+	}
+
 	// Exercise the real typed private handler and outbound bridge client,
 	// not a test replica of their protocol. Both use the same verified
 	// reserved interactive runtime, source identity and restricted DB.
@@ -479,6 +561,10 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 	}
 	scope := interactive.Scope{SessionID: ref.SessionID, ExecutionID: ref.ExecutionID, OwnerID: f.f.alice.Owner, TeamID: f.f.alice.Team, Fence: ref.Fence}
 	ownerGuard := fixtureMessageOwner(scope)
+	var management *managementNativeFixture
+	if processCase && controlRole != "" {
+		management = setupManagementNativeFixture(t, admin, b, controlRole, ref.Binding, scope, f.f.bob, controllerCA, legacyCA, phaseCA, interactiveCA, keys, journalKeys)
+	}
 	if binary != "" {
 		actualInput, e := runner.DecodeWorkspaceAgentInput(input.Data, input.Pin.Digest)
 		must(e)
@@ -496,7 +582,7 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 		localInference, e := runner.InteractiveInferenceBridge(inferenceServer.URL, tr, secrets.LocalCapability, secrets.InteractiveBearer)
 		must(e)
 		if processCase {
-			testActualInteractiveProcessLoop(t, binary, actualInput, bridge, journal, scope, secrets, x, localInference)
+			testActualInteractiveProcessLoop(t, binary, actualInput, bridge, journal, scope, secrets, x, localInference, b, keys, ownerProof, management)
 		} else {
 			loopback := httptest.NewServer(localInference)
 			defer loopback.Close()
@@ -509,6 +595,19 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 			must(admin.Take(&proof, "execution_id = ?", ref.ExecutionID).Error)
 			if finished.State != "accepted" || finished.AcceptDigest == "" || proof.Digest != finished.AcceptDigest || proof.AcceptedMillis != finished.AcceptedMillis {
 				t.Fatal("owner finish proof was not committed to scoped workspace")
+			}
+			if processCase {
+				r, err := b.authorizeInteractiveOwnerSource(ctx, keys, ownerProof)
+				must(err)
+				defer r.clear()
+				guard := b.interactiveOwnerCommandGuard(r.auth, keys, ownerProof)
+				must(b.trustedTx(ctx, func(tx *gorm.DB) error {
+					got, e := guard(tx)
+					if e != nil || got != scope {
+						return ErrDenied
+					}
+					return nil
+				}))
 			}
 			terminalNow := time.Now().UTC().Truncate(time.Microsecond)
 			stop := kube.WorkspacePhaseStopReceipt{Handle: kube.Handle{Name: name, UID: types.UID(pod.String())}, PlanDigest: planDigest, Kind: kube.WorkspacePhaseTerminated, NodeName: "fixture-node", ContainerID: "synthetic-agent", SidecarDigest: strings.Repeat("b", 64), StartedAt: prior, FinishedAt: terminalNow, Phase: "Succeeded", Reason: "Completed"}
@@ -528,6 +627,58 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 				must(workerJournal.ObservePhaseSecretRemoved(ctx, ref, id, stop, agentSecret))
 				must(workerJournal.ObserveAbsent(ctx, ref, id, stopDigest))
 				testInteractiveStoppedCollector(t, b, admin, workerJournal, ref, stage, stageBytes, transfer, phaseCA, phaseAuthority, keys, issued.Material.LocalCapability, issued.Material.NativePassword, issued.Material.Bearer, f.f.alice, f.f.bob)
+				if management != nil {
+					management.verifyRetained(t, ctx, admin, f)
+				}
+
+				// The runtime has stopped and its credentials are gone.
+				// Live owner writes must fail, but exact retained replay
+				// still requires current owner and source entitlement.
+				if r, err := b.authorizeInteractiveOwnerSource(ctx, keys, ownerProof); !errors.Is(err, ErrDenied) {
+					r.clear()
+					t.Fatal("stopped runtime accepted live owner command", err)
+				}
+				r, err := b.authorizeInteractiveOwnerReplay(ctx, ownerProof)
+				must(err)
+				defer r.clear()
+				replayGuard := b.interactiveOwnerReplayGuard(r.auth, ownerProof)
+				page, err := journal.Replay(ctx, f.f.alice, ref.SessionID, 0, replayGuard)
+				must(err)
+				if page.Gap || len(page.Items) != 2 || page.Items[0].Event.Text != interactivePilotEdited || page.Items[1].Event.Text != interactivePilotFinished {
+					t.Fatal("retained owner replay not exact")
+				}
+				page, err = b.replayInteractiveOwner(ctx, journal, ownerProof, 1)
+				must(err)
+				if page.Gap || len(page.Items) != 1 || page.Items[0].Event.Text != interactivePilotFinished {
+					t.Fatal("owner bounded replay cursor incorrect")
+				}
+				var rechecks atomic.Int32
+				revokeDuringDelivery := func(path string) {
+					if path == "/user" && rechecks.Add(1) == 2 {
+						f.mode.Store("revoked")
+					}
+				}
+				f.onPath.Store(&revokeDuringDelivery)
+				if page, err = b.replayInteractiveOwner(ctx, journal, ownerProof, 0); !errors.Is(err, interactive.ErrDenied) || len(page.Items) != 0 {
+					t.Fatal("revocation during retained replay exposed plaintext", err)
+				}
+				f.onPath.Store(nil)
+				f.mode.Store("")
+				if page, err = journal.Replay(ctx, f.f.bob, ref.SessionID, 0, replayGuard); !errors.Is(err, interactive.ErrDenied) || len(page.Items) != 0 {
+					t.Fatal("foreign owner retained replay", err)
+				}
+				ownerActive.Store(false)
+				if page, err = journal.Replay(ctx, f.f.alice, ref.SessionID, 0, replayGuard); !errors.Is(err, interactive.ErrDenied) || len(page.Items) != 0 {
+					t.Fatal("stale owner replay guard", err)
+				}
+				ownerActive.Store(true)
+				f.mode.Store("revoked")
+				if r, err := b.authorizeInteractiveOwnerReplay(ctx, ownerProof); !errors.Is(err, ErrDenied) {
+					r.clear()
+					t.Fatal("revoked source retained replay", err)
+				}
+				f.mode.Store("")
+
 			}
 
 		}
