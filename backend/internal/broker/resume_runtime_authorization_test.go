@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -26,6 +27,7 @@ import (
 	env "github.com/nlstn/delegrove/backend/internal/environment"
 	"github.com/nlstn/delegrove/backend/internal/interactive"
 	wire "github.com/nlstn/delegrove/backend/internal/interactivewire"
+	mw "github.com/nlstn/delegrove/backend/internal/managementwire"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	"github.com/nlstn/delegrove/backend/internal/runtimegrant"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
@@ -38,13 +40,14 @@ import (
 // grant only in this disposable fixture. Real authenticated TLS and
 // restricted-control journal/DB checks then qualify the new workload and
 // previous retained history. No ordinary or restored issuer is enabled.
-func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *workspace.Journal, f *githubBrokerFixture, ref workspace.Ref, keys *resumeStageKeys, modelPin model.InteractiveModelPin, oldStageCA workloadCA, oldStageLeaf tls.Certificate, expected completedResumeQualification, interruptTransfer bool) {
+func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *workspace.Journal, f *githubBrokerFixture, ref workspace.Ref, keys *resumeStageKeys, modelPin model.InteractiveModelPin, oldStageCA workloadCA, oldStageLeaf tls.Certificate, expected completedResumeQualification, x *inferenceFixture, interruptTransfer, typedRestore bool) {
 	t.Helper()
 	ctx := t.Context()
 	must := func(e error) {
 		t.Helper()
 		if e != nil {
-			t.Fatal(e)
+			_, _, line, _ := goruntime.Caller(1)
+			t.Fatalf("resume_runtime_authorization_test.go fixture operation at line %d failed: %v", line, e)
 		}
 	}
 	var w model.ExecutionWorkspace
@@ -55,7 +58,17 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 	must(json.Unmarshal([]byte(w.PlanJSON), &allocation))
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	prior := now.Add(-time.Millisecond)
-	expiry := minTime(now.Add(2*time.Minute), lease.Deadline).UTC().Truncate(time.Second)
+	// Only the synthetic migration-owner fixture has this four-minute
+	// lifetime. The race run exhausted its old two-minute grant at the
+	// native advance; use a valid longer test allocation, not relaxed
+	// production expiry checks or provider reauthorization deadlines.
+	expiry := minTime(now.Add(4*time.Minute), lease.Deadline).UTC().Truncate(time.Second)
+	// Non-secret timing witness distinguishes fixture deadline exhaustion
+	// from a current authorization regression, including under -race.
+	defer func() {
+		t.Logf("restored synthetic grant elapsed=%s remaining=%s", time.Since(now).Round(time.Millisecond), time.Until(expiry).Round(time.Millisecond))
+	}()
+
 	pod := uuid.New()
 	activeCA, controllerCA := makeWorkloadCA(t), makeWorkloadCA(t)
 	verifier, e := newInteractiveWorkloadVerifier(activeCA.cert, controllerCA.cert, oldStageCA.cert, ref.Binding)
@@ -77,8 +90,8 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 	cert, fingerprint := leafFor(pod)
 	name := workspace.ExpectedPhaseName(ref.ExecutionID, ref.Fence, workspace.Agent)
 	planDigest := strings.Repeat("e", 64)
-	phase := model.WorkspacePhase{ExecutionID: ref.ExecutionID, Phase: workspace.Agent, LaunchFence: ref.Fence, NamespaceUID: w.NamespaceUID, PodName: name, PlanDigest: planDigest, RunSeconds: 60, PodUID: pod.String(), CreateRequestedAt: &prior, BoundAt: &prior, ActivationRequestedAt: &prior, ActivatedAt: &prior, AgentCredentialRequestedAt: &prior, CredentialIssuedAt: &now, CredentialExpiresAt: &expiry, CredentialDigest: fingerprint}
-	receipt := model.ExternalWorkload{ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, Binding: ref.Binding, LaunchFence: ref.Fence, Namespace: allocation.Namespace, NamespaceUID: w.NamespaceUID, Name: name, PlanDigest: planDigest, RunSeconds: 60, PodUID: pod.String(), PlannedAt: prior, CreateRequestedAt: &prior, BoundAt: &prior, ActivationRequestedAt: &prior, ActivatedAt: &prior}
+	phase := model.WorkspacePhase{ExecutionID: ref.ExecutionID, Phase: workspace.Agent, LaunchFence: ref.Fence, NamespaceUID: w.NamespaceUID, PodName: name, PlanDigest: planDigest, RunSeconds: 240, PodUID: pod.String(), CreateRequestedAt: &prior, BoundAt: &prior, ActivationRequestedAt: &prior, ActivatedAt: &prior, AgentCredentialRequestedAt: &prior, CredentialIssuedAt: &now, CredentialExpiresAt: &expiry, CredentialDigest: fingerprint}
+	receipt := model.ExternalWorkload{ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, Binding: ref.Binding, LaunchFence: ref.Fence, Namespace: allocation.Namespace, NamespaceUID: w.NamespaceUID, Name: name, PlanDigest: planDigest, RunSeconds: 240, PodUID: pod.String(), PlannedAt: prior, CreateRequestedAt: &prior, BoundAt: &prior, ActivationRequestedAt: &prior, ActivatedAt: &prior}
 	must(admin.Create(&phase).Error)
 	must(admin.Create(&receipt).Error)
 	must(admin.Model(&model.WorkerLease{}).Where("execution_id = ?", ref.ExecutionID).Updates(map[string]any{"phase": workspace.Executing, "work_started_at": prior}).Error)
@@ -94,6 +107,14 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 	clientCAs := x509.NewCertPool()
 	clientCAs.AddCert(activeCA.cert)
 	clientCAs.AddCert(oldStageCA.cert)
+	followupID := uuid.New()
+	followupText := "synthetic resumed owner follow-up"
+	followupNativeID := "msg_dg_" + strings.ReplaceAll(followupID.String(), "-", "")
+	permissionOnceID, permissionRejectID := uuid.New(), uuid.New()
+	newOnce := interactive.ReadPermission{RuntimeID: "per_resume_once", Resources: []string{"nested/source.txt"}}
+	newReject := interactive.ReadPermission{RuntimeID: "per_resume_reject", Resources: []string{"second.txt"}}
+	var claimedPermission atomic.Value
+
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		proof, e := verifier.authenticate(r)
 		if e != nil {
@@ -101,6 +122,150 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 			return
 		}
 		bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if strings.HasPrefix(r.URL.Path, "/fixture-runtime-message/") {
+			if r.Method != http.MethodPost || r.ContentLength != 0 {
+				w.WriteHeader(400)
+				return
+			}
+			err := b.withActivatedResumeRuntimeNative(r.Context(), keys, proof, bearer, func(j activatedResumeRuntimeNative, ng interactive.NativeGuard, canaries [][]byte) error {
+				view, err := j.NativeSession(r.Context(), ng)
+				if err != nil || view == nil || view.Anchor == "" {
+					return ErrDenied
+				}
+				guard := j.BoundNativeGuard(ng, view.RuntimeID)
+				switch r.URL.Path {
+				case "/fixture-runtime-message/claim":
+					row, err := j.ClaimMessage(r.Context(), guard)
+					if err != nil || row == nil || row.ID != followupID || row.Sequence != expected.intent.CommandSequence+1 || row.RuntimeMessageID != followupNativeID || row.Text != followupText {
+						return ErrDenied
+					}
+				case "/fixture-runtime-message/check":
+					return j.CheckMessageClaim(r.Context(), guard, followupID)
+				case "/fixture-runtime-message/ack":
+					// Synthetic source observation of the exact native
+					// response; no real user prompt/provider invocation.
+					row, err := j.ObserveMessageAdmission(r.Context(), guard, followupID, followupNativeID, followupText)
+					if err != nil || row.ID != followupID || row.State != "acknowledged" {
+						return ErrDenied
+					}
+				case "/fixture-runtime-message/append":
+					event, err := j.AppendCompleted(r.Context(), guard, "assistant-message:msg_fixture_runtime_followup", []string{"synthetic verified runtime result"}, canaries)
+					if err != nil || event.Sequence != expected.intent.EventSequence+2 {
+						return ErrDenied
+					}
+				case "/fixture-runtime-message/origin-idle":
+					witness := interactive.NativeOriginIdleWitness{Revision: 2, EventSequence: expected.intent.EventSequence, CommandSequence: expected.intent.CommandSequence, Anchor: view.Anchor}
+					settled, err := j.ConfirmActivatedOriginIdle(r.Context(), ng, view.RuntimeID, witness)
+					if err != nil || settled.Revision != 3 || settled.Anchor != view.Anchor || settled.LastEventSequence != expected.intent.EventSequence {
+						return ErrDenied
+					}
+					probe, err := j.ProbeFinish(r.Context(), ng, view.RuntimeID)
+					if err != nil || probe == nil || probe.Challenge.NativeRevision != 3 || probe.Challenge.EventSequence != expected.intent.EventSequence || probe.Challenge.CommandSequence != expected.intent.CommandSequence {
+						return ErrDenied
+					}
+				case "/fixture-runtime-message/permission-register-old":
+					_, err := j.RegisterReadPermission(r.Context(), guard, interactive.ReadPermission{RuntimeID: "per_fixture", Resources: []string{"marker.txt"}}, canaries)
+					return err
+				case "/fixture-runtime-message/permission-register-canary":
+					// The resource is syntactically valid but equals a
+					// disposable trusted current bearer. Canaries must
+					// prevent disclosure, not just validate the path.
+					_, err := j.RegisterReadPermission(r.Context(), guard, interactive.ReadPermission{RuntimeID: "per_resume_secret", Resources: []string{secret.InteractiveBearer}}, canaries)
+					return err
+				case "/fixture-runtime-message/permission-register-once", "/fixture-runtime-message/permission-register-reject":
+					request := newOnce
+					if strings.HasSuffix(r.URL.Path, "reject") {
+						request = newReject
+					}
+					if len(canaries) != 9 {
+						return ErrDenied
+					}
+					hasToken, hasCurrent := false, false
+					for _, c := range canaries {
+						hasToken = hasToken || bytes.Equal(c, []byte(githubAliceToken))
+						hasCurrent = hasCurrent || bytes.Equal(c, []byte(secret.InteractiveBearer))
+					}
+					if !hasToken || !hasCurrent {
+						return ErrDenied
+					}
+					p, err := j.RegisterReadPermission(r.Context(), guard, request, canaries)
+					if err != nil || p.State != "pending" || p.ID == uuid.Nil {
+						return ErrDenied
+					}
+				case "/fixture-runtime-message/permission-claim-once", "/fixture-runtime-message/permission-claim-reject":
+					request, id, action, seq := newOnce, permissionOnceID, "once", expected.intent.CommandSequence+2
+					if strings.HasSuffix(r.URL.Path, "reject") {
+						request, id, action, seq = newReject, permissionRejectID, "reject", expected.intent.CommandSequence+3
+					}
+					claim, err := j.ClaimCommand(r.Context(), guard, canaries)
+					if err != nil || claim == nil || claim.Permission == nil || claim.Message != nil || claim.Permission.ID != id || claim.Permission.Sequence != seq || claim.Permission.Request.RuntimeID != request.RuntimeID || claim.Permission.Decision != action {
+						return ErrDenied
+					}
+					claimedPermission.Store(*claim.Permission)
+				case "/fixture-runtime-message/permission-check":
+					claim, ok := claimedPermission.Load().(interactive.PermissionDelivery)
+					if !ok {
+						return ErrDenied
+					}
+					return j.CheckPermissionClaim(r.Context(), guard, claim.ID)
+				case "/fixture-runtime-message/permission-ack":
+					claim, ok := claimedPermission.Load().(interactive.PermissionDelivery)
+					if !ok {
+						return ErrDenied
+					}
+					observed, err := j.ObservePermissionAdmission(r.Context(), guard, claim.ID, claim.PermissionID, claim.Request, claim.Decision)
+					if err != nil || observed.State != "acknowledged" || observed.ID != claim.ID {
+						return ErrDenied
+					}
+				case "/fixture-runtime-message/advance":
+					advance := interactive.NativeAdvance{Revision: view.Revision, OldAnchor: view.Anchor, NewAnchor: "msg_fixture_resume_idle", Receipts: []interactive.NativeEventReceipt{{MessageID: "msg_fixture_after_resume", Sequence: expected.intent.EventSequence + 1}, {MessageID: "msg_fixture_runtime_followup", Sequence: expected.intent.EventSequence + 2}}}
+					advanced, err := j.AdvanceBoundNativeAnchor(r.Context(), ng, view.RuntimeID, advance)
+					if err != nil || advanced.Anchor != advance.NewAnchor || advanced.LastEventSequence != expected.intent.EventSequence+2 {
+						return ErrDenied
+					}
+				case "/fixture-runtime-message/ready":
+					probe, err := j.ProbeFinish(r.Context(), ng, view.RuntimeID)
+					if err != nil || probe == nil || probe.Challenge.EventSequence != expected.intent.EventSequence+2 {
+						return ErrDenied
+					}
+					status, err := j.ObserveIdle(r.Context(), ng, view.RuntimeID, probe.Challenge)
+					if err != nil || status.State != "ready" {
+						return ErrDenied
+					}
+				case "/fixture-runtime-message/accept-finish":
+					probe, err := j.ProbeFinish(r.Context(), ng, view.RuntimeID)
+					if err != nil || probe == nil || probe.Status == nil || probe.Status.State != "requested" || probe.Status.RequestID == nil {
+						return ErrDenied
+					}
+					status, err := j.AcceptFinish(r.Context(), ng, view.RuntimeID, probe.Challenge, probe.Status.ReadyID, *probe.Status.RequestID)
+					if err != nil || status.State != "accepted" {
+						return ErrDenied
+					}
+				default:
+					return ErrDenied
+				}
+				return nil
+			})
+			if err != nil {
+				w.WriteHeader(403)
+				return
+			}
+			w.WriteHeader(204)
+			return
+		}
+		if r.URL.Path == "/fixture-activated" {
+			q, err := b.qualifyActivatedResumeRuntime(r.Context(), keys, proof, bearer)
+			if err != nil {
+				w.WriteHeader(403)
+				return
+			}
+			if q.pin != pin || q.modelPin != modelPin || q.binding != expected.binding || q.predecessor.native != expected.predecessor.native {
+				w.WriteHeader(500)
+				return
+			}
+			w.WriteHeader(204)
+			return
+		}
 		if r.URL.Path == "/fixture-activation" || r.URL.Path == "/fixture-activation-rollback" {
 			if r.Method != http.MethodPost || r.ContentLength != 0 {
 				w.WriteHeader(400)
@@ -322,22 +487,15 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 	must(admin.Delete(&unexpectedNative).Error)
 	call(client, secret.InteractiveBearer, 204)
 	openCall(secret.InteractiveBearer, 204)
-	transferHandler, e := b.newNativeResumeTransferHandler(verifier, keys)
-	must(e)
-	importHandler, e := b.newNativeResumeImportHandler(verifier, keys)
+	restoredHandler, e := b.newRestoredInteractiveRuntimeHandler(verifier, keys)
 	must(e)
 	var interrupted atomic.Bool
 	transferServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == wire.NativeResumeAckPath {
-			importHandler.ServeHTTP(w, r)
-			return
-		}
-
 		if interruptTransfer && r.URL.Path == wire.NativeResumeTransferPath && r.Method == http.MethodPost {
-			transferHandler.ServeHTTP(&resumeTransferInterruptWriter{ResponseWriter: w, interrupt: func() { interrupted.Store(true); f.mode.Store("revoked") }}, r)
+			restoredHandler.ServeHTTP(&resumeTransferInterruptWriter{ResponseWriter: w, interrupt: func() { interrupted.Store(true); f.mode.Store("revoked") }}, r)
 			return
 		}
-		transferHandler.ServeHTTP(w, r)
+		restoredHandler.ServeHTTP(w, r)
 	}))
 	transferServer.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: clientCAs}
 	transferServer.StartTLS()
@@ -361,6 +519,27 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 	}
 	// A valid leaf/bearer alone is insufficient on malformed requests.
 	rawClient := inferenceClient(t, transferServer, cert)
+	if typedRestore {
+		beforeChat, beforeKey, beforeModels := x.chatCalls.Load(), x.keyInfoCalls.Load(), x.modelListCalls.Load()
+		res, e := proxyRequest(t, rawClient, transferServer.URL, secret.InteractiveBearer, "GET", "/v1/models", "")
+		raw := readProxy(t, res, e, 200)
+		if !strings.Contains(raw, `"small"`) || strings.Contains(raw, "gateway-small") || strings.Contains(raw, "forbidden") {
+			t.Fatal("restored discovery exposed an unapproved model")
+		}
+		res, e = proxyRequest(t, rawClient, transferServer.URL, secret.InteractiveBearer, "POST", "/v1/chat/completions", chatBody)
+		readProxy(t, res, e, 403)
+		res, e = proxyRequest(t, rawClient, transferServer.URL, secret.LocalCapability, "GET", "/v1/models", "")
+		readProxy(t, res, e, 403)
+		if x.chatCalls.Load() != beforeChat || x.keyInfoCalls.Load() != beforeKey || x.modelListCalls.Load() != beforeModels {
+			t.Fatal("restored discovery or pre-import denial contacted the model gateway")
+		}
+		var attempts int64
+		must(admin.Model(&model.InferenceAttempt{}).Where("execution_id = ?", ref.ExecutionID).Count(&attempts).Error)
+		if attempts != 0 {
+			t.Fatal("pre-import inference attempt created")
+		}
+	}
+
 	for _, bad := range []struct {
 		method, path, body string
 		status             int
@@ -601,6 +780,13 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 			t.Fatal("qualification created new activity")
 		}
 	}
+	if typedRestore {
+		if interruptTransfer || !ackReceipt.Valid() {
+			t.Fatal("typed restore fixture requires complete acknowledged transfer")
+		}
+		testRestoredTypedProtocol(t, b, admin, keys, transferClient, transferServer, cert, wrongLeaf, secret, ackReceipt, expected, pin, controllerCA, oldStageCA, activeCA, f, x)
+		return
+	}
 	initializeCall := func(path, token string, receipt wire.NativeResumeAckReceipt, want int) {
 		t.Helper()
 		data, e := json.Marshal(receipt)
@@ -644,6 +830,21 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 			t.Fatalf("private resume activation %d want %d", response.StatusCode, want)
 		}
 	}
+	activatedCall := func(c *http.Client, token string, want int) {
+		t.Helper()
+		req, e := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/fixture-activated", nil)
+		must(e)
+		req.Header.Set("Authorization", "Bearer "+token)
+		response, e := c.Do(req)
+		must(e)
+		body, e := io.ReadAll(response.Body)
+		response.Body.Close()
+		must(e)
+		if response.StatusCode != want || len(body) != 0 {
+			t.Fatalf("private activated runtime %d want %d", response.StatusCode, want)
+		}
+	}
+	activatedCall(client, secret.InteractiveBearer, 403)
 	activationCall(client, "/fixture-activation", secret.InteractiveBearer, 403)
 	initializedCall(client, secret.InteractiveBearer, 403)
 	if interruptTransfer {
@@ -685,6 +886,12 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 		t.Fatal("rollback retained activation proof")
 	}
 	activationCall(client, "/fixture-activation", secret.InteractiveBearer, 204)
+	activatedCall(client, secret.InteractiveBearer, 204)
+	activatedCall(client, secret.LocalCapability, 403)
+	activatedCall(inferenceClient(t, srv, wrongLeaf), secret.InteractiveBearer, 403)
+	f.mode.Store("revoked")
+	activatedCall(client, secret.InteractiveBearer, 403)
+	f.mode.Store("")
 	activationCall(client, "/fixture-activation", secret.InteractiveBearer, 403)
 	var activation model.InteractiveResumeActivationProof
 	must(admin.Take(&activation, "execution_id = ?", ref.ExecutionID).Error)
@@ -787,6 +994,246 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 			t.Fatal("initialization admitted activity")
 		}
 	}
+	// Positively observed synthetic idle at the original imported
+	// origin, before any successor command, permission, event or model
+	// action. No new anchor or event is fabricated. A lost response
+	// may return exactly the same revision, never increment again.
+	originCall := func(want int) {
+		req, e := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/fixture-runtime-message/origin-idle", nil)
+		must(e)
+		req.Header.Set("Authorization", "Bearer "+secret.InteractiveBearer)
+		res, e := client.Do(req)
+		must(e)
+		res.Body.Close()
+		if res.StatusCode != want {
+			t.Fatalf("activated origin idle %d want %d", res.StatusCode, want)
+		}
+	}
+	originCall(204)
+	originCall(204)
+	// The initial proof guard must no longer accept this promoted
+	// state; the durable activated mode remains valid.
+	initializedCall(client, secret.InteractiveBearer, 403)
+	// A synthetic, independently sealed successor event witnesses the
+	// new interval without invoking any installed activity API or a
+	// real model. Old native checkpoint qualification must use only
+	// its explicitly authenticated root rows, never this event.
+	eventNow := time.Now().UTC()
+	event, e := keys.native.SealCompletedText(scope, newCursor.LastSequence+1, "assistant-message:msg_fixture_after_resume", eventNow, eventNow.Add(time.Hour), []string{"synthetic successor event"}, [][]byte{[]byte(secret.InteractiveBearer)})
+	must(e)
+	newEvent := model.InteractiveEvent{SessionID: event.Scope.SessionID, Sequence: event.Sequence, ExecutionID: event.Scope.ExecutionID, OwnerID: event.Scope.OwnerID, TeamID: event.Scope.TeamID, Fence: event.Scope.Fence, KeyID: event.Source.KeyID, SourceTag: event.Source.Value, ContentTag: event.ContentTag, CreatedMillis: event.CreatedMillis, ExpiresMillis: event.ExpiresMillis, CipherBytes: int64(len(event.Ciphertext)), Ciphertext: event.Ciphertext}
+	must(admin.Create(&newEvent).Error)
+	must(admin.Model(&model.InteractiveCursor{}).Where("execution_id = ?", ref.ExecutionID).Update("last_sequence", newEvent.Sequence).Error)
+	activatedCall(client, secret.InteractiveBearer, 204)
+	initializedCall(client, secret.InteractiveBearer, 403)
+	must(admin.Model(&model.InteractiveEvent{}).Where("session_id = ? AND sequence = ?", newEvent.SessionID, newEvent.Sequence).Update("fence", newEvent.Fence+1).Error)
+	activatedCall(client, secret.InteractiveBearer, 403)
+	must(admin.Model(&model.InteractiveEvent{}).Where("session_id = ? AND sequence = ?", newEvent.SessionID, newEvent.Sequence).Update("fence", newEvent.Fence).Error)
+	activatedCall(client, secret.InteractiveBearer, 204)
+	// The separate actual management mTLS listener signs every
+	// operation with the disposable current browser login and exact
+	// owner/team/session/successor scope. No workload bearer is used
+	// to submit the follow-up or replay owner output.
+	var role string
+	must(b.db.Raw("SELECT current_user").Scan(&role).Error)
+	if !strings.HasPrefix(role, "workspace_control_fixture_") {
+		t.Fatal("management proof test must use disposable role")
+	}
+	must(admin.Exec("GRANT SELECT ON management_login_sessions TO " + role).Error)
+	mgmtCA, phaseCA := makeWorkloadCA(t), makeWorkloadCA(t)
+	mgmtVerifier, e := mw.NewVerifier(ref.Binding, mgmtCA.cert, controllerCA.cert, oldStageCA.cert, phaseCA.cert, activeCA.cert)
+	must(e)
+	mgmtHandler, e := b.newActivatedResumeOwnerHandler(role, mgmtVerifier, keys)
+	must(e)
+	mgmtServer := httptest.NewUnstartedServer(mgmtHandler)
+	mgmtServer.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: mgmtCA.pool}
+	mgmtServer.StartTLS()
+	defer mgmtServer.Close()
+	mgmtRoots := x509.NewCertPool()
+	mgmtRoots.AddCert(mgmtServer.Certificate())
+	mgmtCred := managementTestIdentity(t, mgmtCA, ref.Binding)
+	mgmtClient, e := mw.NewClient(mgmtServer.URL, ref.Binding, mgmtRoots, mgmtCred)
+	must(e)
+	defer mgmtClient.Close()
+	loginFor := func(userID uuid.UUID) model.ManagementLogin {
+		var u model.User
+		must(admin.Take(&u, "id = ?", userID).Error)
+		id := uuid.New()
+		exp := time.Now().Add(time.Hour)
+		must(admin.Create(&model.BrowserSession{TokenDigest: "resume-fixture-" + uuid.NewString(), ManagementID: &id, UserID: userID, SessionVersion: u.SessionVersion, ExpiresAt: exp}).Error)
+		return model.ManagementLogin{ID: id, UserID: userID, SessionVersion: u.SessionVersion, ExpiresAt: exp}
+	}
+	mScope := mw.Scope{SessionID: scope.SessionID, ExecutionID: scope.ExecutionID, OwnerID: scope.OwnerID, TeamID: scope.TeamID, Fence: scope.Fence}
+	login := loginFor(scope.OwnerID)
+	foreign := f.f.bob
+	otherLogin := loginFor(foreign.Owner)
+	bad := mScope
+	bad.OwnerID, bad.TeamID = foreign.Owner, foreign.Team
+	if _, e = mgmtClient.Message(ctx, otherLogin, bad, followupID, followupText); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("foreign owner resumed message accepted", e)
+	}
+	if _, e = mgmtClient.Replay(ctx, otherLogin, bad, 0); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("foreign owner resumed replay accepted", e)
+	}
+	oldOwnerScope := mScope
+	oldOwnerScope.ExecutionID, oldOwnerScope.Fence = expected.intent.PredecessorExecutionID, expected.intent.PredecessorFence
+	if _, e = mgmtClient.Message(ctx, login, oldOwnerScope, followupID, followupText); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("old execution received resumed owner message", e)
+	}
+	page, e := mgmtClient.Replay(ctx, login, mScope, 0)
+	must(e)
+	if page.Gap || len(page.Items) != int(expected.intent.EventSequence+1) || page.Items[len(page.Items)-1].Text != "synthetic successor event" {
+		t.Fatal("wrong owner global replay across root and successor")
+	}
+	status, e := mgmtClient.Message(ctx, login, mScope, followupID, followupText)
+	must(e)
+	if status.Sequence != expected.intent.CommandSequence+1 {
+		t.Fatal("resumed message reset old sequence")
+	}
+	runtimeCall := func(c *http.Client, path, token string, want int) {
+		t.Helper()
+		req, e := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/fixture-runtime-message/"+path, nil)
+		must(e)
+		req.Header.Set("Authorization", "Bearer "+token)
+		res, e := c.Do(req)
+		must(e)
+		body, e := io.ReadAll(res.Body)
+		res.Body.Close()
+		must(e)
+		if res.StatusCode != want || len(body) != 0 {
+			t.Fatalf("private resumed runtime %s: %d want %d", path, res.StatusCode, want)
+		}
+	}
+	runtimeCall(client, "claim", secret.LocalCapability, 403)
+	runtimeCall(inferenceClient(t, srv, wrongLeaf), "claim", secret.InteractiveBearer, 403)
+	runtimeCall(client, "claim", secret.InteractiveBearer, 204)
+	runtimeCall(client, "claim", secret.InteractiveBearer, 403)
+	runtimeCall(client, "check", secret.InteractiveBearer, 204)
+	runtimeCall(client, "ack", secret.InteractiveBearer, 204)
+	runtimeCall(client, "append", secret.InteractiveBearer, 204)
+	runtimeCall(client, "append", secret.InteractiveBearer, 204)
+	f.mode.Store("revoked")
+	runtimeCall(client, "append", secret.InteractiveBearer, 403)
+	f.mode.Store("")
+	status, e = mgmtClient.MessageStatus(ctx, login, mScope, followupID)
+	must(e)
+	if status.State != "acknowledged" {
+		t.Fatal("resumed claim was not acknowledged")
+	}
+	var successorEvents int64
+	must(admin.Model(&model.InteractiveEvent{}).Where("execution_id = ?", ref.ExecutionID).Count(&successorEvents).Error)
+	if successorEvents != 2 {
+		t.Fatal("resumed event duplicate or missing")
+	}
+	page, e = mgmtClient.Replay(ctx, login, mScope, expected.intent.EventSequence)
+	must(e)
+	if page.Gap || len(page.Items) != 2 || page.Items[1].Text != "synthetic verified runtime result" {
+		t.Fatal("wrong resumed global last-ID replay")
+	}
+	// Actual separate management/runtime mTLS read permission workflow:
+	// the imported old identity and owner-visible ID remain frozen.
+	var priorPermission model.InteractivePermission
+	must(admin.Take(&priorPermission, "execution_id = ?", expected.intent.PredecessorExecutionID).Error)
+	if _, e = mgmtClient.Permission(ctx, login, mScope, priorPermission.ID); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("old imported permission disclosed", e)
+	}
+	if _, e = mgmtClient.DecidePermission(ctx, login, mScope, priorPermission.ID, permissionOnceID, "once"); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("old imported permission reopened", e)
+	}
+	runtimeCall(client, "permission-register-old", secret.InteractiveBearer, 403)
+	runtimeCall(client, "permission-register-canary", secret.InteractiveBearer, 403)
+	runtimeCall(client, "permission-register-once", secret.LocalCapability, 403)
+	runtimeCall(client, "permission-register-once", secret.InteractiveBearer, 204)
+	pending, e := mgmtClient.PendingPermissions(ctx, login, mScope)
+	must(e)
+	if len(pending.Items) != 1 || len(pending.Items[0].Resources) != 1 || pending.Items[0].Resources[0] != "nested/source.txt" || pending.Items[0].ID == priorPermission.ID {
+		t.Fatal("wrong resumed permission projection")
+	}
+	if _, e = mgmtClient.PendingPermissions(ctx, otherLogin, bad); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("foreign owner permission list disclosed", e)
+	}
+	if _, e = mgmtClient.Permission(ctx, login, mScope, pending.Items[0].ID); e != nil {
+		must(e)
+	}
+	if _, e = mgmtClient.DecidePermission(ctx, login, mScope, pending.Items[0].ID, interactive.InitialMessageID(scope), "once"); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("reserved successor initial ID used as permission decision", e)
+	}
+	decision, e := mgmtClient.DecidePermission(ctx, login, mScope, pending.Items[0].ID, permissionOnceID, "once")
+	must(e)
+	if decision.Sequence != expected.intent.CommandSequence+2 {
+		t.Fatal("resumed once decision reset history")
+	}
+	runtimeCall(client, "permission-claim-once", secret.InteractiveBearer, 204)
+	runtimeCall(client, "permission-claim-once", secret.InteractiveBearer, 403)
+	runtimeCall(client, "permission-check", secret.InteractiveBearer, 204)
+	runtimeCall(client, "permission-ack", secret.InteractiveBearer, 204)
+	runtimeCall(client, "permission-register-reject", secret.InteractiveBearer, 204)
+	pending, e = mgmtClient.PendingPermissions(ctx, login, mScope)
+	must(e)
+	if len(pending.Items) != 1 || len(pending.Items[0].Resources) != 1 || pending.Items[0].Resources[0] != "second.txt" {
+		t.Fatal("new reject request missing")
+	}
+	decision, e = mgmtClient.DecidePermission(ctx, login, mScope, pending.Items[0].ID, permissionRejectID, "reject")
+	must(e)
+	if decision.Sequence != expected.intent.CommandSequence+3 {
+		t.Fatal("resumed reject decision sequence wrong")
+	}
+	runtimeCall(client, "permission-claim-reject", secret.InteractiveBearer, 204)
+	runtimeCall(client, "permission-check", secret.InteractiveBearer, 204)
+	runtimeCall(client, "permission-ack", secret.InteractiveBearer, 204)
+	pending, e = mgmtClient.PendingPermissions(ctx, login, mScope)
+	must(e)
+	if len(pending.Items) != 0 {
+		t.Fatal("resolved resumed permission remained pending")
+	}
+	// Exact synthetic native settled observation and actual signed
+	// owner Finish. No actual provider execution or workload stop.
+	originCall(403)
+	runtimeCall(client, "advance", secret.InteractiveBearer, 204)
+	runtimeCall(client, "ready", secret.InteractiveBearer, 204)
+	ready, e := mgmtClient.FinishStatus(ctx, login, mScope)
+	must(e)
+	if ready.Status == nil || ready.Status.State != "ready" {
+		t.Fatal("resumed owner finish readiness missing")
+	}
+	finishID := uuid.New()
+	requested, e := mgmtClient.Finish(ctx, login, mScope, ready.Status.ReadyID, finishID)
+	must(e)
+	if requested.State != "requested" {
+		t.Fatal("resumed owner finish not requested")
+	}
+	runtimeCall(client, "accept-finish", secret.InteractiveBearer, 204)
+	final, e := mgmtClient.FinishStatus(ctx, login, mScope)
+	must(e)
+	if final.Status == nil || final.Status.State != "accepted" {
+		t.Fatal("resumed finish acceptance missing")
+	}
+	var finishProof model.InteractiveFinishProof
+	must(admin.Take(&finishProof, "execution_id = ?", ref.ExecutionID).Error)
+	if finishProof.GrantGeneration != pin.Generation {
+		t.Fatal("resumed finish proof wrong grant")
+	}
+	f.mode.Store("revoked")
+	if _, e := mgmtClient.Replay(ctx, login, mScope, 0); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("revoked source retained owner replay", e)
+	}
+	f.mode.Store("")
+	must(admin.Where("management_id = ?", login.ID).Delete(&model.BrowserSession{}).Error)
+	if _, e := mgmtClient.Replay(ctx, login, mScope, 0); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("logout retained resumed owner replay", e)
+	}
+	// Ordinary inference is still closed, even after the synthetic
+	// ongoing lineage has been separately qualified.
+	req, e = http.NewRequestWithContext(ctx, http.MethodGet, infer.URL+"/v1/models", nil)
+	must(e)
+	req.Header.Set("Authorization", "Bearer "+secret.InteractiveBearer)
+	response, e = inferenceClient(t, infer, cert).Do(req)
+	must(e)
+	response.Body.Close()
+	if response.StatusCode != 403 {
+		t.Fatal("activated qualification admitted ordinary inference")
+	}
+
 }
 
 // Test-only actual response writer witness. The first write is the

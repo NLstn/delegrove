@@ -33,15 +33,16 @@ var (
 // callback runs under the same access-policy transaction before any lookup.
 // Never supply scope or a guard based on raw runtime claims or client input.
 type Journal struct {
-	db   *gorm.DB
-	keys *Keyring
+	db             *gorm.DB
+	keys           *Keyring
+	resumeActivity ActivatedResumeActivityGuard
 }
 
 func NewJournal(db *gorm.DB, keys *Keyring) (*Journal, error) {
 	if db == nil || keys == nil || len(keys.keys) == 0 {
 		return nil, ErrUnavailable
 	}
-	return &Journal{db.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}), keys}, nil
+	return &Journal{db: db.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}), keys: keys}, nil
 }
 
 type LiveGuard func(*gorm.DB) (Scope, error)
@@ -244,7 +245,7 @@ func (j *Journal) AppendCompleted(ctx context.Context, guard LiveGuard, source s
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		c, err := scopedCursor(tx, scope, true)
+		c, err := j.activityCursor(tx, scope, true)
 		if err != nil {
 			return err
 		}
@@ -261,6 +262,11 @@ func (j *Journal) AppendCompleted(ctx context.Context, guard LiveGuard, source s
 		for _, id := range retainedKeys {
 			if _, ok := j.keys.keys[id]; !ok {
 				return ErrUnavailable
+			}
+		}
+		if j.resumeActivity != nil {
+			if err := j.rejectPredecessorEventSource(tx, scope, c, source); err != nil {
+				return err
 			}
 		}
 		values := make([]string, 0, len(tags))
@@ -285,7 +291,7 @@ func (j *Journal) AppendCompleted(ctx context.Context, guard LiveGuard, source s
 			out = AppendResult{r.Sequence, true}
 			return nil
 		}
-		if err = finishAllowsNewActivity(tx, scope); err != nil {
+		if err = j.activityAllowsNew(tx, scope, c); err != nil {
 			return err
 		}
 		if c.LastSequence == math.MaxInt64 {

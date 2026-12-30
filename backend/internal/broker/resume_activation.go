@@ -32,7 +32,7 @@ func (b *Broker) recordInitializedResumeActivation(ctx context.Context, keys *re
 		return zero, ErrDenied
 	}
 	e = b.trustedTx(ctx, func(tx *gorm.DB) error {
-		current, err := b.resumeRuntimeModeLocked(tx, keys, proof, bearer, "", nil, nil, true)
+		current, err := b.resumeRuntimeModeLocked(tx, keys, proof, bearer, "", nil, nil, resumeInitialized)
 		if err != nil || current != qualified.resumeRuntimeQualification {
 			return ErrDenied
 		}
@@ -50,7 +50,7 @@ func (b *Broker) recordInitializedResumeActivation(ctx context.Context, keys *re
 
 func (b *Broker) recordInitializedResumeActivationLocked(tx *gorm.DB, keys *resumeStageKeys, proof interactiveWorkloadProof, bearer string, qualified initializedResumeQualification) (model.InteractiveResumeActivationProof, error) {
 	var zero model.InteractiveResumeActivationProof
-	current, e := b.resumeRuntimeModeLocked(tx, keys, proof, bearer, "", nil, nil, true)
+	current, e := b.resumeRuntimeModeLocked(tx, keys, proof, bearer, "", nil, nil, resumeInitialized)
 	if e != nil || current != qualified.resumeRuntimeQualification {
 		return zero, ErrDenied
 	}

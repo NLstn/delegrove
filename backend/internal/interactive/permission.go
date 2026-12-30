@@ -84,7 +84,7 @@ func (j *Journal) permissionView(tx *gorm.DB, row model.InteractivePermission, r
 		if err != nil || (command.Kind != permissionOnceKind && command.Kind != permissionRejectKind) {
 			return PermissionView{}, ErrUnavailable
 		}
-		c, err := scopedCursor(tx, r.Scope, false)
+		c, err := j.activityCursor(tx, r.Scope, false)
 		if err != nil || command.Sequence > c.LastCommandSequence {
 			return PermissionView{}, ErrUnavailable
 		}
@@ -136,7 +136,8 @@ func (j *Journal) RegisterReadPermission(ctx context.Context, guard LiveGuard, p
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		if _, err = scopedCursor(tx, scope, true); err != nil {
+		c, err := j.activityCursor(tx, scope, true)
+		if err != nil {
 			return err
 		}
 		tags, err := j.keys.permissionSourceTags(scope, p.RuntimeID)
@@ -150,6 +151,11 @@ func (j *Journal) RegisterReadPermission(ctx context.Context, guard LiveGuard, p
 		for _, id := range retainedKeys {
 			if _, ok := j.keys.keys[id]; !ok {
 				return ErrUnavailable
+			}
+		}
+		if j.resumeActivity != nil {
+			if err := j.rejectPredecessorPermissionSource(tx, scope, c, p.RuntimeID); err != nil {
+				return err
 			}
 		}
 		values := make([]string, 0, len(tags))
@@ -171,7 +177,7 @@ func (j *Journal) RegisterReadPermission(ctx context.Context, guard LiveGuard, p
 			out, err = j.permissionView(tx, matches[0], r, now, canaries)
 			return err
 		}
-		if err = finishAllowsNewActivity(tx, scope); err != nil {
+		if err = j.activityAllowsNew(tx, scope, c); err != nil {
 			return err
 		}
 		var lease model.WorkerLease
@@ -226,7 +232,7 @@ func (j *Journal) GetReadPermission(ctx context.Context, guard MessageOwnerGuard
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		if _, err = scopedCursor(tx, scope, false); err != nil {
+		if _, err = j.activityCursor(tx, scope, false); err != nil {
 			return err
 		}
 		row, r, err := permissionLookup(tx, scope, id)
@@ -263,7 +269,7 @@ func (j *Journal) ListPendingReadPermissions(ctx context.Context, guard MessageO
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		if _, err = scopedCursor(tx, scope, false); err != nil {
+		if _, err = j.activityCursor(tx, scope, false); err != nil {
 			return err
 		}
 		var rows []model.InteractivePermission
@@ -311,7 +317,10 @@ func (j *Journal) AdmitPermissionDecision(ctx context.Context, guard MessageOwne
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		c, err := scopedCursor(tx, scope, false)
+		if j.resumeActivity != nil && id == InitialMessageID(scope) {
+			return ErrDenied
+		}
+		c, err := j.activityCursor(tx, scope, false)
 		if err != nil {
 			return err
 		}
@@ -336,7 +345,7 @@ func (j *Journal) AdmitPermissionDecision(ctx context.Context, guard MessageOwne
 		if pending.DecisionID != nil {
 			return ErrConflict
 		}
-		if err = finishAllowsNewActivity(tx, scope); err != nil {
+		if err = j.activityAllowsNew(tx, scope, c); err != nil {
 			return err
 		}
 		if c.LastCommandSequence == math.MaxInt64 {
@@ -432,7 +441,7 @@ func (j *Journal) ObservePermissionAdmission(ctx context.Context, guard LiveGuar
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		c, err := scopedCursor(tx, scope, false)
+		c, err := j.activityCursor(tx, scope, false)
 		if err != nil {
 			return err
 		}

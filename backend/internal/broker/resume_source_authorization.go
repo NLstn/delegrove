@@ -47,12 +47,12 @@ func (b *Broker) resumeSourceLocked(tx *gorm.DB, ref SourceStageRef, keys *resum
 // or its positive completed handoff. This common predecessor check has
 // no independent workload authentication or receipt minting authority.
 func (b *Broker) qualifyResumePredecessorLocked(tx *gorm.DB, destination sourceAuthorization, keys *resumeStageKeys, sourceToken string) (resumeSourceQualification, error) {
-	return b.qualifyResumePredecessorWithRuntimeLocked(tx, destination, keys, sourceToken, nil, nil, nil, false)
+	return b.qualifyResumePredecessorWithRuntimeLocked(tx, destination, keys, sourceToken, nil, nil, nil, resumeBeforeImport)
 }
-func (b *Broker) qualifyResumePredecessorWithRuntimeLocked(tx *gorm.DB, destination sourceAuthorization, keys *resumeStageKeys, sourceToken string, live *workspace.InteractiveRuntimeAuthorization, visit interactive.RetainedNativeExportVisitor, imported []byte, initialized bool) (resumeSourceQualification, error) {
+func (b *Broker) qualifyResumePredecessorWithRuntimeLocked(tx *gorm.DB, destination sourceAuthorization, keys *resumeStageKeys, sourceToken string, live *workspace.InteractiveRuntimeAuthorization, visit interactive.RetainedNativeExportVisitor, imported []byte, mode resumeRuntimeCheckMode) (resumeSourceQualification, error) {
 
 	var out resumeSourceQualification
-	if b == nil || keys == nil || keys.runtime == nil || keys.native == nil || keys.workspace == nil || (initialized && (live == nil || visit != nil || imported != nil)) {
+	if b == nil || keys == nil || keys.runtime == nil || keys.native == nil || keys.workspace == nil || (mode != resumeBeforeImport && (live == nil || visit != nil || imported != nil)) || mode > resumeActivated {
 		return out, ErrDenied
 	}
 	ref := destination.ref
@@ -65,7 +65,13 @@ func (b *Broker) qualifyResumePredecessorWithRuntimeLocked(tx *gorm.DB, destinat
 		return out, ErrDenied
 	}
 	oldScope := runtimegrant.Scope{SessionID: ref.SessionID, ExecutionID: intent.PredecessorExecutionID, OwnerID: destination.scope.Owner, TeamID: destination.scope.Team, Fence: intent.PredecessorFence}
-	historical, e := b.interactiveHistoricalSourceLocked(tx, oldScope)
+	var historical interactiveSourceDelivery
+	var e error
+	if mode == resumeActivated {
+		historical, e = b.interactiveActivatedRootSourceLocked(tx, oldScope, keys.native, live.Pin, live.Model)
+	} else {
+		historical, e = b.interactiveHistoricalSourceLocked(tx, oldScope)
+	}
 	defer historical.clear()
 	if e != nil || historical.auth.pin.Generation != intent.GrantGeneration || historical.auth.source.github != destination.github || historical.auth.source.commit != destination.commit || historical.auth.source.repository != destination.repository || historical.auth.source.manifest != destination.manifest || historical.auth.source.resolution != destination.resolution || historical.auth.source.revision != destination.revision || !b.currentSuspendedModelPin(tx, destination.scope, historical.auth.modelPin) {
 		return out, ErrDenied
@@ -97,7 +103,9 @@ func (b *Broker) qualifyResumePredecessorWithRuntimeLocked(tx *gorm.DB, destinat
 		if interactive.Scope(live.Pin.Binding.Scope) != next {
 			return out, ErrDenied
 		}
-		if initialized {
+		if mode == resumeActivated {
+			native, e = keys.native.VerifyRetainedSuspendForActivatedSuccessorInTransaction(tx, func(*gorm.DB) (interactive.NativeScope, error) { return ns, nil }, live.Pin, live.Model, canaries)
+		} else if mode == resumeInitialized {
 			native, e = keys.native.VerifyRetainedSuspendForInitializedSuccessorInTransaction(tx, func(*gorm.DB) (interactive.NativeScope, error) { return ns, nil }, live.Pin, live.Model, canaries)
 		} else if imported != nil {
 			native, e = keys.native.VerifyRetainedSuspendForLiveImportInTransaction(tx, func(*gorm.DB) (interactive.NativeScope, error) { return ns, nil }, live.Pin, live.Model, canaries, imported, visit)

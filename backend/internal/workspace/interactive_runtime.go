@@ -269,12 +269,43 @@ func (j *Journal) authorizeRuntime(ctx context.Context, ref Ref, keys *runtimegr
 // The outer caller must independently verify current owner/source policy
 // for every operation and before delivery.
 func (j *Journal) AuthorizeInteractiveOwner(ctx context.Context, ref Ref, keys *runtimegrant.RuntimeCapabilityKeyring, scope runtimegrant.Scope) (InteractiveRuntimeAuthorization, error) {
+	return j.authorizeInteractiveOwner(ctx, ref, keys, scope, nil)
+}
+
+// AuthorizeRestoredInteractiveOwner is only for independently verified
+// current management owner proof and exact restored source binding.
+// It validates the durable prompt-free restore input and live grant
+// without exposing any workload bearer or treating owner as a workload.
+func (j *Journal) AuthorizeRestoredInteractiveOwner(ctx context.Context, ref Ref, keys *runtimegrant.RuntimeCapabilityKeyring, scope runtimegrant.Scope, restored env.WorkspaceResumeBinding) (InteractiveRuntimeAuthorization, error) {
+	if !restored.Valid() {
+		return InteractiveRuntimeAuthorization{}, runtimegrant.ErrDenied
+	}
+	return j.authorizeInteractiveOwner(ctx, ref, keys, scope, &restored)
+}
+
+func (j *Journal) authorizeInteractiveOwner(ctx context.Context, ref Ref, keys *runtimegrant.RuntimeCapabilityKeyring, scope runtimegrant.Scope, restored *env.WorkspaceResumeBinding) (InteractiveRuntimeAuthorization, error) {
 	var out InteractiveRuntimeAuthorization
 	if keys == nil || scope.SessionID != ref.SessionID || scope.ExecutionID != ref.ExecutionID || scope.Fence != ref.Fence || scope.OwnerID == uuid.Nil || scope.TeamID == uuid.Nil {
 		return out, runtimegrant.ErrDenied
 	}
 	err := j.transaction(ctx, ref, true, func(l *locked) error {
-		b, _, expires, err := l.currentInteractiveRuntimeBinding(ref, false)
+		var b runtimegrant.RuntimeBinding
+		var expires time.Time
+		var err error
+		if restored == nil {
+			b, _, expires, err = l.currentInteractiveRuntimeBinding(ref, false)
+		} else {
+			input, e := l.resumeInputPin(ref, *restored)
+			defer clear(input.Data)
+			if e != nil {
+				return runtimegrant.ErrDenied
+			}
+			durable, e := PinnedAgentInput(*l.row)
+			if e != nil || durable != input.Pin {
+				return runtimegrant.ErrDenied
+			}
+			b, _, expires, err = l.currentScopedRuntimeBinding(ref, false)
+		}
 		if err != nil || b.Scope != scope {
 			return runtimegrant.ErrDenied
 		}

@@ -66,12 +66,23 @@ type checkpointPromptHistory struct {
 // permission decisions; they are authenticated but never re-dispatched
 // or represented as a user prompt.
 func (k *Keyring) reconstructCheckpointPrompts(tx *gorm.DB, scope Scope, lastCommandSequence int64, now time.Time) (checkpointPromptHistory, error) {
+	return k.reconstructCheckpointPromptScope(tx, scope, lastCommandSequence, now, false)
+}
+
+// The root-only variant is reserved for an independently qualified
+// activated two-segment lineage. Other callers keep the original
+// session-wide mixed-history rejection.
+func (k *Keyring) reconstructCheckpointPromptScope(tx *gorm.DB, scope Scope, lastCommandSequence int64, now time.Time, rootOnly bool) (checkpointPromptHistory, error) {
 	if tx == nil || k == nil || !scope.valid() || lastCommandSequence <= 0 || lastCommandSequence > commandSessionLimit {
 		return checkpointPromptHistory{}, ErrUnavailable
 	}
 	tx = tx.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)})
+	root := tx.Where("session_id = ?", scope.SessionID)
+	if rootOnly {
+		root = root.Where("execution_id = ?", scope.ExecutionID)
+	}
 	var rows []model.InteractiveCommand
-	if e := tx.Where("session_id = ?", scope.SessionID).Order("sequence").Limit(commandSessionLimit + 1).Find(&rows).Error; e != nil || int64(len(rows)) != lastCommandSequence {
+	if e := root.Session(&gorm.Session{}).Order("sequence").Limit(commandSessionLimit + 1).Find(&rows).Error; e != nil || int64(len(rows)) != lastCommandSequence {
 		return checkpointPromptHistory{}, ErrUnavailable
 	}
 	defer func() {
@@ -80,7 +91,7 @@ func (k *Keyring) reconstructCheckpointPrompts(tx *gorm.DB, scope Scope, lastCom
 		}
 	}()
 	var permissions []model.InteractivePermission
-	if e := tx.Where("session_id = ?", scope.SessionID).Limit(permissionSessionLimit + 1).Find(&permissions).Error; e != nil || len(permissions) > permissionSessionLimit {
+	if e := root.Session(&gorm.Session{}).Limit(permissionSessionLimit + 1).Find(&permissions).Error; e != nil || len(permissions) > permissionSessionLimit {
 		return checkpointPromptHistory{}, ErrUnavailable
 	}
 	defer func() {

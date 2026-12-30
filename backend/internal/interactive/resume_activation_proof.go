@@ -133,7 +133,7 @@ func (k *Keyring) CheckNativeResumeActivationProofInTransaction(tx *gorm.DB, liv
 	if e != nil || bound.State != "bound" || bound.CreationID != r.DeliveryID || bound.CreatedMillis != r.NativeCreatedMillis || bound.RetainUntilMillis != r.NativeRetainUntilMillis || bound.Revision < 2 || bound.LastEventSequence < r.OriginSequence || (bound.Revision == 2 && bound.PayloadTag != r.InitialNativeTag) {
 		return deny()
 	}
-	if _, e = k.openNative(bound, NativeScope{scope, live.Generation}); e != nil {
+	if payload, err := k.openNative(bound, NativeScope{scope, live.Generation}); err != nil || payload.Anchor == "" {
 		return deny()
 	}
 	return r, nil

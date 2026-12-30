@@ -102,6 +102,8 @@ type inferenceFixture struct {
 	gatewayTrust    *x509.Certificate
 	mode            atomic.Int64
 	chatCalls       atomic.Int64
+	keyInfoCalls    atomic.Int64
+	modelListCalls  atomic.Int64
 	lastUser        atomic.Value
 	callID          uuid.UUID
 	cancelObserved  chan struct{}
@@ -176,9 +178,11 @@ func makeInferenceFixtureOn(t *testing.T, f *brokerFixture, serve providerTLSFix
 			}
 			w.WriteHeader(404)
 		case "/key/info":
+			x.keyInfoCalls.Add(1)
 			sum := sha256.Sum256([]byte(key))
 			_ = json.NewEncoder(w).Encode(map[string]any{"key": hex.EncodeToString(sum[:]), "info": map[string]any{"user_id": user, "team_id": team, "status": "active", "blocked": false}})
 		case "/v1/models":
+			x.modelListCalls.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]string{{"id": target}, {"id": "forbidden"}}})
 		case "/v1/chat/completions":
 			x.chatCalls.Add(1)

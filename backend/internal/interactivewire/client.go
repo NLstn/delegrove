@@ -66,7 +66,7 @@ func (c *Client) call(ctx context.Context, path string, p, out any) error {
 		return interactive.ErrUnavailable
 	}
 	switch path {
-	case NativeBeginPath, NativeBindPath, NativeReadPath:
+	case NativeBeginPath, NativeBindPath, NativeReadPath, NativeResumeActivatePath:
 	default:
 		if !nativeSession.MatchString(c.sessionID) {
 			return ErrInvalid

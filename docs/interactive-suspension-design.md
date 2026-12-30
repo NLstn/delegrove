@@ -692,3 +692,202 @@ No new route, runtime admission, model request, command or permission
 is enabled by this step. The migration preserves all prior evidence and
 does not invent activation witnesses. Trusted control may only insert
 and read the table; management, workers and PUBLIC remain denied.
+
+### Ongoing activated lineage qualification (private, not installed)
+
+An activated successor has a separate read-only current source
+qualification. It freshly authenticates the exact live workload and
+source, validates the durable timely activation witness, and locks and
+checks the precise immutable root/successor cursors. All journal rows
+touching either execution or the session must fall inside the exact
+owner/team/fence and the bounded, disjoint global sequence ranges.
+The running history is not pruned: the current replay floor is its
+original event offset; counts and unique sequence constraints must
+prove both contiguous intervals. The live encrypted native binding
+must stay within the current event watermark.
+
+The original checkpoint is independently verified from its exact root
+scope, not from successor rows; prior command and event content is
+authenticated using the original root while the successor may have new
+scoped messages. The ordinary single-segment, pre-import and
+initialization guards remain distinct and reject mixed/new activity
+where appropriate. No old command or permission is redispatched; no
+retained native bytes are visited. The short transfer/ACK deadline is
+not reopened. Current source, grant and retention remain mandatory
+on every use. This qualification does not itself permit an owner
+replay, model request, command, event write or permission; each such
+operation needs its own exact authenticated scope and row checks.
+
+### Private activated message and text journal
+
+The distinct activated message journal continues the successor's exact
+session-global command and event offsets. It requires the operation's
+owner or runtime guard and an independent current activation/source
+guard inside the same transaction. Ordinary single-segment callers
+still cannot admit activity; resumed initial prompt submission is
+explicitly forbidden. New messages are admitted exactly once, claimed
+at most once, and reconciled only against the exact observed native
+identity and text. Old command IDs cannot be reissued or delivered as
+successor commands. Duplicate same-scope completed-text receipts are
+idempotent; an imported predecessor assistant source ID is explicitly
+rejected rather than appended again.
+
+The separate private broker runtime helper freshly reauthorizes
+the exact mTLS leaf, bearer, source and activation before and after each
+operation. It exposes runtime-only message claim/check/ack and
+completed-text operations, not owner submission. No listener mounts
+it; owner authorization, replay, permissions, native anchor/finish and
+model access require separate qualified integration.
+
+### Private activated owner message and global replay
+
+The separate owner path validates the signed management identity and
+current login against the exact successor grant and prompt-free restored
+input. It never uses the workload bearer as owner authority. Fresh
+repository/source checks precede and follow each owner operation,
+with owner, exact live activation and both segment ranges qualified
+again inside the locked journal transaction. The original acknowledged
+initial prompt remains exclusively in the predecessor.
+
+Owner replay opens each encrypted event only with its exact original
+root or successor scope and returns bounded contiguous session-global
+IDs, so a reconnect at the predecessor watermark reads only newer
+successor output. It does not disclose prompts, native IDs or credentials.
+A revoked login, source, grant, invalid segment or foreign scope
+returns no replay. This current-live replay does not yet enable
+terminal history, permissions, native anchor/finish or model admission.
+The distinct private message/status/replay management handler is not
+mounted by the installed management service.
+
+### Private activated native continuation and settled Finish
+
+The separately authenticated current workload can read its existing
+imported native binding, not create, bind or initialize another one.
+A resumed message/event operation can additionally require the exact
+bound runtime and imported nonempty anchor. Later native advance
+requires the existing revision, exact old anchor, ordered authenticated
+successor event receipts and independent settled source observation.
+Root event receipts cannot be substituted; exact repeated advance is
+idempotent. The native binding's immutable identity and retention
+remain unchanged.
+
+The old positive suspend freeze remains intact. Only the exact
+activated successor's verified predecessor reservation is permitted
+as history; a new/foreign reservation still denies current activity.
+After qualifying a new settled anchor, the existing explicit owner
+Finish protocol can create and accept a new exact successor finish
+receipt, under its current management and workload proofs. No prompt
+is accepted after Finish wins. A resumed idle-at-origin session
+without any new native advance still requires a separate positive
+idle qualification before it can Finish; no synthetic advance is
+invented. The private management Finish and runtime anchor helpers
+remain unmounted, and no real workload stop or collector is authorized
+by these local tests.
+
+### Private activated read permission decisions
+
+The activated journal can qualify a genuinely new current pending read
+request and admit an explicit owner once/reject decision into its same
+global command sequence. The exact predecessor scope is consulted for
+native permission source deduplication: imported historical permission
+IDs, old opaque request IDs and old decisions cannot be reopened.
+Ordinary source and current authorization, resource validation, exact
+current claim/observation, idempotency and expiry checks remain
+mandatory. These local primitives do not yet install a management or
+runtime permission handler, grant model access, or bypass sandbox policy.
+
+Private resumed owner permission routes now use the same signed current
+management identity, live successor and source checks as owner messages.
+Workload register/claim/receipt operations remain separate and native
+binding scoped. Canaries are assembled only from the actual current and
+retained runtime pins and the freshly reauthorized source token, not
+from the request; they are cleared after the operation. Previous
+permission IDs and the deterministic successor initial-message ID
+cannot be reused. No installed management or runtime service selects
+the resumed handler yet.
+
+An imported idle origin may be positively re-observed before any new
+successor activity. The distinct origin-idle witness checks current
+native identity, original anchor and exact immutable sequence origins,
+an empty successor activity state, and the durable activation proof.
+It records a new signed idle-observation revision without changing the
+anchor or any event/command watermark; only the exact retry is
+idempotent. This is not a fabricated assistant message or a synthetic
+anchor advance. The ordinary creation and pre-import paths remain
+closed, and once new activity begins this origin-only operation fails.
+The private bridge observer must independently establish native idle
+before submitting the witness. This allows Finish readiness at the
+restored origin without requiring the owner to send another message.
+
+### Restored workload command protocol (private, not installed)
+
+The restored listener accepts a bounded authenticated checkpoint transfer and
+one exact import receipt. A separate activation operation consumes that
+receipt, durably initializes and records the successor activation proof, and
+returns only the bound native identity, anchor and inherited command origin.
+An ambiguous activation response is not retryable by the bridge. All subsequent
+native reads, origin-idle confirmation, message/permission delivery and
+acknowledgment, completed text and Finish operations require the current
+activated lineage, exact workload mTLS binding and current source authorization.
+The broker checks claimed-command validity again after external reauthorization
+and before returning plaintext or a positive action check. The listener
+cannot create or bind another native session, deliver the original prompt,
+suspend again, or serve ordinary inference. The actual restricted PostgreSQL
+and mTLS fixture verifies the typed protocol without enabling installed
+restore dispatch or executing a real model.
+
+### Restored model admission and discovery (private, not installed)
+
+The restored runtime exposes only the frozen model alias for discovery
+without reading the model provider secret, calling the gateway, or creating
+usage attempts. The phase is selected from durable successor history and
+activation evidence, never by falling back after an authorization failure.
+A real chat request requires a positively activated, current native binding
+and an authenticated, newly claimed or acknowledged owner message in the
+successor segment. Queued or historical commands, corrupted command
+ciphertext, expired unacknowledged claims, and settled Finish for that command
+cannot authorize spending. Successor scope, exact frozen model generation
+and owner-command identity are rechecked throughout the bounded streaming
+attempt. Source revocation cancels delivery and the gateway request; model
+credentials and historic/current runtime canaries are not returned. Usage
+attribution remains scoped to the new execution and original owner/team.
+The disposable restricted PostgreSQL fixture uses actual mTLS, a synthetic
+gateway and real streamed responses without provider credentials or enabling
+installed restored execution.
+
+### Restored native bridge startup (private, not installed)
+
+The distinct bridge startup now uses the typed transfer, actual native import
+and independent re-export, one-shot activation receipt and freshly observed
+successful idle with no pending permissions, then confirms the exact origin
+without advancing its history. No ordinary create, initial prompt or second
+suspension path is reachable. Owner replay is available after activation;
+new owner messages and workload activity cannot race the origin witness.
+The actual pinned OpenCode loopback contract test starts a new native HOME,
+imports the previously edited workspace history, uses the typed claim for
+one new synthetic follow-up, and verifies that the old edit is not repeated
+and only the new message is reconciled. This exercises the actual native
+binary against disposable control fixtures, not a deployed worker.
+
+### Separate restored process assembly (private, not installed)
+
+The reserved restored agent starts fresh from the exact digest-bound resume
+input and exposes the fixed local readiness gate. Its local stop gate only
+accepts Finish, not a second suspend. The reserved restored bridge consumes
+the same input digest, uses the fixed agent-side directory without mounting
+or inspecting the workspace itself, and performs the import/activation
+before entering the existing typed command loop. The ordinary process path
+still admits the initial prompt; the restored path never invokes it. No
+installed executable or Kubernetes dispatcher selects the new entrypoints.
+
+### Disposable restore fixture budget
+
+The instrumented race test executes many independent negative and positive
+authorization calls within one synthetic successor grant. An isolated run
+verified the old two-minute fixture grant expired at native-anchor advance
+(2 ms past expiry), after a successful streamed follow-up. The fixture
+allocates a valid four-minute grant within the unchanged production maximum
+and a six-minute synthetic lease for that end-to-end sequence. The actual
+expired-lease denial is independently asserted through the real mTLS
+listener. Production capability, command/transfer expiry and source
+reauthorization deadlines are unchanged.

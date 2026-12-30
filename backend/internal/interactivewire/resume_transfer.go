@@ -172,11 +172,13 @@ func DecodeNativeResumeTransfer(r io.Reader, length int64, binding environment.W
 // Client, including ForNativeSession. A failed transfer is never retried
 // by this process; control also durably spends the reservation.
 type resumeTransferAttempt struct {
-	used, ackUsed atomic.Bool
-	mu            sync.Mutex
-	received      bool
-	header        NativeResumeHeader
-	footer        NativeResumeFooter
+	used, ackUsed, activationUsed atomic.Bool
+	mu                            sync.Mutex
+	received                      bool
+	acknowledged                  bool
+	ackReceipt                    NativeResumeAckReceipt
+	header                        NativeResumeHeader
+	footer                        NativeResumeFooter
 }
 
 func (c *Client) DownloadNativeResume(ctx context.Context, binding environment.WorkspaceResumeBinding, inputDigest string) (NativeResumeTransfer, error) {
