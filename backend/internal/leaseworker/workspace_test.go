@@ -367,3 +367,134 @@ func TestWorkspaceSchedulerNeverClaimsUnqualifiedResume(t *testing.T) {
 	}
 	defer g.Close()
 }
+
+func TestWorkspaceSchedulerRequiresExactResumeAdmission(t *testing.T) {
+	db, dsn := pgDB(t)
+	f, plan := workspaceFixture(t, db)
+	setPlatform(t, db, func(p *model.PlatformQuotaConfig) { p.UserCeiling.Active = n(1) })
+	binding := "sha256:" + strings.Repeat("a", 64)
+	workerDB := restrictedWorkspaceDB(t, db, dsn)
+	ordinary := wsStore(t, workerDB, binding, plan)
+	a, b := wsStore(t, workerDB, binding, plan), wsStore(t, workerDB, binding, plan)
+	a.restoredWorkspace, b.restoredWorkspace = true, true
+	must := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	sn, old := queueWorkspace(t, f, binding)
+	c, g, e := ordinary.claimWorkspace(t.Context())
+	must(e)
+	if c.Execution.ID != old.ID {
+		t.Fatal("wrong initial claim")
+	}
+	g.Close()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	// The migration-owner fixture supplies synthetic positive stopped and
+	// reclaimed evidence after the real initial worker allocation. No K8s
+	// provider is invoked; separate live tests cover actual reclamation.
+	tag := strings.Repeat("d", 64)
+	collector := strings.Repeat("e", 64)
+	must(db.Model(&model.Session{}).Where("id = ?", sn.ID).Update("status", model.Suspended).Error)
+	must(db.Model(&model.Execution{}).Where("id = ?", old.ID).Updates(map[string]any{"status": model.Suspended, "finished_at": now}).Error)
+	must(db.Model(&model.WorkerLease{}).Where("execution_id = ?", old.ID).Updates(map[string]any{"phase": Terminal, "result": model.Suspended}).Error)
+	must(db.Model(&model.ExecutionWorkspace{}).Where("execution_id = ?", old.ID).Updates(map[string]any{"suspend_verified_at": now, "reclaim_requested_at": now, "reclaimed_at": now, "finalized_at": now, "reclaim_proof_digest": strings.Repeat("f", 64), "suspend_receipt_tag": tag, "collector_digest": collector}).Error)
+	var w model.ExecutionWorkspace
+	must(db.Take(&w, "execution_id = ?", old.ID).Error)
+	receipt := model.InteractiveWorkspaceCheckpointProof{ExecutionID: old.ID, SessionID: sn.ID, OwnerID: *sn.OwnerID, TeamID: *sn.TeamID, Fence: c.Lease.Fence, GrantGeneration: uuid.New(), CheckpointID: uuid.New(), KeyID: "fixture", CollectorDigest: collector, TerminalDigest: strings.Repeat("c", 64), ReservationTag: strings.Repeat("b", 64), NativeContentTag: strings.Repeat("a", 64), ReceiptTag: tag, CreatedMillis: now.UnixMilli(), ExpiresMillis: now.Add(10 * time.Minute).UnixMilli()}
+	must(db.Create(&receipt).Error)
+	successor := model.Execution{ID: uuid.New(), SessionID: sn.ID, OwnerID: sn.OwnerID, TeamID: sn.TeamID, Status: model.Queued, CreatedAt: now.Add(time.Microsecond)}
+	must(db.Create(&successor).Error)
+	must(db.Model(&model.Session{}).Where("id = ?", sn.ID).Update("status", model.Queued).Error)
+	idle := func(s *Store) {
+		t.Helper()
+		cc, gg, e := s.claimWorkspace(t.Context())
+		if !errors.Is(e, ErrIdle) || cc != nil || gg != nil {
+			if gg != nil {
+				gg.Close()
+			}
+			t.Fatalf("unexpected claim: %v", e)
+		}
+	}
+	idle(a)
+	// The immutable admission is modeled directly only in this migration-owner
+	// fixture. Actual control issuance is tested independently with real roles.
+	pin := model.WorkspaceResumeAdmission{ExecutionID: successor.ID, PredecessorExecutionID: old.ID, SessionID: sn.ID, OwnerID: *sn.OwnerID, TeamID: *sn.TeamID, PredecessorFence: c.Lease.Fence, Installation: binding, AccessEpoch: w.AccessRevision, CheckpointID: receipt.CheckpointID, ExpiresMillis: receipt.ExpiresMillis, CreatedAt: successor.CreatedAt}
+	must(db.Create(&pin).Error)
+	idle(ordinary)
+	must(db.Model(&pin).Update("checkpoint_id", uuid.New()).Error)
+	idle(a)
+	// GORM updates the passed struct; restore from immutable fixture receipt.
+	must(db.Model(&pin).Update("checkpoint_id", receipt.CheckpointID).Error)
+	must(db.Model(&pin).Update("expires_millis", now.Add(-time.Second).UnixMilli()).Error)
+	idle(a)
+	must(db.Model(&pin).Update("expires_millis", receipt.ExpiresMillis).Error)
+	must(db.Model(&pin).Update("access_epoch", w.AccessRevision+1).Error)
+	idle(a)
+	must(db.Model(&pin).Update("access_epoch", w.AccessRevision).Error)
+	must(db.Model(&w).Update("reclaimed_at", nil).Error)
+	idle(a)
+	must(db.Model(&w).Update("reclaimed_at", now).Error)
+	var count int64
+	must(db.Model(&model.WorkerLease{}).Where("execution_id = ?", successor.ID).Count(&count).Error)
+	if count != 0 {
+		t.Fatal("unqualified resume reserved capacity")
+	}
+	// The previous terminal lease has released its slot. A different root can
+	// claim it, and a resume must wait for that same user's capacity.
+	_, other := queueWorkspace(t, f, binding)
+	busy, busyGuard, e := ordinary.claimWorkspace(t.Context())
+	must(e)
+	if busy.Execution.ID != other.ID {
+		t.Fatal("restored session starved ordinary work")
+	}
+	idle(a)
+	var queued model.Session
+	must(db.Take(&queued, "id = ?", sn.ID).Error)
+	if !strings.Contains(queued.QueueReason, "Waiting for capacity") {
+		t.Fatal("wrong capacity reason", queued.QueueReason)
+	}
+	busyGuard.Close()
+	must(db.Model(&model.WorkerLease{}).Where("execution_id = ?", other.ID).Updates(map[string]any{"phase": Terminal, "result": model.Succeeded}).Error)
+	// Exactly one guarded new allocation, with a new execution and no live
+	// grants. The other concurrent scheduler cannot steal or duplicate it.
+	type result struct {
+		c *Claim
+		g *Guard
+		e error
+	}
+	ch := make(chan result, 2)
+	for _, s := range []*Store{a, b} {
+		go func(s *Store) { cc, gg, e := s.claimWorkspace(t.Context()); ch <- result{cc, gg, e} }(s)
+	}
+	wins := 0
+	for range 2 {
+		r := <-ch
+		if r.e == nil {
+			wins++
+			if r.c.Execution.ID != successor.ID || r.c.Lease.Fence != 1 || r.c.Lease.HolderID == c.Lease.HolderID || r.g == nil {
+				t.Fatal("wrong restored claim")
+			}
+			defer r.g.Close()
+		} else if !errors.Is(r.e, ErrIdle) {
+			t.Fatal(r.e)
+		}
+	}
+	if wins != 1 {
+		t.Fatal("duplicate successor claim", wins)
+	}
+	var allocated model.ExecutionWorkspace
+	must(db.Take(&allocated, "execution_id = ?", successor.ID).Error)
+	if allocated.ClaimCreateRequestedAt != nil || allocated.LaunchFence != 1 || allocated.AccessRevision != w.AccessRevision {
+		t.Fatal("allocation created provider side effect or changed access")
+	}
+	must(db.Model(&model.WorkerLease{}).Where("session_id = ? AND phase <> ?", sn.ID, Terminal).Count(&count).Error)
+	if count != 1 {
+		t.Fatal("incorrect capacity reservation")
+	}
+	must(db.Model(&model.InteractiveRuntimeGrant{}).Where("execution_id = ?", successor.ID).Count(&count).Error)
+	if count != 0 {
+		t.Fatal("scheduler created runtime grant")
+	}
+}

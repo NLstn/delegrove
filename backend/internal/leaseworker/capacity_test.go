@@ -134,6 +134,50 @@ func TestAtomicQuotaAdmission(t *testing.T) {
 	}
 	queuedSize(t, a, "after window", "small")
 }
+func TestResumeAdmissionsShareSubmissionRate(t *testing.T) {
+	db, _ := pgDB(t)
+	a := newFixture(t, db)
+	b := newScopeFixture(t, a, a.scope.Owner, uuid.Nil)
+	setPlatform(t, db, func(p *model.PlatformQuotaConfig) { p.UserCeiling.RatePerMinute = n(2) })
+	root := queuedSize(t, a, "old session", "small")
+	now := time.Now().UTC()
+	earlier := now.Add(-3 * time.Minute)
+	finished := now.Add(-2 * time.Minute)
+	must := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	must(db.Model(&model.Session{}).Where("id = ?", root.ID).Updates(map[string]any{"status": model.Suspended, "created_at": earlier}).Error)
+	var predecessor model.Execution
+	must(db.Take(&predecessor, "session_id = ?", root.ID).Error)
+	must(db.Model(&predecessor).Updates(map[string]any{"status": model.Suspended, "created_at": earlier, "started_at": earlier, "finished_at": finished}).Error)
+	pending := model.Execution{ID: uuid.New(), SessionID: root.ID, OwnerID: root.OwnerID, TeamID: root.TeamID, Status: model.ResumePending, CreatedAt: now}
+	must(db.Create(&pending).Error)
+	// Pending is not an accepted submission, so one ordinary submission is allowed.
+	one := queuedSize(t, b, "ordinary submission", "small")
+	cancelQueued(t, b, one.ID)
+	// Queue admission is checked under AccessPolicy, before the state transition.
+	must(db.Transaction(func(tx *gorm.DB) error {
+		if e := model.LockAccessPolicy(tx); e != nil {
+			return e
+		}
+		return capacity.CheckResumeAdmission(tx, root.ID, a.scope)
+	}))
+	// The migration-owner test fixture models the narrow function's admitted
+	// successor timestamp; ordinary public APIs cannot edit execution status.
+	must(db.Model(&pending).Updates(map[string]any{"status": model.Queued, "created_at": now}).Error)
+	must(db.Model(&model.Session{}).Where("id = ?", root.ID).Update("status", model.Queued).Error)
+	assert429(t, submit(b, "rate includes resumed execution", "small"), "RateLimit")
+	// Admission counts even if the session is later cancelled.
+	must(db.Model(&pending).Update("status", model.Cancelled).Error)
+	must(db.Model(&model.Session{}).Where("id = ?", root.ID).Update("status", model.Cancelled).Error)
+	assert429(t, submit(a, "cancelled resume still charged", "small"), "RateLimit")
+	must(db.Model(&pending).Update("created_at", now.Add(-61*time.Second)).Error)
+	queuedSize(t, a, "after resume rate expires", "small")
+}
+
 func TestTeamAndMemberQueueAndRate(t *testing.T) {
 	db, _ := pgDB(t)
 	a := newFixture(t, db)

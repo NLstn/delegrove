@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/access"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	"gorm.io/gorm"
@@ -133,6 +134,56 @@ func Admit(tx *gorm.DB, s *model.Session, scope model.Scope) error {
 	if err != nil {
 		return err
 	}
+	if err = checkQueueAndRate(tx, scope, q, now); err != nil {
+		return err
+	}
+	Snapshot(s, size)
+	s.CreatedAt = now
+	s.QueueReason = WaitingWorker
+	blocks, err := Blockers(tx.Session(&gorm.Session{NewDB: true}), scope, q, size)
+	if err != nil {
+		return err
+	}
+	if len(blocks) > 0 {
+		s.QueueReason = Reason(blocks)
+	}
+	return nil
+}
+
+// CheckResumeAdmission is called by the trusted control under the same
+// policy lock as ordinary submission and claim. It cannot change the frozen
+// runner size or reserve capacity. A full queue or rate limit leaves the
+// prepared successor unqueued and retryable while its checkpoint is valid.
+func CheckResumeAdmission(tx *gorm.DB, sessionID uuid.UUID, scope model.Scope) error {
+	now, err := Now(tx)
+	if err != nil {
+		return err
+	}
+	var s model.Session
+	if err = scope.Rows(tx.Session(&gorm.Session{NewDB: true})).Select("id", "owner_id", "team_id", "status", "runner_mode", "runner_size", "runner_size_revision", "runner_weight_milli", "cpu_milli", "memory_mib", "scratch_mib", "processes").Take(&s, "id = ?", sessionID).Error; err != nil {
+		return err
+	}
+	if !scope.Owns(&s) || s.Status != model.Suspended || s.RunnerMode != "shared" {
+		return reject(409, "ResumeUnavailable", "Session is not suspended.", 0)
+	}
+	q, err := access.ResolveQuota(tx.Session(&gorm.Session{NewDB: true}), scope, now)
+	if errors.Is(err, access.ErrDenied) {
+		return reject(403, "TeamAccessDenied", "Team access is required.", 0)
+	}
+	if err != nil {
+		return err
+	}
+	size, err := SelectSize(q, s.RunnerSize)
+	if err != nil {
+		return err
+	}
+	if !Matches(s, size) || s.RunnerSizeRevision != size.RevisionDigest() || s.RunnerWeightMilli != size.EffectiveWeightMilli() {
+		return reject(409, "RunnerSizeChanged", "The frozen runner size has changed.", 0)
+	}
+	return checkQueueAndRate(tx, scope, q, now)
+}
+
+func checkQueueAndRate(tx *gorm.DB, scope model.Scope, q access.EffectiveQuota, now time.Time) error {
 	var rateRetry int
 	var rateScope ScopeKind
 	for _, v := range scopes(q) {
@@ -149,15 +200,30 @@ func Admit(tx *gorm.DB, s *model.Session, scope model.Scope) error {
 			return reject(429, "QueueFull", fmt.Sprintf("The %s queue is full. Cancel a queued task or try again later.", v.kind), 5)
 		}
 		rateRows := func() *gorm.DB {
-			return restriction(tx.Session(&gorm.Session{NewDB: true}).Model(&model.Session{}), scope, v.kind).Where("runner_mode = ? AND created_at > ?", "shared", now.Add(-time.Minute))
+			// Root submissions preserve their existing session timestamp.
+			// A later execution is rate-charged only after it becomes an
+			// accepted successor of a positively suspended earlier execution.
+			// Its creation timestamp is reset to the admission DB clock by
+			// the narrow managed operation, not by the prepare operation.
+			// API and control both use this nonsecret scoped projection; no
+			// private resume intent/checkpoint table is exposed to the API.
+			window := now.Add(-time.Minute)
+			history := tx.Session(&gorm.Session{NewDB: true}).Raw(`SELECT id,owner_id,team_id,created_at FROM sessions
+     WHERE runner_mode='shared' AND created_at > ?
+     UNION ALL SELECT e.id,e.owner_id,e.team_id,e.created_at FROM executions e
+     JOIN sessions s ON s.id=e.session_id AND s.owner_id=e.owner_id AND s.team_id=e.team_id
+     WHERE s.runner_mode='shared' AND e.status<>'resume_pending' AND e.created_at > ?
+       AND EXISTS (SELECT 1 FROM executions p WHERE p.session_id=e.session_id AND p.owner_id=e.owner_id AND p.team_id=e.team_id
+         AND p.id<>e.id AND p.status='suspended' AND p.finished_at IS NOT NULL AND p.finished_at<=e.created_at AND p.created_at<e.created_at)`, window, window)
+			return restriction(tx.Session(&gorm.Session{NewDB: true}).Table("(?) AS accepted_submissions", history), scope, v.kind)
 		}
-		if err = rateRows().Count(&count).Error; err != nil {
+		if err := rateRows().Count(&count).Error; err != nil {
 			return err
 		}
 		if count >= rate {
 			// If policy was reduced, multiple old entries may need to expire.
 			var oldest model.Session
-			err = rateRows().Select("created_at").Order("created_at,id").Offset(int(count - rate)).Take(&oldest).Error
+			err := rateRows().Select("created_at").Order("created_at,id").Offset(int(count - rate)).Take(&oldest).Error
 			if err != nil {
 				return err
 			}
@@ -174,16 +240,6 @@ func Admit(tx *gorm.DB, s *model.Session, scope model.Scope) error {
 	}
 	if rateRetry > 0 {
 		return reject(429, "RateLimit", fmt.Sprintf("The %s submission rate limit was reached.", rateScope), rateRetry)
-	}
-	Snapshot(s, size)
-	s.CreatedAt = now
-	s.QueueReason = WaitingWorker
-	blocks, err := Blockers(tx.Session(&gorm.Session{NewDB: true}), scope, q, size)
-	if err != nil {
-		return err
-	}
-	if len(blocks) > 0 {
-		s.QueueReason = Reason(blocks)
 	}
 	return nil
 }

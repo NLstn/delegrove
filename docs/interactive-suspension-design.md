@@ -1001,3 +1001,36 @@ input pin and Pod plan digest must still match. This does not reauthorize a
 new launch, issue or restore: the live path continues to require independently
 qualified current source and keyed predecessor proof. This revision does not
 enable restored worker dispatch.
+
+### Private atomic resume admission (managed schema revision 28)
+
+The already prepared, exact pending successor can be queued by the restricted
+control only after reopening the retained native and workspace checkpoints and
+rechecking current membership, frozen environment, model and upstream source.
+The managed function repeats the narrow preparation checks under the policy lock,
+then atomically records one immutable nonsecret admission and transitions the
+successor and logical session to queued. It reserves no capacity, creates no
+lease and delivers no runtime credential. The controller cannot insert, change
+or delete admission records directly; the coordinator has read-only access.
+Preview and management API roles cannot read the record or execute the function.
+A duplicate or conflicting admission cannot create another successor, even if a
+response is lost. The caller must observe the logical session's status after an
+ambiguous response. Ordinary schedulers still refuse a successor; a separate
+verified restore-capable scheduler and current quota/policy checks are required.
+
+Resume admission shares the ordinary user, team and member queue and per-minute
+submission-rate ceilings. The exact frozen runner allocation must remain
+permitted; a failed check leaves the prepared successor unqueued. Accepted
+resumes count at their admission timestamp even if subsequently cancelled, and
+ordinary submissions see that same rate history. No private journal is exposed
+to the management API merely to compute counts.
+
+The disposable restore-enabled worker now recognizes a queued successor only
+with the exact immutable admission, historical suspended execution/terminal
+lease, reclaimed workspace and matching stopped checkpoint receipt. It rechecks
+access epoch, expiry, frozen environment and size under the normal fair
+scheduler lock, and reserves capacity through the same transaction as a new
+workspace. A resumed task enters the fairness order at its new admission time;
+ordinary installations still cannot claim it. Invalid or expired provenance
+leaves a visible queue block and no lease or workload. This does not enable
+resume in an ordinary public deployment.

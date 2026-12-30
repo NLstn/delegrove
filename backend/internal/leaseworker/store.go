@@ -46,12 +46,13 @@ type candidate struct {
 	CreatedAt              time.Time
 }
 type Store struct {
-	db               *gorm.DB
-	holder           uuid.UUID
-	ttl, timeout     time.Duration
-	probeBinding     string
-	workspaceBinding string
-	workspacePlan    kube.WorkspacePlan
+	db                *gorm.DB
+	holder            uuid.UUID
+	ttl, timeout      time.Duration
+	probeBinding      string
+	workspaceBinding  string
+	workspacePlan     kube.WorkspacePlan
+	restoredWorkspace bool
 }
 
 func NewStore(db *gorm.DB, holder uuid.UUID, ttl, timeout time.Duration) (*Store, error) {
@@ -196,7 +197,13 @@ func conflicts(h agingHold, scope model.Scope) bool {
 }
 func (s *Store) fairCandidates(tx *gorm.DB, now time.Time, offset int, adapter, binding string) ([]candidate, error) {
 	var rows []candidate
-	err := tx.Session(&gorm.Session{NewDB: true}).Table("sessions").Select("sessions.id AS session_id, executions.id AS execution_id, sessions.created_at AS created_at").Joins("JOIN executions ON executions.session_id = sessions.id").Joins("LEFT JOIN scheduling_cursors AS t ON t.team_id = sessions.team_id AND t.owner_id = ?", uuid.Nil).Joins("LEFT JOIN scheduling_cursors AS m ON m.team_id = sessions.team_id AND m.owner_id = sessions.owner_id").Where("sessions.runner_mode = ? AND sessions.execution_adapter = ? AND sessions.execution_binding = ? AND sessions.status = ? AND executions.status = ? AND sessions.owner_id IS NOT NULL AND sessions.team_id IS NOT NULL", "shared", adapter, binding, model.Queued, model.Queued).Order(clause.OrderBy{Expression: clause.Expr{SQL: "CASE WHEN sessions.created_at <= ? THEN sessions.created_at END ASC NULLS LAST, t.last_claimed_at ASC NULLS FIRST, m.last_claimed_at ASC NULLS FIRST, sessions.created_at ASC, sessions.id ASC", Vars: []any{now.Add(-agingThreshold)}, WithoutParentheses: true}}).Offset(offset).Limit(64).Scan(&rows).Error
+	age := "sessions.created_at"
+	query := tx.Session(&gorm.Session{NewDB: true}).Table("sessions").Joins("JOIN executions ON executions.session_id = sessions.id")
+	if adapter == model.WorkspaceAdapter && s.restoredWorkspace {
+		query = query.Joins("LEFT JOIN workspace_resume_admissions AS a ON a.execution_id=executions.id")
+		age = "COALESCE(a.created_at, sessions.created_at)"
+	}
+	err := query.Select("sessions.id AS session_id, executions.id AS execution_id, "+age+" AS created_at").Joins("LEFT JOIN scheduling_cursors AS t ON t.team_id = sessions.team_id AND t.owner_id = ?", uuid.Nil).Joins("LEFT JOIN scheduling_cursors AS m ON m.team_id = sessions.team_id AND m.owner_id = sessions.owner_id").Where("sessions.runner_mode = ? AND sessions.execution_adapter = ? AND sessions.execution_binding = ? AND sessions.status = ? AND executions.status = ? AND sessions.owner_id IS NOT NULL AND sessions.team_id IS NOT NULL", "shared", adapter, binding, model.Queued, model.Queued).Order(clause.OrderBy{Expression: clause.Expr{SQL: "CASE WHEN " + age + " <= ? THEN " + age + " END ASC NULLS LAST, t.last_claimed_at ASC NULLS FIRST, m.last_claimed_at ASC NULLS FIRST, " + age + " ASC, sessions.id ASC", Vars: []any{now.Add(-agingThreshold)}, WithoutParentheses: true}}).Offset(offset).Limit(64).Scan(&rows).Error
 	return rows, err
 }
 func (s *Store) ClaimNext(ctx context.Context) (*Claim, *Guard, error) {
@@ -350,6 +357,41 @@ func (s *Store) claimCandidate(tx *gorm.DB, c candidate, now time.Time, holds []
 	if err != nil {
 		return nil, false, nil, scope, err
 	}
+	if adapter == model.WorkspaceAdapter {
+		// An ordinary worker must never claim a resume. Even an explicitly
+		// restored installation needs exact admitted, reclaimed history; no
+		// checkpoint bytes or private intent are visible to the scheduler.
+		var predecessors int64
+		if err := tx.Model(&model.Execution{}).Where("session_id = ? AND id <> ?", session.ID, execution.ID).Count(&predecessors).Error; err != nil {
+			return nil, false, nil, scope, err
+		}
+		if predecessors == 0 {
+			var admitted int64
+			if e := tx.Model(&model.WorkspaceResumeAdmission{}).Where("execution_id = ? OR session_id = ?", execution.ID, session.ID).Count(&admitted).Error; e != nil {
+				return nil, false, nil, scope, e
+			}
+			if admitted != 0 {
+				return nil, false, nil, scope, setReason(tx, session, unqualifiedResume)
+			}
+		} else {
+			if !s.restoredWorkspace {
+				return nil, false, nil, scope, setReason(tx, session, waitingResumeSupport)
+			}
+			if predecessors != 1 || session.RunnerSize == "" {
+				return nil, false, nil, scope, setReason(tx, session, unqualifiedResume)
+			}
+			ok, reason, e := qualifyResumeClaim(tx, session, execution, scope, binding, now)
+			if e != nil {
+				return nil, false, nil, scope, e
+			}
+			if !ok {
+				return nil, false, nil, scope, setReason(tx, session, reason)
+			}
+			if session.RunnerSizeRevision != size.RevisionDigest() || session.RunnerWeightMilli != size.EffectiveWeightMilli() {
+				return nil, false, nil, scope, setReason(tx, session, capacity.SizeChanged)
+			}
+		}
+	}
 	if session.RunnerSize == "" { // Legacy unallocated preview sessions get their first snapshot under the current policy.
 		capacity.Snapshot(&session, size)
 		if err = tx.Model(&model.Session{}).Where("id = ? AND status = ?", session.ID, model.Queued).Updates(map[string]any{"runner_size": size.Name, "runner_size_revision": session.RunnerSizeRevision, "runner_weight_milli": session.RunnerWeightMilli, "cpu_milli": size.CPUMilli, "memory_mib": size.MemoryMiB, "scratch_mib": size.ScratchMiB, "processes": size.Processes}).Error; err != nil {
@@ -359,18 +401,6 @@ func (s *Store) claimCandidate(tx *gorm.DB, c candidate, now time.Time, holds []
 		return nil, false, nil, scope, setReason(tx, session, capacity.SizeChanged)
 	}
 	if adapter == model.WorkspaceAdapter {
-		// A future resume activation must explicitly select the restore
-		// path. Until that is supported, never run a later execution
-		// through ordinary source staging or replay the original prompt.
-		// The worker needs only the public lifecycle state, not the
-		// private resume intent or retained checkpoint contents.
-		var predecessors int64
-		if err := tx.Model(&model.Execution{}).Where("session_id = ? AND id <> ?", session.ID, execution.ID).Count(&predecessors).Error; err != nil {
-			return nil, false, nil, scope, err
-		}
-		if predecessors != 0 {
-			return nil, false, nil, scope, setReason(tx, session, "Waiting for qualified resume restore support")
-		}
 		if _, err := model.CheckSessionEnvironment(tx.Session(&gorm.Session{NewDB: true}), session.ID, scope); err != nil {
 			return nil, false, nil, scope, setReason(tx, session, "Frozen workspace environment unavailable")
 		}

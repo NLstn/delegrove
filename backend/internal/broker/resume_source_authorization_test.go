@@ -46,13 +46,14 @@ func testResumeSourceDestination(t *testing.T, b *Broker, admin *gorm.DB, author
 	}
 	var session model.Session
 	must(admin.Take(&session, "id = ?", old.SessionID).Error)
-	if session.OwnerID == nil || session.TeamID == nil || session.Status != model.Suspended {
-		t.Fatal("wrong suspended fixture")
+	if session.OwnerID == nil || session.TeamID == nil || session.Status != model.Queued {
+		t.Fatal("wrong admitted fixture")
 	}
 	now := time.Now().UTC()
 	ref := SourceStageRef{ExecutionID: successor, SessionID: old.SessionID, HolderID: uuid.New(), Fence: 1, Binding: old.Binding}
-	// Only the isolated fixture migration owner writes these state rows.
-	// The ordinary scheduler still refuses any workspace with a predecessor.
+	// Only the isolated fixture migration owner writes these synthetic claim
+	// state rows, after the real restricted control admission transaction.
+	// Separate scheduler tests cover real restricted quota/lease claim.
 	must(admin.Model(&model.Session{}).Where("id = ?", old.SessionID).Update("status", model.Running).Error)
 	must(admin.Model(&model.Execution{}).Where("id = ?", successor).Updates(map[string]any{"status": model.Running, "started_at": now}).Error)
 	// This disposable fixture runs the full successor stage and dozens of
@@ -125,6 +126,16 @@ func testResumeSourceDestination(t *testing.T, b *Broker, admin *gorm.DB, author
 	// The old leaf is valid TLS but cannot authorize the distinct new stage.
 	do(inferenceClient(t, server, foreignLeaf), 403)
 	do(stageClient, 204)
+	var admission model.WorkspaceResumeAdmission
+	must(admin.Take(&admission, "execution_id=?", successor).Error)
+	must(admin.Delete(&admission).Error)
+	do(stageClient, 403)
+	must(admin.Create(&admission).Error)
+	must(admin.Model(&model.WorkspaceResumeAdmission{}).Where("execution_id=?", successor).Update("checkpoint_id", uuid.New()).Error)
+	do(stageClient, 403)
+	must(admin.Model(&model.WorkspaceResumeAdmission{}).Where("execution_id=?", successor).Update("checkpoint_id", admission.CheckpointID).Error)
+	do(stageClient, 204)
+
 	must(admin.Model(&model.InteractiveResumeIntent{}).Where("predecessor_execution_id = ?", old.ExecutionID).Update("intent_tag", strings.Repeat("0", 64)).Error)
 	do(stageClient, 403)
 	must(admin.Model(&model.InteractiveResumeIntent{}).Where("predecessor_execution_id = ?", old.ExecutionID).Update("intent_tag", intentTag).Error)
