@@ -194,6 +194,13 @@ func cancelSession(w http.ResponseWriter, r *http.Request, binding any, _ map[st
 			return nil
 		}
 	}
+	if s.Status == model.Suspended {
+		if err := cancelRetainedSession(tx, *s, scope, conflict); err != nil {
+			return err
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return nil
+	}
 	if s.Status != model.Running && s.Status != model.Queued {
 		return conflict()
 	}

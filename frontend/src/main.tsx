@@ -223,6 +223,7 @@ function App({ team }: { team?: string }) {
   }
   async function cancel() {
     if (!current) return;
+    if (current.Status==="suspended" && !window.confirm("Cancel this suspended session? It can no longer be resumed. Retained history remains subject to access and retention policy.")) return;
     setBusy(true);
     try {
       await api.cancel(current.ID, team);
@@ -416,13 +417,13 @@ function App({ team }: { team?: string }) {
           <section className="panel detail">
             <div className="panel-head">
               <h2>Execution details</h2>
-              {current && active(current.Status) && (
+              {current && (active(current.Status)||current.Status==="suspended") && (
                 <button
                   disabled={busy || current.Status === "cancel_requested"}
                   className="outline danger"
                   onClick={cancel}
                 >
-                  Cancel
+                  {current.Status==="suspended"?"Cancel suspended session":"Cancel"}
                 </button>
               )}
             </div>

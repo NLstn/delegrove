@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { interactiveClient, InteractiveError, validMessage, type Replay, type ReplayItem, type Permission, type Finish } from "./interactive-client";
+import { interactiveClient, InteractiveError, validMessage, resumeFailureMessage, type Replay, type ReplayItem, type Permission, type Finish } from "./interactive-client";
 
 type Pending = { kind: "message"; id: string } | { kind: "permission"; id: string; permissionId: string } | { kind: "finish"; id: string; readyId: string };
 type Lifecycle = { kind: "suspend"; id: string; readyId: string; from: string } | { kind: "resume"; id: string; from: string };
@@ -236,7 +236,7 @@ export function SessionInteractive({session, team, status}: {session: string; te
         clearPrivate();
         const definitive=e instanceof InteractiveError && [400,401,403,404,409,429].includes(e.status);
         if(definitive)setLifecyclePending(undefined);
-        setError(definitive?(e.status===429?"Queue or rate limit reached. Recheck before retrying.":"Lifecycle action unavailable. Recheck the session status."):"Outcome not verified. Check the session status or retry the same request.");
+        setError(definitive?(command.kind==="resume"?resumeFailureMessage(e):"Lifecycle action unavailable. Recheck the session status."):"Outcome not verified. Check the session status or retry the same request.");
       }
     } finally {end(controller);}
   }

@@ -1044,3 +1044,21 @@ It returns only the new execution ID and queued acknowledgement, not checkpoint
 identifiers, plaintext, source credentials or a live grant. A failed quota or
 source check creates no partial intent. The ordinary owner listener does not
 implement these operations. The browser-facing routes remain separately gated.
+
+Pre-admission policy blocks return only fixed, typed owner-visible explanations
+for queue depth, submission rate, disabled policy or a changed frozen runner
+size. The private control emits these only after the actual retained owner,
+source, model and checkpoint qualification succeeds. The API rechecks the
+current login and scoped target before forwarding even these bounded errors;
+foreign/revoked/expired evidence is generically denied. Raw provider/error
+text is never displayed. No rejected admission silently changes the frozen
+environment or consumes new capacity.
+
+Cancelling a suspended session is an explicit terminal logical action. Under
+its normal owner/policy lock it verifies the stopped lease, final reclaimed
+allocation and settled usage receipt without reading private journal material.
+The old execution remains suspended and its compute receipt unchanged; no new
+charge is recorded. An independently prepared but never admitted successor is
+marked `resume_abandoned` and is not rate-charged. Any overlap or missing
+positive cleanup evidence blocks cancellation. Retained history remains subject
+to current access and normal retention, but the cancelled session cannot resume.

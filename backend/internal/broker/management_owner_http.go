@@ -56,6 +56,15 @@ func verifiedManagementHandler(verifier *wire.Verifier, operation managementOwne
 		owner := managementOwnerProof(proof, r.URL.Path)
 		out, e := operation(ctx, owner, r.URL.Path, body)
 		if e != nil {
+			var block *wire.ResumeBlock
+			if r.URL.Path == wire.ResumePath && errors.As(e, &block) && wire.NewResumeBlock(block.Status(), block.Code()) != nil {
+				if ctx.Err() != nil || !proof.CurrentAt(time.Now()) {
+					managementFailure(w, 403, "denied")
+					return
+				}
+				managementFailure(w, block.Status(), block.Code())
+				return
+			}
 			switch {
 			case errors.Is(e, interactive.ErrDenied):
 				managementFailure(w, 403, "denied")

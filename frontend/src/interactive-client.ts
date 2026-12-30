@@ -3,12 +3,36 @@ const id = (v: unknown): v is string => typeof v === "string" && idPattern.test(
 const integer = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const size = (v: string) => new TextEncoder().encode(v).length;
 export const validMessage = (v: string) => v.trim().length > 0 && size(v) <= 64 * 1024;
+type ResumeBlockCode = "resume-queue-full"|"resume-rate-limit"|"resume-policy-disabled"|"resume-size-changed";
+const resumeBlockStatus: Record<ResumeBlockCode,number>={"resume-queue-full":429,"resume-rate-limit":429,"resume-policy-disabled":403,"resume-size-changed":409};
 export class InteractiveError extends Error {
   readonly status: number;
-  constructor(status: number) {
+  readonly resumeBlock?: ResumeBlockCode;
+  constructor(status: number,resumeBlock?: ResumeBlockCode) {
     super([401, 403, 404].includes(status) ? "Interaction is unavailable or no longer accessible." : "Interaction could not be verified. Please recheck access.");
-    this.status = status;
+    this.status = status;this.resumeBlock=resumeBlock;
   }
+}
+// The API maps only an authenticated owner's fixed local policy code.
+// Never render a provider-supplied error body or arbitrary error text.
+export function resumeFailureMessage(e: InteractiveError): string {
+ switch(e.resumeBlock){
+  case "resume-queue-full": return "The permitted queue is full. Wait or cancel a queued task before retrying.";
+  case "resume-rate-limit": return "The submission rate limit was reached. Try again shortly.";
+  case "resume-policy-disabled": return "Current policy does not permit this runner or new submissions.";
+  case "resume-size-changed": return "The frozen runner size has changed. Resume will not silently change your environment.";
+ }
+ return e.status===429?"Queue or rate limit reached. Recheck before retrying.":"Resume is unavailable. Recheck repository access, profile/model policy and checkpoint retention.";
+}
+async function readResumeBlock(response:Response):Promise<ResumeBlockCode|undefined>{
+ if(![403,409,429].includes(response.status)||response.headers.get("Content-Type")!=="application/json"||!response.body)return;
+ const reader=response.body.getReader(),decoder=new TextDecoder("utf-8",{fatal:true});let raw="",total=0;
+ try {
+  for(;;){const chunk=await reader.read();if(chunk.done)break;total+=chunk.value.length;if(total>1024)return;raw+=decoder.decode(chunk.value,{stream:true});}
+  raw+=decoder.decode();const v=JSON.parse(raw);
+  if(!v||typeof v!=="object"||Array.isArray(v)||Object.keys(v).length!==1||typeof v.code!=="string"||!Object.hasOwn(resumeBlockStatus,v.code))return;
+  const code=v.code as ResumeBlockCode;return resumeBlockStatus[code]===response.status?code:undefined;
+ }catch{return;}finally{await reader.cancel().catch(()=>{});}
 }
 const invalid = (): never => { throw new InteractiveError(0); };
 const required = (v: string) => id(v) ? v : invalid();
@@ -93,11 +117,11 @@ async function consumeReplayStream(response: Response, after: number, onPage: (p
 export function interactiveClient(session: string, team: string, fetcher: typeof fetch = fetch) {
   const root = `/interactive/sessions/${required(session)}`;
   const base = (execution: string) => `${root}/executions/${required(execution)}`;
-  const request = async (path: string, signal: AbortSignal, payload?: object): Promise<any> => {
+  const request = async (path: string, signal: AbortSignal, payload?: object,resumeError=false): Promise<any> => {
     const headers: Record<string, string> = { Accept: "application/json", "X-Delegrove-Team": required(team) };
     if (payload) headers["Content-Type"] = "application/json";
     const response = await fetcher(path, { method: payload ? "POST" : "GET", credentials: "same-origin", redirect: "error", cache: "no-store", headers, signal, ...(payload ? {body: JSON.stringify(payload)} : {}) });
-    if (!response.ok) throw new InteractiveError(response.status);
+    if (!response.ok) throw new InteractiveError(response.status,resumeError?await readResumeBlock(response):undefined);
     if (!response.headers.get("Content-Type")?.startsWith("application/json") || !response.body) invalid();
     const reader = response.body!.getReader();
     let total = 0;
@@ -169,7 +193,7 @@ export function interactiveClient(session: string, team: string, fetcher: typeof
       if (!object(v) || v.id!==command || v.state!=="requested") invalid();
     },
     async resume(execution: string, command: string, signal: AbortSignal): Promise<string> {
-      const v = await request(base(execution)+"/resume",signal,{id:required(command)});
+      const v = await request(base(execution)+"/resume",signal,{id:required(command)},true);
       return object(v) && v.id===command && v.state==="queued" && id(v.executionId) && v.executionId!==execution ? v.executionId : invalid();
     },
     async finish(execution: string, readyId: string, command: string, signal: AbortSignal): Promise<Finish> {

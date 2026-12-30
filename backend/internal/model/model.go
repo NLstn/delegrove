@@ -12,10 +12,12 @@ const (
 	Running   = "running"
 	Succeeded = "succeeded"
 	// Suspended is reserved for an independently stopped, collected and reclaimed interactive execution.
-	// No installed transition or resume path emits it yet.
+	// A suspended execution remains terminal even when its logical session resumes or is abandoned.
 	Suspended = "suspended"
-	// ResumePending is never claimable; only a future qualified activation may queue it.
-	ResumePending   = "resume_pending"
+	// ResumePending is never claimable; only qualified control admission may queue it.
+	ResumePending = "resume_pending"
+	// A prepared but never admitted successor can be abandoned without rate or compute charge.
+	ResumeAbandoned = "resume_abandoned"
 	Failed          = "failed"
 	CancelRequested = "cancel_requested"
 	Cancelled       = "cancelled"

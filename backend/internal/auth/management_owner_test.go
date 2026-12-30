@@ -134,6 +134,7 @@ func TestInteractiveOwnerBrowserProxy(t *testing.T) {
 	}
 	var calls atomic.Int64
 	var logoutOnReply atomic.Bool
+	var blockResume atomic.Bool
 	var replayLast, replayFloor atomic.Int64
 	replayLast.Store(1)
 	var holdAfterTwo atomic.Bool
@@ -211,6 +212,12 @@ func TestInteractiveOwnerBrowserProxy(t *testing.T) {
 			p := value.(mw.FinishRequest)
 			result = mw.SuspendAccepted{ID: p.ID, State: "requested"}
 		case mw.ResumePath:
+			if blockResume.Swap(false) {
+				w.WriteHeader(429)
+				raw, _ := json.Marshal(mw.Failure{Code: mw.ResumeQueueFull})
+				_, _ = w.Write(raw)
+				return
+			}
 			p := value.(mw.IDRequest)
 			result = mw.ResumeAccepted{ID: p.ID, ExecutionID: uuid.New(), State: "queued"}
 		case mw.MessagePath:
@@ -314,9 +321,30 @@ func TestInteractiveOwnerBrowserProxy(t *testing.T) {
 	if !strings.Contains(request(alice, "GET", availabilityPath, "", testOrigin, 200).Body.String(), `"canResume":true`) {
 		t.Fatal("restorable suspended discovery missing")
 	}
+	blockResume.Store(true)
+	if !strings.Contains(request(alice, "POST", base+"/resume", resumeBody, testOrigin, 429).Body.String(), mw.ResumeQueueFull) {
+		t.Fatal("safe resume policy reason not forwarded")
+	}
 	if !strings.Contains(request(alice, "POST", base+"/resume", resumeBody, testOrigin, 200).Body.String(), `"state":"queued"`) {
 		t.Fatal("resume not forwarded")
 	}
+	// A never-admitted abandoned pending row is not a newer conversation.
+	// Exact owner may still discover the historical root after cancellation.
+	abandoned := uuid.New()
+	if e = rows.Create(&model.Execution{ID: abandoned, SessionID: session, OwnerID: &aid, TeamID: &team.ID, Status: model.ResumeAbandoned, CreatedAt: time.Now().Add(time.Minute)}).Error; e != nil {
+		t.Fatal(e)
+	}
+	if e = rows.Model(&model.Session{}).Where("id=?", session).Update("status", model.Cancelled).Error; e != nil {
+		t.Fatal(e)
+	}
+	rawAvailability := request(alice, "GET", availabilityPath, "", testOrigin, 200).Body.String()
+	if !strings.Contains(rawAvailability, execution.String()) || strings.Contains(rawAvailability, "canResume") || strings.Contains(rawAvailability, abandoned.String()) {
+		t.Fatal("abandoned unadmitted row hid retained root or exposed resume")
+	}
+	if e = rows.Delete(&model.Execution{}, "id=?", abandoned).Error; e != nil {
+		t.Fatal(e)
+	}
+
 	if e = rows.Model(&model.Session{}).Where("id=?", session).Update("status", model.Running).Error; e != nil {
 		t.Fatal(e)
 	}
