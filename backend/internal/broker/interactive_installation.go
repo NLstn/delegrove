@@ -5,10 +5,14 @@ import (
 	"crypto/ecdsa"
 	"crypto/tls"
 	"crypto/x509"
+	"net"
 	"net/http"
+	"strconv"
+	"time"
 
 	"github.com/nlstn/delegrove/backend/internal/artifact"
 	"github.com/nlstn/delegrove/backend/internal/interactive"
+	mw "github.com/nlstn/delegrove/backend/internal/managementwire"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	"github.com/nlstn/delegrove/backend/internal/runtimegrant"
 )
@@ -24,6 +28,16 @@ type PrivateInteractiveInstallation struct {
 	ResultKeys                               artifact.ResultKeyring
 	ModelConnection                          string
 	TransferParent                           string
+	OwnerManagement                          *PrivateOwnerManagement
+}
+
+// PrivateOwnerManagement is an optional additional independently authenticated
+// listener. It is never mounted on existing runtime, transfer or controller
+// sockets, and requires the narrowly granted login projection role.
+type PrivateOwnerManagement struct {
+	Listener     PrivateListener
+	ClientCA     *x509.Certificate
+	DatabaseRole string
 }
 type PrivateListener struct {
 	Address string
@@ -42,6 +56,18 @@ func NewPrivateInteractiveServers(s WorkspaceControlServices, o PrivateInteracti
 	// A reissued certificate sharing an existing signing key is not a
 	// separate authority. Server leaf keys cannot be client CA keys either.
 	clientCAs := []*x509.Certificate{s.ControllerCA, o.PhaseCA, o.LegacyWorkloadCA, o.InteractiveCA}
+	listeners := []PrivateListener{o.Controller, o.Transfer, o.Runtime}
+	if m := o.OwnerManagement; m != nil {
+		for _, listener := range listeners {
+			_, port, e := net.SplitHostPort(listener.Address)
+			_, managementPort, me := net.SplitHostPort(m.Listener.Address)
+			if e != nil || me != nil || port == managementPort {
+				return nil, ErrInvalid
+			}
+		}
+		clientCAs = append(clientCAs, m.ClientCA)
+		listeners = append(listeners, m.Listener)
+	}
 	seen := map[string]bool{}
 	for _, issuer := range clientCAs {
 		if issuer == nil || len(issuer.Raw) == 0 {
@@ -53,7 +79,7 @@ func NewPrivateInteractiveServers(s WorkspaceControlServices, o PrivateInteracti
 		}
 		seen[string(parsed.RawSubjectPublicKeyInfo)] = true
 	}
-	for _, listener := range []PrivateListener{o.Controller, o.Transfer, o.Runtime} {
+	for _, listener := range listeners {
 		if len(listener.TLS.Certificate) == 0 || listener.TLS.PrivateKey == nil {
 			return nil, ErrInvalid
 		}
@@ -122,5 +148,25 @@ func NewPrivateInteractiveServers(s WorkspaceControlServices, o PrivateInteracti
 	if e != nil {
 		return nil, e
 	}
-	return []*http.Server{c, t, r}, nil
+	servers := []*http.Server{c, t, r}
+	if m := o.OwnerManagement; m != nil {
+		v, e := mw.NewVerifier(s.Binding, m.ClientCA, s.ControllerCA, o.LegacyWorkloadCA, o.PhaseCA, o.InteractiveCA)
+		if e != nil {
+			return nil, ErrInvalid
+		}
+		h, e := s.Broker.newManagementOwnerHandler(m.DatabaseRole, v, o.RuntimeKeys, eventKeys)
+		if e != nil {
+			return nil, e
+		}
+		host, port, e := net.SplitHostPort(m.Listener.Address)
+		n, pe := strconv.Atoi(port)
+		ip := net.ParseIP(host)
+		if e != nil || pe != nil || ip == nil || (!ip.IsPrivate() && !ip.IsLoopback()) || n < 1 || n > 65535 || m.Listener.Address != net.JoinHostPort(ip.String(), strconv.Itoa(n)) {
+			return nil, ErrInvalid
+		}
+		roots := x509.NewCertPool()
+		roots.AddCert(m.ClientCA)
+		servers = append(servers, &http.Server{Addr: m.Listener.Address, Handler: h, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{m.Listener.TLS}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots}, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: privateManagementRequestTime + 10*time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10})
+	}
+	return servers, nil
 }
