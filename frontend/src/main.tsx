@@ -12,6 +12,7 @@ import {
 import { PreviewDetails } from "./profile-editor";
 import { SignInGate } from "./sign-in";
 import { SessionResult } from "./session-result";
+import { SessionInteractive } from "./session-interactive";
 import "./style.css";
 
 const label = (s: string) => s.replaceAll("_", " ");
@@ -367,6 +368,7 @@ function App({ team }: { team?: string }) {
               shown.map((s) => (
                 <button
                   key={s.ID}
+                  data-session-id={s.ID}
                   className={"session " + (selected === s.ID ? "selected" : "")}
                   onClick={() => setSelected(s.ID)}
                 >
@@ -507,6 +509,9 @@ function App({ team }: { team?: string }) {
                     </>
                   )}
                 </div>
+                {team && current.ExecutionAdapter === "kubernetes-workspace" && (
+                  <SessionInteractive key={team + ":" + current.ID} session={current.ID} team={team} status={current.Status} />
+                )}
                 {team && current.ExecutionAdapter === "kubernetes-workspace" && current.Status === "succeeded" && (
                   <SessionResult key={team + ":" + current.ID} session={current.ID} team={team} />
                 )}
