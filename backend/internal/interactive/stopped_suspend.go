@@ -132,11 +132,24 @@ func (k *Keyring) VerifyRetainedSuspendForLiveImportInTransaction(tx *gorm.DB, g
 	return k.verifyStoppedSuspend(tx, guard, canaries, 4, Scope(pin.Binding.Scope), pin, modelPin, visit, reExport)
 }
 
+// VerifyRetainedSuspendForInitializedSuccessorInTransaction is distinct
+// from pre-import qualification. It requires the complete exact initialized
+// root and successor history plus the current independently authenticated
+// live grant. It never visits or releases the native plaintext and cannot
+// admit new activity. The short import deadline is still enforced here.
+func (k *Keyring) VerifyRetainedSuspendForInitializedSuccessorInTransaction(tx *gorm.DB, guard StoppedSuspendGuard, pin runtimegrant.RuntimeGrantPin, modelPin model.InteractiveModelPin, canaries [][]byte) (StoppedSuspendEvidence, error) {
+	if !pin.Valid() || !modelPin.Valid() {
+		return StoppedSuspendEvidence{}, ErrDenied
+	}
+	return k.verifyStoppedSuspend(tx, guard, canaries, 5, Scope(pin.Binding.Scope), pin, modelPin, nil, nil)
+}
+
 func (k *Keyring) verifyStoppedSuspend(tx *gorm.DB, guard StoppedSuspendGuard, canaries [][]byte, mode int, successor Scope, livePin runtimegrant.RuntimeGrantPin, liveModel model.InteractiveModelPin, visit RetainedNativeExportVisitor, imported []byte) (StoppedSuspendEvidence, error) {
 	retained := mode >= 2
 	reclaimed := mode >= 1
-	forSuccessor := mode == 3 || mode == 4
-	liveSuccessor := mode == 4
+	forSuccessor := mode == 3 || mode == 4 || mode == 5
+	liveSuccessor := mode == 4 || mode == 5
+	initialized := mode == 5
 	var out StoppedSuspendEvidence
 	if tx == nil || k == nil || guard == nil || len(canaries) == 0 {
 		return out, ErrDenied
@@ -190,9 +203,22 @@ func (k *Keyring) verifyStoppedSuspend(tx *gorm.DB, guard StoppedSuspendGuard, c
 		} else if tx.Model(&model.InteractiveRuntimeGrant{}).Where("execution_id = ?", successor.ExecutionID).Count(&n).Error != nil || n != 0 {
 			return out, ErrDenied
 		}
-		for _, table := range []any{&model.InteractiveCommand{}, &model.InteractiveEvent{}, &model.InteractivePermission{}, &model.InteractiveNativeSession{}, &model.InferenceAttempt{}} {
-			if tx.Model(table).Where("execution_id = ?", successor.ExecutionID).Count(&n).Error != nil || n != 0 {
+		if initialized {
+			var delivery model.InteractiveResumeDelivery
+			var sent model.InteractiveResumeDeliverySent
+			var imported model.InteractiveResumeImportProof
+			if tx.Take(&delivery, "execution_id = ?", successor.ExecutionID).Error != nil || tx.Take(&sent, "execution_id = ?", successor.ExecutionID).Error != nil || tx.Take(&imported, "execution_id = ?", successor.ExecutionID).Error != nil {
 				return out, ErrDenied
+			}
+			init, err := k.InspectNativeResumeInitializationInTransaction(tx, delivery, sent, imported, livePin, liveModel)
+			if err != nil || init.ExecutionID != successor.ExecutionID || init.PredecessorExecutionID != s.Scope.ExecutionID || init.SessionID != s.Scope.SessionID {
+				return out, ErrDenied
+			}
+		} else {
+			for _, table := range []any{&model.InteractiveCommand{}, &model.InteractiveEvent{}, &model.InteractivePermission{}, &model.InteractiveNativeSession{}, &model.InferenceAttempt{}} {
+				if tx.Model(table).Where("execution_id = ?", successor.ExecutionID).Count(&n).Error != nil || n != 0 {
+					return out, ErrDenied
+				}
 			}
 		}
 	}
@@ -270,7 +296,16 @@ func (k *Keyring) verifyStoppedSuspend(tx *gorm.DB, guard StoppedSuspendGuard, c
 		!k.verifySuspend(intent, grant.ModelPin()) || stop.CapturedMillis < intent.ReservedMillis || stop.CapturedMillis >= intent.CaptureByMillis || stop.StopByMillis > intent.CaptureByMillis {
 		return out, ErrConflict
 	}
-	c, e := scopedCursor(tx, s.Scope, false)
+	var c model.InteractiveCursor
+	if initialized {
+		// The separate inspector above validated the exact two immutable
+		// cursors and successor binding. Read only the old root here so
+		// full predecessor proof remains unchanged and ordinary lookup
+		// still denies a session with multiple segments.
+		e = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Take(&c, "session_id = ? AND execution_id = ? AND owner_id = ? AND team_id = ? AND fence = ? AND ordinal = 1", s.Scope.SessionID, s.Scope.ExecutionID, s.Scope.OwnerID, s.Scope.TeamID, s.Scope.Fence).Error
+	} else {
+		c, e = scopedCursor(tx, s.Scope, false)
+	}
 	if e != nil || c.ExecutionID == nil || *c.ExecutionID != s.Scope.ExecutionID || c.LastCommandSequence != intent.CommandSequence || c.LastSequence != intent.EventSequence {
 		return out, ErrConflict
 	}

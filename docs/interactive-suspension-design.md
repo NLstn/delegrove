@@ -629,3 +629,66 @@ verification using a synthetic previously qualified checkpoint; wrong
 identity/footer/result, upstream revocation, tampered proof, duplicate
 ACK and interrupted transfer are denied. Installed resume-aware
 dispatch and history activation remain gated.
+
+### Atomic successor history initialization (private, not installed)
+
+After a positively verified native import, private control can initialize
+exactly one successor cursor and its encrypted native binding in a
+single locked transaction. It rechecks current upstream source access,
+the exact live restore grant, retained stopped predecessor and signed
+delivery/import lineage. The successor starts at the predecessor's exact
+event and command high-water marks; its replay floor starts there too.
+The original cursor, retention and history remain unchanged. The new
+binding uses the imported runtime identity and idle anchor, sealed
+against the successor scope and grant, and the delivery ID as its
+creation identity. No initial message, permission, event or inference
+is admitted. Failed writes roll back both records together.
+
+The independent initialization inspector accepts only the exact root and
+successor cursors, matching signed import proof and encrypted binding,
+with no successor activity. Ordinary single-segment replay, native
+lookup and initial-message admission still fail closed. A separate
+post-initialization source and lineage guard, segmented replay and
+restore-aware runtime admission are required before installing this
+operation or enabling live resume.
+
+### Post-initialization source qualification (private, not installed)
+
+Separate read-only control qualification freshly checks the new
+workload certificate, exact bearer and live restore grant, current
+upstream repository access, exact source handoff, old suspended and
+reclaimed native/workspace proof, and the complete initialized
+successor history. It verifies the old root explicitly only after the
+two-segment inspector succeeds; ordinary single-segment lookup and
+pre-import qualification remain fail-closed. It neither visits native
+plaintext nor admits commands, model requests or permissions. The
+short import deadline remains mandatory at this pre-activation step.
+A later durable activation witness and activity-aware guards must
+establish ongoing authority without extending that import deadline
+or resetting existing event and command sequence numbers.
+
+### Timely private activation witness (managed schema revision 26)
+
+Private control can now persist a single, immutable positive witness for
+the exact initialized successor. It independently rechecks source access
+and the current workload leaf, bearer, restore grant, model pin and
+historical source/checkpoint before recording the witness in the locked
+transaction, while the short import acknowledgement deadline is still
+live. It repeats source and local checks before reporting success.
+The witness binds the exact signed import and resume intent, initial
+native payload tag and immutable creation/retention, predecessor,
+successor and both sequence origins to the original full grant and model
+pin using a distinct keyed tag. No native runtime identifiers, raw
+history, access credentials or reusable capability are stored.
+
+A subsequent private read can prove that activation was timely even
+after the original short ACK deadline, but only with the exact current
+live persisted grant, owner/team access epoch and native binding.
+Import and transfer deadlines are never extended. An expired original
+history or grant, inconsistent persisted evidence, or invalidated access
+fails closed. This proof is insufficient to admit activity: a separate
+ongoing source and activity-aware segment guard remains mandatory.
+No new route, runtime admission, model request, command or permission
+is enabled by this step. The migration preserves all prior evidence and
+does not invent activation witnesses. Trusted control may only insert
+and read the table; management, workers and PUBLIC remain denied.

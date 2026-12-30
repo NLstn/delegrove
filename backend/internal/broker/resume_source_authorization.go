@@ -47,12 +47,12 @@ func (b *Broker) resumeSourceLocked(tx *gorm.DB, ref SourceStageRef, keys *resum
 // or its positive completed handoff. This common predecessor check has
 // no independent workload authentication or receipt minting authority.
 func (b *Broker) qualifyResumePredecessorLocked(tx *gorm.DB, destination sourceAuthorization, keys *resumeStageKeys, sourceToken string) (resumeSourceQualification, error) {
-	return b.qualifyResumePredecessorWithRuntimeLocked(tx, destination, keys, sourceToken, nil, nil, nil)
+	return b.qualifyResumePredecessorWithRuntimeLocked(tx, destination, keys, sourceToken, nil, nil, nil, false)
 }
-func (b *Broker) qualifyResumePredecessorWithRuntimeLocked(tx *gorm.DB, destination sourceAuthorization, keys *resumeStageKeys, sourceToken string, live *workspace.InteractiveRuntimeAuthorization, visit interactive.RetainedNativeExportVisitor, imported []byte) (resumeSourceQualification, error) {
+func (b *Broker) qualifyResumePredecessorWithRuntimeLocked(tx *gorm.DB, destination sourceAuthorization, keys *resumeStageKeys, sourceToken string, live *workspace.InteractiveRuntimeAuthorization, visit interactive.RetainedNativeExportVisitor, imported []byte, initialized bool) (resumeSourceQualification, error) {
 
 	var out resumeSourceQualification
-	if b == nil || keys == nil || keys.runtime == nil || keys.native == nil || keys.workspace == nil {
+	if b == nil || keys == nil || keys.runtime == nil || keys.native == nil || keys.workspace == nil || (initialized && (live == nil || visit != nil || imported != nil)) {
 		return out, ErrDenied
 	}
 	ref := destination.ref
@@ -97,7 +97,9 @@ func (b *Broker) qualifyResumePredecessorWithRuntimeLocked(tx *gorm.DB, destinat
 		if interactive.Scope(live.Pin.Binding.Scope) != next {
 			return out, ErrDenied
 		}
-		if imported != nil {
+		if initialized {
+			native, e = keys.native.VerifyRetainedSuspendForInitializedSuccessorInTransaction(tx, func(*gorm.DB) (interactive.NativeScope, error) { return ns, nil }, live.Pin, live.Model, canaries)
+		} else if imported != nil {
 			native, e = keys.native.VerifyRetainedSuspendForLiveImportInTransaction(tx, func(*gorm.DB) (interactive.NativeScope, error) { return ns, nil }, live.Pin, live.Model, canaries, imported, visit)
 		} else if visit == nil {
 			native, e = keys.native.VerifyRetainedSuspendForLiveSuccessorInTransaction(tx, func(*gorm.DB) (interactive.NativeScope, error) { return ns, nil }, live.Pin, live.Model, canaries)
