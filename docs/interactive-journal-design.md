@@ -1,7 +1,9 @@
 # Private interactive journal design
 
 Status: cryptographic envelope and transactional journal are private
-primitives. Managed schema revision 9 adds an explicit owner finish
+primitives. Managed schema revision 10 adds a narrow private login projection
+for a future independently authenticated owner management service; the
+opaque browser cookie and digest are never shared. Revision 9 adds an explicit owner finish
 receipt; revision 8 pins the original model connection
 generation; revision 7 adds encrypted native session
 creation intent/checkpoint to the revision 6 mode and runtime grant,
