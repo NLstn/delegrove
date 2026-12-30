@@ -53,6 +53,10 @@ func (a account) username() string { return "system:serviceaccount:" + a.Namespa
 
 type listenerConfig struct{ Address, Origin, CertificateFile, KeyFile, CAFile string }
 
+type ownerManagementConfig struct {
+	Listener     listenerConfig
+	ClientCAFile string
+}
 type config struct {
 	ExpectedBinding                                                              string
 	Sandbox                                                                      kube.Policy
@@ -75,6 +79,7 @@ type config struct {
 	ResultKeyringFile, TransferParent                                            string
 	WorkspaceTextCatalogDir                                                      string
 	InteractiveCAFile, InteractiveKeyFile, InteractiveRuntimeKeyringFile         string
+	OwnerManagement                                                              *ownerManagementConfig
 }
 
 func boundedFile(path string, limit int64, secret bool) ([]byte, error) {
@@ -195,6 +200,34 @@ func (c config) validate() error {
 			return invalid
 		}
 		required = append(required, c.WorkloadKeyFile)
+	}
+
+	if m := c.OwnerManagement; m != nil {
+		if c.RuntimeImages.RunMode != env.WorkspaceInteractiveV1 || !privateAddress(m.Listener.Address) {
+			return invalid
+		}
+		origin, e := privateOrigin(m.Listener.Origin, true)
+		if e != nil {
+			return invalid
+		}
+		_, port, _ := net.SplitHostPort(m.Listener.Address)
+		for _, l := range []listenerConfig{c.Controller, c.Transfer, c.Inference} {
+			_, p, _ := net.SplitHostPort(l.Address)
+			if p == port {
+				return invalid
+			}
+			u, e := privateOrigin(l.Origin, true)
+			if e != nil || u.Port() == origin.Port() {
+				return invalid
+			}
+		}
+		for _, r := range c.Sandbox.Routes {
+			p := strconv.Itoa(int(r.Port))
+			if p == port || p == origin.Port() {
+				return invalid
+			}
+		}
+		required = append(required, m.ClientCAFile, m.Listener.CertificateFile, m.Listener.KeyFile, m.Listener.CAFile)
 	}
 
 	seen := map[string]bool{}
@@ -356,6 +389,8 @@ type startup struct {
 	interactiveCA                            *x509.Certificate
 	interactiveKey                           *ecdsa.PrivateKey
 	runtimeKeys                              *runtimegrant.RuntimeCapabilityKeyring
+	ownerManagementCA                        *x509.Certificate
+	ownerManagementTLS                       tls.Certificate
 }
 
 func (s *startup) clearKeys() {
@@ -464,8 +499,8 @@ func (c config) load() (out startup, err error) {
 	if e != nil {
 		return out, e
 	}
-	var controllerLeaf, transferLeaf, inferenceLeaf *x509.Certificate
-	var controllerRoots, transferRoots, inferenceRoots []*x509.Certificate
+	var controllerLeaf, transferLeaf, inferenceLeaf, ownerManagementLeaf *x509.Certificate
+	var controllerRoots, transferRoots, inferenceRoots, ownerManagementRoots []*x509.Certificate
 	out.controllerTLS, controllerLeaf, controllerRoots, e = readServer(c.Controller)
 	if e != nil {
 		return out, e
@@ -482,9 +517,23 @@ func (c config) load() (out startup, err error) {
 	if out.interactiveCA != nil {
 		clientCAs = append(clientCAs, out.interactiveCA)
 	}
+	serverLeaves := []*x509.Certificate{controllerLeaf, transferLeaf, inferenceLeaf}
+	if c.OwnerManagement != nil {
+		out.ownerManagementCA, e = readIssuer(c.OwnerManagement.ClientCAFile)
+		if e != nil {
+			return out, e
+		}
+		out.ownerManagementTLS, ownerManagementLeaf, ownerManagementRoots, e = readServer(c.OwnerManagement.Listener)
+		if e != nil {
+			return out, e
+		}
+		clientCAs = append(clientCAs, out.ownerManagementCA)
+		serverLeaves = append(serverLeaves, ownerManagementLeaf)
+	}
+
 	// Comparing public keys also rejects differently issued certs with one reused
 	// key. Separate client CAs and all server keys are mandatory.
-	for _, leaf := range []*x509.Certificate{controllerLeaf, transferLeaf, inferenceLeaf} {
+	for _, leaf := range serverLeaves {
 		for _, issuer := range clientCAs {
 			if leaf.CheckSignatureFrom(issuer) == nil {
 				return out, invalid
@@ -495,7 +544,7 @@ func (c config) load() (out startup, err error) {
 	if e != nil {
 		return out, e
 	}
-	for _, root := range append(append(append(controllerRoots, transferRoots...), inferenceRoots...), runnerRoots...) {
+	for _, root := range append(append(append(append(controllerRoots, transferRoots...), inferenceRoots...), ownerManagementRoots...), runnerRoots...) {
 		for _, issuer := range clientCAs {
 			a, _ := x509.MarshalPKIXPublicKey(root.PublicKey)
 			b, _ := x509.MarshalPKIXPublicKey(issuer.PublicKey)
@@ -506,7 +555,7 @@ func (c config) load() (out startup, err error) {
 	}
 
 	pub := map[string]bool{}
-	for _, leaf := range append(append([]*x509.Certificate(nil), clientCAs...), controllerLeaf, transferLeaf, inferenceLeaf) {
+	for _, leaf := range append(append([]*x509.Certificate(nil), clientCAs...), serverLeaves...) {
 		der, e := x509.MarshalPKIXPublicKey(leaf.PublicKey)
 		if e != nil || pub[string(der)] {
 			return out, invalid
