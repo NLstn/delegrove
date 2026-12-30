@@ -30,7 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-func testResumeSourceDestination(t *testing.T, b *Broker, admin *gorm.DB, authority *workspace.PhaseAuthority, ca workloadCA, keys *runtimegrant.RuntimeCapabilityKeyring, nativeKeys *interactive.Keyring, cipher *artifact.WorkspaceCheckpointCipher, f *githubBrokerFixture, old workspace.Ref, successor uuid.UUID, intentTag string, modelPin model.InteractiveModelPin, foreignLeaf tls.Certificate) {
+func testResumeSourceDestination(t *testing.T, b *Broker, admin *gorm.DB, authority *workspace.PhaseAuthority, ca workloadCA, keys *runtimegrant.RuntimeCapabilityKeyring, nativeKeys *interactive.Keyring, cipher *artifact.WorkspaceCheckpointCipher, f *githubBrokerFixture, old workspace.Ref, successor uuid.UUID, intentTag string, modelPin model.InteractiveModelPin, foreignLeaf tls.Certificate, interruptTransfer bool) {
 	t.Helper()
 	ctx := t.Context()
 	must := func(e error) {
@@ -394,6 +394,7 @@ func testResumeSourceDestination(t *testing.T, b *Broker, admin *gorm.DB, author
 			t.Fatal("completed stage qualification created new authority")
 		}
 	}
+	testResumeLiveRuntime(t, b, admin, worker, f, newRef, resumeKeys, modelPin, ca, cert, q, interruptTransfer)
 	if entries, e := os.ReadDir(parent); e != nil || len(entries) != 0 {
 		t.Fatal("restore left private staging directory", e)
 	}

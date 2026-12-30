@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -433,7 +434,7 @@ func TestPinnedOpenCodeCheckpointEditContract(t *testing.T) {
 
 	// Synthetic fixed mount restoration in a fresh native runtime. Stop the
 	// old one first, remove and recreate its synthetic source directory,
-	// then import only the opened canonical local file into a fresh HOME.
+	// then import only the opened canonical export into a fresh HOME.
 	runtime.stop()
 	if e = os.RemoveAll(work); e != nil {
 		t.Fatal(e)
@@ -462,27 +463,77 @@ func TestPinnedOpenCodeCheckpointEditContract(t *testing.T) {
 		t.Fatal("fresh restored native runtime failed", e)
 	}
 	defer resumed.stop()
-	restore, e := newPrivateNativeRestore(resumed.client, resumeBytes, resumeDigest, mount)
+	// A disposable control fixture sends the actual previously qualified
+	// canonical export in the same private wire frame as the broker.
+	// The local bridge must import and return the actual pinned native
+	// re-export, not merely echo the received bytes. The real broker
+	// mTLS/DB sender and ACK proof are tested independently.
+	checksum := sha256.Sum256(opened)
+	resumeBearer := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{22}, 32))
+	header := wire.NativeResumeHeader{Binding: resumeBinding, InputDigest: resumeDigest, DeliveryID: uuid.New(), DeliveryTag: strings.Repeat("a", 64), RuntimeID: native.id, Anchor: anchor, ExportSHA256: hex.EncodeToString(checksum[:]), ExportBytes: int64(len(opened)), ExpiresMillis: time.Now().Add(20 * time.Second).UnixMilli()}
+	footer := wire.NativeResumeFooter{ConfirmByMillis: header.ExpiresMillis + 20000, SentTag: strings.Repeat("d", 64)}
+	prefix, _, frameLength, e := wire.EncodeNativeResumePrefix(header)
 	if e != nil {
 		t.Fatal(e)
 	}
-	checksum := sha256.Sum256(opened)
-	payload := nativeRestorePayload{Binding: resumeBinding, RuntimeID: native.id, Anchor: anchor, ExportSHA256: hex.EncodeToString(checksum[:]), Export: opened}
-	reExport, e := restore.importOnce(ctx, payload)
-	if e != nil || calls.Load() != 3 {
-		t.Fatal("direct native import or re-export triggered inference or failed", e)
+	defer clear(prefix)
+	finalFooter, e := wire.EncodeNativeResumeFooter(header, footer)
+	if e != nil {
+		t.Fatal(e)
 	}
-	defer clear(reExport)
-	if duplicate, e := restore.importOnce(ctx, payload); e == nil || len(duplicate) != 0 {
+	defer clear(finalFooter)
+	var wireCalls, acks atomic.Int32
+	resumeControl := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.Header.Get("Authorization") != "Bearer "+resumeBearer {
+			w.WriteHeader(401)
+			return
+		}
+		switch r.URL.Path {
+		case wire.NativeResumeTransferPath:
+			var request wire.Empty
+			if wire.DecodeCanonical(r.Body, &request) != nil || wireCalls.Add(1) != 1 {
+				w.WriteHeader(403)
+				return
+			}
+			w.Header().Set("Content-Type", wire.NativeResumeMediaType)
+			w.Header().Set("Content-Length", strconv.FormatInt(frameLength, 10))
+			w.Write(prefix)
+			w.Write(opened)
+			w.Write(finalFooter)
+		case wire.NativeResumeAckPath:
+			var ack wire.NativeResumeAck
+			defer clear(ack.ReExport)
+			if wire.DecodeNativeResumeAckCanonical(r.Body, &ack) != nil || ack.Header != header || ack.Footer != footer || !keys.VerifyRestoredNativeCheckpoint(record, ack.ReExport, expected, time.Now(), canaries) || calls.Load() != 3 || acks.Add(1) != 1 {
+				t.Error("actual native import acknowledgement did not match previous checkpoint")
+				w.WriteHeader(403)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			response, _ := json.Marshal(wire.NativeResumeAckReceipt{DeliveryID: header.DeliveryID, ImportTag: strings.Repeat("e", 64), ImportedMillis: time.Now().UnixMilli()})
+			w.Write(response)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer resumeControl.Close()
+	resumeRoots := x509.NewCertPool()
+	resumeRoots.AddCert(resumeControl.Certificate())
+	resumeClient, e := wire.NewClient(resumeControl.URL, resumeRoots, resumeControl.TLS.Certificates[0], resumeBearer)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer resumeClient.Close()
+	imported, e := runPrivateNativeResumeImport(ctx, resumeClient, resumed.client, resumeBytes, resumeDigest, mount)
+	if e != nil || imported.DeliveryID != header.DeliveryID || calls.Load() != 3 || wireCalls.Load() != 1 || acks.Load() != 1 {
+		t.Fatal("actual native import and private acknowledgement failed or triggered inference", e)
+	}
+	if _, e = runPrivateNativeResumeImport(ctx, resumeClient, resumed.client, resumeBytes, resumeDigest, mount); e == nil {
 		t.Fatal("native import replay accepted")
 	}
 	freshNative := &openCodeServerSession{client: resumed.client, id: native.id}
 	snapshot, e := freshNative.recentMessages(ctx)
 	if e != nil || len(snapshot) == 0 || snapshot[0].id != anchor || snapshot[0].kind != "idle" || snapshot[0].outcome != "succeeded" {
 		t.Fatal("restored native idle anchor differed", e)
-	}
-	if !keys.VerifyRestoredNativeCheckpoint(record, reExport, expected, time.Now(), canaries) {
-		t.Fatal("restored native export differed from exact qualified payload")
 	}
 	// Only now admit a new synthetic prompt. The model must receive the old
 	// conversation as context, not re-execute a previous tool or command.

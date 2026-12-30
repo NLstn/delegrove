@@ -42,7 +42,7 @@ GRANT SELECT, INSERT, DELETE, UPDATE (ready_id, request_id, state, native_revisi
 -- Immutable nonsecret positive finish proof, never authored by the worker.
 GRANT SELECT, INSERT ON interactive_finish_proofs TO delegrove_workspace_control;
 GRANT SELECT, INSERT ON interactive_suspend_intents TO delegrove_workspace_control;
-GRANT SELECT, INSERT ON interactive_resume_intents TO delegrove_workspace_control;
+GRANT SELECT, INSERT ON interactive_resume_intents, interactive_resume_deliveries, interactive_resume_delivery_sents, interactive_resume_import_proofs TO delegrove_workspace_control;
 GRANT EXECUTE ON FUNCTION prepare_interactive_resume_execution(uuid,uuid,text) TO delegrove_workspace_control;
 GRANT SELECT, INSERT ON interactive_suspend_stop_proofs TO delegrove_workspace_control;
 GRANT SELECT, INSERT ON interactive_native_checkpoints TO delegrove_workspace_control;

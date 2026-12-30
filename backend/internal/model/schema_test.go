@@ -658,6 +658,85 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	if e := db.Take(&stage, "execution_id = ?", oldStage.ExecutionID).Error; e != nil || stage.GitTree != oldStage.GitTree || stage.WireSHA256 != oldStage.WireSHA256 || stage.Files != oldStage.Files || stage.ContentBytes != oldStage.ContentBytes || stage.StageID != oldStage.StageID || stage.ResumePredecessorExecutionID != nil || stage.ResumeCheckpointID != nil || stage.ResumeIntentTag != "" || stage.RestoredGitTree != "" || stage.RestoredWireSHA256 != "" || stage.RestoredFiles != 0 || stage.RestoredContentBytes != 0 {
 		t.Fatal("migration changed original source proof or manufactured restore lineage", e)
 	}
+	// Revision 22 -> 23 adds only the immutable delivery reservation
+	// table: no historical execution gains a spent or positive receipt.
+	if e := db.Exec("DROP TABLE interactive_resume_deliveries").Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=22 WHERE id=1").Error; e != nil || RequireManagedSchema(db) == nil {
+		t.Fatal("old schema accepted without delivery reservation table", e)
+	}
+	for range 2 {
+		if e := MigrateManaged(db); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var deliveries int64
+	if e := db.Model(&InteractiveResumeDelivery{}).Count(&deliveries).Error; e != nil || deliveries != 0 {
+		t.Fatal("migration manufactured native delivery", e)
+	}
+	var publicDelivery bool
+	if e := db.Raw("SELECT has_any_column_privilege(?, 'interactive_resume_deliveries', 'SELECT,INSERT,UPDATE,REFERENCES')", reader).Scan(&publicDelivery).Error; e != nil || publicDelivery {
+		t.Fatal("native delivery exposed through PUBLIC", e)
+	}
+	// Revision 23 -> 24 adds the positive sender witness, not a
+	// fabricated receipt. An already-spent reservation is preserved.
+	spent := InteractiveResumeDelivery{ExecutionID: ID(), SessionID: ID(), OwnerID: scope.Owner, TeamID: scope.Team, Fence: 1, PredecessorExecutionID: ID(), CheckpointID: ID(), GrantGeneration: ID(), DeliveryID: ID(), IntentTag: strings.Repeat("a", 64), NativeContentTag: strings.Repeat("b", 64), InputDigest: strings.Repeat("c", 64), StageDigest: strings.Repeat("d", 64), WireSHA256: strings.Repeat("e", 64), WireBytes: 42, KeyID: "fixture", ReservedMillis: now.UnixMilli(), ExpiresMillis: now.Add(time.Second).UnixMilli(), DeliveryTag: strings.Repeat("f", 64)}
+	if e := db.Create(&spent).Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("DROP TABLE interactive_resume_delivery_sents").Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=23 WHERE id=1").Error; e != nil || RequireManagedSchema(db) == nil {
+		t.Fatal("old schema accepted without sent proof", e)
+	}
+	for range 2 {
+		if e := MigrateManaged(db); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var preserved InteractiveResumeDelivery
+	if e := db.Take(&preserved, "execution_id = ?", spent.ExecutionID).Error; e != nil || preserved != spent {
+		t.Fatal("spent reservation changed during migration", e)
+	}
+	var senders int64
+	if e := db.Model(&InteractiveResumeDeliverySent{}).Count(&senders).Error; e != nil || senders != 0 {
+		t.Fatal("migration manufactured sender evidence", e)
+	}
+	var publicSent bool
+	if e := db.Raw("SELECT has_any_column_privilege(?, 'interactive_resume_delivery_sents', 'SELECT,INSERT,UPDATE,REFERENCES')", reader).Scan(&publicSent).Error; e != nil || publicSent {
+		t.Fatal("sender evidence exposed through PUBLIC", e)
+	}
+	// Revision 24 -> 25 leaves spent and sent evidence unchanged and
+	// cannot invent a native import proof for any earlier execution.
+	witness := InteractiveResumeDeliverySent{ExecutionID: spent.ExecutionID, SessionID: spent.SessionID, OwnerID: spent.OwnerID, TeamID: spent.TeamID, Fence: spent.Fence, GrantGeneration: spent.GrantGeneration, CheckpointID: spent.CheckpointID, DeliveryID: spent.DeliveryID, DeliveryTag: spent.DeliveryTag, HeaderSHA256: strings.Repeat("1", 64), KeyID: "fixture", SentMillis: spent.ReservedMillis, ConfirmByMillis: spent.ReservedMillis + 1000, SentTag: strings.Repeat("2", 64)}
+	if e := db.Create(&witness).Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("DROP TABLE interactive_resume_import_proofs").Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=24 WHERE id=1").Error; e != nil || RequireManagedSchema(db) == nil {
+		t.Fatal("old schema accepted without import proof", e)
+	}
+	for range 2 {
+		if e := MigrateManaged(db); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var sentWitness InteractiveResumeDeliverySent
+	if e := db.Take(&sentWitness, "execution_id = ?", spent.ExecutionID).Error; e != nil || sentWitness != witness {
+		t.Fatal("sender evidence changed during migration", e)
+	}
+	var imports int64
+	if e := db.Model(&InteractiveResumeImportProof{}).Count(&imports).Error; e != nil || imports != 0 {
+		t.Fatal("migration manufactured native import proof", e)
+	}
+	var publicImport bool
+	if e := db.Raw("SELECT has_any_column_privilege(?, 'interactive_resume_import_proofs', 'SELECT,INSERT,UPDATE,REFERENCES')", reader).Scan(&publicImport).Error; e != nil || publicImport {
+		t.Fatal("import proof exposed through PUBLIC", e)
+	}
 	if CheckManagedRuntimeRole(db) == nil {
 		t.Fatal("migration owner accepted as runtime")
 	}

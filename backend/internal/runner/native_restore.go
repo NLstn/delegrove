@@ -14,6 +14,7 @@ import (
 
 	"github.com/nlstn/delegrove/backend/internal/environment"
 	"github.com/nlstn/delegrove/backend/internal/interactive"
+	wire "github.com/nlstn/delegrove/backend/internal/interactivewire"
 )
 
 // nativeRestorePayload must come from the separate, authenticated current
@@ -126,4 +127,35 @@ func (r *privateNativeRestore) importOnce(ctx context.Context, p nativeRestorePa
 		return nil, errOpenCodeProtocol
 	}
 	return raw, nil
+}
+
+// runPrivateNativeResumeImport is the distinct reserved bridge path. The
+// installed ordinary bridge still admits only its initial native session.
+// This operation never admits a command or returns raw native history to
+// its caller; it requires a complete transfer, actual local import and
+// independent re-export before acknowledging the exact sender proof.
+func runPrivateNativeResumeImport(ctx context.Context, control *wire.Client, native *openCodeServerClient, rawInput []byte, digest, root string) (wire.NativeResumeAckReceipt, error) {
+	var zero wire.NativeResumeAckReceipt
+	if control == nil {
+		return zero, errWorkspaceInteractive
+	}
+	in, e := environment.DecodeWorkspaceResumeInput(rawInput, digest)
+	if e != nil {
+		return zero, errWorkspaceInteractive
+	}
+	restore, e := newPrivateNativeRestore(native, rawInput, digest, root)
+	if e != nil {
+		return zero, e
+	}
+	transfer, e := control.DownloadNativeResume(ctx, in.Binding, digest)
+	if e != nil {
+		return zero, e
+	}
+	defer transfer.Clear()
+	reExport, e := restore.importOnce(ctx, nativeRestorePayload{Binding: transfer.Header.Binding, RuntimeID: transfer.Header.RuntimeID, Anchor: transfer.Header.Anchor, ExportSHA256: transfer.Header.ExportSHA256, Export: transfer.Export})
+	if e != nil {
+		return zero, e
+	}
+	defer clear(reExport)
+	return control.AcknowledgeNativeResume(ctx, wire.NativeResumeAck{Header: transfer.Header, Footer: transfer.Footer, ReExport: reExport})
 }

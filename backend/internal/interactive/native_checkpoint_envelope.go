@@ -136,7 +136,14 @@ func (k *Keyring) VerifyRestoredNativeCheckpoint(r NativeCheckpointRecord, reExp
 		return false
 	}
 	defer clear(stored)
+	return compareRestoredNativeCheckpoint(stored, reExport, x, canaries)
+}
+
+// compareRestoredNativeCheckpoint assumes stored was opened and qualified
+// against the same trusted expectation in the current transaction.
+func compareRestoredNativeCheckpoint(stored, reExport []byte, x NativeCheckpointExpectation, canaries [][]byte) bool {
 	candidate, e := QualifyNativeCheckpoint(reExport, x, canaries)
+
 	if e != nil {
 		return false
 	}

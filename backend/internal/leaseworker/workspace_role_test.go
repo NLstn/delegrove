@@ -123,7 +123,7 @@ func restrictedWorkspaceDB(t *testing.T, admin *gorm.DB, dsn string) *gorm.DB {
 	} {
 		denied(q)
 	}
-	for _, table := range []string{"connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "execution_artifacts", "interactive_cursors", "interactive_segment_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_native_checkpoints", "interactive_suspend_intents", "interactive_resume_intents", "interactive_workspace_checkpoints", "interactive_finishes", "source_stage_receipts", "workspace_capability_grants", "browser_sessions", "management_login_sessions", "credentials"} {
+	for _, table := range []string{"connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "execution_artifacts", "interactive_cursors", "interactive_segment_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_native_checkpoints", "interactive_suspend_intents", "interactive_resume_intents", "interactive_resume_deliveries", "interactive_resume_delivery_sents", "interactive_resume_import_proofs", "interactive_workspace_checkpoints", "interactive_finishes", "source_stage_receipts", "workspace_capability_grants", "browser_sessions", "management_login_sessions", "credentials"} {
 		denied("SELECT 1 FROM " + table + " LIMIT 1")
 		denied("DELETE FROM " + table + " WHERE FALSE")
 		var hasWrite bool
@@ -181,7 +181,7 @@ func TestWorkspaceRoleRejectsAccidentalBroadGrant(t *testing.T) {
 		"SELECT (prompt) ON sessions",
 		"SELECT ON workspace_capability_grants",
 		"SELECT ON interactive_events",
-		"SELECT ON management_login_sessions", "EXECUTE ON FUNCTION prepare_interactive_resume_execution(uuid,uuid,text)", "SELECT ON interactive_resume_intents",
+		"SELECT ON management_login_sessions", "EXECUTE ON FUNCTION prepare_interactive_resume_execution(uuid,uuid,text)", "SELECT ON interactive_resume_intents", "SELECT ON interactive_resume_deliveries", "SELECT ON interactive_resume_delivery_sents", "SELECT ON interactive_resume_import_proofs",
 		"UPDATE (last_sequence) ON interactive_cursors", "UPDATE (last_sequence) ON interactive_segment_cursors",
 		"SELECT ON interactive_commands",
 		"SELECT ON interactive_permissions",

@@ -496,3 +496,136 @@ input, imports directly, rejects duplicate import, and verifies the
 independently re-exported prior history under the original keyed
 checkpoint. Only a new synthetic follow-up after that verification calls
 the model. No real credentials or hosted dispatch are used.
+
+### Live successor pre-import authorization
+
+The private source qualification can now separately check an executing
+successor using its independently authenticated current interactive mTLS
+leaf and exact new bearer. The workspace journal reconstructs the same
+canonical prompt-free input from the completed stage, immutable
+predecessor and current frozen environment, matches its durable pin and
+active phase/secret/lease graph, and verifies the new grant. The retained
+native verifier has a distinct live-successor mode requiring that exact
+new grant, the same authorized model, owner/team/fence, old finalized
+terminal suspension and keyed intent, and no new native session, commands,
+events, permissions or inference attempts. Current upstream source and
+base Git tree are reauthorized outside locks and the full local proof
+is rechecked. The ordinary runtime and inference paths remain denied;
+the starting-stage authorization cannot admit a live successor.
+The local restricted PostgreSQL/mTLS fixture simulates a distinct new
+grant and positive active provider phase using only its disposable schema
+owner, then tests actual distinct leaf/bearer, required observed
+projection, source revocation, model/immutable input integrity, and no
+mixed pre-import history. No new launcher, issuer, native export,
+command, inference or production route is enabled by these checks.
+
+### Private qualified native export candidate
+
+The live-successor verifier can visit the canonical previous native
+checkpoint only after all old retained ciphertext, quiet history,
+watermark, stopped/reclaimed evidence and exact current successor proof
+have passed. The trusted control callback sees only the scoped native ID,
+idle anchor and canonical bytes for that checkpoint; the verifier clears
+its temporary buffer. The candidate copies bounded bytes only under
+that exact current transaction and independently reauthorizes actual
+upstream source before and after opening. It records an integrity digest
+for later framing and explicitly clears its copy on error or release.
+It is intentionally not an HTTP response or delivery authorization:
+durable one-use reservation, bounded authenticated wire and independent
+import acknowledgement remain necessary. The real disposable mTLS/
+PostgreSQL fixture uses the private candidate in-process, checks
+canonical import shape, credential exclusion and explicit zeroing, and
+returns no plaintext to the fixture client. Wrong bearer, revoked source
+and unexpected new native creation all deny opening.
+
+### Immutable spent native delivery reservation (managed schema revision 23)
+
+A separate private control-only reservation now binds the exact new
+execution, fence, grant and restored input/stage to the old keyed intent,
+checkpoint and ciphertext content tag and the canonical bounded wire
+length/digest. It is integrity-tagged under a distinct native delivery
+domain, committed once under current source and live-successor
+qualification, and expires within 30 seconds or earlier retained/grant
+expiry. No native ID, anchor, plaintext, ciphertext or credentials are
+stored. The control role may insert/read but not update or delete these
+rows; management API, workers and PUBLIC have no access. Migration from
+revision 22 creates no historical receipts and maintenance must not erase
+spent reservations. An ambiguous or revoked result never permits another
+reservation. The private candidate is cleared on failure and the same
+durable tag and current proof are checked again before returning the
+control-owned result. This is not yet a transport or import ACK; the
+future wire sender must use the exact one-shot candidate and reserved
+receipt and reauthorize current source throughout delivery.
+
+### One-shot authenticated native transfer (managed schema revision 24)
+
+The private pre-import native transfer endpoint is implemented but not
+mounted by the installed control service. It accepts only the new
+interactive workload's direct pinned mTLS leaf, exact purpose bearer
+and fixed canonical empty request. No owner, session, predecessor,
+checkpoint, path or source is selected by a caller. The current qualified
+candidate is reserved exactly once before any bytes are sent.
+
+The bounded canonical binary frame contains private typed metadata
+(binding, immutable input, native session/anchor, one-use delivery and
+exact export size/digest) followed by the unchanged retained canonical
+export. It is not a JSON/browser response. The sender checks current
+lease, grant, retained native/source and exact reservation before
+each bounded write, with a nonrenewable write deadline. After the whole
+body is handed to the transport and flushed, actual upstream source
+is reauthorized. Only then may the control transaction commit a distinct
+insert-only positive sender witness, bound by a separate keyed tag to
+the exact reservation and canonical header digest. The final fixed
+authenticated footer is withheld until the positive witness commits
+and current authorization is checked again. Revocation, expiry,
+uncertain body/flush/commit, or ambiguous footer produces an incomplete
+frame; the spent reservation is never reset. The receiving private
+client rejects malformed, wrong-input, altered, truncated, oversized,
+missing-footer or trailing data, clears failed plaintext, and never
+automatically retries. A positive sender witness is not receiver
+acknowledgement or authorization to bind history; the later exact
+native re-export and import receipt remain necessary.
+
+Migration from revision 23 preserves existing spent reservations and
+creates no positive sent proof. Control may insert/read but not modify
+or delete sent evidence; management, workers and PUBLIC remain denied.
+
+### Independently verified native import acknowledgement (managed schema revision 25)
+
+The private pre-import ACK endpoint is implemented but not installed.
+Only the exact newly authenticated interactive leaf and bearer can
+acknowledge its complete transfer. The typed bounded canonical request
+contains its exact private header/footer and the independently observed
+native re-export. Control rechecks current source, exact spent reservation,
+positive sender witness and ACK deadline, then opens and fully qualifies
+the retained stopped/reclaimed predecessor and native history in the
+current transaction. The original runtime identifier, idle anchor,
+wire content/size and canonical header are recomputed from that
+checkpoint, not accepted from the request. The observed re-export must
+match every qualified prior message, tool result and field except the
+pinned allowed monotonic import timestamp update. Any altered native
+identity, header/footer, checkpoint, result, model, source or credential
+denies the operation.
+
+Only an immutable distinct keyed import proof is inserted, bound to the
+exact successor grant/fence, sender evidence, old native content and
+observed re-export digest/size. It stores no raw export, native identifiers
+or bearer. Management, workspace workers and PUBLIC remain denied;
+the trusted control role can only insert/read. Migration from revision
+24 preserves spent/sent evidence and invents no import proof. A failed
+or ambiguous ACK is not retried. Fresh upstream and local proof checks
+must still pass before the small private receipt is returned. Import
+proof does not create a native binding, segment cursor, prompt,
+permission or model entitlement.
+
+The separate local bridge helper consumes the authenticated complete
+frame, performs the actual fixed native import and obtains the independent
+re-export before sending an ACK. Real pinned OpenCode 2.2.0 read/write
+fixture exercises this helper with a disposable framed TLS control
+fixture that cryptographically verifies the actual re-export; only a
+new synthetic follow-up afterwards invokes inference. The restricted
+PostgreSQL/mTLS broker fixture exercises the exact sender/ACK history
+verification using a synthetic previously qualified checkpoint; wrong
+identity/footer/result, upstream revocation, tampered proof, duplicate
+ACK and interrupted transfer are denied. Installed resume-aware
+dispatch and history activation remain gated.
