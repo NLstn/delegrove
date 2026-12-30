@@ -142,7 +142,7 @@ export const api = {
         "Status eq 'queued' or Status eq 'running' or Status eq 'cancel_requested'",
       );
     else if (
-      ["queued", "running", "succeeded", "failed", "cancelled"].includes(filter)
+      ["queued", "running", "succeeded", "suspended", "failed", "cancelled"].includes(filter)
     )
       params.set("$filter", `Status eq '${filter}'`);
     return request<Collection<Session>>(

@@ -111,7 +111,7 @@ func restrictedWorkspaceDB(t *testing.T, admin *gorm.DB, dsn string) *gorm.DB {
 		"UPDATE execution_workspaces SET agent_input_digest = '' WHERE FALSE",
 		"UPDATE execution_workspaces SET agent_jira_enabled = TRUE WHERE FALSE",
 		"UPDATE execution_workspaces SET stage_receiver_digest = '' WHERE FALSE",
-		"UPDATE execution_workspaces SET artifact_digest = '' WHERE FALSE",
+		"UPDATE execution_workspaces SET artifact_digest = '' WHERE FALSE", "UPDATE execution_workspaces SET suspend_verified_at=NULL WHERE FALSE", "UPDATE execution_workspaces SET suspend_receipt_tag='' WHERE FALSE",
 		"UPDATE execution_workspaces SET finalized_at = NULL WHERE FALSE",
 		"UPDATE workspace_phases SET credential_digest = '' WHERE FALSE",
 		"UPDATE workspace_phases SET plan_digest = '' WHERE FALSE",
@@ -130,6 +130,13 @@ func restrictedWorkspaceDB(t *testing.T, admin *gorm.DB, dsn string) *gorm.DB {
 		if err := db.Raw("SELECT has_any_column_privilege(current_user, ?, 'INSERT, UPDATE')", table).Scan(&hasWrite).Error; err != nil || hasWrite {
 			t.Fatalf("restricted worker has write access to %s: %v", table, err)
 		}
+	}
+	// The complete-tree receipt contains no ciphertext or source data.
+	if err := db.Exec("SELECT execution_id FROM interactive_workspace_checkpoint_proofs LIMIT 1").Error; err != nil {
+		t.Fatal("collection proof read denied", err)
+	}
+	for _, q := range []string{"INSERT INTO interactive_workspace_checkpoint_proofs(execution_id) SELECT NULL WHERE FALSE", "UPDATE interactive_workspace_checkpoint_proofs SET receipt_tag='' WHERE FALSE", "DELETE FROM interactive_workspace_checkpoint_proofs WHERE FALSE"} {
+		denied(q)
 	}
 	// The coordinator may read only the nonsecret immutable stop proof.
 	if err := db.Exec("SELECT execution_id FROM interactive_suspend_stop_proofs LIMIT 1").Error; err != nil {
@@ -180,12 +187,12 @@ func TestWorkspaceRoleRejectsAccidentalBroadGrant(t *testing.T) {
 		"SELECT ON interactive_permissions",
 		"SELECT ON interactive_runtime_grants",
 		"SELECT ON interactive_native_sessions",
-		"SELECT ON interactive_native_checkpoints", "SELECT ON interactive_suspend_intents", "SELECT ON interactive_workspace_checkpoints", "INSERT ON interactive_suspend_stop_proofs", "UPDATE (stop_tag) ON interactive_suspend_stop_proofs", "DELETE ON interactive_suspend_stop_proofs",
+		"SELECT ON interactive_native_checkpoints", "SELECT ON interactive_suspend_intents", "SELECT ON interactive_workspace_checkpoints", "INSERT ON interactive_workspace_checkpoint_proofs", "UPDATE (receipt_tag) ON interactive_workspace_checkpoint_proofs", "DELETE ON interactive_workspace_checkpoint_proofs", "INSERT ON interactive_suspend_stop_proofs", "UPDATE (stop_tag) ON interactive_suspend_stop_proofs", "DELETE ON interactive_suspend_stop_proofs",
 		"SELECT ON interactive_finishes",
 		"INSERT ON interactive_finish_proofs",
 		"UPDATE (digest) ON interactive_finish_proofs",
 		"SELECT ON mcp_invocations",
-		"UPDATE (artifact_digest) ON execution_workspaces",
+		"UPDATE (artifact_digest) ON execution_workspaces", "UPDATE (suspend_verified_at) ON execution_workspaces", "UPDATE (suspend_receipt_tag) ON execution_workspaces",
 		"UPDATE (agent_jira_enabled) ON execution_workspaces",
 		"UPDATE (agent_run_mode) ON execution_workspaces",
 		"SELECT (message) ON session_events",

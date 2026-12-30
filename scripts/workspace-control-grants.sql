@@ -15,7 +15,7 @@ GRANT SELECT, UPDATE (phase, result, work_started_at, end_reason) ON worker_leas
 -- Pod, stop or cleanup proof column is writable by the control process.
 GRANT SELECT, UPDATE (planned_at) ON external_workloads TO delegrove_workspace_control;
 GRANT SELECT, UPDATE (agent_input_digest, agent_image, agent_model_alias, agent_jira_enabled, agent_run_mode,
- stage_sender_digest, stage_receiver_digest, collector_digest, artifact_id, artifact_digest, aborted_at, finalized_at, updated_at)
+ stage_sender_digest, stage_receiver_digest, collector_digest, artifact_id, artifact_digest, suspend_verified_at, suspend_receipt_tag, aborted_at, finalized_at, updated_at)
  ON execution_workspaces TO delegrove_workspace_control;
 GRANT SELECT, UPDATE (credential_issued_at, credential_expires_at, credential_digest, updated_at) ON workspace_phases TO delegrove_workspace_control;
 GRANT SELECT, INSERT, UPDATE ON workspace_capability_grants, source_stage_receipts, connection_grants,
@@ -40,6 +40,8 @@ GRANT SELECT, INSERT ON interactive_finish_proofs TO delegrove_workspace_control
 GRANT SELECT, INSERT ON interactive_suspend_intents TO delegrove_workspace_control;
 GRANT SELECT, INSERT ON interactive_suspend_stop_proofs TO delegrove_workspace_control;
 GRANT SELECT, INSERT ON interactive_native_checkpoints TO delegrove_workspace_control;
+GRANT SELECT, INSERT ON interactive_workspace_checkpoints TO delegrove_workspace_control;
+GRANT SELECT, INSERT ON interactive_workspace_checkpoint_proofs TO delegrove_workspace_control;
 GRANT INSERT, SELECT (id) ON session_events TO delegrove_workspace_control;
 GRANT INSERT, SELECT (execution_id) ON execution_usage TO delegrove_workspace_control;
 COMMIT;

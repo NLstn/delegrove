@@ -40,7 +40,7 @@ func (b *Broker) interactiveOwnerReplayLocked(tx *gorm.DB, proof interactiveOwne
 	var session model.Session
 	if scope.Rows(tx).Select("id", "owner_id", "team_id", "status", "runner_mode", "execution_adapter", "execution_binding", "repository_commit", "environment_digest").Take(&session, "id = ?", s.SessionID).Error != nil ||
 		session.RunnerMode != "shared" || session.ExecutionAdapter != model.WorkspaceAdapter || session.ExecutionBinding != g.Installation ||
-		(session.Status != model.Running && session.Status != model.CancelRequested && session.Status != model.Succeeded && session.Status != model.Cancelled && session.Status != model.Failed) {
+		(session.Status != model.Running && session.Status != model.CancelRequested && session.Status != model.Succeeded && session.Status != model.Suspended && session.Status != model.Cancelled && session.Status != model.Failed) {
 		return out, ErrDenied
 	}
 	var x model.Execution

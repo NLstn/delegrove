@@ -2,11 +2,18 @@ package leaseworker
 
 import (
 	"context"
+	"errors"
+	"github.com/nlstn/delegrove/backend/internal/broker"
 
 	"github.com/nlstn/delegrove/backend/internal/model"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
 )
+
+type workspaceSuspensionController interface {
+	ObserveWorkspaceSuspension(context.Context, workspace.Ref) error
+	FinishWorkspaceSuspension(context.Context, workspace.Ref) error
+}
 
 type workspaceResultController interface {
 	ObserveWorkspaceResult(context.Context, workspace.Ref) error
@@ -44,7 +51,19 @@ func (s *Store) completeWorkspace(ctx context.Context, c *Claim, g *Guard, resul
 	if e = s.workspaceGuard(ctx, c, g); e != nil {
 		return false, e
 	}
-	e = result.FinishWorkspace(ctx, ref)
+	outcome, e := s.currentWorkspaceOutcome(ctx, c, g)
+	if e != nil {
+		return false, e
+	}
+	if outcome == model.Suspended {
+		suspension, ok := result.(workspaceSuspensionController)
+		if !ok {
+			return false, workspace.ErrUncertain
+		}
+		e = suspension.FinishWorkspaceSuspension(ctx, ref)
+	} else {
+		e = result.FinishWorkspace(ctx, ref)
+	}
 	// Even a positive acknowledgement is not itself a terminal receipt.
 	// A lost response is also reconciled from these exact durable rows.
 	done, check := s.workspaceFinished(ctx, c, g)
@@ -76,7 +95,7 @@ func (s *Store) workspaceFinished(ctx context.Context, c *Claim, g *Guard) (bool
 	if l.Phase != Terminal {
 		return false, nil
 	}
-	if l.Result != model.Succeeded && l.Result != model.Failed && l.Result != model.Cancelled {
+	if l.Result != model.Succeeded && l.Result != model.Suspended && l.Result != model.Failed && l.Result != model.Cancelled {
 		return false, workspace.ErrUncertain
 	}
 	var session model.Session
@@ -102,7 +121,7 @@ func (s *Store) observeWorkspaceCandidate(ctx context.Context, c *Claim, g *Guar
 	}
 	ref := workspaceRef(c)
 	var e error
-	if w.AbortedAt == nil && w.ArtifactID == nil {
+	if w.AbortedAt == nil && w.ArtifactID == nil && w.SuspendVerifiedAt == nil {
 		if len(rows) != 3 || w.CollectorDigest == "" {
 			return workspace.ErrUncertain
 		}
@@ -115,9 +134,41 @@ func (s *Store) observeWorkspaceCandidate(ctx context.Context, c *Claim, g *Guar
 		if e = s.workspaceGuard(ctx, c, g); e != nil {
 			return e
 		}
-		if e = result.ObserveWorkspaceResult(ctx, ref); e != nil {
+		outcome, e := s.currentWorkspaceOutcome(ctx, c, g)
+		if e != nil {
+			return e
+		}
+		if outcome == model.Suspended {
+			suspension, ok := result.(workspaceSuspensionController)
+			if !ok {
+				return workspace.ErrUncertain
+			}
+			if e = suspension.ObserveWorkspaceSuspension(ctx, ref); e != nil {
+				// A positive controller denial is not a successful
+				// checkpoint. Resume guarded abort cleanup, never
+				// silently discard a transient transport failure.
+				if errors.Is(e, broker.ErrDenied) {
+					if e = s.workspaceGuard(ctx, c, g); e != nil {
+						return e
+					}
+					return workspace.New(s.db).Abort(ctx, ref, model.Failed)
+				}
+				return e
+			}
+		} else if e = result.ObserveWorkspaceResult(ctx, ref); e != nil {
 			return e
 		}
 	}
 	return nil
+}
+
+func (s *Store) currentWorkspaceOutcome(ctx context.Context, c *Claim, g *Guard) (string, error) {
+	if e := s.workspaceGuard(ctx, c, g); e != nil {
+		return "", e
+	}
+	var lease model.WorkerLease
+	if e := s.db.WithContext(ctx).Take(&lease, "execution_id = ? AND session_id = ? AND holder_id = ? AND fence = ? AND binding = ?", c.Execution.ID, c.Session.ID, c.Lease.HolderID, c.Lease.Fence, c.Lease.Binding).Error; e != nil {
+		return "", e
+	}
+	return lease.Result, nil
 }

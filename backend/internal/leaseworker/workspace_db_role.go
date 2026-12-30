@@ -39,7 +39,7 @@ func CheckWorkspaceWorkerRole(ctx context.Context, db *gorm.DB) error {
 		}
 	}
 	// Only read the immutable nonsecret, control-authored lifecycle proofs.
-	for _, table := range []string{"interactive_finish_proofs", "interactive_suspend_stop_proofs"} {
+	for _, table := range []string{"interactive_finish_proofs", "interactive_suspend_stop_proofs", "interactive_workspace_checkpoint_proofs"} {
 		var broadProof bool
 		if e := tx.Raw(`SELECT has_any_column_privilege(current_user, ?, 'INSERT,UPDATE,REFERENCES') OR has_table_privilege(current_user,?,'DELETE,TRUNCATE,TRIGGER') OR NOT has_table_privilege(current_user,?,'SELECT')`, table, table, table).Scan(&broadProof).Error; e != nil || broadProof {
 			return denied
@@ -56,7 +56,7 @@ func CheckWorkspaceWorkerRole(ctx context.Context, db *gorm.DB) error {
 		{"access_policies", "group_policy", "SELECT, UPDATE"},
 		{"execution_workspaces", "agent_input_digest", "UPDATE"}, {"execution_workspaces", "agent_run_mode", "UPDATE"}, {"execution_workspaces", "agent_jira_enabled", "UPDATE"}, {"execution_workspaces", "stage_sender_digest", "UPDATE"},
 		{"execution_workspaces", "stage_receiver_digest", "UPDATE"}, {"execution_workspaces", "collector_digest", "UPDATE"},
-		{"execution_workspaces", "artifact_id", "UPDATE"}, {"execution_workspaces", "artifact_digest", "UPDATE"},
+		{"execution_workspaces", "artifact_id", "UPDATE"}, {"execution_workspaces", "artifact_digest", "UPDATE"}, {"execution_workspaces", "suspend_verified_at", "UPDATE"}, {"execution_workspaces", "suspend_receipt_tag", "UPDATE"},
 		{"execution_workspaces", "finalized_at", "UPDATE"}, {"execution_workspaces", "plan_digest", "UPDATE"},
 		{"workspace_phases", "credential_digest", "UPDATE"}, {"workspace_phases", "credential_issued_at", "UPDATE"},
 		{"workspace_phases", "credential_expires_at", "UPDATE"}, {"workspace_phases", "plan_digest", "UPDATE"},

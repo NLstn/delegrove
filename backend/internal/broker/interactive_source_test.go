@@ -566,6 +566,28 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 	ownerGuard := fixtureMessageOwner(scope)
 	if suspendCase {
 		testTypedSuspendCapture(t, bridge, journal, b, keys, ownerProof, scope, f, admin, &dropSuspendReceipt)
+		// The provider receipt below is explicitly synthetic. All native
+		// proof persistence, source handoff, restricted worker and
+		// collector TLS roles are real; no Pod is claimed to have stopped.
+		var suspendProof model.InteractiveSuspendStopProof
+		must(admin.Take(&suspendProof, "execution_id = ?", ref.ExecutionID).Error)
+		terminal := time.UnixMilli(suspendProof.AuthorizedMillis + 1).UTC()
+		stop := kube.WorkspacePhaseStopReceipt{Handle: kube.Handle{Name: name, UID: types.UID(pod.String())}, PlanDigest: planDigest, Kind: kube.WorkspacePhaseTerminated, NodeName: "fixture-node", ContainerID: "synthetic-suspended-agent", SidecarDigest: strings.Repeat("b", 64), StartedAt: prior, FinishedAt: terminal, Phase: "Succeeded", Reason: "Completed"}
+		raw, _ := json.Marshal(stop)
+		sum := sha256.Sum256(raw)
+		stop.Digest = hex.EncodeToString(sum[:])
+		workerJournal := workspace.New(workerDB)
+		stopDigest, e := workerJournal.ObserveProviderStop(ctx, ref, id, stop)
+		must(e)
+		var lease model.WorkerLease
+		must(admin.Take(&lease, "execution_id = ?", ref.ExecutionID).Error)
+		if lease.Phase != workspace.Cleaning || lease.Result != model.Suspended || lease.EndReason != model.UsageSuspended {
+			t.Fatal("suspend did not enter separate cleaning state")
+		}
+		must(workerJournal.RequestPhaseSecretRemoval(ctx, ref, id, stop, agentSecret))
+		must(workerJournal.ObservePhaseSecretRemoved(ctx, ref, id, stop, agentSecret))
+		must(workerJournal.ObserveAbsent(ctx, ref, id, stopDigest))
+		testSuspendedFullTreeCollector(t, b, admin, workerJournal, ref, stage, stageBytes, transfer, phaseCA, phaseAuthority, controllerCA, keys, journalKeys, secrets, f)
 		return
 	}
 	var management *managementNativeFixture

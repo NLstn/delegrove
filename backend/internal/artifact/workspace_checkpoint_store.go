@@ -12,11 +12,11 @@ import (
 )
 
 func workspaceCheckpointRow(r WorkspaceCheckpointRecord) model.InteractiveWorkspaceCheckpoint {
-	return model.InteractiveWorkspaceCheckpoint{ExecutionID: r.Scope.ExecutionID, SessionID: r.Scope.SessionID, OwnerID: r.Scope.OwnerID, TeamID: r.Scope.TeamID, Fence: r.Scope.Fence, GrantGeneration: r.Scope.GrantGeneration, CheckpointID: r.Scope.CheckpointID, KeyID: r.KeyID, CreatedMillis: r.CreatedMillis, ExpiresMillis: r.ExpiresMillis, CipherBytes: int64(len(r.Ciphertext)), Ciphertext: bytes.Clone(r.Ciphertext)}
+	return model.InteractiveWorkspaceCheckpoint{ExecutionID: r.Scope.ExecutionID, SessionID: r.Scope.SessionID, OwnerID: r.Scope.OwnerID, TeamID: r.Scope.TeamID, Fence: r.Scope.Fence, GrantGeneration: r.Scope.GrantGeneration, CheckpointID: r.Scope.CheckpointID, KeyID: r.KeyID, CreatedMillis: r.CreatedMillis, ExpiresMillis: r.ExpiresMillis, CipherBytes: int64(len(r.Ciphertext)), Ciphertext: bytes.Clone(r.Ciphertext), ManifestBytes: int64(len(r.ManifestCiphertext)), ManifestCiphertext: bytes.Clone(r.ManifestCiphertext)}
 }
 func workspaceCheckpointRecord(row model.InteractiveWorkspaceCheckpoint) (WorkspaceCheckpointRecord, bool) {
-	r := WorkspaceCheckpointRecord{Scope: WorkspaceCheckpointScope{SessionID: row.SessionID, ExecutionID: row.ExecutionID, OwnerID: row.OwnerID, TeamID: row.TeamID, Fence: row.Fence, GrantGeneration: row.GrantGeneration, CheckpointID: row.CheckpointID}, KeyID: row.KeyID, CreatedMillis: row.CreatedMillis, ExpiresMillis: row.ExpiresMillis, Ciphertext: bytes.Clone(row.Ciphertext)}
-	return r, row.CipherBytes == int64(len(row.Ciphertext)) && r.valid()
+	r := WorkspaceCheckpointRecord{Scope: WorkspaceCheckpointScope{SessionID: row.SessionID, ExecutionID: row.ExecutionID, OwnerID: row.OwnerID, TeamID: row.TeamID, Fence: row.Fence, GrantGeneration: row.GrantGeneration, CheckpointID: row.CheckpointID}, KeyID: row.KeyID, CreatedMillis: row.CreatedMillis, ExpiresMillis: row.ExpiresMillis, Ciphertext: bytes.Clone(row.Ciphertext), ManifestCiphertext: bytes.Clone(row.ManifestCiphertext)}
+	return r, row.CipherBytes == int64(len(row.Ciphertext)) && row.ManifestBytes == int64(len(row.ManifestCiphertext)) && r.valid()
 }
 func lookupWorkspaceCheckpoint(tx *gorm.DB, x WorkspaceCheckpointExpectation) (model.InteractiveWorkspaceCheckpoint, error) {
 	var row model.InteractiveWorkspaceCheckpoint
@@ -28,7 +28,7 @@ func lookupWorkspaceCheckpoint(tx *gorm.DB, x WorkspaceCheckpointExpectation) (m
 // candidate. It is an inactive storage primitive: future trusted collector
 // must establish and lock exact source authorization, positive no-writer
 // receipt, native capture and collector proof before invoking it. No
-// runtime role is granted this table yet. An exact retry authenticates the
+// worker or browser role may access this table. An exact retry authenticates the
 // previously saved complete frame and never overwrites or renews it.
 func (c *WorkspaceCheckpointCipher) PersistWorkspaceCheckpointCandidate(ctx context.Context, tx *gorm.DB, source *GitHubSource, stopped Snapshot, x WorkspaceCheckpointExpectation, now, expires time.Time, l Limits, canaries [][]byte) (WorkspaceCheckpointRecord, error) {
 	if tx == nil || c == nil {

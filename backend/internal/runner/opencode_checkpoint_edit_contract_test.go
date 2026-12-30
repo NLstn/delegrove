@@ -359,9 +359,38 @@ func TestPinnedOpenCodeCheckpointEditContract(t *testing.T) {
 		t.Fatal("stale post-capture idle triggered stop authorization", err)
 	}
 	stale.Store(false)
-	if authorization, err := bridge.ReviewSuspendStop(ctx, *captured); err != nil || authorization == nil || authorization.CheckpointID != checkpointID || stopChecks.Load() != 1 || calls.Load() != 3 {
+	authorization, err := bridge.ReviewSuspendStop(ctx, *captured)
+	if err != nil || authorization == nil || authorization.CheckpointID != checkpointID || stopChecks.Load() != 1 || calls.Load() != 3 {
 		t.Fatal("real post-capture quiet check missing", err)
 	}
+	// The separate local launcher gate accepts only this exact short
+	// receipt, after provider timestamp precision barrier. This is a
+	// loopback qualification, not an installed provider stop.
+	digest := strings.Repeat("d", 64)
+	gate, err := StartNativeReadyGate("127.0.0.1:0", digest, capability)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Close()
+	gate.MarkReady()
+	if err = waitProviderFinishTimestamp(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = SignalSuspendedNative(ctx, gate.Origin(), digest, capability, authorization.CheckpointID, authorization.AuthorizedMillis, authorization.StopByMillis); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case sig := <-gate.SuspendSignal():
+		if sig.CheckpointID != checkpointID || !sig.valid(time.Now()) {
+			t.Fatal("unexpected local stop permit")
+		}
+	case <-ctx.Done():
+		t.Fatal("local suspend signal missing")
+	}
+	if err = SignalFinishedNative(ctx, gate.Origin(), digest, capability, uuid.New()); err == nil {
+		t.Fatal("local Finish raced past suspend")
+	}
+
 	// No bridge success/stop signal: native still reachable, and no
 	// inference was triggered by any capture operation.
 	if _, e = native.recentMessages(ctx); e != nil || calls.Load() != 3 {

@@ -15,6 +15,9 @@ import (
 // separately before collection and settlement. Positive provider
 // termination must occur inside the exact authorization window.
 func (l *locked) suspendStopProven(before time.Time) bool {
+	return l.suspendStopProvenAt(before, true)
+}
+func (l *locked) suspendStopProvenAt(before time.Time, requireUnexpired bool) bool {
 	if l.row == nil || l.row.AgentRunMode != env.WorkspaceInteractiveV1 || before.IsZero() || !model.ValidExecutionBinding(l.row.Binding) {
 		return false
 	}
@@ -25,7 +28,7 @@ func (l *locked) suspendStopProven(before time.Time) bool {
 		proof.GrantGeneration == uuid.Nil || proof.RequestID == uuid.Nil || proof.CheckpointID == uuid.Nil || proof.KeyID == "" ||
 		!hashValid(proof.IntentTag, 32) || !hashValid(proof.NativeTag, 32) || !hashValid(proof.StopTag, 32) ||
 		proof.CapturedMillis <= 0 || proof.AuthorizedMillis < proof.CapturedMillis || proof.StopByMillis <= proof.AuthorizedMillis || proof.StopByMillis-proof.AuthorizedMillis > 15000 ||
-		proof.RetainUntilMillis < proof.StopByMillis || proof.RetainUntilMillis-proof.CapturedMillis > 604800000 || l.now.UnixMilli() >= proof.RetainUntilMillis ||
+		proof.RetainUntilMillis < proof.StopByMillis || proof.RetainUntilMillis-proof.CapturedMillis > 604800000 || (requireUnexpired && l.now.UnixMilli() >= proof.RetainUntilMillis) ||
 		before.UnixMilli() < proof.AuthorizedMillis || before.UnixMilli() >= proof.StopByMillis {
 		return false
 	}

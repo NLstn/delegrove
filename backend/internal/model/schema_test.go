@@ -492,6 +492,53 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	}
 	checkCursor(single, &singleID, 4)
 	checkCursor(mixed, nil, 0)
+	if e := db.Migrator().DropTable(&InteractiveWorkspaceCheckpointProof{}); e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=15 WHERE id=1").Error; e != nil || RequireManagedSchema(db) == nil {
+		t.Fatal("revision 15 accepted before collection proof migration", e)
+	}
+	for range 2 {
+		if e := MigrateManaged(db); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var collectionProofs int64
+	if e := db.Model(&InteractiveWorkspaceCheckpointProof{}).Count(&collectionProofs).Error; e != nil || collectionProofs != 0 {
+		t.Fatal("migration fabricated collection proof", e)
+	}
+	checkCursor(single, &singleID, 4)
+	checkCursor(mixed, nil, 0)
+	// An older encrypted checkpoint has no recoverable manifest. A
+	// migration adds empty fields but must not fabricate a new proof.
+	legacyTree := InteractiveWorkspaceCheckpoint{ExecutionID: ID(), SessionID: ID(), OwnerID: ID(), TeamID: ID(), Fence: 1, GrantGeneration: ID(), CheckpointID: ID(), KeyID: "fixture", CreatedMillis: 1, ExpiresMillis: 2, CipherBytes: 1, Ciphertext: []byte{1}}
+	if e := db.Create(&legacyTree).Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=16 WHERE id=1").Error; e != nil || RequireManagedSchema(db) == nil {
+		t.Fatal("revision 16 accepted without manifest migration", e)
+	}
+	for range 2 {
+		if e := MigrateManaged(db); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var legacyReload InteractiveWorkspaceCheckpoint
+	if e := db.Take(&legacyReload, "execution_id = ?", legacyTree.ExecutionID).Error; e != nil || legacyReload.ManifestBytes != 0 || len(legacyReload.ManifestCiphertext) != 0 {
+		t.Fatal("migration fabricated manifest", e)
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=17 WHERE id=1").Error; e != nil || RequireManagedSchema(db) == nil {
+		t.Fatal("revision 17 accepted without verified suspension marker", e)
+	}
+	for range 2 {
+		if e := MigrateManaged(db); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var fabricated int64
+	if e := db.Model(&ExecutionWorkspace{}).Where("suspend_verified_at IS NOT NULL OR suspend_receipt_tag <> ''").Count(&fabricated).Error; e != nil || fabricated != 0 {
+		t.Fatal("migration fabricated pre-reclaim verification", e)
+	}
 	if CheckManagedRuntimeRole(db) == nil {
 		t.Fatal("migration owner accepted as runtime")
 	}

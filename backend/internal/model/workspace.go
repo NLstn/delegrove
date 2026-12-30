@@ -48,12 +48,15 @@ type ExecutionWorkspace struct {
 	CollectorDigest        string     `gorm:"not null;default:'';size:64"`
 	ArtifactID             *uuid.UUID `gorm:"type:uuid"`
 	ArtifactDigest         string     `gorm:"not null;default:'';size:64"`
-	ReclaimRequestedAt     *time.Time
-	ReclaimProofDigest     string `gorm:"not null;default:'';size:64"`
-	ReclaimedAt            *time.Time
-	FinalizedAt            *time.Time
-	CreatedAt              time.Time
-	UpdatedAt              time.Time
+	// Control-only marker: exact encrypted candidates reopened before reclaim.
+	SuspendVerifiedAt  *time.Time
+	SuspendReceiptTag  string `gorm:"not null;default:'';size:64"`
+	ReclaimRequestedAt *time.Time
+	ReclaimProofDigest string `gorm:"not null;default:'';size:64"`
+	ReclaimedAt        *time.Time
+	FinalizedAt        *time.Time
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
 }
 
 type WorkspacePhase struct {

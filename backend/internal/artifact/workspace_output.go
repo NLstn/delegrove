@@ -14,6 +14,10 @@ import (
 // of command execution. Only independent provider receipts prove outcome.
 const WorkspaceOutputName = ".delegrove-output"
 const WorkspaceOutputLimit = maximumTestOutput
+
+// The suspended collector accepts only this fixed private marker; it is
+// not evidence of a stop, which requires the independent provider proof.
+const WorkspaceSuspendedOutput = "Interactive session suspension was requested.\n"
 const collectorMagic = "DG-COLLECTOR-V1\n"
 
 type WorkspaceOutputProof struct {

@@ -20,7 +20,7 @@ import (
 func NewWorkspaceTransferServer(addr string, identity tls.Certificate, phaseCA *x509.Certificate, b *Broker, parent string, store *artifact.ResultStore) (*http.Server, error) {
 	return newWorkspaceTransferServer(addr, identity, phaseCA, b, parent, store, nil)
 }
-func newWorkspaceTransferServer(addr string, identity tls.Certificate, phaseCA *x509.Certificate, b *Broker, parent string, store *artifact.ResultStore, keys *runtimegrant.RuntimeCapabilityKeyring) (*http.Server, error) {
+func newWorkspaceTransferServer(addr string, identity tls.Certificate, phaseCA *x509.Certificate, b *Broker, parent string, store *artifact.ResultStore, keys *runtimegrant.RuntimeCapabilityKeyring, suspended ...*suspendedCollectionKeys) (*http.Server, error) {
 	verifier, e := workspace.NewPhaseVerifier(phaseCA)
 	if e != nil || b == nil {
 		return nil, ErrInvalid
@@ -29,7 +29,7 @@ func newWorkspaceTransferServer(addr string, identity tls.Certificate, phaseCA *
 	if e != nil {
 		return nil, e
 	}
-	collector, e := b.workspaceCollectorHandler(verifier, parent, store, keys)
+	collector, e := b.workspaceCollectorHandler(verifier, parent, store, keys, suspended...)
 	if e != nil {
 		return nil, e
 	}

@@ -15,37 +15,59 @@ import (
 // readiness barrier. A native idle or process exit never returns success.
 // The local termination signal is only a stop mechanism; collection
 // independently requires the immutable control-insert-only finish proof.
+type InteractiveTermination string
+
+const InteractiveFinished InteractiveTermination = "finished"
+const InteractiveSuspended InteractiveTermination = "suspended"
+
 func RunPrivateInteractiveAgent(ctx context.Context, in WorkspaceAgentInput, digest, root, scratch, binary, local, password string) error {
+	_, e := RunPrivateInteractiveAgentMode(ctx, in, digest, root, scratch, binary, local, password)
+	return e
+}
+func RunPrivateInteractiveAgentMode(ctx context.Context, in WorkspaceAgentInput, digest, root, scratch, binary, local, password string) (InteractiveTermination, error) {
 	_, actual, e := EncodeWorkspaceAgentInput(in)
 	if e != nil || actual != digest {
-		return errWorkspaceInteractive
+		return "", errWorkspaceInteractive
 	}
 	gate, e := StartNativeReadyGate("127.0.0.1:8083", digest, local)
 	if e != nil {
-		return e
+		return "", e
 	}
 	defer gate.Close()
 	native, e := StartReservedWorkspaceRuntime(ctx, in, root, scratch, binary, InteractiveInferenceOrigin, local, password, 8082)
 	if e != nil {
-		return e
+		return "", e
 	}
 	defer native.Stop()
 	gate.MarkReady()
 	select {
 	case <-ctx.Done():
-		return errWorkspaceInteractive
+		return "", errWorkspaceInteractive
 	case <-native.Done():
-		return errWorkspaceInteractive
+		return "", errWorkspaceInteractive
 	case <-gate.FinishSignal():
 		select {
 		case <-native.Done():
-			return errWorkspaceInteractive
+			return "", errWorkspaceInteractive
 		case <-ctx.Done():
-			return errWorkspaceInteractive
+			return "", errWorkspaceInteractive
 		default:
 		}
 		native.Stop()
-		return nil
+		return InteractiveFinished, nil
+	case signal := <-gate.SuspendSignal():
+		if !signal.valid(time.Now()) {
+			return "", errWorkspaceInteractive
+		}
+		select {
+		case <-native.Done():
+			return "", errWorkspaceInteractive
+		case <-ctx.Done():
+			return "", errWorkspaceInteractive
+		default:
+		}
+		native.Stop()
+		return InteractiveSuspended, nil
 	}
 }
 
@@ -152,6 +174,42 @@ func RunPrivateInteractiveBridge(ctx context.Context, handler http.Handler, cont
 			if reviewErr == nil && v != nil && (v.State == "accepted" || v.State == "requested") {
 				continue
 			}
+			// A suspend reservation intentionally freezes ordinary
+			// admission. Only the exact authenticated capture and a
+			// fresh quiet post-capture stop authorization may lead to
+			// the distinct local process-stop mechanism.
+			receipt, suspendErr := bridge.ReviewSuspend(ctx)
+			if suspendErr == nil && receipt != nil {
+				authorization, stopErr := bridge.ReviewSuspendStop(ctx, *receipt)
+				if stopErr == nil && authorization != nil {
+					if e = waitProviderFinishTimestamp(ctx); e != nil {
+						return errWorkspaceInteractive
+					}
+					if time.Now().UnixMilli() >= authorization.StopByMillis {
+						return errWorkspaceInteractive
+					}
+					for i := 0; i < 2 && ctx.Err() == nil && time.Now().UnixMilli() < authorization.StopByMillis; i++ {
+						if SignalSuspendedNative(ctx, InteractiveReadyOrigin, digest, local, authorization.CheckpointID, authorization.AuthorizedMillis, authorization.StopByMillis) == nil {
+							break
+						}
+					}
+					// Any ambiguous local signal is reconciled by
+					// independent provider exit. Never resume command
+					// processing once a stop authorization was used.
+					select {
+					case <-ctx.Done():
+						return nil
+					case <-stopped:
+						return errWorkspaceInteractive
+					}
+				}
+				if stopErr != nil {
+					e = stopErr
+				}
+			} else if suspendErr != nil {
+				e = suspendErr
+			}
+
 		}
 		if e != nil {
 			if errors.Is(e, interactive.ErrDenied) || errors.Is(e, errOpenCodeHistoryGap) || errors.Is(e, wire.ErrInvalid) {

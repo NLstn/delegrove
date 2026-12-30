@@ -48,7 +48,8 @@ func run(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
-	if e = runner.RunPrivateInteractiveAgent(ctx, input, digest, "/workspace", "/scratch", "/usr/local/bin/opencode", local, password); e != nil {
+	mode, e := runner.RunPrivateInteractiveAgentMode(ctx, input, digest, "/workspace", "/scratch", "/usr/local/bin/opencode", local, password)
+	if e != nil {
 		return e
 	}
 	// The journal retains encrypted complete assistant output. Collector
@@ -63,7 +64,12 @@ func run(ctx context.Context) error {
 		return e
 	}
 	defer output.Close()
-	const marker = "Interactive session completion was requested.\n"
+	marker := "Interactive session completion was requested.\n"
+	if mode == runner.InteractiveSuspended {
+		marker = artifact.WorkspaceSuspendedOutput
+	} else if mode != runner.InteractiveFinished {
+		return io.ErrUnexpectedEOF
+	}
 	n, e := io.WriteString(output, marker)
 	if e != nil {
 		return e

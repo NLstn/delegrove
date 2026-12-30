@@ -1,0 +1,343 @@
+package broker
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/artifact"
+	"github.com/nlstn/delegrove/backend/internal/interactive"
+	"github.com/nlstn/delegrove/backend/internal/model"
+	"github.com/nlstn/delegrove/backend/internal/runtimegrant"
+	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
+	"github.com/nlstn/delegrove/backend/internal/workspace"
+	"gorm.io/gorm"
+	"k8s.io/apimachinery/pkg/types"
+)
+
+type dropSuspendedAck struct{ http.ResponseWriter }
+
+func (w dropSuspendedAck) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w dropSuspendedAck) WriteHeader(status int) {
+	if status == http.StatusNoContent {
+		status = http.StatusServiceUnavailable
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+// The provider is synthetic; the complete current collector mTLS, fresh
+// upstream source, exact native proof, restricted DB roles and encrypted
+// tree/manifest/receipt persistence are real.
+func testSuspendedFullTreeCollector(t *testing.T, b *Broker, admin *gorm.DB, worker *workspace.Journal, ref workspace.Ref, stage workspace.PhaseIdentity, stageBytes []byte, stageProof artifact.TransferProof, ca workloadCA, authority *workspace.PhaseAuthority, controllerCA workloadCA, keys *runtimegrant.RuntimeCapabilityKeyring, nativeKeys *interactive.Keyring, secrets runtimegrant.RuntimeGrantSecrets, f *githubBrokerFixture) {
+	t.Helper()
+	ctx := t.Context()
+	must := func(e error) {
+		t.Helper()
+		if e != nil {
+			_, _, line, _ := runtime.Caller(1)
+			t.Fatalf("suspended collector fixture line %d: %v", line, e)
+		}
+	}
+	collector := stage
+	collector.Phase = workspace.Collector
+	collector.Name = workspace.ExpectedPhaseName(ref.ExecutionID, ref.Fence, workspace.Collector)
+	collector.PodUID = uuid.NewString()
+	collector.PlanDigest = strings.Repeat("1", 64)
+	plan := workspace.PhasePlan{Phase: workspace.Collector, Name: collector.Name, Digest: collector.PlanDigest, RunSeconds: 30}
+	must(worker.PlanPhase(ctx, ref, plan))
+	must(worker.RequestPhaseCreate(ctx, ref, plan))
+	must(worker.ObservePod(ctx, ref, collector))
+	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	must(e)
+	csr, e := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, key)
+	must(e)
+	certificate, e := authority.Issue(ctx, workspace.New(b.db), ref, collector, csr, time.Now().Add(time.Minute))
+	must(e)
+	must(worker.RequestActivate(ctx, ref, collector))
+	must(worker.ConfirmActivation(ctx, ref, collector))
+	must(worker.RequestPhaseSecret(ctx, ref, collector))
+	fp := sha256.Sum256(certificate.DER)
+	secret := kube.WorkspacePhaseSecretReceipt{Name: collector.Name + "-transfer", UID: types.UID(uuid.NewString()), CertificateDigest: hex.EncodeToString(fp[:]), DataDigest: strings.Repeat("a", 64)}
+	must(worker.ObservePhaseSecret(ctx, ref, collector, secret))
+	rootKeys := artifact.ResultKeyring{Active: "result", Keys: map[string][]byte{"result": bytes.Repeat([]byte{39}, 32)}}
+	store, e := artifact.NewResultStore(b.db, rootKeys, b.github, b.GitHubCredentials(), artifact.DefaultResultConfig())
+	must(e)
+	cipher, e := artifact.NewWorkspaceCheckpointCipher(rootKeys)
+	must(e)
+	parent := t.TempDir()
+	must(os.Chmod(parent, 0700))
+	h, e := b.workspaceCollectorHandler(authority.Verifier(), parent, store, keys, &suspendedCollectionKeys{native: nativeKeys, workspace: cipher})
+	must(e)
+	legacy, e := b.workspaceCollectorHandler(authority.Verifier(), parent, store, keys)
+	must(e)
+	var current atomic.Pointer[http.Handler]
+	current.Store(&h)
+	var drop atomic.Bool
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if drop.Swap(false) {
+			(*current.Load()).ServeHTTP(dropSuspendedAck{w}, r)
+			return
+		}
+		(*current.Load()).ServeHTTP(w, r)
+	}))
+	server.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: ca.pool}
+	server.StartTLS()
+	defer server.Close()
+	client := inferenceClient(t, server, tls.Certificate{Certificate: [][]byte{certificate.DER}, PrivateKey: key})
+	mount := t.TempDir()
+	dest, e := artifact.MaterializeSnapshotTransfer(ctx, mount, bytes.NewReader(stageBytes), stageProof, artifact.DefaultLimits(), nil)
+	must(e)
+	must(os.Rename(dest, filepath.Join(mount, "source")))
+	file := filepath.Join(mount, "source", "nested", "source.txt")
+	root, e := os.OpenRoot(mount)
+	must(e)
+	defer root.Close()
+	send := func(content, output string, want int) artifact.TransferProof {
+		t.Helper()
+		must(os.WriteFile(file, []byte(content), 0600))
+		snap, proof, e := artifact.CaptureWorkspaceTransfer(ctx, root, artifact.DefaultLimits(), nil)
+		must(e)
+		var body bytes.Buffer
+		_, e = artifact.EncodeWorkspaceCollectorTransfer(ctx, &body, snap, proof.GitTree, []byte(output), artifact.DefaultLimits(), nil)
+		must(e)
+		req, e := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+workspaceCollectorPath, &body)
+		must(e)
+		req.Header.Set("Content-Type", workspaceMediaType)
+		req.Header.Set(workspaceProofHeader, encodeWorkspaceStageProof(proof))
+		res, e := client.Do(req)
+		must(e)
+		_, e = io.Copy(io.Discard, res.Body)
+		res.Body.Close()
+		must(e)
+		if res.StatusCode != want {
+			t.Fatalf("suspended collector status=%d want %d", res.StatusCode, want)
+		}
+		return proof
+	}
+	current.Store(&legacy)
+	send("safe fixture edit\n", artifact.WorkspaceSuspendedOutput, 403)
+	current.Store(&h)
+	send("safe fixture edit\n", "ordinary completion marker", 403)
+	send(secrets.LocalCapability, artifact.WorkspaceSuspendedOutput, 400)
+	f.mode.Store("revoked")
+	send("safe fixture edit\n", artifact.WorkspaceSuspendedOutput, 403)
+	f.mode.Store("")
+	// A stale local model entitlement blocks collection even though the
+	// source connection and old encrypted checkpoint still match.
+	var grant model.InteractiveRuntimeGrant
+	must(admin.Take(&grant, "execution_id = ?", ref.ExecutionID).Error)
+	pin := grant.ModelPin()
+	must(admin.Model(&model.Connection{}).Where("id = ?", pin.ConnectionID).Update("revision", pin.ConnectionRevision+1).Error)
+	send("safe fixture edit\n", artifact.WorkspaceSuspendedOutput, 403)
+	must(admin.Model(&model.Connection{}).Where("id = ?", pin.ConnectionID).Update("revision", pin.ConnectionRevision).Error)
+	var count int64
+	must(admin.Model(&model.InteractiveWorkspaceCheckpoint{}).Where("execution_id = ?", ref.ExecutionID).Count(&count).Error)
+	if count != 0 {
+		t.Fatal("rejected collector persisted checkpoint")
+	}
+	drop.Store(true)
+	exact := send("safe fixture edit\n", artifact.WorkspaceSuspendedOutput, 503)
+	var receipt model.InteractiveWorkspaceCheckpointProof
+	must(admin.Take(&receipt, "execution_id = ?", ref.ExecutionID).Error)
+	send("safe fixture edit\n", artifact.WorkspaceSuspendedOutput, 204)
+	var retry model.InteractiveWorkspaceCheckpointProof
+	must(admin.Take(&retry, "execution_id = ?", ref.ExecutionID).Error)
+	if retry != receipt {
+		t.Fatal("exact collection retry changed immutable proof")
+	}
+	send("different fixture edit\n", artifact.WorkspaceSuspendedOutput, 403)
+	must(admin.Model(&model.ExecutionArtifact{}).Where("execution_id = ?", ref.ExecutionID).Count(&count).Error)
+	if count != 0 {
+		t.Fatal("suspend created ordinary review artifact")
+	}
+	var wr model.ExecutionWorkspace
+	must(admin.Take(&wr, "execution_id = ?", ref.ExecutionID).Error)
+	if wr.CollectorDigest != receipt.CollectorDigest || wr.ArtifactID != nil || wr.ReclaimRequestedAt != nil {
+		t.Fatal("incorrect collection receipt or premature reclaim")
+	}
+	// Re-open with a fresh actual approved source and no externally
+	// supplied result proof. The exact expected fields are independently
+	// recovered from the private source/stop/collection records.
+	var sourceRow model.SourceStageReceipt
+	must(admin.Take(&sourceRow, "execution_id = ?", ref.ExecutionID).Error)
+	var stop model.InteractiveSuspendStopProof
+	must(admin.Take(&stop, "execution_id = ?", ref.ExecutionID).Error)
+	var phase model.WorkspacePhase
+	must(admin.Take(&phase, "execution_id = ? AND phase = ?", ref.ExecutionID, workspace.Agent).Error)
+	base, e := b.github.Stage(ctx, parent, f.a.binding, f.a.commit, githubAliceToken, artifact.DefaultLimits(), nil)
+	must(e)
+	defer base.Close()
+	partial := artifact.WorkspaceCheckpointExpectation{Scope: artifact.WorkspaceCheckpointScope{SessionID: ref.SessionID, ExecutionID: ref.ExecutionID, OwnerID: f.f.alice.Owner, TeamID: f.f.alice.Team, Fence: ref.Fence, GrantGeneration: stop.GrantGeneration, CheckpointID: stop.CheckpointID}, Installation: ref.Binding, Source: f.a.binding, BaseCommit: f.a.commit, Base: stageProof, StageID: sourceRow.StageID, TerminalDigest: phase.TerminalDigest, CollectorDigest: wr.CollectorDigest, ReservationTag: stop.IntentTag, NativeContentTag: stop.NativeTag}
+	canaries := append(secrets.Canaries(), []byte(githubAliceToken))
+	recovered, e := cipher.RecoverProvenWorkspaceExpectation(ctx, b.db, base, partial, time.Now(), artifact.DefaultLimits(), canaries)
+	must(e)
+	if recovered.Result != exact {
+		t.Fatal("recovered tree proof differed from exact actual transfer")
+	}
+	frame, e := cipher.OpenProvenWorkspaceCheckpoint(ctx, b.db, base, recovered, time.Now(), artifact.DefaultLimits(), canaries)
+	must(e)
+	defer clear(frame)
+	fresh := t.TempDir()
+	recoveredDir, e := artifact.MaterializeSnapshotTransfer(ctx, fresh, bytes.NewReader(frame), exact, artifact.DefaultLimits(), canaries)
+	must(e)
+	got, e := os.ReadFile(filepath.Join(recoveredDir, "nested", "source.txt"))
+	must(e)
+	if string(got) != "safe fixture edit\n" {
+		t.Fatal("wrong encrypted full tree recovered")
+	}
+	// The receipt alone never releases capacity or authorizes storage
+	// deletion. Require all positive provider terminal/absence receipts.
+	var allocation kube.WorkspacePlan
+	must(json.Unmarshal([]byte(wr.PlanJSON), &allocation))
+	bound := kube.BoundWorkspace{Claim: kube.ClaimReceipt{Name: wr.ClaimName, UID: types.UID(wr.ClaimUID), PlanDigest: wr.PlanDigest}, PVName: wr.PVName, PVUID: types.UID(wr.PVUID), VolumeDigest: wr.VolumeDigest}
+	if e = worker.CanReclaim(ctx, ref, bound); e == nil {
+		t.Fatal("collection receipt permitted reclaim before collector stop")
+	}
+	finished := time.Now().UTC().Truncate(time.Microsecond)
+	provider := kube.WorkspacePhaseStopReceipt{Handle: kube.Handle{Name: collector.Name, UID: types.UID(collector.PodUID)}, PlanDigest: collector.PlanDigest, Kind: kube.WorkspacePhaseTerminated, NodeName: "fixture-node", ContainerID: "synthetic-suspended-collector", StartedAt: finished.Add(-time.Second), FinishedAt: finished, Phase: "Succeeded", Reason: "Completed"}
+	raw, _ := json.Marshal(provider)
+	sum := sha256.Sum256(raw)
+	provider.Digest = hex.EncodeToString(sum[:])
+	digest, e := worker.ObserveProviderStop(ctx, ref, collector, provider)
+	must(e)
+	must(worker.RequestPhaseSecretRemoval(ctx, ref, collector, provider, secret))
+	must(worker.ObservePhaseSecretRemoved(ctx, ref, collector, provider, secret))
+	must(worker.ObserveAbsent(ctx, ref, collector, digest))
+	// The worker cannot alter the receipt; simulate corruption solely
+	// with the synthetic migration owner to exercise fail-closed checks.
+	must(admin.Model(&model.InteractiveWorkspaceCheckpointProof{}).Where("execution_id = ?", ref.ExecutionID).Update("collector_digest", strings.Repeat("0", 64)).Error)
+	if e = worker.CanReclaim(ctx, ref, bound); e == nil {
+		t.Fatal("wrong durable collection proof allowed reclaim")
+	}
+	must(admin.Model(&model.InteractiveWorkspaceCheckpointProof{}).Where("execution_id = ?", ref.ExecutionID).Update("collector_digest", receipt.CollectorDigest).Error)
+	// The collection proof alone is not enough: control must actually
+	// reopen both encrypted candidates under fresh source entitlement.
+	if e = worker.CanReclaim(ctx, ref, bound); e == nil {
+		t.Fatal("unverified ciphertext allowed reclaim")
+	}
+	settlement := &suspensionSettlement{broker: b, parent: parent, keys: keys, checkpoints: &suspendedCollectionKeys{native: nativeKeys, workspace: cipher}}
+	handler, e := workspaceResultControllerHandler(controllerCA.cert, store, settlement)
+	must(e)
+	controlServer := httptest.NewUnstartedServer(handler)
+	controlServer.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: controllerCA.pool}
+	controlServer.StartTLS()
+	defer controlServer.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(controlServer.Certificate())
+	ctl, e := NewControllerClient(controlServer.URL, roots, controllerCA.pool, controllerCredential(t, controllerCA, ref.Binding, ref.HolderID))
+	must(e)
+	defer ctl.Close()
+	wrong, e := NewControllerClient(controlServer.URL, roots, controllerCA.pool, controllerCredential(t, controllerCA, ref.Binding, uuid.New()))
+	must(e)
+	defer wrong.Close()
+	if e = wrong.ObserveWorkspaceSuspension(ctx, ref); e == nil {
+		t.Fatal("foreign controller verified checkpoint")
+	}
+	f.mode.Store("revoked")
+	if e = ctl.ObserveWorkspaceSuspension(ctx, ref); e == nil {
+		t.Fatal("revoked source verified checkpoint")
+	}
+	f.mode.Store("")
+	must(ctl.ObserveWorkspaceSuspension(ctx, ref))
+	var verified model.ExecutionWorkspace
+	must(admin.Take(&verified, "execution_id = ?", ref.ExecutionID).Error)
+	if verified.SuspendVerifiedAt == nil || verified.SuspendReceiptTag != receipt.ReceiptTag {
+		t.Fatal("missing durable authenticated marker")
+	}
+	must(ctl.ObserveWorkspaceSuspension(ctx, ref))
+	var markerRetry model.ExecutionWorkspace
+	must(admin.Take(&markerRetry, "execution_id = ?", ref.ExecutionID).Error)
+	if markerRetry.SuspendVerifiedAt == nil || !markerRetry.SuspendVerifiedAt.Equal(*verified.SuspendVerifiedAt) {
+		t.Fatal("verification retry renewed marker")
+	}
+	must(worker.CanReclaim(ctx, ref, bound))
+	reclaimDigest, e := kube.ReclaimDigest(allocation, bound)
+	must(e)
+	reclaim := kube.ReclaimProof{Bound: bound, Digest: reclaimDigest}
+	must(worker.RequestReclaim(ctx, ref, reclaim))
+	must(worker.ObserveReclaimed(ctx, ref, reclaim))
+	must(workspace.New(b.db).FinalizationReady(ctx, ref))
+	// The ordinary result finalizer must still refuse suspension; the
+	// dedicated encrypted-candidate settlement is a subsequent step.
+	if e = store.FinishWorkspace(ctx, ref); e == nil {
+		t.Fatal("ordinary finalizer settled suspension")
+	}
+	var lease model.WorkerLease
+	must(admin.Take(&lease, "execution_id = ?", ref.ExecutionID).Error)
+	if lease.Phase != workspace.Cleaning || lease.Result != model.Suspended {
+		t.Fatal("premature allocation release")
+	}
+	must(admin.Model(&model.ExecutionUsage{}).Where("execution_id = ?", ref.ExecutionID).Count(&count).Error)
+	if count != 0 {
+		t.Fatal("premature usage settlement")
+	}
+	must(ctl.FinishWorkspaceSuspension(ctx, ref))
+	must(admin.Take(&lease, "execution_id = ?", ref.ExecutionID).Error)
+	var session model.Session
+	var execution model.Execution
+	var usage model.ExecutionUsage
+	must(admin.Take(&session, "id = ?", ref.SessionID).Error)
+	must(admin.Take(&execution, "id = ?", ref.ExecutionID).Error)
+	must(admin.Take(&usage, "execution_id = ?", ref.ExecutionID).Error)
+	if lease.Phase != "terminal" || lease.Result != model.Suspended || session.Status != model.Suspended || execution.Status != model.Suspended || execution.FinishedAt == nil || usage.Outcome != model.Suspended || usage.EndReason != model.UsageSuspended || usage.AllocatedMicros == nil {
+		t.Fatal("suspended settlement not exactly recorded")
+	}
+	_ = ctl.FinishWorkspaceSuspension(ctx, ref)
+	must(admin.Model(&model.ExecutionUsage{}).Where("execution_id = ?", ref.ExecutionID).Count(&count).Error)
+	if count != 1 {
+		t.Fatal("suspension usage settled twice")
+	}
+	// A later independently authenticated owner can qualify the exact
+	// retained suspension without reviving the old terminal lease.
+	scopePin := runtimegrant.Scope{SessionID: ref.SessionID, ExecutionID: ref.ExecutionID, OwnerID: f.f.alice.Owner, TeamID: f.f.alice.Team, Fence: ref.Fence}
+	owner := interactiveOwnerProof{scope: scopePin, check: func(*gorm.DB) error { return nil }}
+	retained, e := b.verifyRetainedSuspension(ctx, owner, keys, nativeKeys, cipher, parent)
+	must(e)
+	if retained.proof.ReceiptTag != receipt.ReceiptTag || retained.native.CheckpointID != stop.CheckpointID || retained.partial.Result != (artifact.TransferProof{}) {
+		t.Fatal("retained checkpoint evidence changed or leaked result proof")
+	}
+	foreign := owner
+	foreign.scope.OwnerID = f.f.bob.Owner
+	foreign.scope.TeamID = f.f.bob.Team
+	if _, e = b.verifyRetainedSuspension(ctx, foreign, keys, nativeKeys, cipher, parent); e == nil {
+		t.Fatal("foreign owner qualified retained suspension")
+	}
+	f.mode.Store("revoked")
+	if _, e = b.verifyRetainedSuspension(ctx, owner, keys, nativeKeys, cipher, parent); e == nil {
+		t.Fatal("revoked source reopened retained suspension")
+	}
+	f.mode.Store("")
+	must(admin.Model(&model.Connection{}).Where("id = ?", pin.ConnectionID).Update("revision", pin.ConnectionRevision+1).Error)
+	if _, e = b.verifyRetainedSuspension(ctx, owner, keys, nativeKeys, cipher, parent); e == nil {
+		t.Fatal("stale model generation qualified retained suspension")
+	}
+	must(admin.Model(&model.Connection{}).Where("id = ?", pin.ConnectionID).Update("revision", pin.ConnectionRevision).Error)
+	// Old or corrupt receipt must not become authority for a new
+	// execution. This fixture uses the migration owner for corruption.
+	must(admin.Model(&model.InteractiveWorkspaceCheckpointProof{}).Where("execution_id = ?", ref.ExecutionID).Update("receipt_tag", strings.Repeat("0", 64)).Error)
+	if _, e = b.verifyRetainedSuspension(ctx, owner, keys, nativeKeys, cipher, parent); e == nil {
+		t.Fatal("tampered retained receipt qualified")
+	}
+	must(admin.Model(&model.InteractiveWorkspaceCheckpointProof{}).Where("execution_id = ?", ref.ExecutionID).Update("receipt_tag", receipt.ReceiptTag).Error)
+	must(admin.Model(&model.Execution{}).Where("session_id = ?", ref.SessionID).Count(&count).Error)
+	if count != 1 {
+		t.Fatal("read-only retained proof admitted replacement execution")
+	}
+}

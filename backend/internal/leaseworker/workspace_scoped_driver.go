@@ -119,7 +119,7 @@ func desiredWorkspaceCapability(w model.ExecutionWorkspace, next workspaceStep) 
 	case workspaceComplete:
 		// First observe the owner-scoped artifact candidate, then reclaim
 		// storage, then revoke the last grant before result finalization.
-		if w.AbortedAt == nil && w.ArtifactID == nil {
+		if w.AbortedAt == nil && w.ArtifactID == nil && w.SuspendVerifiedAt == nil {
 			return "", "", nil
 		}
 		if w.ClaimCreateRequestedAt != nil && w.ReclaimedAt == nil {
@@ -289,7 +289,7 @@ func (d *scopedWorkspaceDriver) step(ctx context.Context, c *Claim, g *Guard) (b
 		return false, e
 	}
 	if next.action == workspaceComplete {
-		if w.AbortedAt == nil && w.ArtifactID == nil {
+		if w.AbortedAt == nil && w.ArtifactID == nil && w.SuspendVerifiedAt == nil {
 			return false, s.observeWorkspaceCandidate(ctx, c, g, d.base.result, w, rows)
 		}
 		if actor == kube.WorkspaceReclaimActor {
