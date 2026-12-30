@@ -115,7 +115,7 @@ spec:
         - {name: transfer, containerPort: 9443}
         - {name: inference, containerPort: 8443}
         {{- if $root.Values.ownerManagement.enabled }}
-        - {name: owner-management, containerPort: 9445}
+        - {name: owner-mgmt, containerPort: 9445}
         {{- end }}
         startupProbe: {tcpSocket: {port: control}, periodSeconds: 10, failureThreshold: 75}
         readinessProbe: {tcpSocket: {port: control}, periodSeconds: 5}
@@ -192,5 +192,5 @@ spec:
     {{- include "private.labels" . | nindent 4 }}
     app.kubernetes.io/component: control
   ports:
-  - {name: owner-management, port: 9445, targetPort: owner-management}
+  - {name: owner-mgmt, port: 9445, targetPort: owner-mgmt}
 {{- end }}
