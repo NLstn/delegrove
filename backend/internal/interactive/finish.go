@@ -96,6 +96,12 @@ func finishAllowsNewActivity(tx *gorm.DB, scope Scope) error {
 	if e := suspendAllowsActivity(tx, scope); e != nil {
 		return e
 	}
+	return finishAllowsCurrentActivity(tx, scope)
+}
+
+// Caller has already applied the appropriate ordinary or activated
+// suspension freeze gate under the same policy/session/lease lock.
+func finishAllowsCurrentActivity(tx *gorm.DB, scope Scope) error {
 	var r model.InteractiveFinish
 	e := tx.Take(&r, "execution_id = ?", scope.ExecutionID).Error
 	if errors.Is(e, gorm.ErrRecordNotFound) {
@@ -185,7 +191,7 @@ func (j *Journal) ProbeFinish(ctx context.Context, guard NativeGuard, runtimeID 
 		if e != nil {
 			return e
 		}
-		if suspendAllowsActivity(tx, s.Scope) != nil {
+		if j.activitySuspendAllows(tx, s.Scope, c) != nil {
 			return nil
 		}
 		q := FinishProbe{Challenge: FinishChallenge{r.Revision, r.LastEventSequence, c.LastCommandSequence, p.Anchor}}
@@ -227,7 +233,7 @@ func (j *Journal) ObserveIdle(ctx context.Context, guard NativeGuard, runtimeID 
 		if e != nil {
 			return e
 		}
-		if suspendAllowsActivity(tx, s.Scope) != nil {
+		if j.activitySuspendAllows(tx, s.Scope, c) != nil {
 			return ErrConflict
 		}
 		if !matchFinishChallenge(r, c, p, ch) {
@@ -322,7 +328,7 @@ func (j *Journal) ReadFinishStatus(ctx context.Context, guard MessageOwnerGuard)
 		if e != nil {
 			return e
 		}
-		if suspendAllowsActivity(tx, s.Scope) != nil {
+		if j.activitySuspendAllows(tx, s.Scope, c) != nil {
 			return nil
 		}
 		f, e := finishLookup(tx, s)
@@ -361,7 +367,7 @@ func (j *Journal) RequestFinish(ctx context.Context, guard MessageOwnerGuard, re
 		if e != nil {
 			return e
 		}
-		if suspendAllowsActivity(tx, s.Scope) != nil {
+		if j.activitySuspendAllows(tx, s.Scope, c) != nil {
 			return ErrConflict
 		}
 		f, e := finishLookup(tx, s)
@@ -413,7 +419,7 @@ func (j *Journal) AcceptFinish(ctx context.Context, guard NativeGuard, runtimeID
 		if e != nil {
 			return e
 		}
-		if suspendAllowsActivity(tx, s.Scope) != nil {
+		if j.activitySuspendAllows(tx, s.Scope, c) != nil {
 			return ErrConflict
 		}
 		if !matchFinishChallenge(r, c, p, ch) {

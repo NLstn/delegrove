@@ -151,3 +151,38 @@ func TestPrivateNativeSuspendSignal(t *testing.T) {
 		t.Fatal("suspend raced past Finish")
 	}
 }
+
+func TestRestoredNativeReadyGateOnlyFinish(t *testing.T) {
+	token := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32))
+	digest := strings.Repeat("c", 64)
+	g, e := startNativeReadyGate("127.0.0.1:0", digest, token, true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer g.Close()
+	g.MarkReady()
+	if e = WaitNativeReady(t.Context(), g.Origin(), digest, token); e != nil {
+		t.Fatal(e)
+	}
+	now := time.Now().UnixMilli()
+	if e = SignalSuspendedNative(t.Context(), g.Origin(), digest, token, uuid.New(), now, now+3000); e == nil {
+		t.Fatal("restored launcher accepted a second suspend")
+	}
+	select {
+	case <-g.SuspendSignal():
+		t.Fatal("restored suspend signal emitted")
+	default:
+	}
+	id := uuid.New()
+	if e = SignalFinishedNative(t.Context(), g.Origin(), digest, token, id); e != nil {
+		t.Fatal(e)
+	}
+	select {
+	case got := <-g.FinishSignal():
+		if got != id {
+			t.Fatal("wrong finish signal")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("finish signal missing")
+	}
+}

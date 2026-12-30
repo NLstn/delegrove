@@ -45,6 +45,21 @@ func testTypedSuspendCapture(t *testing.T, client *wire.Client, j *interactive.J
 	combinedMust(t, e)
 	_, e = bound.AdvanceAnchor(ctx, wire.Advance{Revision: anchor.Revision, OldAnchor: anchor.Anchor, NewAnchor: "msg_suspend_wire_idle", Receipts: []wire.EventReceipt{{MessageID: "msg_suspend_output", Sequence: receipt.Sequence}}})
 	combinedMust(t, e)
+	// The retained root includes an actual authenticated, acknowledged
+	// read decision. A future restored runtime must not reopen that ID.
+	oldRead := wire.ReadRequest{RuntimeID: "per_fixture", Action: "read", Resources: []string{"marker.txt"}}
+	pending, e := bound.RegisterPermission(ctx, oldRead)
+	combinedMust(t, e)
+	decision, e := b.ownerDecidePermission(ctx, j, keys, proof, pending.ID, uuid.New(), "once")
+	combinedMust(t, e)
+	permissionClaim, e := bound.Claim(ctx)
+	combinedMust(t, e)
+	if permissionClaim == nil || permissionClaim.Permission == nil || permissionClaim.Permission.ID != decision.ID || permissionClaim.Permission.PermissionID != pending.ID {
+		t.Fatal("old qualified permission was not claimed")
+	}
+	combinedMust(t, bound.CheckClaim(ctx, wire.ClaimCheck{ID: decision.ID, Kind: "permission"}))
+	_, e = bound.ObservePermission(ctx, wire.PermissionReceipt{ID: decision.ID, PermissionID: pending.ID, Request: oldRead, Decision: "once"})
+	combinedMust(t, e)
 	probe, e := bound.ProbeFinish(ctx)
 	combinedMust(t, e)
 	if probe == nil {

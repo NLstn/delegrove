@@ -32,6 +32,10 @@ type SuspendCaptureReceipt struct {
 // they are not replayed as current tool calls. No expired/pruned/mixed
 // history may be silently substituted. Return the earliest event expiry.
 func (k *Keyring) matchingCheckpointEvents(tx *gorm.DB, scope Scope, c model.InteractiveCursor, canonical []byte, now time.Time) (int64, error) {
+	return k.matchingCheckpointEventScope(tx, scope, c, canonical, now, false)
+}
+
+func (k *Keyring) matchingCheckpointEventScope(tx *gorm.DB, scope Scope, c model.InteractiveCursor, canonical []byte, now time.Time, rootOnly bool) (int64, error) {
 	if c.ReplayFloor != 0 || c.LastSequence <= 0 || c.LastSequence > maxCheckpointMessages {
 		return 0, ErrUnavailable
 	}
@@ -47,8 +51,12 @@ func (k *Keyring) matchingCheckpointEvents(tx *gorm.DB, scope Scope, c model.Int
 	if !ok {
 		return 0, ErrUnavailable
 	}
+	root := tx.Where("session_id = ?", scope.SessionID)
+	if rootOnly {
+		root = root.Where("execution_id = ?", scope.ExecutionID)
+	}
 	var rows []model.InteractiveEvent
-	if e = tx.Where("session_id = ?", scope.SessionID).Order("sequence").Limit(maxCheckpointMessages + 1).Find(&rows).Error; e != nil || int64(len(rows)) != c.LastSequence {
+	if e = root.Order("sequence").Limit(maxCheckpointMessages + 1).Find(&rows).Error; e != nil || int64(len(rows)) != c.LastSequence {
 		return 0, ErrUnavailable
 	}
 	defer func() {

@@ -82,6 +82,9 @@ func (*NativeReadyGate) String() string { return "[private native readiness gate
 // Port zero is reserved for disposable same-host qualification; the
 // installed agent must use exactly port 8083. No public/wildcard bind.
 func StartNativeReadyGate(addr, digest, local string) (*NativeReadyGate, error) {
+	return startNativeReadyGate(addr, digest, local, false)
+}
+func startNativeReadyGate(addr, digest, local string, restored bool) (*NativeReadyGate, error) {
 	if (addr != "127.0.0.1:8083" && addr != "127.0.0.1:0") || !validReadyDigest(digest) || !validCapability(local) {
 		return nil, ErrInteractiveNotReady
 	}
@@ -139,6 +142,10 @@ func StartNativeReadyGate(addr, digest, local string) (*NativeReadyGate, error) 
 			return
 		}
 		if r.Method == http.MethodPost && r.URL.Path == interactiveSuspendSignalPath {
+			if restored {
+				w.WriteHeader(404)
+				return
+			}
 			if r.Header.Get("Content-Type") != "application/json" || r.ContentLength < 2 || r.ContentLength > 512 {
 				w.WriteHeader(400)
 				return

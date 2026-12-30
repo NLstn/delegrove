@@ -41,15 +41,26 @@ type privateNativeRestore struct {
 }
 
 func newPrivateNativeRestore(client *openCodeServerClient, rawInput []byte, digest, root string) (*privateNativeRestore, error) {
-	in, e := environment.DecodeWorkspaceResumeInput(rawInput, digest)
-	if e != nil || client == nil || client.model != in.Resolution.Manifest.ModelAlias || !filepath.IsAbs(root) || filepath.Clean(root) != root || fixedSource(root) != nil {
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root || fixedSource(root) != nil {
 		return nil, errWorkspaceInteractive
 	}
 	actual, e := filepath.EvalSymlinks(root)
 	if e != nil || actual != root {
 		return nil, errWorkspaceInteractive
 	}
-	return &privateNativeRestore{client: client, binding: in.Binding, directory: filepath.Join(root, "source")}, nil
+	return newPrivateNativeRestoreForDirectory(client, rawInput, digest, filepath.Join(root, "source"))
+}
+
+// The isolated bridge does not mount the agent workspace. Only its
+// locally fixed native directory is passed to the typed import; the
+// launcher has independently verified the actual root and readiness.
+// The local disposable fixture above additionally verifies its filesystem.
+func newPrivateNativeRestoreForDirectory(client *openCodeServerClient, rawInput []byte, digest, directory string) (*privateNativeRestore, error) {
+	in, e := environment.DecodeWorkspaceResumeInput(rawInput, digest)
+	if e != nil || client == nil || client.model != in.Resolution.Manifest.ModelAlias || !filepath.IsAbs(directory) || filepath.Clean(directory) != directory || filepath.Base(directory) != "source" {
+		return nil, errWorkspaceInteractive
+	}
+	return &privateNativeRestore{client: client, binding: in.Binding, directory: directory}, nil
 }
 
 func (r *privateNativeRestore) importOnce(ctx context.Context, p nativeRestorePayload) ([]byte, error) {
@@ -139,15 +150,19 @@ func runPrivateNativeResumeImport(ctx context.Context, control *wire.Client, nat
 	if control == nil {
 		return zero, errWorkspaceInteractive
 	}
-	in, e := environment.DecodeWorkspaceResumeInput(rawInput, digest)
-	if e != nil {
-		return zero, errWorkspaceInteractive
-	}
 	restore, e := newPrivateNativeRestore(native, rawInput, digest, root)
 	if e != nil {
 		return zero, e
 	}
-	transfer, e := control.DownloadNativeResume(ctx, in.Binding, digest)
+	return runNativeResumeImport(ctx, control, restore, digest)
+}
+
+func runNativeResumeImport(ctx context.Context, control *wire.Client, restore *privateNativeRestore, digest string) (wire.NativeResumeAckReceipt, error) {
+	var zero wire.NativeResumeAckReceipt
+	if control == nil || restore == nil {
+		return zero, errWorkspaceInteractive
+	}
+	transfer, e := control.DownloadNativeResume(ctx, restore.binding, digest)
 	if e != nil {
 		return zero, e
 	}

@@ -144,12 +144,25 @@ func (k *Keyring) VerifyRetainedSuspendForInitializedSuccessorInTransaction(tx *
 	return k.verifyStoppedSuspend(tx, guard, canaries, 5, Scope(pin.Binding.Scope), pin, modelPin, nil, nil)
 }
 
+// VerifyRetainedSuspendForActivatedSuccessorInTransaction is only for
+// independently authenticated ongoing live restore authority. It uses
+// the immutable timely activation witness (not the expired ACK window),
+// qualifies both exact cursors, and reconstructs just the old root
+// under the same lock. No retained native export can be visited.
+func (k *Keyring) VerifyRetainedSuspendForActivatedSuccessorInTransaction(tx *gorm.DB, guard StoppedSuspendGuard, pin runtimegrant.RuntimeGrantPin, modelPin model.InteractiveModelPin, canaries [][]byte) (StoppedSuspendEvidence, error) {
+	if !pin.Valid() || !modelPin.Valid() {
+		return StoppedSuspendEvidence{}, ErrDenied
+	}
+	return k.verifyStoppedSuspend(tx, guard, canaries, 6, Scope(pin.Binding.Scope), pin, modelPin, nil, nil)
+}
+
 func (k *Keyring) verifyStoppedSuspend(tx *gorm.DB, guard StoppedSuspendGuard, canaries [][]byte, mode int, successor Scope, livePin runtimegrant.RuntimeGrantPin, liveModel model.InteractiveModelPin, visit RetainedNativeExportVisitor, imported []byte) (StoppedSuspendEvidence, error) {
 	retained := mode >= 2
 	reclaimed := mode >= 1
-	forSuccessor := mode == 3 || mode == 4 || mode == 5
-	liveSuccessor := mode == 4 || mode == 5
+	forSuccessor := mode == 3 || mode == 4 || mode == 5 || mode == 6
+	liveSuccessor := mode == 4 || mode == 5 || mode == 6
 	initialized := mode == 5
+	activated := mode == 6
 	var out StoppedSuspendEvidence
 	if tx == nil || k == nil || guard == nil || len(canaries) == 0 {
 		return out, ErrDenied
@@ -203,7 +216,12 @@ func (k *Keyring) verifyStoppedSuspend(tx *gorm.DB, guard StoppedSuspendGuard, c
 		} else if tx.Model(&model.InteractiveRuntimeGrant{}).Where("execution_id = ?", successor.ExecutionID).Count(&n).Error != nil || n != 0 {
 			return out, ErrDenied
 		}
-		if initialized {
+		if activated {
+			lineage, e := k.InspectActivatedResumeLineageInTransaction(tx, livePin, liveModel)
+			if e != nil || lineage.ExecutionID != successor.ExecutionID || lineage.PredecessorExecutionID != s.Scope.ExecutionID || lineage.SessionID != s.Scope.SessionID {
+				return out, ErrDenied
+			}
+		} else if initialized {
 			var delivery model.InteractiveResumeDelivery
 			var sent model.InteractiveResumeDeliverySent
 			var imported model.InteractiveResumeImportProof
@@ -297,7 +315,7 @@ func (k *Keyring) verifyStoppedSuspend(tx *gorm.DB, guard StoppedSuspendGuard, c
 		return out, ErrConflict
 	}
 	var c model.InteractiveCursor
-	if initialized {
+	if initialized || activated {
 		// The separate inspector above validated the exact two immutable
 		// cursors and successor binding. Read only the old root here so
 		// full predecessor proof remains unchanged and ordinary lookup
@@ -337,7 +355,7 @@ func (k *Keyring) verifyStoppedSuspend(tx *gorm.DB, guard StoppedSuspendGuard, c
 	if e = noOutstandingFinishActivity(tx, s.Scope); e != nil {
 		return out, e
 	}
-	history, e := k.reconstructCheckpointPrompts(tx, s.Scope, c.LastCommandSequence, now)
+	history, e := k.reconstructCheckpointPromptScope(tx, s.Scope, c.LastCommandSequence, now, activated)
 	if e != nil {
 		return out, e
 	}
@@ -357,7 +375,7 @@ func (k *Keyring) verifyStoppedSuspend(tx *gorm.DB, guard StoppedSuspendGuard, c
 		return out, e
 	}
 	defer clear(canonical)
-	eventExpiry, e := k.matchingCheckpointEvents(tx, s.Scope, c, canonical, now)
+	eventExpiry, e := k.matchingCheckpointEventScope(tx, s.Scope, c, canonical, now, activated)
 	if e != nil {
 		return out, e
 	}

@@ -40,7 +40,7 @@ type NativeSessionView struct {
 
 func (j *Journal) nativeContext(tx *gorm.DB, guard NativeGuard, create bool) (NativeScope, time.Time, model.InteractiveCursor, error) {
 	var c model.InteractiveCursor
-	if guard == nil {
+	if guard == nil || (create && j.resumeActivity != nil) {
 		return NativeScope{}, time.Time{}, c, ErrDenied
 	}
 	scope, e := guard(tx)
@@ -64,7 +64,7 @@ func (j *Journal) nativeContext(tx *gorm.DB, guard NativeGuard, create bool) (Na
 		lease.HolderID != grant.HolderID || lease.Binding != grant.Installation {
 		return scope, now, c, ErrDenied
 	}
-	c, e = scopedCursor(tx, scope.Scope, create)
+	c, e = j.activityCursor(tx, scope.Scope, create)
 	return scope, now, c, e
 }
 func (NativeSessionView) String() string   { return "[private native session checkpoint]" }
@@ -141,7 +141,7 @@ func (j *Journal) BeginNativeSession(ctx context.Context, guard NativeGuard) (uu
 // receipt retry is idempotent; another native ID is always refused.
 func (j *Journal) BindNativeSession(ctx context.Context, guard NativeGuard, creationID uuid.UUID, runtimeID string) (NativeSessionView, error) {
 	var out NativeSessionView
-	if creationID == uuid.Nil || !nativeSessionID.MatchString(runtimeID) {
+	if j.resumeActivity != nil || creationID == uuid.Nil || !nativeSessionID.MatchString(runtimeID) {
 		return out, ErrDenied
 	}
 	e := j.transaction(ctx, func(tx *gorm.DB) error {
@@ -235,6 +235,9 @@ func (j *Journal) BoundNativeGuard(guard NativeGuard, runtimeID string, requireA
 			return Scope{}, e
 		}
 		if requireAnchor && p.Anchor == "" {
+			if j.resumeActivity != nil {
+				return Scope{}, ErrDenied
+			}
 			_, e = j.initializeNativeAnchor(tx, scope, now, c, r, p, uuid.Nil)
 			if e != nil {
 				return Scope{}, e
@@ -277,6 +280,9 @@ func (j *Journal) EnsureNativeAnchor(ctx context.Context, guard NativeGuard, run
 			out = nativeView(r, p)
 			return nil
 		}
+		if j.resumeActivity != nil {
+			return ErrDenied
+		}
 		out, e = j.initializeNativeAnchor(tx, scope, now, c, r, p, uuid.Nil)
 		if errors.Is(e, ErrAmbiguous) {
 			out = nativeView(r, p)
@@ -294,7 +300,7 @@ func (j *Journal) EnsureNativeAnchor(ctx context.Context, guard NativeGuard, run
 // trusted journal qualification. The bridge uses EnsureNativeAnchor.
 func (j *Journal) InitializeNativeAnchor(ctx context.Context, guard NativeGuard, commandID uuid.UUID) (NativeSessionView, error) {
 	var out NativeSessionView
-	if commandID == uuid.Nil {
+	if commandID == uuid.Nil || j.resumeActivity != nil {
 		return out, ErrDenied
 	}
 	e := j.transaction(ctx, func(tx *gorm.DB) error {
@@ -371,7 +377,7 @@ func (j *Journal) AdvanceBoundNativeAnchor(ctx context.Context, guard NativeGuar
 }
 func (j *Journal) advanceNativeAnchor(ctx context.Context, guard NativeGuard, runtimeID string, a NativeAdvance) (NativeSessionView, error) {
 	var out NativeSessionView
-	if !a.valid() {
+	if !a.valid() || (j.resumeActivity != nil && runtimeID == "") {
 		return out, ErrDenied
 	}
 	e := j.transaction(ctx, func(tx *gorm.DB) error {
@@ -400,7 +406,7 @@ func (j *Journal) advanceNativeAnchor(ctx context.Context, guard NativeGuard, ru
 			out = nativeView(r, p)
 			return nil
 		}
-		if e = finishAllowsNewActivity(tx, scope.Scope); e != nil {
+		if e = j.activityAllowsNew(tx, scope.Scope, c); e != nil {
 			return e
 		}
 		if r.Revision != a.Revision || r.Revision == math.MaxInt64 || p.Anchor != a.OldAnchor || r.LastEventSequence < c.ReplayFloor ||

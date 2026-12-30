@@ -105,6 +105,7 @@ func authError(w http.ResponseWriter, e error) {
 type inferencePlan struct {
 	owner, team, session, execution uuid.UUID
 	connection, generation          uuid.UUID
+	resumeCommand                   uuid.UUID
 	revision                        int64
 	policyDigest, alias, target     string
 	expires, now                    time.Time
@@ -114,7 +115,7 @@ type inferencePlan struct {
 
 func (p inferencePlan) same(q inferencePlan) bool {
 	return p.owner == q.owner && p.team == q.team && p.session == q.session && p.execution == q.execution &&
-		p.connection == q.connection && p.generation == q.generation && p.revision == q.revision &&
+		p.connection == q.connection && p.generation == q.generation && p.revision == q.revision && p.resumeCommand == q.resumeCommand &&
 		p.policyDigest == q.policyDigest && p.alias == q.alias && p.target == q.target && p.expires.Equal(q.expires) &&
 		p.approved.identity == q.approved.identity && p.approved.binding.Audience == q.approved.binding.Audience
 }

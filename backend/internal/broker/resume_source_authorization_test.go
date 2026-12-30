@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -30,13 +31,14 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-func testResumeSourceDestination(t *testing.T, b *Broker, admin *gorm.DB, authority *workspace.PhaseAuthority, ca workloadCA, keys *runtimegrant.RuntimeCapabilityKeyring, nativeKeys *interactive.Keyring, cipher *artifact.WorkspaceCheckpointCipher, f *githubBrokerFixture, old workspace.Ref, successor uuid.UUID, intentTag string, modelPin model.InteractiveModelPin, foreignLeaf tls.Certificate, interruptTransfer bool) {
+func testResumeSourceDestination(t *testing.T, b *Broker, admin *gorm.DB, authority *workspace.PhaseAuthority, ca workloadCA, keys *runtimegrant.RuntimeCapabilityKeyring, nativeKeys *interactive.Keyring, cipher *artifact.WorkspaceCheckpointCipher, f *githubBrokerFixture, old workspace.Ref, successor uuid.UUID, intentTag string, modelPin model.InteractiveModelPin, foreignLeaf tls.Certificate, x *inferenceFixture, interruptTransfer, typedRestore bool) {
 	t.Helper()
 	ctx := t.Context()
 	must := func(e error) {
 		t.Helper()
 		if e != nil {
-			t.Fatal(e)
+			_, _, line, _ := goruntime.Caller(1)
+			t.Fatalf("resume_source_authorization_test.go fixture operation at line %d failed: %v", line, e)
 		}
 	}
 	var session model.Session
@@ -50,7 +52,10 @@ func testResumeSourceDestination(t *testing.T, b *Broker, admin *gorm.DB, author
 	// The ordinary scheduler still refuses any workspace with a predecessor.
 	must(admin.Model(&model.Session{}).Where("id = ?", old.SessionID).Update("status", model.Running).Error)
 	must(admin.Model(&model.Execution{}).Where("id = ?", successor).Updates(map[string]any{"status": model.Running, "started_at": now}).Error)
-	must(admin.Create(&model.WorkerLease{ExecutionID: successor, SessionID: ref.SessionID, OwnerID: session.OwnerID, TeamID: session.TeamID, HolderID: ref.HolderID, Fence: ref.Fence, Adapter: model.WorkspaceAdapter, Binding: ref.Binding, Phase: "starting", ExpiresAt: now.Add(3 * time.Minute), Deadline: now.Add(3 * time.Minute), ReservedSize: session.RunnerSize, ReservedCPUMilli: session.CPUMilli, ReservedMemoryMiB: session.MemoryMiB}).Error)
+	// This disposable fixture runs the full successor stage and dozens of
+	// positive and negative reauthorizations in one lease. Respect the
+	// production maximum, but leave enough test-only time for -race.
+	must(admin.Create(&model.WorkerLease{ExecutionID: successor, SessionID: ref.SessionID, OwnerID: session.OwnerID, TeamID: session.TeamID, HolderID: ref.HolderID, Fence: ref.Fence, Adapter: model.WorkspaceAdapter, Binding: ref.Binding, Phase: "starting", ExpiresAt: now.Add(6 * time.Minute), Deadline: now.Add(6 * time.Minute), ReservedSize: session.RunnerSize, ReservedCPUMilli: session.CPUMilli, ReservedMemoryMiB: session.MemoryMiB}).Error)
 	worker, newRef, id, cert := prepareWorkspaceStage(t, f, ref, authority)
 	verify := authority.Verifier()
 	resumeKeys := &resumeStageKeys{runtime: keys, native: nativeKeys, workspace: cipher}
@@ -394,7 +399,7 @@ func testResumeSourceDestination(t *testing.T, b *Broker, admin *gorm.DB, author
 			t.Fatal("completed stage qualification created new authority")
 		}
 	}
-	testResumeLiveRuntime(t, b, admin, worker, f, newRef, resumeKeys, modelPin, ca, cert, q, interruptTransfer)
+	testResumeLiveRuntime(t, b, admin, worker, f, newRef, resumeKeys, modelPin, ca, cert, q, x, interruptTransfer, typedRestore)
 	if entries, e := os.ReadDir(parent); e != nil || len(entries) != 0 {
 		t.Fatal("restore left private staging directory", e)
 	}

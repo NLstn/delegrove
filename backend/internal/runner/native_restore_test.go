@@ -175,3 +175,44 @@ func TestRestoredLauncherRejectsOrdinaryOrStaleInputBeforeWriting(t *testing.T) 
 		})
 	}
 }
+
+func TestFixedRestoredBridgeInputDoesNotRequireAgentVolume(t *testing.T) {
+	in := agentInputFixture(t)
+	binding := environment.WorkspaceResumeBinding{SessionID: uuid.New(), ExecutionID: uuid.New(), Fence: 1, PredecessorExecutionID: uuid.New(), PredecessorFence: 2, CheckpointID: uuid.New(), IntentTag: strings.Repeat("a", 64), StageID: uuid.New(), StageDigest: strings.Repeat("b", 64), BaseCommit: strings.Repeat("c", 40), BaseTree: strings.Repeat("d", 40), RestoredTree: strings.Repeat("e", 40), RestoredWireSHA256: strings.Repeat("f", 64)}
+	raw, digest, e := environment.EncodeWorkspaceResumeInput(environment.WorkspaceResumeInput{Kind: environment.WorkspaceResumeInputKind, Resolution: in.Resolution, Binding: binding})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer clear(raw)
+	password := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
+	client, e := newOpenCodeServerClient("http://127.0.0.1:8082", password, in.Resolution.Manifest.ModelAlias)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer client.close()
+	// The separate bridge's fixed agent-side path is usable without a
+	// direct local volume mount. It cannot provide an arbitrary path at
+	// the fixed process assembly entrypoint.
+	r, e := newPrivateNativeRestoreForDirectory(client, raw, digest, "/workspace/source")
+	if e != nil || r.binding != binding || r.directory != "/workspace/source" {
+		t.Fatal("fixed agent directory rejected", e)
+	}
+	absent := filepath.Join(t.TempDir(), "absent")
+	if _, e = newPrivateNativeRestore(client, raw, digest, absent); e == nil {
+		t.Fatal("local fixture accepted missing root")
+	}
+	if _, e = newPrivateNativeRestoreForDirectory(client, raw, strings.Repeat("0", 64), "/workspace/source"); e == nil {
+		t.Fatal("wrong digest accepted")
+	}
+	if _, e = newPrivateNativeRestoreForDirectory(client, raw, digest, "/workspace/other"); e == nil {
+		t.Fatal("non-source directory accepted")
+	}
+	ordinary, ordinaryDigest, e := EncodeWorkspaceAgentInput(in)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer clear(ordinary)
+	if _, e = newPrivateNativeRestoreForDirectory(client, ordinary, ordinaryDigest, "/workspace/source"); e == nil {
+		t.Fatal("ordinary input accepted by restore")
+	}
+}

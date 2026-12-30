@@ -12,6 +12,16 @@ import (
 	"gorm.io/gorm"
 )
 
+// resumeRuntimeCheckMode is private to trusted control. No request can
+// choose a mode or upgrade an ordinary interactive capability.
+type resumeRuntimeCheckMode uint8
+
+const (
+	resumeBeforeImport resumeRuntimeCheckMode = iota
+	resumeInitialized
+	resumeActivated
+)
+
 type resumeRuntimeQualification struct {
 	completedResumeQualification
 	pin      runtimegrant.RuntimeGrantPin
@@ -26,9 +36,9 @@ func (b *Broker) resumeRuntimeLocked(tx *gorm.DB, keys *resumeStageKeys, proof i
 	return b.resumeRuntimeWithExportLocked(tx, keys, proof, bearer, sourceToken, nil, nil)
 }
 func (b *Broker) resumeRuntimeWithExportLocked(tx *gorm.DB, keys *resumeStageKeys, proof interactiveWorkloadProof, bearer, sourceToken string, visit interactive.RetainedNativeExportVisitor, imported []byte) (resumeRuntimeQualification, error) {
-	return b.resumeRuntimeModeLocked(tx, keys, proof, bearer, sourceToken, visit, imported, false)
+	return b.resumeRuntimeModeLocked(tx, keys, proof, bearer, sourceToken, visit, imported, resumeBeforeImport)
 }
-func (b *Broker) resumeRuntimeModeLocked(tx *gorm.DB, keys *resumeStageKeys, proof interactiveWorkloadProof, bearer, sourceToken string, visit interactive.RetainedNativeExportVisitor, imported []byte, initialized bool) (resumeRuntimeQualification, error) {
+func (b *Broker) resumeRuntimeModeLocked(tx *gorm.DB, keys *resumeStageKeys, proof interactiveWorkloadProof, bearer, sourceToken string, visit interactive.RetainedNativeExportVisitor, imported []byte, mode resumeRuntimeCheckMode) (resumeRuntimeQualification, error) {
 
 	var zero resumeRuntimeQualification
 	if b == nil || keys == nil || keys.runtime == nil || proof.executionID == uuid.Nil || proof.podID == uuid.Nil {
@@ -51,7 +61,7 @@ func (b *Broker) resumeRuntimeModeLocked(tx *gorm.DB, keys *resumeStageKeys, pro
 		return zero, ErrDenied
 	}
 	defer checked.Clear()
-	q, e := b.qualifyResumePredecessorWithRuntimeLocked(tx, dest.source, keys, sourceToken, &checked, visit, imported, initialized)
+	q, e := b.qualifyResumePredecessorWithRuntimeLocked(tx, dest.source, keys, sourceToken, &checked, visit, imported, mode)
 	if e != nil || q.destination.resume != dest.source.resume || q.predecessor.partial.Base != dest.base || q.intent != dest.intent {
 		return zero, ErrDenied
 	}
@@ -66,7 +76,7 @@ func (b *Broker) qualifyResumeRuntime(ctx context.Context, keys *resumeStageKeys
 	return b.withQualifiedResumeRuntime(ctx, keys, proof, bearer, nil)
 }
 func (b *Broker) withQualifiedResumeRuntime(ctx context.Context, keys *resumeStageKeys, proof interactiveWorkloadProof, bearer string, perform func(resumeRuntimeQualification, string) error) (resumeRuntimeQualification, error) {
-	return b.withResumeRuntimeMode(ctx, keys, proof, bearer, perform, false)
+	return b.withResumeRuntimeMode(ctx, keys, proof, bearer, perform, resumeBeforeImport)
 }
 
 // An initialized qualification is distinct from a pre-import result.
@@ -74,23 +84,49 @@ func (b *Broker) withQualifiedResumeRuntime(ctx context.Context, keys *resumeSta
 type initializedResumeQualification struct{ resumeRuntimeQualification }
 
 func (b *Broker) qualifyInitializedResumeRuntime(ctx context.Context, keys *resumeStageKeys, proof interactiveWorkloadProof, bearer string) (initializedResumeQualification, error) {
-	q, e := b.withResumeRuntimeMode(ctx, keys, proof, bearer, nil, true)
+	q, e := b.withResumeRuntimeMode(ctx, keys, proof, bearer, nil, resumeInitialized)
 	if e != nil {
 		return initializedResumeQualification{}, e
 	}
 	return initializedResumeQualification{q}, nil
 }
-func (b *Broker) withResumeRuntimeMode(ctx context.Context, keys *resumeStageKeys, proof interactiveWorkloadProof, bearer string, perform func(resumeRuntimeQualification, string) error, initialized bool) (resumeRuntimeQualification, error) {
+
+// Activated qualification is distinct from initialization and is only
+// an authenticated ongoing source/lineage prerequisite. Ordinary journal,
+// owner replay and model paths still do not accept it.
+type activatedResumeQualification struct{ resumeRuntimeQualification }
+
+func (b *Broker) qualifyActivatedResumeRuntime(ctx context.Context, keys *resumeStageKeys, proof interactiveWorkloadProof, bearer string) (activatedResumeQualification, error) {
+	q, e := b.withResumeRuntimeMode(ctx, keys, proof, bearer, nil, resumeActivated)
+	if e != nil {
+		return activatedResumeQualification{}, e
+	}
+	return activatedResumeQualification{q}, nil
+}
+
+func (b *Broker) withResumeRuntimeMode(ctx context.Context, keys *resumeStageKeys, proof interactiveWorkloadProof, bearer string, perform func(resumeRuntimeQualification, string) error, mode resumeRuntimeCheckMode) (resumeRuntimeQualification, error) {
+	return b.withResumeRuntimeModeCanaries(ctx, keys, proof, bearer, perform, mode, nil)
+}
+
+func (b *Broker) qualifyActivatedResumeRuntimeCanaries(ctx context.Context, keys *resumeStageKeys, proof interactiveWorkloadProof, bearer string, canaries *[][]byte) (activatedResumeQualification, error) {
+	q, e := b.withResumeRuntimeModeCanaries(ctx, keys, proof, bearer, nil, resumeActivated, canaries)
+	if e != nil {
+		return activatedResumeQualification{}, e
+	}
+	return activatedResumeQualification{q}, nil
+}
+
+func (b *Broker) withResumeRuntimeModeCanaries(ctx context.Context, keys *resumeStageKeys, proof interactiveWorkloadProof, bearer string, perform func(resumeRuntimeQualification, string) error, mode resumeRuntimeCheckMode, canaries *[][]byte) (resumeRuntimeQualification, error) {
 
 	var zero resumeRuntimeQualification
-	if b == nil || (initialized && perform != nil) {
+	if b == nil || (mode != resumeBeforeImport && perform != nil) || mode > resumeActivated || (canaries != nil && mode != resumeActivated) {
 		return zero, ErrDenied
 	}
 	check := func(ctx context.Context, token string) (resumeRuntimeQualification, error) {
 		var out resumeRuntimeQualification
 		e := b.trustedTx(ctx, func(tx *gorm.DB) error {
 			var err error
-			out, err = b.resumeRuntimeModeLocked(tx, keys, proof, bearer, token, nil, nil, initialized)
+			out, err = b.resumeRuntimeModeLocked(tx, keys, proof, bearer, token, nil, nil, mode)
 			return err
 		})
 		return out, e
@@ -122,6 +158,13 @@ func (b *Broker) withResumeRuntimeMode(ctx context.Context, keys *resumeStageKey
 		if e != nil || a.Commit() != first.binding.BaseCommit || a.Tree() != first.binding.BaseTree || guard(ctx) != nil {
 			return zero, ErrDenied
 		}
+	}
+	if canaries != nil {
+		c, e := activatedResumeCanaries(keys, first, token)
+		if e != nil {
+			return zero, e
+		}
+		*canaries = c
 	}
 	return first, nil
 }

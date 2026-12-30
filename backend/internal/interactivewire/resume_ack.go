@@ -47,8 +47,11 @@ type NativeResumeAckReceipt struct {
 	ImportedMillis int64     `json:"importedMillis"`
 }
 
+func (r NativeResumeAckReceipt) Valid() bool {
+	return r.DeliveryID != uuid.Nil && resumeDigest(r.ImportTag) && r.ImportedMillis > 0
+}
 func (r NativeResumeAckReceipt) ValidFor(a NativeResumeAck) bool {
-	return r.DeliveryID == a.Header.DeliveryID && resumeDigest(r.ImportTag) && r.ImportedMillis > 0 && r.ImportedMillis < a.Footer.ConfirmByMillis
+	return r.Valid() && r.DeliveryID == a.Header.DeliveryID && r.ImportedMillis < a.Footer.ConfirmByMillis
 }
 
 // AcknowledgeNativeResume is a distinct one-attempt private bridge call,
@@ -94,5 +97,9 @@ func (c *Client) AcknowledgeNativeResume(ctx context.Context, a NativeResumeAck)
 	if DecodeCanonical(res.Body, &receipt) != nil || !receipt.ValidFor(a) {
 		return zero, interactive.ErrUnavailable
 	}
+	attempt.mu.Lock()
+	attempt.acknowledged = true
+	attempt.ackReceipt = receipt
+	attempt.mu.Unlock()
 	return receipt, nil
 }
