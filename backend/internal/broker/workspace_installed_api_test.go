@@ -72,7 +72,7 @@ func installedAPIRole(t *testing.T, admin *gorm.DB, migrationDSN string) string 
 	for _, stmt := range []string{"GRANT USAGE ON SCHEMA " + schema + " TO " + role,
 		"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA " + schema + " TO " + role,
 		"REVOKE INSERT, UPDATE, DELETE ON schema_revisions FROM " + role,
-		"REVOKE ALL ON management_login_sessions, interactive_cursors, interactive_segment_cursors, interactive_events, interactive_commands, interactive_permissions, interactive_runtime_grants, interactive_native_sessions, interactive_native_checkpoints, interactive_suspend_intents, interactive_resume_intents, interactive_resume_deliveries, interactive_resume_delivery_sents, interactive_resume_import_proofs, interactive_resume_activation_proofs, workspace_resume_plan_pins, interactive_workspace_checkpoints, interactive_workspace_checkpoint_proofs, interactive_suspend_stop_proofs, interactive_finishes, interactive_finish_proofs FROM " + role,
+		"REVOKE ALL ON management_login_sessions, interactive_cursors, interactive_segment_cursors, interactive_events, interactive_commands, interactive_permissions, interactive_runtime_grants, interactive_native_sessions, interactive_native_checkpoints, interactive_suspend_intents, interactive_resume_intents, interactive_resume_deliveries, interactive_resume_delivery_sents, interactive_resume_import_proofs, interactive_resume_activation_proofs, workspace_resume_plan_pins, workspace_resume_admissions, interactive_workspace_checkpoints, interactive_workspace_checkpoint_proofs, interactive_suspend_stop_proofs, interactive_finishes, interactive_finish_proofs FROM " + role,
 		"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA " + schema + " TO " + role} {
 		combinedMust(t, admin.Exec(stmt).Error)
 	}
@@ -98,7 +98,30 @@ func installedAPIRole(t *testing.T, admin *gorm.DB, migrationDSN string) string 
 	}
 	combinedMust(t, admin.Exec("REVOKE EXECUTE ON FUNCTION prepare_interactive_resume_execution(uuid,uuid,text) FROM "+role).Error)
 	combinedMust(t, model.CheckManagedManagementRole(db))
+	combinedMust(t, admin.Exec("GRANT EXECUTE ON FUNCTION admit_interactive_resume_execution(uuid,uuid,text) TO "+role).Error)
+	if model.CheckManagedManagementRole(db) == nil {
+		t.Fatal("management API accepted private resume admission")
+	}
+	combinedMust(t, admin.Exec("REVOKE EXECUTE ON FUNCTION admit_interactive_resume_execution(uuid,uuid,text) FROM "+role).Error)
+	combinedMust(t, model.CheckManagedManagementRole(db))
+	combinedMust(t, admin.Exec("GRANT SELECT ON workspace_resume_admissions TO "+role).Error)
+	if model.CheckManagedManagementRole(db) == nil {
+		t.Fatal("management API accepted admission row access")
+	}
+	combinedMust(t, admin.Exec("REVOKE SELECT ON workspace_resume_admissions FROM "+role).Error)
+	combinedMust(t, model.CheckManagedManagementRole(db))
+
 	return dsn.String()
+}
+
+func TestInstalledAPIPrivateResumeRole(t *testing.T) {
+	if os.Getenv("DELEGROVE_TEST_POSTGRES") == "" {
+		t.Skip("requires disposable PostgreSQL")
+	}
+	db, dsn := brokerDBWithOwner(t, true)
+	if roleDSN := installedAPIRole(t, db, dsn); roleDSN == "" {
+		t.Fatal("restricted fixture API role not provisioned")
+	}
 }
 
 // The private chart accepts explicit protocol rules. The public preview
