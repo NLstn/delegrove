@@ -1,8 +1,8 @@
 package broker
 
-// Disposable hosted CI ONLY. Native owner operations use an explicit
-// test-only trusted owner guard until the separate authenticated management
-// API is qualified. The chart-installed worker, private control, OpenCode
+// Disposable hosted CI ONLY. Native owner operations travel through actual
+// OIDC browser cookies, the separate chart-installed API and dedicated
+// private management mTLS listener. The chart-installed worker, OpenCode
 // server, gVisor Pods, scoped K8s service accounts, TLS providers, actual
 // OpenBao and DB roles are real; no real user data/provider or paid model.
 import (
@@ -12,10 +12,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,7 +26,6 @@ import (
 	env "github.com/nlstn/delegrove/backend/internal/environment"
 	"github.com/nlstn/delegrove/backend/internal/interactive"
 	"github.com/nlstn/delegrove/backend/internal/model"
-	"github.com/nlstn/delegrove/backend/internal/runtimegrant"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
 	"gorm.io/gorm"
@@ -46,29 +47,13 @@ func (q *installedInteractiveQualification) issuerDigest() string {
 	return hex.EncodeToString(d[:])
 }
 
-func installedGrantCanaries(t *testing.T, keys *runtimegrant.RuntimeCapabilityKeyring, row model.InteractiveRuntimeGrant) [][]byte {
-	t.Helper()
-	pin := runtimegrant.RuntimeGrantPin{Binding: runtimegrant.RuntimeBinding{
-		Scope:    runtimegrant.Scope{SessionID: row.SessionID, ExecutionID: row.ExecutionID, OwnerID: row.OwnerID, TeamID: row.TeamID, Fence: row.Fence},
-		HolderID: row.HolderID, PodID: row.PodID, Installation: row.Installation, InputDigest: row.InputDigest, PhasePlanDigest: row.PhasePlanDigest, CertificateDigest: row.CertificateDigest, AccessEpoch: row.AccessEpoch, Mode: row.Mode},
-		Generation: row.Generation, KeyID: row.KeyID, IssuedMillis: row.IssuedMillis, ExpiresMillis: row.ExpiresMillis}
-	values, e := keys.StoppedArtifactCanaries(pin)
-	combinedMust(t, e)
-	return values
-}
-
-func verifyInstalledInteractivePilot(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, node string, f *githubBrokerFixture, m *mcpFixture, results *artifact.ResultStore, receiptsPath string, first, second liveTeamCase, browserAPI *installedAPI, reserved *installedInteractiveQualification, resultKey []byte, ready func()) {
+func verifyInstalledInteractivePilot(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, node string, f *githubBrokerFixture, m *mcpFixture, results *artifact.ResultStore, receiptsPath string, first, second liveTeamCase, browserAPI *installedAPI, reserved *installedInteractiveQualification, ready func()) {
 	t.Helper()
 	if reserved == nil || reserved.controlDB == nil || os.Getenv("DELEGROVE_WORKSPACE_LIVE_INTERACTIVE") != "1" || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" {
 		t.Fatal("not approved synthetic interactive fixture")
 	}
 	db := f.f.db
 	x := m.inferenceFixture
-	keys, e := runtimegrant.NewRuntimeCapabilityKeyring("interactive-fixture", map[string][]byte{"interactive-fixture": reserved.runtimeRoot})
-	combinedMust(t, e)
-	eventKeys, e := interactive.NewKeyring(artifact.ResultKeyring{Active: "combined-fixture", Keys: map[string][]byte{"combined-fixture": resultKey}})
-	combinedMust(t, e)
-	journal := interactiveJournal(t, reserved.controlDB, eventKeys)
 	admit := func(c liveTeamCase, body []byte) []byte { return browserAPI.admit(t, c, body) }
 	run := func(c liveTeamCase, foreign liveTeamCase, queue bool) (liveTeamCase, []string) {
 		t.Helper()
@@ -99,12 +84,6 @@ func verifyInstalledInteractivePilot(t *testing.T, ctx context.Context, admin *k
 		scope := interactive.Scope{SessionID: ref.SessionID, ExecutionID: ref.ExecutionID, OwnerID: c.Scope.Owner, TeamID: c.Scope.Team, Fence: ref.Fence}
 		ownerDrive := interactiveFixtureOwnerDrive{}
 		var bridgeID string
-		var canaries [][]byte
-		defer func() {
-			for _, v := range canaries {
-				clear(v)
-			}
-		}()
 		lastPhase := ""
 		for {
 			ready()
@@ -159,18 +138,7 @@ func verifyInstalledInteractivePilot(t *testing.T, ctx context.Context, admin *k
 					break
 				}
 				if lease.Phase == "executing" {
-					if canaries == nil {
-						var grant model.InteractiveRuntimeGrant
-						e = db.Take(&grant, "execution_id = ?", ref.ExecutionID).Error
-						if e == nil {
-							canaries = installedGrantCanaries(t, keys, grant)
-						} else if !errors.Is(e, gorm.ErrRecordNotFound) {
-							combinedMust(t, e)
-						}
-					}
-					if canaries != nil {
-						ownerDrive.step(t, ctx, db, journal, scope, canaries, foreign.Scope)
-					}
+					ownerDrive.stepInstalledManagement(t, ctx, db, browserAPI, c, foreign)
 				}
 			} else if !errors.Is(e, gorm.ErrRecordNotFound) {
 				combinedMust(t, e)
@@ -190,14 +158,8 @@ func verifyInstalledInteractivePilot(t *testing.T, ctx context.Context, admin *k
 		if finish.GrantGeneration != grant.Generation || finish.OwnerID != c.Scope.Owner || finish.TeamID != c.Scope.Team || finish.SessionID != ref.SessionID || finish.Fence != ref.Fence || finish.Installation != ref.Binding {
 			t.Fatal("wrong accepted interactive finish proof")
 		}
-		replay, e := journal.Replay(ctx, c.Scope, ref.SessionID, 0, fixtureOwner)
-		combinedMust(t, e)
-		if replay.Gap || len(replay.Items) != 2 || replay.Items[0].Event.Text != interactivePilotEdited || replay.Items[1].Event.Text != interactivePilotFinished {
-			t.Fatal("wrong completed native journal")
-		}
-		if page, e := journal.Replay(ctx, foreign.Scope, ref.SessionID, 0, fixtureOwner); !errors.Is(e, interactive.ErrDenied) || len(page.Items) != 0 {
-			t.Fatal("foreign owner retained interactive output")
-		}
+		browserAPI.verifyInstalledManagementRetained(t, c, foreign, ownerDrive.followup)
+
 		var commands []model.InteractiveCommand
 		combinedMust(t, db.Where("execution_id = ?", ref.ExecutionID).Order("sequence").Find(&commands).Error)
 		if len(commands) != 3 || commands[0].ID != interactive.InitialMessageID(scope) || commands[1].ID != ownerDrive.decision || commands[2].ID != ownerDrive.followup {
@@ -214,15 +176,67 @@ func verifyInstalledInteractivePilot(t *testing.T, ctx context.Context, admin *k
 	first, idsA := run(first, second, false)
 	second, idsB := run(second, first, true)
 	browserAPI.verifyCompleted(t, first, second, results, ctx)
+	// Current upstream repository entitlement is checked for retained
+	// plaintext, not just for active model requests. Revoke synthetic
+	// source access, restore it, then prove a freshly authorized replay.
+	f.mode.Store("revoked")
+	raw, _ := browserAPI.request(t, http.MethodGet, managementBrowserPath(first)+"/replay", browserAPI.alice, first.Scope.Team, 403)
+	if bytes.Contains(raw, []byte(interactivePilotEdited)) {
+		t.Fatal("revoked source exposed browser output")
+	}
+	f.mode.Store("")
+	if page := browserAPI.installedManagementReplay(t, first, 0); len(page.Items) != 2 {
+		t.Fatal("fresh reauthorized browser replay missing")
+	}
+
 	// Active revocation during a synthetic gateway stream is a separate
 	// installed execution; never replace the exact runtime or collect it.
 	revoked := queueInteractiveLiveTeamCase(t, f, first, first.Ref.Binding, first.Ref.HolderID, admit)
 	hold := newHeldInferenceFixture(revoked.Ref.ExecutionID)
 	x.hold.Store(hold)
 	joined := false
-	idsRevoked := verifyRevokedLiveCase(t, ctx, admin, policy, node, f, results, first, second, revoked, hold, nil, &joined, func() string { return "installed interactive chart worker" })
+	// Mutate a third synthetic identity in Bob's team, not Bob's exact
+	// access epoch: retained replay intentionally refuses stale personal
+	// permission generations even if an old grant remains.
+	third := model.User{ID: uuid.New(), Issuer: "https://identity.example.test", Subject: "interactive-unrelated-fixture", Email: "interactive-unrelated@example.test"}
+	combinedMust(t, db.Create(&third).Error)
+	idsRevoked := verifyRevokedLiveCase(t, ctx, admin, policy, node, f, results, first, second, revoked, hold, nil, &joined, func() string { return "installed interactive chart worker" }, model.Scope{Owner: third.ID, Team: second.Scope.Team})
 	browserAPI.verifyRevoked(t, first, second)
-	browserAPI.logout(t, second)
+	browserAPI.request(t, http.MethodGet, managementBrowserPath(first)+"/replay", browserAPI.alice, first.Scope.Team, 403)
+	if page := browserAPI.installedManagementReplay(t, second, 0); len(page.Items) != 2 || page.Items[1].Text != interactivePilotFinished {
+		t.Fatal("other authorized browser lost retained output")
+	}
+	// Actual OIDC logout as the private control reauthorizes before output
+	// delivery. No journal/DB write by the test creates or revokes the login.
+	var calls atomic.Int32
+	var logoutOK atomic.Bool
+	hook := func(path string) {
+		if path != "/user" || calls.Add(1) != 2 {
+			return
+		}
+		req, e := http.NewRequestWithContext(ctx, http.MethodPost, browserAPI.base+"/auth/logout", nil)
+		if e != nil {
+			return
+		}
+		req.AddCookie(browserAPI.bob)
+		req.Header.Set("Origin", installedPublicOrigin)
+		resp, e := browserAPI.client.Do(req)
+		if e != nil {
+			return
+		}
+		resp.Body.Close()
+		logoutOK.Store(resp.StatusCode == 303)
+	}
+	f.onPath.Store(&hook)
+	raw, resp := browserAPI.requestRaw(t, http.MethodGet, managementBrowserPath(second)+"/replay", browserAPI.bob, second.Scope.Team, nil)
+	f.onPath.Store(nil)
+	if !logoutOK.Load() || (resp.StatusCode != 401 && resp.StatusCode != 403) || bytes.Contains(raw, []byte(interactivePilotEdited)) {
+		t.Fatal("actual browser logout during retained delivery failed closed incorrectly", resp.StatusCode)
+	}
+	browserAPI.request(t, http.MethodGet, managementBrowserPath(second)+"/replay", browserAPI.bob, second.Scope.Team, 401)
+	browserAPI.request(t, http.MethodGet, "/artifacts/"+second.Ref.ExecutionID.String()+"/patch", browserAPI.bob, second.Scope.Team, 401)
+	t.Log("Actual installed OIDC owner replay, source revocation and logout during delivery verified")
+
 	ready()
 	var count int64
 	combinedMust(t, db.Model(&model.WorkerLease{}).Where("phase <> ?", "terminal").Count(&count).Error)
@@ -260,7 +274,7 @@ func verifyInstalledInteractivePilot(t *testing.T, ctx context.Context, admin *k
 		label     string
 		execution uuid.UUID
 	}{{"interactive-alpha", first.Ref.ExecutionID}, {"interactive-beta", second.Ref.ExecutionID}, {"interactive-active-revoke", revoked.Ref.ExecutionID}})
-	t.Log("Installed interactive worker completed two isolated native read/approved edit/follow-up/finish sessions and aborted an actively revoked model stream; exact cleanup and OIDC owner patches verified")
+	t.Log("Installed interactive worker completed two isolated OIDC-authorized native read/approved edit/follow-up/finish sessions and aborted an actively revoked model stream; exact cleanup and OIDC owner patches verified")
 }
 
 func verifyInteractiveInstalledResult(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, node string, f *githubBrokerFixture, results *artifact.ResultStore, c liveTeamCase, foreign model.Scope, bridgeID string, grant model.InteractiveRuntimeGrant) []string {
