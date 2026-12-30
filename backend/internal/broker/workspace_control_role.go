@@ -43,6 +43,10 @@ func CheckWorkspaceControlRole(db *gorm.DB, expectedRole string) error {
 			return denied
 		}
 	}
+	var loginWrite bool
+	if e := db.Raw(`SELECT has_any_column_privilege(current_user, 'management_login_sessions', 'INSERT,UPDATE,REFERENCES') OR has_table_privilege(current_user, 'management_login_sessions', 'DELETE,TRUNCATE,TRIGGER')`).Scan(&loginWrite).Error; e != nil || loginWrite {
+		return denied
+	}
 	// Do not permit overwriting encrypted envelopes, deleting cursor rows, or changing their scope.
 	for _, p := range []struct{ table, column string }{{"interactive_cursors", "session_id"}, {"interactive_cursors", "owner_id"}, {"interactive_cursors", "team_id"}} {
 		var allowed bool
