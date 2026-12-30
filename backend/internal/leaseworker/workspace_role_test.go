@@ -123,13 +123,20 @@ func restrictedWorkspaceDB(t *testing.T, admin *gorm.DB, dsn string) *gorm.DB {
 	} {
 		denied(q)
 	}
-	for _, table := range []string{"connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "execution_artifacts", "interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_native_checkpoints", "interactive_finishes", "source_stage_receipts", "workspace_capability_grants", "browser_sessions", "management_login_sessions", "credentials"} {
+	for _, table := range []string{"connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "execution_artifacts", "interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_native_checkpoints", "interactive_suspend_intents", "interactive_workspace_checkpoints", "interactive_finishes", "source_stage_receipts", "workspace_capability_grants", "browser_sessions", "management_login_sessions", "credentials"} {
 		denied("SELECT 1 FROM " + table + " LIMIT 1")
 		denied("DELETE FROM " + table + " WHERE FALSE")
 		var hasWrite bool
 		if err := db.Raw("SELECT has_any_column_privilege(current_user, ?, 'INSERT, UPDATE')", table).Scan(&hasWrite).Error; err != nil || hasWrite {
 			t.Fatalf("restricted worker has write access to %s: %v", table, err)
 		}
+	}
+	// The coordinator may read only the nonsecret immutable stop proof.
+	if err := db.Exec("SELECT execution_id FROM interactive_suspend_stop_proofs LIMIT 1").Error; err != nil {
+		t.Fatal("stop proof read denied", err)
+	}
+	for _, q := range []string{"INSERT INTO interactive_suspend_stop_proofs(execution_id) SELECT NULL WHERE FALSE", "UPDATE interactive_suspend_stop_proofs SET stop_tag='' WHERE FALSE", "DELETE FROM interactive_suspend_stop_proofs WHERE FALSE"} {
+		denied(q)
 	}
 	return db
 }
@@ -173,7 +180,7 @@ func TestWorkspaceRoleRejectsAccidentalBroadGrant(t *testing.T) {
 		"SELECT ON interactive_permissions",
 		"SELECT ON interactive_runtime_grants",
 		"SELECT ON interactive_native_sessions",
-		"SELECT ON interactive_native_checkpoints",
+		"SELECT ON interactive_native_checkpoints", "SELECT ON interactive_suspend_intents", "SELECT ON interactive_workspace_checkpoints", "INSERT ON interactive_suspend_stop_proofs", "UPDATE (stop_tag) ON interactive_suspend_stop_proofs", "DELETE ON interactive_suspend_stop_proofs",
 		"SELECT ON interactive_finishes",
 		"INSERT ON interactive_finish_proofs",
 		"UPDATE (digest) ON interactive_finish_proofs",

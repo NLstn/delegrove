@@ -439,6 +439,59 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	}
 	checkCursor(mixed, nil, 0)
 	checkCursor(single, &singleID, 4)
+	// Revision 12 had bound cursors but no quiet suspend reservations.
+	if e := db.Migrator().DropTable(&InteractiveSuspendIntent{}); e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=12 WHERE id=1").Error; e != nil || RequireManagedSchema(db) == nil {
+		t.Fatal("revision 12 accepted before suspend-intent migration", e)
+	}
+	for range 2 {
+		if e := MigrateManaged(db); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var suspendCount int64
+	if e := db.Model(&InteractiveSuspendIntent{}).Count(&suspendCount).Error; e != nil || suspendCount != 0 {
+		t.Fatal("migration fabricated suspend authority", e)
+	}
+	checkCursor(single, &singleID, 4)
+	checkCursor(mixed, nil, 0)
+	checkCursor(grantOnly, nil, 0)
+	if e := db.Migrator().DropTable(&InteractiveWorkspaceCheckpoint{}); e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=13 WHERE id=1").Error; e != nil || RequireManagedSchema(db) == nil {
+		t.Fatal("revision 13 accepted before workspace checkpoint migration", e)
+	}
+	for range 2 {
+		if e := MigrateManaged(db); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var workspaceCheckpoints int64
+	if e := db.Model(&InteractiveWorkspaceCheckpoint{}).Count(&workspaceCheckpoints).Error; e != nil || workspaceCheckpoints != 0 {
+		t.Fatal("migration fabricated workspace checkpoint", e)
+	}
+	checkCursor(single, &singleID, 4)
+	checkCursor(mixed, nil, 0)
+	if e := db.Migrator().DropTable(&InteractiveSuspendStopProof{}); e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=14 WHERE id=1").Error; e != nil || RequireManagedSchema(db) == nil {
+		t.Fatal("revision 14 accepted before stop proof migration", e)
+	}
+	for range 2 {
+		if e := MigrateManaged(db); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var stopProofs int64
+	if e := db.Model(&InteractiveSuspendStopProof{}).Count(&stopProofs).Error; e != nil || stopProofs != 0 {
+		t.Fatal("migration fabricated stop authority", e)
+	}
+	checkCursor(single, &singleID, 4)
+	checkCursor(mixed, nil, 0)
 	if CheckManagedRuntimeRole(db) == nil {
 		t.Fatal("migration owner accepted as runtime")
 	}

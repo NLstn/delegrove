@@ -110,12 +110,13 @@ unsafe or newly detected canaries fail closed. A revision-11 private candidate t
 an immutable, encrypted record for each exact execution and grant
 generation. Conflicting checkpoint IDs fail closed; an exact scoped
 retry validates the winning encrypted content and never renews retention.
-The primitive can be used inside a guarded transaction, but it does not
-reserve a quiet checkpoint or prove stop/reclaim. No runtime database
-role is granted this inactive table, even the private control role, and
-startup rejects accidental broad grants. A future lifecycle must add
-explicit narrowly scoped grants, current authorization and bounded
-purging before using it. No API is exposed.
+The primitive is used only inside a guarded capture transaction, and it
+does not itself reserve quietness or prove stop/reclaim. The dedicated
+private control role has immutable insert/read access; browser-facing,
+worker and workload roles have none. Startup rejects accidental broad
+grants. Actual lifecycle retention/purging and future restoration require
+separate current authorization and positive cleanup evidence. No API is
+exposed.
 
 The private prompt-history qualifier derives the exact original and
 follow-up user messages from authenticated, acknowledged command rows
@@ -181,3 +182,25 @@ within a segment stays unchanged. Old segments remain subject to retention.
   installed interactive gate passes; actual UI blocked/resume states,
   restore and cancellation tested with synthetic identities, no real
   provider credentials, production shared dispatch or publication.
+
+### Quiet reservation (managed schema revision 13)
+
+The private journal can now reserve a native quiet checkpoint before export. It requires the exact current owner/source/lease guard, positively witnessed latest readiness, no outstanding command/permission/inference, the immutable runtime/model grant and independently authenticated admitted prompt history. An immutable, keyed reservation binds the execution, grant generation, readiness and exact journal watermark, with a bounded capture deadline and retention ceiling. A repeated exact request reads the same reservation without extending it; a different request or Finish cannot win after it. New prompts, permission requests, claims, inference, output and native-anchor advancement are fenced, including after timeout or a lost response. Historical exact replay/idempotent receipts remain available under their existing guards.
+
+The control role can only insert/read the reservation and encrypted candidate; workers, browser APIs and workloads cannot access either. The private capture primitive now rechecks the exact current reservation tag, model/source authorization, native anchor and independently retained admitted prompt history, with the installed fixed source directory. The qualified export's nonempty assistant text projections must also match every independently authenticated journal event in order. Retention is bounded by the earliest source record, assistant event and native retention deadline. No first capture after the immutable deadline; only an exact already-stored receipt can be recovered while the current guard and retention still pass. No installed owner action or runner-loop capture is enabled; successful stop, reclamation, usage settlement and Resume remain separate. Positive native stop/reclaim evidence and fresh resume authorization remain separately necessary. An expired reservation never automatically unfreezes the execution.
+
+The observed pinned OpenCode 2.2.0 CLI GETs `/api/experimental/session/{id}/export` with an exact `data` wrapper. The bridge can now read that fixed local authenticated route directly, bounded to 512 KiB inner JSON, without installing a CLI in the bridge image or making an inference call. The private mTLS capture-only protocol has a dedicated canonical base64 request limit; other request and response limits are unchanged. The bridge independently checks newest successful native idle and absence of pending requests before and after read-only export. The current runner loop does not call the capture entrypoint and no management/UI reservation action is exposed until positive stop, reclaim and settlement are complete.
+
+### Exact workspace snapshot envelope
+
+A separate private workspace checkpoint envelope can retain the complete framed stopped source tree, including exact file bytes, binary additions, deletions and executable modes, instead of assuming a reviewable patch is a sufficient recovery object. Its independent encryption domain authenticates the exact old execution/fence, native reservation and captured checkpoint tags, authorized source/commit/base proof, positive terminal/collector evidence supplied by trusted control, result tree/wire proof and expiry. It only opens under a freshly authorized matching base and lineage, with current known credential canaries and conservative generic changed-file detection. The framed snapshot is bounded to 32 MiB for this initial in-memory candidate primitive (larger repositories need a separately qualified streaming store). The actual local fresh stage receiver can materialize it byte-for-byte, never overwrite an existing source.
+
+Managed schema revision 14 adds an immutable private full-workspace candidate row, keyed by exact execution, generation and checkpoint ID. The storage primitive authenticates unmodified retries without replacing ciphertext or extending expiry. It is not wired into the live collector; every runtime role is denied access. The future stopped collector must independently prove stop and access, persist it before cleanup, and the admission/settlement state machine must validate corresponding native and workspace evidence. No successful stop or Resume is enabled.
+
+Managed schema revision 15 introduces a separate immutable stop-authorization row. The private control primitive accepts a current trusted native guard, the exact capture receipt and the current quiet challenge only after a new successful idle observation. It opens the encrypted candidate and independently authenticates its retained prompt and assistant event history under the same policy/session/lease lock. The keyed receipt binds installation, execution/fence, native generation, reservation tag, model pin, captured content and a nonrenewable stop window (at most 15 seconds and never beyond the original capture or current lease deadline). A timeout or corrupt proof cannot unfreeze commands. Only control can read or insert the row; all worker and management roles are denied. This is not a stopped or reclaimed receipt: no native stop, collector, usage settlement or Resume endpoint is enabled.
+
+The private stop-authorization wire uses the existing workload mTLS and bearer identity with canonical bounded JSON. The bridge obtains a fresh challenge and observes the actual latest successful idle and absence of pending requests after capture. Control rechecks current upstream authorization and the exact still-live immutable proof before sending it. The bridge rejects a response beyond the capture window. The qualification entrypoint makes no signal or exit request; it is not called by the installed worker loop.
+
+The private stopped-candidate verifier is a separate step, not a live native grant. It requires the caller's current authenticated collector/source guard and the original fenced cleaning allocation with the reserved suspended outcome, plus persisted exact successful agent termination, absence and removed secret evidence. It rechecks current owner, access epoch, historical native generation, installation, phase identity, immutable stop proof and captured ciphertext, including prompt and event history, without trusting the old agent bearer. Terminal time must be inside the actual short stop window; uncertain or rounded timestamps outside it fail closed. No ordinary Finish proof, public artifact, reclamation, cancellation or expired retention can qualify. The isolated fixture tests this predicate with synthetic provider rows; no actual Pod is stopped and no installed transition emits the suspended outcome yet.
+
+The restricted workspace coordinator may read only the nonsecret immutable suspend-stop proof, alongside ordinary Finish evidence. It cannot create, rewrite or delete proof rows or access retained native/workspace ciphertext. A separate read-only terminal qualification checks the current original allocation, actual exact agent identity and terminal receipt, successful exit within the short stop window, completed source staging, no conflicting Finish and current authorization. The fixture validates that no lease outcome or phase observation changes. The coordinator's installed transition and collector remain unchanged until the full suspend path is available.

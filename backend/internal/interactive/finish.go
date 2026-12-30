@@ -93,6 +93,9 @@ func finishLookup(tx *gorm.DB, s NativeScope) (model.InteractiveFinish, error) {
 // but once the owner explicitly requests finish no new commands,
 // permissions, model attempts or output can be admitted.
 func finishAllowsNewActivity(tx *gorm.DB, scope Scope) error {
+	if e := suspendAllowsActivity(tx, scope); e != nil {
+		return e
+	}
 	var r model.InteractiveFinish
 	e := tx.Take(&r, "execution_id = ?", scope.ExecutionID).Error
 	if errors.Is(e, gorm.ErrRecordNotFound) {
@@ -182,6 +185,9 @@ func (j *Journal) ProbeFinish(ctx context.Context, guard NativeGuard, runtimeID 
 		if e != nil {
 			return e
 		}
+		if suspendAllowsActivity(tx, s.Scope) != nil {
+			return nil
+		}
 		q := FinishProbe{Challenge: FinishChallenge{r.Revision, r.LastEventSequence, c.LastCommandSequence, p.Anchor}}
 		f, e := finishLookup(tx, s)
 		if !errors.Is(e, gorm.ErrRecordNotFound) {
@@ -220,6 +226,9 @@ func (j *Journal) ObserveIdle(ctx context.Context, guard NativeGuard, runtimeID 
 		s, now, c, r, p, e := j.finishContext(tx, guard, runtimeID)
 		if e != nil {
 			return e
+		}
+		if suspendAllowsActivity(tx, s.Scope) != nil {
+			return ErrConflict
 		}
 		if !matchFinishChallenge(r, c, p, ch) {
 			return ErrConflict
@@ -313,6 +322,9 @@ func (j *Journal) ReadFinishStatus(ctx context.Context, guard MessageOwnerGuard)
 		if e != nil {
 			return e
 		}
+		if suspendAllowsActivity(tx, s.Scope) != nil {
+			return nil
+		}
 		f, e := finishLookup(tx, s)
 		if errors.Is(e, gorm.ErrRecordNotFound) {
 			return nil
@@ -348,6 +360,9 @@ func (j *Journal) RequestFinish(ctx context.Context, guard MessageOwnerGuard, re
 		s, now, c, r, _, e := j.finishContext(tx, ownerFinishGuard(guard), "")
 		if e != nil {
 			return e
+		}
+		if suspendAllowsActivity(tx, s.Scope) != nil {
+			return ErrConflict
 		}
 		f, e := finishLookup(tx, s)
 		if e != nil || f.ReadyID != readyID || !matchFinishRecord(f, r, c) {
@@ -397,6 +412,9 @@ func (j *Journal) AcceptFinish(ctx context.Context, guard NativeGuard, runtimeID
 		s, now, c, r, p, e := j.finishContext(tx, guard, runtimeID)
 		if e != nil {
 			return e
+		}
+		if suspendAllowsActivity(tx, s.Scope) != nil {
+			return ErrConflict
 		}
 		if !matchFinishChallenge(r, c, p, ch) {
 			return ErrConflict

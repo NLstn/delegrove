@@ -216,7 +216,8 @@ type InteractiveFinishProof struct {
 // candidate. It is not a suspension, reclaim receipt, or resume authority.
 // There is at most one candidate per execution and grant generation; no
 // native IDs, prompts, paths or unkeyed content digests are indexed. No
-// runtime role is granted this table until the guarded lifecycle exists.
+// browser, worker or agent role is granted this table. Trusted control
+// may only insert/read a candidate.
 type InteractiveNativeCheckpoint struct {
 	ExecutionID     uuid.UUID `gorm:"type:uuid;primaryKey" json:"-"`
 	SessionID       uuid.UUID `gorm:"type:uuid;not null;index" json:"-"`
@@ -235,3 +236,88 @@ type InteractiveNativeCheckpoint struct {
 
 func (InteractiveNativeCheckpoint) String() string   { return "[private encrypted native checkpoint]" }
 func (InteractiveNativeCheckpoint) GoString() string { return "[private encrypted native checkpoint]" }
+
+// InteractiveSuspendIntent is an immutable quiet-checkpoint reservation,
+// not a stopped/reclaimed receipt or resume authorization. Its presence
+// freezes new activity on the exact execution even after the capture
+// deadline. Only the trusted control may create or read it; the agent,
+// workers and browser-facing API cannot access it. No raw native ID,
+// anchor, prompt, path, or credential is persisted.
+type InteractiveSuspendIntent struct {
+	ExecutionID        uuid.UUID `gorm:"type:uuid;primaryKey" json:"-"`
+	SessionID          uuid.UUID `gorm:"type:uuid;not null;index" json:"-"`
+	OwnerID            uuid.UUID `gorm:"type:uuid;not null" json:"-"`
+	TeamID             uuid.UUID `gorm:"type:uuid;not null" json:"-"`
+	Fence              int64     `gorm:"not null;check:interactive_suspend_fence,fence > 0" json:"-"`
+	GrantGeneration    uuid.UUID `gorm:"type:uuid;not null;uniqueIndex" json:"-"`
+	ReadyID            uuid.UUID `gorm:"type:uuid;not null" json:"-"`
+	RequestID          uuid.UUID `gorm:"type:uuid;not null;uniqueIndex" json:"-"`
+	CheckpointID       uuid.UUID `gorm:"type:uuid;not null;uniqueIndex" json:"-"`
+	NativeRevision     int64     `gorm:"not null;check:interactive_suspend_native,native_revision >= 3" json:"-"`
+	EventSequence      int64     `gorm:"not null;check:interactive_suspend_events,event_sequence >= 0" json:"-"`
+	CommandSequence    int64     `gorm:"not null;check:interactive_suspend_commands,command_sequence > 0" json:"-"`
+	KeyID              string    `gorm:"size:64;not null" json:"-"`
+	CheckpointTag      string    `gorm:"size:64;not null" json:"-"`
+	IntentTag          string    `gorm:"size:64;not null" json:"-"`
+	ReadyMillis        int64     `gorm:"not null" json:"-"`
+	ReadyExpiresMillis int64     `gorm:"not null" json:"-"`
+	ReservedMillis     int64     `gorm:"not null;check:interactive_suspend_reserved,reserved_millis >= ready_millis AND reserved_millis < ready_expires_millis" json:"-"`
+	CaptureByMillis    int64     `gorm:"not null;check:interactive_suspend_capture,capture_by_millis > reserved_millis AND capture_by_millis - reserved_millis <= 60000" json:"-"`
+	RetainUntilMillis  int64     `gorm:"not null;check:interactive_suspend_retention,retain_until_millis >= capture_by_millis AND retain_until_millis - reserved_millis <= 604800000" json:"-"`
+}
+
+func (InteractiveSuspendIntent) String() string   { return "[private suspend intent]" }
+func (InteractiveSuspendIntent) GoString() string { return "[private suspend intent]" }
+
+// InteractiveWorkspaceCheckpoint is an inactive encrypted full-tree
+// candidate, independent from public reviewable artifacts. Only migration
+// owners currently access this table. It cannot prove stopped/reclaimed
+// evidence, release quota or authorize restoration by itself.
+type InteractiveWorkspaceCheckpoint struct {
+	ExecutionID     uuid.UUID `gorm:"type:uuid;primaryKey" json:"-"`
+	SessionID       uuid.UUID `gorm:"type:uuid;not null;index" json:"-"`
+	OwnerID         uuid.UUID `gorm:"type:uuid;not null" json:"-"`
+	TeamID          uuid.UUID `gorm:"type:uuid;not null" json:"-"`
+	Fence           int64     `gorm:"not null;check:interactive_tree_fence,fence > 0" json:"-"`
+	GrantGeneration uuid.UUID `gorm:"type:uuid;not null;uniqueIndex" json:"-"`
+	CheckpointID    uuid.UUID `gorm:"type:uuid;not null;uniqueIndex" json:"-"`
+	KeyID           string    `gorm:"size:64;not null;check:interactive_tree_key,length(key_id)>0" json:"-"`
+	CreatedMillis   int64     `gorm:"not null;check:interactive_tree_created,created_millis>0" json:"-"`
+	ExpiresMillis   int64     `gorm:"not null;index;check:interactive_tree_expiry,expires_millis>created_millis AND expires_millis-created_millis<=604800000" json:"-"`
+	CipherBytes     int64     `gorm:"not null;check:interactive_tree_size,cipher_bytes>0 AND cipher_bytes<=33554496 AND cipher_bytes=length(ciphertext)" json:"-"`
+	Ciphertext      []byte    `gorm:"not null" json:"-"`
+}
+
+func (InteractiveWorkspaceCheckpoint) String() string {
+	return "[private encrypted workspace checkpoint]"
+}
+func (InteractiveWorkspaceCheckpoint) GoString() string {
+	return "[private encrypted workspace checkpoint]"
+}
+
+// InteractiveSuspendStopProof authorizes only a short window to request a
+// clean native stop after an independently authenticated captured checkpoint.
+// It never proves a process stopped, a volume was reclaimed, or a session
+// can resume. Only trusted control may insert/read this immutable row.
+type InteractiveSuspendStopProof struct {
+	ExecutionID       uuid.UUID `gorm:"type:uuid;primaryKey" json:"-"`
+	SessionID         uuid.UUID `gorm:"type:uuid;not null;index" json:"-"`
+	OwnerID           uuid.UUID `gorm:"type:uuid;not null" json:"-"`
+	TeamID            uuid.UUID `gorm:"type:uuid;not null" json:"-"`
+	Fence             int64     `gorm:"not null;check:interactive_stop_fence,fence>0" json:"-"`
+	GrantGeneration   uuid.UUID `gorm:"type:uuid;not null;uniqueIndex" json:"-"`
+	CheckpointID      uuid.UUID `gorm:"type:uuid;not null;uniqueIndex" json:"-"`
+	RequestID         uuid.UUID `gorm:"type:uuid;not null;uniqueIndex" json:"-"`
+	Installation      string    `gorm:"size:71;not null" json:"-"`
+	IntentTag         string    `gorm:"size:64;not null" json:"-"`
+	NativeTag         string    `gorm:"size:64;not null" json:"-"`
+	KeyID             string    `gorm:"size:64;not null" json:"-"`
+	StopTag           string    `gorm:"size:64;not null" json:"-"`
+	CapturedMillis    int64     `gorm:"not null;check:interactive_stop_captured,captured_millis>0" json:"-"`
+	AuthorizedMillis  int64     `gorm:"not null;check:interactive_stop_auth,authorized_millis>=captured_millis" json:"-"`
+	StopByMillis      int64     `gorm:"not null;check:interactive_stop_window,stop_by_millis>authorized_millis AND stop_by_millis-authorized_millis<=15000" json:"-"`
+	RetainUntilMillis int64     `gorm:"not null;check:interactive_stop_retention,retain_until_millis>=stop_by_millis AND retain_until_millis-captured_millis<=604800000" json:"-"`
+}
+
+func (InteractiveSuspendStopProof) String() string   { return "[private suspend stop authorization]" }
+func (InteractiveSuspendStopProof) GoString() string { return "[private suspend stop authorization]" }

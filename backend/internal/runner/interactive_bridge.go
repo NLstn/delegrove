@@ -310,3 +310,94 @@ func (b *PrivateInteractiveBridge) ReviewFinish(ctx context.Context) (*wire.Fini
 	}
 	return &v, nil
 }
+
+// ReviewSuspend is the private synthetic qualification entrypoint for
+// reserving/capturing only. It never signals stop or changes execution
+// outcome. The currently installed worker loop does not call it until
+// the independent stop/reclaim path is qualified.
+func (b *PrivateInteractiveBridge) ReviewSuspend(ctx context.Context) (*wire.SuspendCaptureReceipt, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.native == nil || ctx.Err() != nil {
+		return nil, errWorkspaceInteractive
+	}
+	p, e := b.control.ProbeSuspend(ctx)
+	if e != nil || p == nil {
+		return nil, e
+	}
+	// Observe the actual latest idle and no live pending requests before
+	// and after the read-only export. The current authorized reservation
+	// still independently gates candidate persistence in control.
+
+	ok, e := b.suspendQuiet(ctx, p.Challenge)
+	if e != nil || !ok {
+		return nil, e
+	}
+	raw, e := b.native.exportCheckpoint(ctx)
+	if e != nil {
+		return nil, e
+	}
+	defer clear(raw)
+	ok, e = b.suspendQuiet(ctx, p.Challenge)
+	if e != nil || !ok {
+		return nil, e
+	}
+	captured, e := b.control.CaptureSuspend(ctx, wire.SuspendCapture{RequestID: p.Reservation.RequestID, CheckpointID: p.Reservation.CheckpointID, Export: raw})
+	if e != nil {
+		return nil, e
+	}
+	if captured.CapturedMillis >= p.Reservation.CaptureByMillis || captured.ExpiresMillis > p.Reservation.RetainUntilMillis {
+		return nil, interactive.ErrUnavailable
+	}
+	return &captured, nil
+}
+
+// suspendQuiet must inspect the latest actual successful idle message
+// and pending queue, not merely an old encrypted journal challenge.
+func (b *PrivateInteractiveBridge) suspendQuiet(ctx context.Context, ch wire.FinishChallenge) (bool, error) {
+	snapshot, e := b.native.recentMessages(ctx)
+	if e != nil {
+		return false, e
+	}
+	if len(snapshot) == 0 || snapshot[0].id != ch.Anchor || snapshot[0].kind != "idle" || snapshot[0].outcome != "succeeded" {
+		return false, nil
+	}
+	pending, e := b.native.pending(ctx)
+	if e != nil {
+		return false, e
+	}
+	return len(pending) == 0, nil
+}
+
+// ReviewSuspendStop is the second private qualification step. It
+// accepts a capture receipt, obtains the current challenge again and
+// positively checks the latest native idle AFTER that durable capture.
+// Even a successful authorization is not a process-stop receipt. The
+// installed run loop never calls this until settlement is implemented.
+func (b *PrivateInteractiveBridge) ReviewSuspendStop(ctx context.Context, captured wire.SuspendCaptureReceipt) (*wire.SuspendStopAuthorization, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.native == nil || ctx.Err() != nil || !captured.Valid() {
+		return nil, errWorkspaceInteractive
+	}
+	p, e := b.control.ProbeSuspend(ctx)
+	if e != nil || p == nil {
+		return nil, e
+	}
+	if captured.CheckpointID != p.Reservation.CheckpointID || captured.CapturedMillis >= p.Reservation.CaptureByMillis ||
+		captured.ExpiresMillis > p.Reservation.RetainUntilMillis || time.Now().UnixMilli() >= p.Reservation.CaptureByMillis {
+		return nil, interactive.ErrConflict
+	}
+	ok, e := b.suspendQuiet(ctx, p.Challenge)
+	if e != nil || !ok {
+		return nil, e
+	}
+	authorized, e := b.control.AuthorizeSuspendStop(ctx, wire.SuspendStopRequest{RequestID: p.Reservation.RequestID, Capture: captured, Challenge: p.Challenge})
+	if e != nil {
+		return nil, e
+	}
+	if authorized.StopByMillis > p.Reservation.CaptureByMillis || time.Now().UnixMilli() >= authorized.StopByMillis {
+		return nil, interactive.ErrConflict
+	}
+	return &authorized, nil
+}

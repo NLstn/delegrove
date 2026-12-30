@@ -3,6 +3,7 @@ package runner
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"github.com/nlstn/delegrove/backend/internal/artifact"
 	"github.com/nlstn/delegrove/backend/internal/environment"
 	"github.com/nlstn/delegrove/backend/internal/interactive"
+	wire "github.com/nlstn/delegrove/backend/internal/interactivewire"
 )
 
 func runCheckpointFixtureCLI(t *testing.T, ctx context.Context, binary, password, dir string, args ...string) ([]byte, error) {
@@ -249,6 +251,123 @@ func TestPinnedOpenCodeCheckpointEditContract(t *testing.T) {
 	defer clear(raw)
 	expected := interactive.NativeCheckpointExpectation{Scope: interactive.NativeScope{Scope: interactive.Scope{SessionID: uuid.New(), ExecutionID: uuid.New(), OwnerID: uuid.New(), TeamID: uuid.New(), Fence: 1}, Generation: uuid.New()}, CheckpointID: uuid.New(), RuntimeID: native.id, Anchor: anchor, ModelAlias: "small", WorkspaceDirectory: work, Prompts: []interactive.CheckpointPrompt{{ID: messageID, Text: prompt}}}
 	canaries := [][]byte{[]byte(capability), []byte(password), []byte("opencode:" + password), []byte(resumedCapability), []byte(resumedPassword), []byte("opencode:" + resumedPassword)}
+	direct, e := native.exportCheckpoint(ctx)
+	if e != nil {
+		t.Fatal("actual pinned direct HTTP export unavailable", e)
+	}
+	defer clear(direct)
+	cliQualified, e := interactive.QualifyNativeCheckpoint(raw, expected, canaries)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer clear(cliQualified)
+	directQualified, e := interactive.QualifyNativeCheckpoint(direct, expected, canaries)
+	if e != nil || !bytes.Equal(directQualified, cliQualified) || calls.Load() != 3 {
+		t.Fatal("direct HTTP export differed from actual pinned CLI export or requested inference", e)
+	}
+	defer clear(directQualified)
+	// Real bridge export against a disposable, typed loopback control
+	// witness. Actual independent mTLS/provider/DB capture qualification
+	// runs in the broker's separate fixture. Nothing stops the runtime.
+	readyID, requestID, checkpointID := uuid.New(), uuid.New(), uuid.New()
+	captureBy := time.Now().Add(20 * time.Second).UnixMilli()
+	retainUntil := time.Now().Add(time.Hour).UnixMilli()
+	var captures atomic.Int32
+	var stopChecks atomic.Int32
+	capturedMillis := time.Now().UnixMilli()
+	var stale atomic.Bool
+	controlServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != "POST" || r.Header.Get("Authorization") != "Bearer "+capability {
+			w.WriteHeader(401)
+			return
+		}
+		var response any
+		switch r.URL.Path {
+		case wire.SuspendProbePath:
+			q := wire.Bound{Request: &wire.Empty{}}
+			if wire.DecodeCanonical(r.Body, &q) != nil || q.SessionID != native.id {
+				w.WriteHeader(400)
+				return
+			}
+			observed := anchor
+			if stale.Load() {
+				observed = "msg_stale_idle"
+			}
+			response = wire.SuspendProbeResponse{Probe: &wire.SuspendProbe{Reservation: wire.SuspendReservation{ReadyID: readyID, RequestID: requestID, CheckpointID: checkpointID, CaptureByMillis: captureBy, RetainUntilMillis: retainUntil}, Challenge: wire.FinishChallenge{NativeRevision: 3, CommandSequence: 1, EventSequence: 1, Anchor: observed}}}
+		case wire.SuspendCapturePath:
+			req := &wire.SuspendCapture{}
+			q := wire.Bound{Request: req}
+			if wire.DecodeCaptureCanonical(r.Body, &q) != nil || q.SessionID != native.id || !req.Valid() || req.RequestID != requestID || req.CheckpointID != checkpointID {
+				w.WriteHeader(400)
+				return
+			}
+			defer clear(req.Export)
+			candidate, err := interactive.QualifyNativeCheckpoint(req.Export, expected, canaries)
+			if err != nil || !bytes.Equal(candidate, cliQualified) {
+				clear(candidate)
+				w.WriteHeader(400)
+				return
+			}
+			clear(candidate)
+			captures.Add(1)
+			response = wire.SuspendCaptureReceipt{CheckpointID: checkpointID, CapturedMillis: capturedMillis, ExpiresMillis: retainUntil}
+		case wire.SuspendStopPath:
+			req := &wire.SuspendStopRequest{}
+			q := wire.Bound{Request: req}
+			if wire.DecodeCanonical(r.Body, &q) != nil || q.SessionID != native.id || !req.Valid() ||
+				req.RequestID != requestID || req.Capture.CheckpointID != checkpointID || req.Capture.CapturedMillis != capturedMillis ||
+				req.Challenge.Anchor != anchor || stale.Load() || captures.Load() != 1 {
+				w.WriteHeader(400)
+				return
+			}
+			stopChecks.Add(1)
+			now := time.Now().UnixMilli()
+			response = wire.SuspendStopAuthorization{CheckpointID: checkpointID, AuthorizedMillis: now, StopByMillis: min(now+10000, captureBy)}
+		default:
+			w.WriteHeader(404)
+			return
+		}
+		raw, _ := json.Marshal(response)
+		defer clear(raw)
+		_, _ = w.Write(raw)
+	}))
+	defer controlServer.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(controlServer.Certificate())
+	client, e := wire.NewClient(controlServer.URL, roots, controlServer.TLS.Certificates[0], capability)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer client.Close()
+	bound, e := client.ForNativeSession(native.id)
+	if e != nil {
+		t.Fatal(e)
+	}
+	bridge := &PrivateInteractiveBridge{control: bound, native: native}
+	stale.Store(true)
+	if r, e := bridge.ReviewSuspend(ctx); e != nil || r != nil || captures.Load() != 0 {
+		t.Fatal("stale idle triggered native export", e)
+	}
+	stale.Store(false)
+	captured, e := bridge.ReviewSuspend(ctx)
+	if e != nil || captured == nil || captured.CheckpointID != checkpointID || captures.Load() != 1 || calls.Load() != 3 {
+		t.Fatal("real pinned bridge did not capture exact export", e)
+	}
+	stale.Store(true)
+	if authorization, err := bridge.ReviewSuspendStop(ctx, *captured); err != nil || authorization != nil || stopChecks.Load() != 0 {
+		t.Fatal("stale post-capture idle triggered stop authorization", err)
+	}
+	stale.Store(false)
+	if authorization, err := bridge.ReviewSuspendStop(ctx, *captured); err != nil || authorization == nil || authorization.CheckpointID != checkpointID || stopChecks.Load() != 1 || calls.Load() != 3 {
+		t.Fatal("real post-capture quiet check missing", err)
+	}
+	// No bridge success/stop signal: native still reachable, and no
+	// inference was triggered by any capture operation.
+	if _, e = native.recentMessages(ctx); e != nil || calls.Load() != 3 {
+		t.Fatal("capture stopped native or invoked model", e)
+	}
+
 	keys, e := interactive.NewKeyring(artifact.ResultKeyring{Active: "fixture", Keys: map[string][]byte{"fixture": bytes.Repeat([]byte{25}, 32)}})
 	if e != nil {
 		t.Fatal(e)

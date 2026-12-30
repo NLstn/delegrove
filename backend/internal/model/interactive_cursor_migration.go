@@ -22,6 +22,9 @@ func bindLegacyInteractiveCursors(tx *gorm.DB) error {
         SELECT * FROM journal_evidence
         UNION SELECT session_id, execution_id, owner_id, team_id, fence FROM interactive_runtime_grants
         UNION SELECT session_id, execution_id, owner_id, team_id, fence FROM interactive_native_checkpoints
+        UNION SELECT session_id, execution_id, owner_id, team_id, fence FROM interactive_suspend_intents
+        UNION SELECT session_id, execution_id, owner_id, team_id, fence FROM interactive_workspace_checkpoints
+        UNION SELECT session_id, execution_id, owner_id, team_id, fence FROM interactive_suspend_stop_proofs
     ), unique_scope AS (
         SELECT c.session_id, min(e.execution_id::text)::uuid AS execution_id, min(e.fence) AS fence
         FROM interactive_cursors c JOIN evidence e USING (session_id)

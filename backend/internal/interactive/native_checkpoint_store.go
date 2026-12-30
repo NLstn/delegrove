@@ -35,8 +35,8 @@ func checkpointRecord(row model.InteractiveNativeCheckpoint) (NativeCheckpointRe
 // Suspend operation. The caller must independently verify owner and
 // runtime authorization and reserve the quiet checkpoint before invoking
 // it in that same guarded transaction. An immutable candidate is never
-// a stopped/reclaimed receipt or permission to resume. No runtime role
-// is granted the table until that lifecycle is implemented.
+// a stopped/reclaimed receipt or permission to resume. The trusted control
+// can only insert/read it; no browser, worker or agent role is granted it.
 //
 // On an ambiguous response, retry only the same scope, checkpoint ID,
 // expected native state and canonical content. Authenticate the winner,

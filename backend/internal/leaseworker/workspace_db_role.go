@@ -29,7 +29,7 @@ func CheckWorkspaceWorkerRole(ctx context.Context, db *gorm.DB) error {
 	}
 	// Require that the new schema actually exists and reject grants even
 	// when the private tables happen to be empty.
-	private := []string{"credentials", "browser_sessions", "management_login_sessions", "login_attempts", "access_events", "connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "mcp_invocations", "execution_artifacts", "interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_native_checkpoints", "interactive_finishes", "source_stage_receipts", "workspace_capability_grants"}
+	private := []string{"credentials", "browser_sessions", "management_login_sessions", "login_attempts", "access_events", "connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "mcp_invocations", "execution_artifacts", "interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_native_checkpoints", "interactive_suspend_intents", "interactive_workspace_checkpoints", "interactive_finishes", "source_stage_receipts", "workspace_capability_grants"}
 	for _, table := range private {
 		var broad bool
 		e := tx.Raw(`SELECT has_any_column_privilege(current_user, ?, 'SELECT, INSERT, UPDATE, REFERENCES') OR
@@ -38,10 +38,12 @@ func CheckWorkspaceWorkerRole(ctx context.Context, db *gorm.DB) error {
 			return denied
 		}
 	}
-	// Only read the immutable, nonsecret completion attestation.
-	var broadProof bool
-	if e := tx.Raw(`SELECT has_any_column_privilege(current_user, 'interactive_finish_proofs', 'INSERT,UPDATE,REFERENCES') OR has_table_privilege(current_user,'interactive_finish_proofs','DELETE,TRUNCATE,TRIGGER') OR NOT has_table_privilege(current_user,'interactive_finish_proofs','SELECT')`).Scan(&broadProof).Error; e != nil || broadProof {
-		return denied
+	// Only read the immutable nonsecret, control-authored lifecycle proofs.
+	for _, table := range []string{"interactive_finish_proofs", "interactive_suspend_stop_proofs"} {
+		var broadProof bool
+		if e := tx.Raw(`SELECT has_any_column_privilege(current_user, ?, 'INSERT,UPDATE,REFERENCES') OR has_table_privilege(current_user,?,'DELETE,TRUNCATE,TRIGGER') OR NOT has_table_privilege(current_user,?,'SELECT')`, table, table, table).Scan(&broadProof).Error; e != nil || broadProof {
+			return denied
+		}
 	}
 	// These tables are deliberately partially visible or writable. Check
 	// the protected columns separately rather than reject the needed grant.
