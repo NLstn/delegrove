@@ -28,7 +28,9 @@ import (
 	"github.com/nlstn/delegrove/backend/internal/runtimegrant"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -58,6 +60,16 @@ func testResumeSourceDestination(t *testing.T, b *Broker, admin *gorm.DB, author
 	// production maximum, but leave enough test-only time for -race.
 	must(admin.Create(&model.WorkerLease{ExecutionID: successor, SessionID: ref.SessionID, OwnerID: session.OwnerID, TeamID: session.TeamID, HolderID: ref.HolderID, Fence: ref.Fence, Adapter: model.WorkspaceAdapter, Binding: ref.Binding, Phase: "starting", ExpiresAt: now.Add(6 * time.Minute), Deadline: now.Add(6 * time.Minute), ReservedSize: session.RunnerSize, ReservedCPUMilli: session.CPUMilli, ReservedMemoryMiB: session.MemoryMiB}).Error)
 	worker, newRef, id, cert := prepareWorkspaceStage(t, f, ref, authority)
+	// The test migration owner deliberately creates the prospective lease
+	// and initial synthetic stage. Every subsequent coordinator operation
+	// uses the actual separately granted worker login, not the owner.
+	workerDB, e := gorm.Open(postgres.Open(processRole(t, admin)), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	must(e)
+	pool, e := workerDB.DB()
+	must(e)
+	t.Cleanup(func() { _ = pool.Close() })
+	worker = workspace.New(workerDB)
+
 	verify := authority.Verifier()
 	resumeKeys := &resumeStageKeys{runtime: keys, native: nativeKeys, workspace: cipher}
 	// Actual synthetic TLS leaf authentication; no raw provider or user
@@ -418,6 +430,36 @@ func testResumeSourceDestination(t *testing.T, b *Broker, admin *gorm.DB, author
 		t.Fatal("typed input returned revoked source")
 	}
 	f.mode.Store("")
+	binding, e := worker.RestoredPlanBinding(ctx, newRef)
+	must(e)
+	if binding != q.binding {
+		t.Fatal("worker read different resume plan binding")
+	}
+	badPlanRef := newRef
+	badPlanRef.HolderID = uuid.New()
+	if _, e = worker.RestoredPlanBinding(ctx, badPlanRef); e == nil {
+		t.Fatal("foreign holder read restored plan")
+	}
+	var planPin model.WorkspaceResumePlanPin
+	must(admin.Take(&planPin, "execution_id = ?", successor).Error)
+	if planPin.InputDigest != inputDigest || planPin.BindingJSON == "" || strings.Contains(planPin.BindingJSON, githubAliceToken) {
+		t.Fatal("invalid persisted plan metadata")
+	}
+	must(admin.Model(&model.WorkspaceResumePlanPin{}).Where("execution_id = ?", successor).Update("binding_json", "{}").Error)
+	if _, e = worker.RestoredPlanBinding(ctx, newRef); e == nil {
+		t.Fatal("malformed persisted plan binding accepted")
+	}
+	must(admin.Model(&model.WorkspaceResumePlanPin{}).Where("execution_id = ?", successor).Update("binding_json", planPin.BindingJSON).Error)
+	f.mode.Store("revoked")
+	// Cleanup metadata remains readable without network authorization.
+	// The actual restored input endpoint continues to deny new launch.
+	binding, e = worker.RestoredPlanBinding(ctx, newRef)
+	must(e)
+	if binding != q.binding {
+		t.Fatal("cleanup reconstructed different plan after revocation")
+	}
+	inputCall(controllerClient, request, 403)
+	f.mode.Store("")
 	for _, table := range []any{&model.InteractiveRuntimeGrant{}, &model.InteractiveCursor{}, &model.ExecutionUsage{}, &model.ExternalWorkload{}} {
 		var n int64
 		must(admin.Model(table).Where("execution_id = ?", successor).Count(&n).Error)
@@ -425,7 +467,7 @@ func testResumeSourceDestination(t *testing.T, b *Broker, admin *gorm.DB, author
 			t.Fatal("completed stage qualification created new authority")
 		}
 	}
-	testResumeLiveRuntime(t, b, admin, worker, f, newRef, resumeKeys, modelPin, ca, cert, q, inputBytes, x, interruptTransfer, typedRestore, denyDelivery)
+	testResumeLiveRuntime(t, b, admin, worker, f, newRef, resumeKeys, modelPin, ca, cert, q, inputBytes, data, actualProof, x, interruptTransfer, typedRestore, denyDelivery)
 	if entries, e := os.ReadDir(parent); e != nil || len(entries) != 0 {
 		t.Fatal("restore left private staging directory", e)
 	}

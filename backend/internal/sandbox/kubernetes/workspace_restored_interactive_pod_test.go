@@ -172,6 +172,22 @@ func testReservedRestoredProvider(t *testing.T, restored WorkspaceRestoredIntera
 	}
 	ctx := t.Context()
 	guard := func(context.Context) error { return nil }
+	name, digest := provider.PlanIdentity()
+	recovery, e := NewWorkspaceRestoredInteractiveRecoveryProvider(pods, secrets, storage, ordinary, restored.resume, a, allocation, bound, rc, name, digest)
+	if e != nil {
+		t.Fatal(e)
+	}
+	wrongBinding := restored.resume
+	wrongBinding.RestoredTree = strings.Repeat("0", 40)
+	if _, e = NewWorkspaceRestoredInteractiveRecoveryProvider(pods, secrets, storage, ordinary, wrongBinding, a, allocation, bound, rc, name, digest); e == nil {
+		t.Fatal("different provenance recovered")
+	}
+	if _, e = NewWorkspaceRestoredInteractiveRecoveryProvider(pods, secrets, storage, ordinary, restored.resume, a, allocation, bound, rc, name, strings.Repeat("0", 64)); e == nil {
+		t.Fatal("different digest recovered")
+	}
+	if _, e = recovery.Prepare(ctx, guard); e == nil || pods.p != nil {
+		t.Fatal("cleanup-only provider created a pod")
+	}
 	h, e := provider.Prepare(ctx, guard)
 	if e != nil {
 		t.Fatal(e)
@@ -201,8 +217,17 @@ func testReservedRestoredProvider(t *testing.T, restored WorkspaceRestoredIntera
 	if _, e = provider.InstallRestoredInteractiveCredential(ctx, h, cred, fp, guard); e == nil {
 		t.Fatal("restore credential before activation accepted")
 	}
+	if e = recovery.Activate(ctx, h, guard); e == nil {
+		t.Fatal("cleanup-only provider activated gated pod")
+	}
 	if e = provider.Activate(ctx, h, guard); e != nil {
 		t.Fatal(e)
+	}
+	if _, e = recovery.InstallRestoredInteractiveCredential(ctx, h, cred, fp, guard); e == nil || len(secrets.items) != 0 {
+		t.Fatal("cleanup-only provider installed a secret")
+	}
+	if e = recovery.ObserveActivated(ctx, h, guard); e == nil {
+		t.Fatal("cleanup-only activation observation accepted")
 	}
 	if _, e = provider.InstallInteractiveCredential(ctx, h, cred, fp, guard); e == nil {
 		t.Fatal("ordinary credential entrypoint accepted restored plan")
@@ -224,7 +249,7 @@ func testReservedRestoredProvider(t *testing.T, restored WorkspaceRestoredIntera
 	if _, e = provider.InstallRestoredInteractiveCredential(ctx, h, cred, fp, guard); e == nil {
 		t.Fatal("lost create response assumed successful")
 	}
-	receipt, e := provider.RecoverCredential(ctx, h, fp, guard)
+	receipt, e := recovery.RecoverCredential(ctx, h, fp, guard)
 	if e != nil {
 		t.Fatal("exact restored credential recovery", e)
 	}
@@ -234,7 +259,7 @@ func testReservedRestoredProvider(t *testing.T, restored WorkspaceRestoredIntera
 	tampered := original.DeepCopy()
 	tampered.Data["input.json"] = changedRaw
 	secrets.items[secretName] = tampered
-	if _, e = provider.RecoverCredential(ctx, h, fp, guard); e == nil {
+	if _, e = recovery.RecoverCredential(ctx, h, fp, guard); e == nil {
 		t.Fatal("changed restored credential recovered")
 	}
 	secrets.items[secretName] = original
@@ -248,14 +273,14 @@ func testReservedRestoredProvider(t *testing.T, restored WorkspaceRestoredIntera
 	}
 	pods.p.Status.ContainerStatuses = []core.ContainerStatus{state("opencode")}
 	pods.p.Status.InitContainerStatuses = []core.ContainerStatus{state("inference-bridge")}
-	stop, e := provider.ObserveStop(ctx, h, WorkspacePhaseTerminated, guard)
+	stop, e := recovery.ObserveStop(ctx, h, WorkspacePhaseTerminated, guard)
 	if e != nil {
 		t.Fatal(e)
 	}
-	if done, e := provider.ReleaseCredential(ctx, stop, receipt, guard); e != nil || !done {
+	if done, e := recovery.ReleaseCredential(ctx, stop, receipt, guard); e != nil || !done {
 		t.Fatal("exact restored credential cleanup", e)
 	}
-	if done, e := provider.ReleasePod(ctx, stop, guard); e != nil || !done {
+	if done, e := recovery.ReleasePod(ctx, stop, guard); e != nil || !done {
 		t.Fatal("exact restored Pod cleanup", e)
 	}
 }

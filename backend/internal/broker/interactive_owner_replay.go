@@ -47,6 +47,21 @@ func (b *Broker) interactiveActivatedRootSourceLocked(tx *gorm.DB, old runtimegr
 	return b.interactiveHistoricalSourceScopeLocked(tx, old, &lineage)
 }
 
+// Separate stopped successor historical-root verifier. The caller must
+// already qualify the current authenticated collector and its approved
+// source. Never convert stopped evidence into live runtime authorization.
+func (b *Broker) interactiveStoppedRootSourceLocked(tx *gorm.DB, old runtimegrant.Scope, keys *interactive.Keyring, stopped runtimegrant.RuntimeGrantPin, pin model.InteractiveModelPin) (interactiveSourceDelivery, error) {
+	var zero interactiveSourceDelivery
+	if keys == nil || stopped.Binding.Scope.SessionID != old.SessionID || stopped.Binding.Scope.OwnerID != old.OwnerID || stopped.Binding.Scope.TeamID != old.TeamID {
+		return zero, ErrDenied
+	}
+	lineage, e := keys.InspectStoppedResumeLineageInTransaction(tx, stopped, pin)
+	if e != nil || lineage.PredecessorExecutionID != old.ExecutionID || lineage.ExecutionID != stopped.Binding.Scope.ExecutionID || lineage.SessionID != old.SessionID {
+		return zero, ErrDenied
+	}
+	return b.interactiveHistoricalSourceScopeLocked(tx, old, &lineage)
+}
+
 func (b *Broker) interactiveHistoricalSourceScopeLocked(tx *gorm.DB, s runtimegrant.Scope, activated *interactive.ActivatedResumeLineage) (interactiveSourceDelivery, error) {
 	var out interactiveSourceDelivery
 	if b == nil || b.github == nil {

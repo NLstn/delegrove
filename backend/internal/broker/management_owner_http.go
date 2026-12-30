@@ -26,6 +26,15 @@ func (b *Broker) newManagementOwnerHandler(role string, verifier *wire.Verifier,
 	if e != nil {
 		return nil, ErrInvalid
 	}
+	return verifiedManagementHandler(verifier, b.ordinaryManagementOperation(journal, keys)), nil
+}
+
+type managementOwnerOperation func(context.Context, interactiveOwnerProof, string, any) (any, error)
+
+// Verify the signed typed operation once. The selected operation still
+// independently rechecks login, scope and current authorization under its
+// own transactional guard. No untrusted body is reparsed for dispatch.
+func verifiedManagementHandler(verifier *wire.Verifier, operation managementOwnerOperation) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -45,8 +54,37 @@ func (b *Broker) newManagementOwnerHandler(role string, verifier *wire.Verifier,
 		ctx, cancel := context.WithDeadline(r.Context(), deadline)
 		defer cancel()
 		owner := managementOwnerProof(proof, r.URL.Path)
+		out, e := operation(ctx, owner, r.URL.Path, body)
+		if e != nil {
+			switch {
+			case errors.Is(e, interactive.ErrDenied):
+				managementFailure(w, 403, "denied")
+			case errors.Is(e, interactive.ErrConflict):
+				managementFailure(w, 409, "conflict")
+			case errors.Is(e, interactive.ErrAmbiguous):
+				managementFailure(w, 409, "ambiguous")
+			case errors.Is(e, interactive.ErrCapacity):
+				managementFailure(w, 429, "capacity")
+			case errors.Is(e, wire.ErrInvalid):
+				managementFailure(w, 400, "invalid")
+			default:
+				managementFailure(w, 503, "unavailable")
+			}
+			return
+		}
+		if ctx.Err() != nil || out == nil || !proof.CurrentAt(time.Now()) {
+			managementFailure(w, 403, "denied")
+			return
+		}
+		managementJSON(w, 200, out)
+	})
+}
+
+func (b *Broker) ordinaryManagementOperation(journal *interactive.Journal, keys *runtimegrant.RuntimeCapabilityKeyring) managementOwnerOperation {
+	return func(ctx context.Context, owner interactiveOwnerProof, path string, body any) (any, error) {
 		var out any
-		switch r.URL.Path {
+		var e error
+		switch path {
 		case wire.ReplayPath:
 			p := body.(wire.ReplayRequest)
 			var page interactive.ReplayPage
@@ -109,29 +147,8 @@ func (b *Broker) newManagementOwnerHandler(role string, verifier *wire.Verifier,
 		default:
 			e = wire.ErrInvalid
 		}
-		if e != nil {
-			switch {
-			case errors.Is(e, interactive.ErrDenied):
-				managementFailure(w, 403, "denied")
-			case errors.Is(e, interactive.ErrConflict):
-				managementFailure(w, 409, "conflict")
-			case errors.Is(e, interactive.ErrAmbiguous):
-				managementFailure(w, 409, "ambiguous")
-			case errors.Is(e, interactive.ErrCapacity):
-				managementFailure(w, 429, "capacity")
-			case errors.Is(e, wire.ErrInvalid):
-				managementFailure(w, 400, "invalid")
-			default:
-				managementFailure(w, 503, "unavailable")
-			}
-			return
-		}
-		if ctx.Err() != nil || out == nil || !proof.CurrentAt(time.Now()) {
-			managementFailure(w, 403, "denied")
-			return
-		}
-		managementJSON(w, 200, out)
-	}), nil
+		return out, e
+	}
 }
 
 func managementFailure(w http.ResponseWriter, status int, code string) {

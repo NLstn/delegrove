@@ -44,6 +44,7 @@ GRANT SELECT, INSERT ON interactive_finish_proofs TO delegrove_workspace_control
 GRANT SELECT, INSERT ON interactive_suspend_intents TO delegrove_workspace_control;
 GRANT SELECT, INSERT ON interactive_resume_intents, interactive_resume_deliveries, interactive_resume_delivery_sents, interactive_resume_import_proofs, interactive_resume_activation_proofs TO delegrove_workspace_control;
 GRANT EXECUTE ON FUNCTION prepare_interactive_resume_execution(uuid,uuid,text) TO delegrove_workspace_control;
+GRANT SELECT, INSERT ON workspace_resume_plan_pins TO delegrove_workspace_control;
 GRANT SELECT, INSERT ON interactive_suspend_stop_proofs TO delegrove_workspace_control;
 GRANT SELECT, INSERT ON interactive_native_checkpoints TO delegrove_workspace_control;
 GRANT SELECT, INSERT ON interactive_workspace_checkpoints TO delegrove_workspace_control;

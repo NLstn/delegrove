@@ -30,8 +30,27 @@ func (ActivatedResumeLineage) GoString() string { return "[private activated res
 // additionally authenticate that operation's exact row. This is separate
 // from older single-segment and pre-import scopes.
 func (k *Keyring) InspectActivatedResumeLineageInTransaction(tx *gorm.DB, live runtimegrant.RuntimeGrantPin, pin model.InteractiveModelPin) (ActivatedResumeLineage, error) {
+	return k.inspectResumeLineage(tx, live, pin, resumeEvidenceLive)
+}
+
+// InspectStoppedResumeLineageInTransaction is collector-only metadata,
+// not a live runtime or owner authorizer. In addition to the complete
+// immutable activation and both exact cursors, the separate guard
+// requires positively accepted Finish and stopped/reclaimed agent Secret.
+func (k *Keyring) InspectStoppedResumeLineageInTransaction(tx *gorm.DB, stopped runtimegrant.RuntimeGrantPin, pin model.InteractiveModelPin) (ActivatedResumeLineage, error) {
+	return k.inspectResumeLineage(tx, stopped, pin, resumeEvidenceStopped)
+}
+
+// InspectFinalizedResumeLineageInTransaction is retained success evidence
+// for the authenticated owner. No current lease, bearer, or activity
+// authorization follows from a historical finalized result.
+func (k *Keyring) InspectFinalizedResumeLineageInTransaction(tx *gorm.DB, stopped runtimegrant.RuntimeGrantPin, pin model.InteractiveModelPin) (ActivatedResumeLineage, error) {
+	return k.inspectResumeLineage(tx, stopped, pin, resumeEvidenceFinalized)
+}
+
+func (k *Keyring) inspectResumeLineage(tx *gorm.DB, live runtimegrant.RuntimeGrantPin, pin model.InteractiveModelPin, mode resumeActivationEvidence) (ActivatedResumeLineage, error) {
 	var zero ActivatedResumeLineage
-	a, e := k.CheckNativeResumeActivationProofInTransaction(tx, live, pin)
+	a, e := k.checkResumeActivationProof(tx, live, pin, mode)
 	if e != nil {
 		return zero, ErrDenied
 	}

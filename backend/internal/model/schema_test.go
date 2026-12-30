@@ -766,6 +766,26 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	if e := db.Raw("SELECT has_any_column_privilege(?, 'interactive_resume_activation_proofs', 'SELECT,INSERT,UPDATE,REFERENCES')", reader).Scan(&publicActivation).Error; e != nil || publicActivation {
 		t.Fatal("activation proof exposed through PUBLIC", e)
 	}
+	if e := db.Migrator().DropTable(&WorkspaceResumePlanPin{}); e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=26 WHERE id=1").Error; e != nil || RequireManagedSchema(db) == nil {
+		t.Fatal("old schema accepted without resume plan pin", e)
+	}
+	for range 2 {
+		if e := MigrateManaged(db); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var plans int64
+	if e := db.Model(&WorkspaceResumePlanPin{}).Count(&plans).Error; e != nil || plans != 0 {
+		t.Fatal("migration manufactured restored plan binding", e)
+	}
+	var publicPlan bool
+	if e := db.Raw("SELECT has_any_column_privilege(?, 'workspace_resume_plan_pins', 'SELECT,INSERT,UPDATE,REFERENCES')", reader).Scan(&publicPlan).Error; e != nil || publicPlan {
+		t.Fatal("plan binding exposed through PUBLIC", e)
+	}
+
 	if CheckManagedRuntimeRole(db) == nil {
 		t.Fatal("migration owner accepted as runtime")
 	}

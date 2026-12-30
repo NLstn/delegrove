@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/capacity"
+	env "github.com/nlstn/delegrove/backend/internal/environment"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	"gorm.io/gorm"
 )
@@ -141,6 +142,8 @@ type completedExecution struct {
 	terminalDigest, workloadBinding, podUID  string
 	workspaceStageID                         uuid.UUID
 	workspaceCollectorDigest, artifactDigest string
+	workspaceResumeBinding                   env.WorkspaceResumeBinding
+	workspaceResumeDigest                    string
 }
 
 func (s *ResultStore) completedLocked(tx *gorm.DB, scope model.Scope, id uuid.UUID, binding GitHubBinding, commit string) (completedExecution, error) {
@@ -211,7 +214,7 @@ func (p sealedResult) matchesFinished(f completedExecution) bool {
 	if p.WorkspaceStageID != nil {
 		markers = *p.WorkspaceStageID == f.workspaceStageID && f.workspaceStageID != uuid.Nil && p.WorkspaceCollectorDigest == f.workspaceCollectorDigest
 	}
-	return markers && p.ExitCode == f.exit && p.TerminalFence == f.fence && p.TerminalDigest == f.terminalDigest && p.WorkloadBinding == f.workloadBinding && p.PodUID == f.podUID && p.FinishedMillis == f.finishedMillis
+	return markers && p.WorkspaceResumeDigest == f.workspaceResumeDigest && p.ExitCode == f.exit && p.TerminalFence == f.fence && p.TerminalDigest == f.terminalDigest && p.WorkloadBinding == f.workloadBinding && p.PodUID == f.podUID && p.FinishedMillis == f.finishedMillis
 }
 func (s *ResultStore) checkCurrent(ctx context.Context, scope model.Scope, id uuid.UUID, b GitHubBinding, commit string, expected completedExecution, ref RepositoryCredentialRef) error {
 	return s.tx(ctx, scope, func(tx *gorm.DB) error {

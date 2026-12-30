@@ -117,7 +117,7 @@ func restrictedWorkspaceDB(t *testing.T, admin *gorm.DB, dsn string) *gorm.DB {
 		"UPDATE workspace_phases SET plan_digest = '' WHERE FALSE",
 		"UPDATE environment_revisions SET payload = NULL WHERE FALSE",
 		"UPDATE session_environments SET payload = NULL WHERE FALSE",
-		"DELETE FROM execution_workspaces WHERE FALSE", "DELETE FROM workspace_phases WHERE FALSE",
+		"UPDATE workspace_resume_plan_pins SET binding_json = '{}' WHERE FALSE", "INSERT INTO workspace_resume_plan_pins (binding_json) SELECT '{}' WHERE FALSE", "DELETE FROM workspace_resume_plan_pins WHERE FALSE", "DELETE FROM execution_workspaces WHERE FALSE", "DELETE FROM workspace_phases WHERE FALSE",
 		"DELETE FROM external_workloads WHERE FALSE", "DELETE FROM execution_usage WHERE FALSE",
 		"SELECT outcome FROM execution_usage LIMIT 1", "UPDATE execution_usage SET outcome = '' WHERE FALSE",
 	} {
@@ -194,7 +194,7 @@ func TestWorkspaceRoleRejectsAccidentalBroadGrant(t *testing.T) {
 		"SELECT ON mcp_invocations",
 		"UPDATE (artifact_digest) ON execution_workspaces", "UPDATE (suspend_verified_at) ON execution_workspaces", "UPDATE (suspend_receipt_tag) ON execution_workspaces",
 		"UPDATE (agent_jira_enabled) ON execution_workspaces",
-		"UPDATE (agent_run_mode) ON execution_workspaces",
+		"UPDATE (agent_run_mode) ON execution_workspaces", "INSERT ON workspace_resume_plan_pins", "UPDATE (binding_json) ON workspace_resume_plan_pins", "DELETE ON workspace_resume_plan_pins",
 		"SELECT (message) ON session_events",
 		"UPDATE (manual_role) ON memberships",
 		"UPDATE (revision) ON access_epochs",

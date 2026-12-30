@@ -28,6 +28,7 @@ type collectorAuthorization struct {
 	grant          workspace.PhaseGrant
 	interactivePin runtimegrant.RuntimeGrantPin
 	stoppedSuspend interactive.StoppedSuspendEvidence
+	restored       restoredCollectorAuthorization
 }
 
 type suspendedCollectionKeys struct {
@@ -39,7 +40,7 @@ type suspendedCollectionKeys struct {
 // currently active collector certificate and current repository policy.
 // The stage's short transfer reservation naturally expired once the stage
 // finished; it is not an ongoing source grant.
-func (b *Broker) collectorLocked(tx *gorm.DB, c workspace.PhaseCredential, grant workspace.PhaseGrant, keys *runtimegrant.RuntimeCapabilityKeyring, suspended *suspendedCollectionKeys, sourceToken string) (collectorAuthorization, error) {
+func (b *Broker) collectorLocked(tx *gorm.DB, c workspace.PhaseCredential, grant workspace.PhaseGrant, keys *runtimegrant.RuntimeCapabilityKeyring, suspended *suspendedCollectionKeys, resume *resumeStageKeys, sourceToken string) (collectorAuthorization, error) {
 	var out collectorAuthorization
 	current, e := workspace.New(tx).AuthorizePhase(tx.Statement.Context, c, workspace.CollectorProof)
 	if e != nil || current != grant || current.Identity.Phase != workspace.Collector {
@@ -63,6 +64,12 @@ func (b *Broker) collectorLocked(tx *gorm.DB, c workspace.PhaseCredential, grant
 		return out, e
 	}
 	auth := sourceAuthorization{ref: SourceStageRef{ExecutionID: grant.Ref.ExecutionID, SessionID: grant.Ref.SessionID, HolderID: grant.Ref.HolderID, Fence: grant.Ref.Fence, Binding: grant.Ref.Binding}, scope: scope, github: selected, repository: session.Repository, commit: session.RepositoryCommit, manifest: w.EnvironmentDigest, resolution: w.ResolutionDigest, revision: w.AccessRevision, scratchMiB: grant.ContentMiB}
+	link, ok := receiptResumeLink(receipt)
+	if !ok || (!link.empty() && (resume == nil || keys == nil || grant.Suspended || w.AgentRunMode != env.WorkspaceInteractiveV1)) {
+		return out, ErrDenied
+	}
+	auth.resume = link
+
 	if !sourceReceiptMatches(receipt, auth, receipt.StageID) || !sourceHandoffMatchesWorkspace(tx, w, receipt) {
 		return out, ErrDenied
 	}
@@ -114,6 +121,13 @@ func (b *Broker) collectorLocked(tx *gorm.DB, c workspace.PhaseCredential, grant
 				return collectorAuthorization{}, ErrDenied
 			}
 		}
+		if !link.empty() {
+			out.restored, e = b.restoredCollectorLocked(tx, grant, w, receipt, auth, out.interactivePin, resume, sourceToken)
+			if e != nil {
+				return collectorAuthorization{}, ErrDenied
+			}
+		}
+
 	} else if w.AgentRunMode != "" || grant.Suspended {
 		return collectorAuthorization{}, ErrDenied
 	}
@@ -131,6 +145,13 @@ func (b *Broker) WorkspaceCollectorHandler(authority *workspace.PhaseVerifier, p
 // Only the private interactive installation supplies its independently
 // retained control root. The ordinary collector rejects reserved mode.
 func (b *Broker) workspaceCollectorHandler(authority *workspace.PhaseVerifier, parent string, store *artifact.ResultStore, keys *runtimegrant.RuntimeCapabilityKeyring, suspension ...*suspendedCollectionKeys) (http.Handler, error) {
+	return b.workspaceCollectorHandlerWithResume(authority, parent, store, keys, nil, suspension...)
+}
+
+func (b *Broker) workspaceCollectorHandlerWithResume(authority *workspace.PhaseVerifier, parent string, store *artifact.ResultStore, keys *runtimegrant.RuntimeCapabilityKeyring, resume *resumeStageKeys, suspension ...*suspendedCollectionKeys) (http.Handler, error) {
+	if resume != nil && (resume.runtime != keys || resume.native == nil || resume.workspace == nil || len(suspension) != 1 || suspension[0] == nil || suspension[0].native != resume.native || suspension[0].workspace != resume.workspace) {
+		return nil, ErrInvalid
+	}
 	if b == nil || b.github == nil || authority == nil || store == nil || !filepath.IsAbs(parent) {
 		return nil, ErrInvalid
 	}
@@ -207,7 +228,7 @@ func (b *Broker) workspaceCollectorHandler(authority *workspace.PhaseVerifier, p
 		var token string
 		e = b.trustedTx(ctx, func(tx *gorm.DB) error {
 			var err error
-			auth, err = b.collectorLocked(tx, c, grant, keys, suspend, token)
+			auth, err = b.collectorLocked(tx, c, grant, keys, suspend, resume, token)
 			return err
 		})
 		if e != nil {
@@ -216,7 +237,7 @@ func (b *Broker) workspaceCollectorHandler(authority *workspace.PhaseVerifier, p
 		}
 		guard := func(ctx context.Context) error {
 			return b.trustedTx(ctx, func(tx *gorm.DB) error {
-				current, err := b.collectorLocked(tx, c, grant, keys, suspend, token)
+				current, err := b.collectorLocked(tx, c, grant, keys, suspend, resume, token)
 				if err != nil || current != auth {
 					return ErrDenied
 				}
@@ -236,6 +257,23 @@ func (b *Broker) workspaceCollectorHandler(authority *workspace.PhaseVerifier, p
 				}
 			}()
 		}
+		if auth.restored.bound.Valid() {
+			priorCanaries, err := keys.StoppedArtifactCanaries(auth.restored.predecessor.source.pin)
+			if err != nil {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			runtimeCanaries = append(runtimeCanaries, priorCanaries...)
+			// Qualify the current token before decoding restored bytes,
+			// then include both historical and successor runtime canaries.
+			token, e = b.GitHubCredentials().Read(ctx, auth.source.scope, auth.source.github.credential)
+			if e != nil || guard(ctx) != nil {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			runtimeCanaries = append(runtimeCanaries, []byte(token))
+		}
+
 		stopped, output, e := artifact.DecodeWorkspaceCollectorTransfer(ctx, http.MaxBytesReader(w, r.Body, capBytes), proof, limits, runtimeCanaries)
 		if e != nil {
 			w.WriteHeader(http.StatusBadRequest)
@@ -247,7 +285,9 @@ func (b *Broker) workspaceCollectorHandler(authority *workspace.PhaseVerifier, p
 			return
 		}
 
-		token, e = b.GitHubCredentials().Read(ctx, auth.source.scope, auth.source.github.credential)
+		if token == "" {
+			token, e = b.GitHubCredentials().Read(ctx, auth.source.scope, auth.source.github.credential)
+		}
 		if e != nil || guard(ctx) != nil {
 			w.WriteHeader(http.StatusForbidden)
 			return
@@ -264,7 +304,9 @@ func (b *Broker) workspaceCollectorHandler(authority *workspace.PhaseVerifier, p
 		}
 		var candidate *artifact.WorkspaceCandidate
 		if !grant.Suspended {
-			if auth.interactivePin.Generation != uuid.Nil {
+			if auth.restored.bound.Valid() {
+				candidate, e = store.PrepareRestoredInteractiveWorkspaceCandidate(ctx, base, stopped, proof, output, auth.source.github.credential, token, auth.restored.bound, auth.interactivePin, auth.restored.predecessor.source.pin, keys)
+			} else if auth.interactivePin.Generation != uuid.Nil {
 				candidate, e = store.PrepareInteractiveWorkspaceCandidate(ctx, base, stopped, proof, output, auth.source.github.credential, token, auth.interactivePin, keys)
 			} else {
 				candidate, e = store.PrepareWorkspaceCandidate(ctx, base, stopped, proof, output, auth.source.github.credential, token)
@@ -301,7 +343,7 @@ func (b *Broker) workspaceCollectorHandler(authority *workspace.PhaseVerifier, p
 		}
 		ev.OutputSHA256, ev.OutputBytes = outputProof.SHA256, outputProof.Bytes
 		e = j.RecordAuthenticatedTransfer(ctx, c, workspace.CollectorProof, ev, func(tx *gorm.DB, scope model.Scope, session uuid.UUID, kind string, evidence workspace.TransferEvidence) error {
-			current, err := b.collectorLocked(tx, c, grant, keys, suspend, token)
+			current, err := b.collectorLocked(tx, c, grant, keys, suspend, resume, token)
 			if err != nil || current != auth || scope != auth.source.scope || session != grant.Ref.SessionID || evidence != ev {
 				return ErrDenied
 			}

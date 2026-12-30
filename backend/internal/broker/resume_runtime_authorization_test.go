@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/artifact"
 	env "github.com/nlstn/delegrove/backend/internal/environment"
 	"github.com/nlstn/delegrove/backend/internal/interactive"
 	wire "github.com/nlstn/delegrove/backend/internal/interactivewire"
@@ -34,6 +35,8 @@ import (
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	"github.com/nlstn/delegrove/backend/internal/workspace"
 	"gorm.io/gorm"
+	node "k8s.io/api/node/v1"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -41,7 +44,7 @@ import (
 // grant in the legacy disposable fixtures. The typed restored fixture uses
 // the actual separate mTLS issuer, restricted journal and current source
 // qualification. No production issuer is installed.
-func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *workspace.Journal, f *githubBrokerFixture, ref workspace.Ref, keys *resumeStageKeys, modelPin model.InteractiveModelPin, oldStageCA workloadCA, oldStageLeaf tls.Certificate, expected completedResumeQualification, input []byte, x *inferenceFixture, interruptTransfer, typedRestore, denyDelivery bool) {
+func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *workspace.Journal, f *githubBrokerFixture, ref workspace.Ref, keys *resumeStageKeys, modelPin model.InteractiveModelPin, oldStageCA workloadCA, oldStageLeaf tls.Certificate, expected completedResumeQualification, input, stageBytes []byte, stageProof artifact.TransferProof, x *inferenceFixture, interruptTransfer, typedRestore, denyDelivery bool) {
 	t.Helper()
 	ctx := t.Context()
 	must := func(e error) {
@@ -91,17 +94,67 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 	cert, fingerprint := leafFor(pod)
 	name := workspace.ExpectedPhaseName(ref.ExecutionID, ref.Fence, workspace.Agent)
 	planDigest := strings.Repeat("e", 64)
+	issuerHash := sha256.Sum256(activeCA.cert.Raw)
+	policy := kube.WorkspaceInteractivePolicy{WorkspaceAgentPolicy: kube.WorkspaceAgentPolicy{
+		Sandbox:    kube.Policy{Namespace: allocation.Namespace, RuntimeClass: "runsc", Handler: "runsc", Pool: "fixture", ProbeImage: "registry.example.test/probe@sha256:" + strings.Repeat("a", 64), PIDLimit: 16, Routes: []kube.Route{{Name: "broker", Namespace: "delegrove-control", Port: 8443}}},
+		AgentImage: w.AgentImage, BridgeImage: "registry.example.test/bridge@sha256:" + strings.Repeat("e", 64), BrokerOrigin: "https://10.42.0.4:8443", ModelAlias: w.AgentModelAlias, ManifestDigest: w.EnvironmentDigest, InputDigest: w.AgentInputDigest, RunMode: w.AgentRunMode},
+		Installation: ref.Binding, InteractiveIssuerDigest: hex.EncodeToString(issuerHash[:])}
 	phase := model.WorkspacePhase{ExecutionID: ref.ExecutionID, Phase: workspace.Agent, LaunchFence: ref.Fence, NamespaceUID: w.NamespaceUID, PodName: name, PlanDigest: planDigest, RunSeconds: 240, PodUID: pod.String(), CreateRequestedAt: &prior, BoundAt: &prior, ActivationRequestedAt: &prior, ActivatedAt: &prior, AgentCredentialRequestedAt: &prior, CredentialIssuedAt: &now, CredentialExpiresAt: &expiry, CredentialDigest: fingerprint}
 	receipt := model.ExternalWorkload{ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, Binding: ref.Binding, LaunchFence: ref.Fence, Namespace: allocation.Namespace, NamespaceUID: w.NamespaceUID, Name: name, PlanDigest: planDigest, RunSeconds: 240, PodUID: pod.String(), PlannedAt: prior, CreateRequestedAt: &prior, BoundAt: &prior, ActivationRequestedAt: &prior, ActivatedAt: &prior}
 	if typedRestore {
-		phase.AgentCredentialRequestedAt = nil
-		phase.CredentialIssuedAt = nil
-		phase.CredentialExpiresAt = nil
-		phase.CredentialDigest = ""
+		rc := &node.RuntimeClass{ObjectMeta: meta.ObjectMeta{Name: "runsc", UID: types.UID(uuid.NewString())}, Handler: "runsc", Scheduling: &node.Scheduling{NodeSelector: map[string]string{kube.PoolLabel: "fixture"}}}
+		if _, e = worker.PlanInteractiveAgentPhase(ctx, ref, policy, rc, 240); e == nil {
+			t.Fatal("ordinary planner accepted successor")
+		}
+		badPolicy := policy
+		badPolicy.InputDigest = strings.Repeat("0", 64)
+		if _, e = worker.PlanRestoredInteractiveAgentPhase(ctx, ref, badPolicy, rc, 240); e == nil {
+			t.Fatal("wrong input planned restored pod")
+		}
+		exact, e := worker.PlanRestoredInteractiveAgentPhase(ctx, ref, policy, rc, 240)
+		must(e)
+		if exact.Phase.Name != name || exact.Phase.Digest == planDigest || exact.Phase.RunSeconds != 240 {
+			t.Fatal("restored plan was not derived")
+		}
+		repeat, e := worker.PlanRestoredInteractiveAgentPhase(ctx, ref, policy, rc, 240)
+		must(e)
+		if repeat != exact {
+			t.Fatal("restored plan changed on retry")
+		}
+		if _, e = worker.RequestInteractiveAgentCreate(ctx, ref, policy, rc, 240); e == nil {
+			t.Fatal("ordinary create accepted restored plan")
+		}
+		badPolicy = policy
+		badPolicy.InteractiveIssuerDigest = strings.Repeat("0", 64)
+		if _, e = worker.RequestRestoredInteractiveAgentCreate(ctx, ref, badPolicy, rc, 240); e == nil {
+			t.Fatal("different restored plan accepted")
+		}
+		created, e := worker.RequestRestoredInteractiveAgentCreate(ctx, ref, policy, rc, 240)
+		must(e)
+		if created != exact {
+			t.Fatal("restored create changed plan")
+		}
+		if _, e = worker.RequestRestoredInteractiveAgentCreate(ctx, ref, policy, rc, 240); e == nil {
+			t.Fatal("restored create repeated")
+		}
+		planDigest = exact.Phase.Digest
+		id := workspace.PhaseIdentity{ExecutionID: ref.ExecutionID, Binding: ref.Binding, LaunchFence: ref.Fence, NamespaceUID: w.NamespaceUID, ClaimUID: w.ClaimUID, PVUID: w.PVUID, VolumeDigest: w.VolumeDigest, Phase: workspace.Agent, Name: name, PlanDigest: planDigest, PodUID: pod.String()}
+		// Positive provider observation remains synthetic in this isolated
+		// fixture; the actual restricted journal operations are not.
+		must(worker.ObservePod(ctx, ref, id))
+		must(worker.RequestActivate(ctx, ref, id))
+		must(worker.ConfirmActivation(ctx, ref, id))
+		must(admin.Take(&phase, "execution_id = ? AND phase = ?", ref.ExecutionID, workspace.Agent).Error)
+		must(admin.Take(&receipt, "execution_id = ?", ref.ExecutionID).Error)
+		if phase.PlanDigest != planDigest || receipt.PlanDigest != planDigest || phase.ActivatedAt == nil || receipt.ActivatedAt == nil {
+			t.Fatal("missing exact restored phase/activation receipt")
+		}
+	} else {
+		must(admin.Create(&phase).Error)
+		must(admin.Create(&receipt).Error)
+		must(admin.Model(&model.WorkerLease{}).Where("execution_id = ?", ref.ExecutionID).Updates(map[string]any{"phase": workspace.Executing, "work_started_at": prior}).Error)
 	}
-	must(admin.Create(&phase).Error)
-	must(admin.Create(&receipt).Error)
-	must(admin.Model(&model.WorkerLease{}).Where("execution_id = ?", ref.ExecutionID).Updates(map[string]any{"phase": workspace.Executing, "work_started_at": prior}).Error)
+
 	bind := runtimegrant.RuntimeBinding{Scope: runtimegrant.Scope{SessionID: ref.SessionID, ExecutionID: ref.ExecutionID, OwnerID: w.OwnerID, TeamID: w.TeamID, Fence: ref.Fence}, HolderID: ref.HolderID, PodID: pod, Installation: ref.Binding, InputDigest: w.AgentInputDigest, PhasePlanDigest: planDigest, CertificateDigest: fingerprint, AccessEpoch: w.AccessRevision, Mode: env.WorkspaceInteractiveV1}
 	id := workspace.PhaseIdentity{ExecutionID: ref.ExecutionID, Binding: ref.Binding, LaunchFence: ref.Fence, NamespaceUID: w.NamespaceUID, ClaimUID: w.ClaimUID, PVUID: w.PVUID, VolumeDigest: w.VolumeDigest, Phase: workspace.Agent, Name: name, PlanDigest: planDigest, PodUID: pod.String()}
 	var pin runtimegrant.RuntimeGrantPin
@@ -211,11 +264,6 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 		provisioner, e := NewInteractiveIssuerClient(issuerServer.URL, serverRoots, controller, controllerCA.cert, activeCA.cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issuerServer.Certificate().Raw}))
 		must(e)
 		defer provisioner.Close()
-		issuerHash := sha256.Sum256(activeCA.cert.Raw)
-		policy := kube.WorkspaceInteractivePolicy{WorkspaceAgentPolicy: kube.WorkspaceAgentPolicy{
-			Sandbox:    kube.Policy{Namespace: allocation.Namespace, RuntimeClass: "runsc", Handler: "runsc", Pool: "fixture", ProbeImage: "registry.example.test/probe@sha256:" + strings.Repeat("a", 64), PIDLimit: 16, Routes: []kube.Route{{Name: "broker", Namespace: "delegrove-control", Port: 8443}}},
-			AgentImage: w.AgentImage, BridgeImage: "registry.example.test/bridge@sha256:" + strings.Repeat("e", 64), BrokerOrigin: "https://10.42.0.4:8443", ModelAlias: w.AgentModelAlias, ManifestDigest: w.EnvironmentDigest, InputDigest: w.AgentInputDigest, RunMode: w.AgentRunMode},
-			Installation: ref.Binding, InteractiveIssuerDigest: hex.EncodeToString(issuerHash[:])}
 		refClient := ExecutionRef{ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, HolderID: ref.HolderID, Fence: ref.Fence, PodUID: pod.String(), Binding: ref.Binding}
 		deny := func(c *InteractiveIssuerClient, r ExecutionRef, p kube.WorkspaceInteractivePolicy, data []byte) {
 			t.Helper()
@@ -744,6 +792,10 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 	openCall(secret.InteractiveBearer, 204)
 	restoredHandler, e := b.newRestoredInteractiveRuntimeHandler(verifier, keys)
 	must(e)
+	if typedRestore {
+		restoredHandler, e = b.newResumeCapableInteractiveRuntimeHandler(verifier, keys)
+		must(e)
+	}
 	var interrupted atomic.Bool
 	transferServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if interruptTransfer && r.URL.Path == wire.NativeResumeTransferPath && r.Method == http.MethodPost {
@@ -775,6 +827,12 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 	// A valid leaf/bearer alone is insufficient on malformed requests.
 	rawClient := inferenceClient(t, transferServer, cert)
 	if typedRestore {
+		// A contradictory durable lineage must be rejected before
+		// selecting either protocol, including the discovery endpoint.
+		must(admin.Model(&model.InteractiveResumeIntent{}).Where("successor_execution_id = ?", ref.ExecutionID).Update("owner_id", uuid.New()).Error)
+		badRes, badErr := proxyRequest(t, rawClient, transferServer.URL, secret.InteractiveBearer, "GET", "/v1/models", "")
+		readProxy(t, badRes, badErr, 403)
+		must(admin.Model(&model.InteractiveResumeIntent{}).Where("successor_execution_id = ?", ref.ExecutionID).Update("owner_id", w.OwnerID).Error)
 		beforeChat, beforeKey, beforeModels := x.chatCalls.Load(), x.keyInfoCalls.Load(), x.modelListCalls.Load()
 		res, e := proxyRequest(t, rawClient, transferServer.URL, secret.InteractiveBearer, "GET", "/v1/models", "")
 		raw := readProxy(t, res, e, 200)
@@ -1300,6 +1358,10 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 	must(e)
 	mgmtHandler, e := b.newActivatedResumeOwnerHandler(role, mgmtVerifier, keys)
 	must(e)
+	if typedRestore {
+		mgmtHandler, e = b.newResumeCapableManagementOwnerHandler(role, mgmtVerifier, keys)
+		must(e)
+	}
 	mgmtServer := httptest.NewUnstartedServer(mgmtHandler)
 	mgmtServer.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: mgmtCA.pool}
 	mgmtServer.StartTLS()
@@ -1487,6 +1549,160 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 	response.Body.Close()
 	if response.StatusCode != 403 {
 		t.Fatal("activated qualification admitted ordinary inference")
+	}
+
+	if typedRestore {
+		checkStopped := func(want bool) {
+			t.Helper()
+			e := b.trustedTx(ctx, func(tx *gorm.DB) error {
+				lineage, e := keys.native.InspectStoppedResumeLineageInTransaction(tx, pin, modelPin)
+				if e != nil {
+					return e
+				}
+				if lineage.ExecutionID != ref.ExecutionID || lineage.PredecessorExecutionID != expected.intent.PredecessorExecutionID || lineage.OriginSequence != expected.intent.EventSequence {
+					return ErrDenied
+				}
+				return nil
+			})
+			if (e == nil) != want {
+				t.Fatalf("stopped successor lineage success=%t want=%t", e == nil, want)
+			}
+		}
+		checkStopped(false)
+		must(admin.Take(&phase, "execution_id = ? AND phase = ?", ref.ExecutionID, workspace.Agent).Error)
+		// The actual restricted worker records exact positive provider
+		// stop and cleanup; the Pod observation is synthetic here.
+		finished := time.Now().UTC().Truncate(time.Microsecond)
+		if finished.UnixMilli() < finishProof.AcceptedMillis {
+			t.Fatal("fixture finish timestamp")
+		}
+		stop := kube.WorkspacePhaseStopReceipt{Handle: kube.Handle{Name: name, UID: types.UID(pod.String())}, PlanDigest: planDigest, Kind: kube.WorkspacePhaseTerminated, NodeName: "fixture-node", ContainerID: "synthetic-finished-restore", SidecarDigest: strings.Repeat("b", 64), StartedAt: *phase.ActivatedAt, FinishedAt: finished, Phase: "Succeeded", Reason: "Completed"}
+		raw, _ := json.Marshal(stop)
+		sum := sha256.Sum256(raw)
+		stop.Digest = hex.EncodeToString(sum[:])
+		stopDigest, e := worker.ObserveProviderStop(ctx, ref, id, stop)
+		must(e)
+		checkStopped(false)
+		agentSecret := kube.WorkspacePhaseSecretReceipt{Name: name + "-agent", UID: types.UID(phase.SecretUID), CertificateDigest: phase.CredentialDigest, DataDigest: phase.SecretDataDigest}
+		must(worker.RequestPhaseSecretRemoval(ctx, ref, id, stop, agentSecret))
+		must(worker.ObservePhaseSecretRemoved(ctx, ref, id, stop, agentSecret))
+		must(worker.ObserveAbsent(ctx, ref, id, stopDigest))
+		verifyOld := func(want bool) {
+			t.Helper()
+			e := b.trustedTx(ctx, func(tx *gorm.DB) error {
+				old := expected.predecessor.source.pin.Binding.Scope
+				source, e := b.interactiveStoppedRootSourceLocked(tx, old, keys.native, pin, modelPin)
+				defer source.clear()
+				if e != nil || source.auth.pin != expected.predecessor.source.pin || source.auth.proof != expected.predecessor.source.proof {
+					return ErrDenied
+				}
+				priorCanaries, e := keys.runtime.StoppedArtifactCanaries(source.auth.pin)
+				if e != nil {
+					return e
+				}
+				nextCanaries, e := keys.runtime.StoppedArtifactCanaries(pin)
+				if e != nil {
+					return e
+				}
+				canaries := append(priorCanaries, nextCanaries...)
+				defer clearResumeCanaries(canaries)
+				oldNative := interactive.NativeScope{Scope: interactive.Scope(old), Generation: source.auth.pin.Generation}
+				proof, e := keys.native.VerifyRetainedSuspendForStoppedSuccessorInTransaction(tx, func(*gorm.DB) (interactive.NativeScope, error) { return oldNative, nil }, pin, modelPin, canaries)
+				if e != nil || proof != expected.predecessor.native {
+					return ErrDenied
+				}
+				return nil
+			})
+			if (e == nil) != want {
+				t.Fatalf("stopped historical root succeeded=%t want=%t", e == nil, want)
+			}
+		}
+		verifyOld(true)
+
+		checkStopped(true)
+		if e = b.trustedTx(ctx, func(tx *gorm.DB) error {
+			_, e := keys.native.InspectActivatedResumeLineageInTransaction(tx, pin, modelPin)
+			return e
+		}); e == nil {
+			t.Fatal("stopped successor retained live lineage authority")
+		}
+		must(admin.Model(&model.InteractiveFinishProof{}).Where("execution_id = ?", ref.ExecutionID).Update("digest", strings.Repeat("0", 64)).Error)
+		checkStopped(false)
+		verifyOld(false)
+		must(admin.Model(&model.InteractiveFinishProof{}).Where("execution_id = ?", ref.ExecutionID).Update("digest", finishProof.Digest).Error)
+		checkStopped(true)
+		retainedLogin := loginFor(scope.OwnerID)
+		retainedReplay := func() {
+			t.Helper()
+			page, e := mgmtClient.Replay(ctx, retainedLogin, mScope, 0)
+			must(e)
+			if page.Gap || page.LastSequence <= expected.intent.EventSequence || len(page.Items) < 2 {
+				t.Fatal("retained signed owner replay missing")
+			}
+			finish, e := mgmtClient.FinishStatus(ctx, retainedLogin, mScope)
+			must(e)
+			if finish.Status == nil || finish.Status.State != "accepted" {
+				t.Fatal("retained finish status missing")
+			}
+			permissions, e := mgmtClient.PendingPermissions(ctx, retainedLogin, mScope)
+			must(e)
+			if len(permissions.Items) != 0 {
+				t.Fatal("historical permissions not settled")
+			}
+			message, e := mgmtClient.MessageStatus(ctx, retainedLogin, mScope, followupID)
+			must(e)
+			if message.State != "acknowledged" {
+				t.Fatal("retained message state missing")
+			}
+			if _, e = mgmtClient.Message(ctx, retainedLogin, mScope, uuid.New(), "not live"); !errors.Is(e, interactive.ErrDenied) {
+				t.Fatal("historical owner admitted new activity", e)
+			}
+			if _, e = mgmtClient.Replay(ctx, otherLogin, bad, 0); !errors.Is(e, interactive.ErrDenied) {
+				t.Fatal("foreign historical owner read", e)
+			}
+		}
+		retainedReplay()
+
+		testRestoredFinishedCollector(t, b, admin, worker, f, ref, keys, oldStageCA, expected, pin, stageBytes, stageProof)
+		e = b.trustedTx(ctx, func(tx *gorm.DB) error {
+			lineage, e := keys.native.InspectFinalizedResumeLineageInTransaction(tx, pin, modelPin)
+			if e != nil || lineage.ExecutionID != ref.ExecutionID || lineage.PredecessorExecutionID != expected.intent.PredecessorExecutionID {
+				return ErrDenied
+			}
+			return nil
+		})
+		must(e)
+		if e = b.trustedTx(ctx, func(tx *gorm.DB) error {
+			_, e := keys.native.InspectStoppedResumeLineageInTransaction(tx, pin, modelPin)
+			return e
+		}); e == nil {
+			t.Fatal("finalized successor retained cleaning authority")
+		}
+		journal, e := interactive.NewJournal(b.db, keys.native)
+		must(e)
+		replay, e := journal.ReplayRetainedResume(ctx, interactive.Scope(pin.Binding.Scope), 0, true, func(_ *gorm.DB, owner model.Scope, session uuid.UUID) error {
+			if owner != f.f.alice || session != ref.SessionID {
+				return ErrDenied
+			}
+			return nil
+		}, func(*gorm.DB) (runtimegrant.RuntimeGrantPin, model.InteractiveModelPin, error) {
+			return pin, modelPin, nil
+		})
+		must(e)
+		if replay.Gap || len(replay.Items) < 2 || replay.LastSequence <= expected.intent.EventSequence {
+			t.Fatal("finalized exact two-segment history not readable")
+		}
+		retainedReplay()
+		f.mode.Store("revoked")
+		if _, e = mgmtClient.Replay(ctx, retainedLogin, mScope, 0); !errors.Is(e, interactive.ErrDenied) {
+			t.Fatal("revoked historical source replay", e)
+		}
+		f.mode.Store("")
+		must(admin.Where("management_id = ?", retainedLogin.ID).Delete(&model.BrowserSession{}).Error)
+		if _, e = mgmtClient.Replay(ctx, retainedLogin, mScope, 0); !errors.Is(e, interactive.ErrDenied) {
+			t.Fatal("logged out historical owner replay", e)
+		}
+
 	}
 
 }

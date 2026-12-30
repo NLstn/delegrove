@@ -21,15 +21,25 @@ func NewWorkspaceTransferServer(addr string, identity tls.Certificate, phaseCA *
 	return newWorkspaceTransferServer(addr, identity, phaseCA, b, parent, store, nil)
 }
 func newWorkspaceTransferServer(addr string, identity tls.Certificate, phaseCA *x509.Certificate, b *Broker, parent string, store *artifact.ResultStore, keys *runtimegrant.RuntimeCapabilityKeyring, suspended ...*suspendedCollectionKeys) (*http.Server, error) {
+	return newWorkspaceTransferServerWithResume(addr, identity, phaseCA, b, parent, store, keys, nil, suspended...)
+}
+
+// Restored transfer and collection are explicitly opted into. Ordinary
+// listeners continue to deny restored receipts, and the distinct collector
+// qualification requires an authenticated positively stopped successor.
+func newWorkspaceTransferServerWithResume(addr string, identity tls.Certificate, phaseCA *x509.Certificate, b *Broker, parent string, store *artifact.ResultStore, keys *runtimegrant.RuntimeCapabilityKeyring, resume *resumeStageKeys, suspended ...*suspendedCollectionKeys) (*http.Server, error) {
+	if resume != nil && (resume.runtime != keys || resume.native == nil || resume.workspace == nil || len(suspended) != 1 || suspended[0] == nil || suspended[0].native != resume.native || suspended[0].workspace != resume.workspace) {
+		return nil, ErrInvalid
+	}
 	verifier, e := workspace.NewPhaseVerifier(phaseCA)
 	if e != nil || b == nil {
 		return nil, ErrInvalid
 	}
-	stage, e := b.WorkspaceStageHandler(verifier, parent)
+	stage, e := b.workspaceStageHandler(verifier, parent, resume)
 	if e != nil {
 		return nil, e
 	}
-	collector, e := b.workspaceCollectorHandler(verifier, parent, store, keys, suspended...)
+	collector, e := b.workspaceCollectorHandlerWithResume(verifier, parent, store, keys, resume, suspended...)
 	if e != nil {
 		return nil, e
 	}

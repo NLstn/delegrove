@@ -3,6 +3,9 @@ package artifact
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"slices"
@@ -26,6 +29,7 @@ type WorkspaceCandidate struct {
 	ref                   RepositoryCredentialRef
 	output                WorkspaceOutputProof
 	interactiveGeneration uuid.UUID
+	resume                env.WorkspaceResumeBinding
 }
 
 func (s *ResultStore) PrepareWorkspaceCandidate(ctx context.Context, source *GitHubSource, stopped Snapshot, proof TransferProof, output []byte, reference RepositoryCredentialRef, token string) (*WorkspaceCandidate, error) {
@@ -49,12 +53,56 @@ func (s *ResultStore) PrepareInteractiveWorkspaceCandidate(ctx context.Context, 
 	return s.prepareWorkspaceCandidate(ctx, source, stopped, proof, output, reference, token, canaries, pin.Generation)
 }
 
+// PrepareRestoredInteractiveWorkspaceCandidate is distinct from ordinary
+// completion. Both immutable stopped runtime generations are known only to
+// trusted control; verify both sets of canaries and build the complete patch
+// against the original Git base, never the resumed stage's modified tree.
+// The journal independently checks the exact controller-authored resume
+// pin before any candidate may be persisted.
+func (s *ResultStore) PrepareRestoredInteractiveWorkspaceCandidate(ctx context.Context, source *GitHubSource, stopped Snapshot, proof TransferProof, output []byte, reference RepositoryCredentialRef, token string, bound env.WorkspaceResumeBinding, current, previous runtimegrant.RuntimeGrantPin, keys *runtimegrant.RuntimeCapabilityKeyring) (*WorkspaceCandidate, error) {
+	if source == nil || keys == nil || !bound.Valid() || !current.Valid() || !previous.Valid() || current.Generation == previous.Generation {
+		return nil, ErrArtifactDenied
+	}
+	c, o := current.Binding, previous.Binding
+	if c.Scope.SessionID != bound.SessionID || c.Scope.ExecutionID != bound.ExecutionID || c.Scope.Fence != bound.Fence ||
+		o.Scope.SessionID != bound.SessionID || o.Scope.ExecutionID != bound.PredecessorExecutionID || o.Scope.Fence != bound.PredecessorFence ||
+		c.Scope.OwnerID != o.Scope.OwnerID || c.Scope.TeamID != o.Scope.TeamID || c.Installation != o.Installation || c.AccessEpoch != o.AccessEpoch ||
+		source.Authorization().Commit() != bound.BaseCommit || source.Authorization().Tree() != bound.BaseTree {
+		return nil, ErrArtifactDenied
+	}
+	successor, e := keys.StoppedArtifactCanaries(current)
+	if e != nil {
+		return nil, ErrArtifactDenied
+	}
+	defer func() {
+		for _, v := range successor {
+			clear(v)
+		}
+	}()
+	prior, e := keys.StoppedArtifactCanaries(previous)
+	if e != nil {
+		return nil, ErrArtifactDenied
+	}
+	defer func() {
+		for _, v := range prior {
+			clear(v)
+		}
+	}()
+	candidate, e := s.prepareWorkspaceCandidate(ctx, source, stopped, proof, output, reference, token, append(append([][]byte(nil), successor...), prior...), current.Generation)
+	if e != nil {
+		return nil, e
+	}
+	candidate.resume = bound
+	return candidate, nil
+}
+
 func (s *ResultStore) prepareWorkspaceCandidate(ctx context.Context, source *GitHubSource, stopped Snapshot, proof TransferProof, output []byte, reference RepositoryCredentialRef, token string, extra [][]byte, generation uuid.UUID) (*WorkspaceCandidate, error) {
 	if s == nil || source == nil || !reference.valid() || !validGithubToken(token) {
 		return nil, ErrArtifactDenied
 	}
 	a := source.Authorization()
 	canaries := append(append([][]byte(nil), extra...), []byte(token))
+	defer clear(canaries[len(canaries)-1])
 	base, err := EncodeSnapshotTransfer(ctx, io.Discard, source.Base(), a.tree, s.config.Limits, canaries)
 	if err != nil {
 		return nil, err
@@ -93,6 +141,62 @@ func phaseCompleted(p model.WorkspacePhase) bool {
 		p.PodUID != "" && p.TerminalObservedAt != nil && p.TerminalFinishedAt != nil && validSHA256Digest(p.TerminalDigest) && p.TerminalSuccess && p.AbsentAt != nil && p.SecretRemovedAt != nil
 }
 
+// workspaceResultSourceProof distinguishes the original Git base from the
+// actual delivered stage bytes. The encrypted result binds the complete
+// restored lineage and both proofs, so later metadata mutation cannot
+// silently change the original source or replace the delivered snapshot.
+// Only nonsecret receipt/lease evidence is needed by the read-only API.
+func workspaceResultSourceProof(tx *gorm.DB, w model.ExecutionWorkspace, source model.SourceStageReceipt, stage model.WorkspacePhase) (env.WorkspaceResumeBinding, string, error) {
+	var zero env.WorkspaceResumeBinding
+	deny := func() (env.WorkspaceResumeBinding, string, error) { return zero, "", ErrArtifactDenied }
+	identity := phaseIdentity(w, stage)
+	base := TransferProof{GitTree: source.GitTree, WireSHA256: source.WireSHA256, Files: source.Files, ContentBytes: source.ContentBytes}
+	restored := TransferProof{GitTree: source.RestoredGitTree, WireSHA256: source.RestoredWireSHA256, Files: source.RestoredFiles, ContentBytes: source.RestoredContentBytes}
+	ev := workspace.TransferEvidence{Identity: identity, TransferID: source.StageID, GitTree: base.GitTree, WireSHA256: base.WireSHA256, Files: base.Files, ContentBytes: base.ContentBytes}
+	baseDigest, e := ev.Digest(256)
+	if e != nil {
+		return deny()
+	}
+	if source.ResumePredecessorExecutionID == nil && source.ResumeCheckpointID == nil && source.ResumeIntentTag == "" {
+		if restored != (TransferProof{}) || baseDigest != w.StageSenderDigest {
+			return deny()
+		}
+		return zero, "", nil
+	}
+	if tx == nil || w.AgentRunMode != env.WorkspaceInteractiveV1 || source.ResumePredecessorExecutionID == nil || source.ResumeCheckpointID == nil {
+		return deny()
+	}
+	prior := *source.ResumePredecessorExecutionID
+	scope := model.Scope{Owner: w.OwnerID, Team: w.TeamID}
+	var old model.Execution
+	if scope.Rows(tx).Take(&old, "id = ? AND session_id = ?", prior, w.SessionID).Error != nil || old.Status != model.Suspended || old.FinishedAt == nil {
+		return deny()
+	}
+	var lease model.WorkerLease
+	if scope.Rows(tx).Take(&lease, "execution_id = ? AND session_id = ?", prior, w.SessionID).Error != nil || lease.Binding != w.Binding || lease.Adapter != model.WorkspaceAdapter || lease.Phase != "terminal" || lease.Result != model.Suspended {
+		return deny()
+	}
+	ev.GitTree, ev.WireSHA256, ev.Files, ev.ContentBytes = restored.GitTree, restored.WireSHA256, restored.Files, restored.ContentBytes
+	deliveredDigest, e := ev.Digest(256)
+	if e != nil || deliveredDigest != w.StageSenderDigest {
+		return deny()
+	}
+	bound := env.WorkspaceResumeBinding{SessionID: w.SessionID, ExecutionID: w.ExecutionID, Fence: w.LaunchFence, PredecessorExecutionID: prior, PredecessorFence: lease.Fence, CheckpointID: *source.ResumeCheckpointID, IntentTag: source.ResumeIntentTag, StageID: source.StageID, StageDigest: deliveredDigest, BaseCommit: source.BaseCommit, BaseTree: base.GitTree, RestoredTree: restored.GitTree, RestoredWireSHA256: restored.WireSHA256}
+	if !bound.Valid() {
+		return deny()
+	}
+	raw, e := json.Marshal(struct {
+		Format          string
+		Binding         env.WorkspaceResumeBinding
+		Base, Delivered TransferProof
+	}{"delegrove:workspace-result-resume:v1", bound, base, restored})
+	if e != nil {
+		return deny()
+	}
+	hash := sha256.Sum256(raw)
+	return bound, hex.EncodeToString(hash[:]), nil
+}
+
 // These reads occur under the access-policy lock. Compare the canonical
 // source receipt to both stage proofs, then correlate the positive terminal
 // agent receipt to the independent ExternalWorkload mirror.
@@ -124,13 +228,11 @@ func workspaceFacts(tx *gorm.DB, scope model.Scope, id, session uuid.UUID, bindi
 		workspace.VerifyCompletedProviderPhase(phaseIdentity(w, agent), agent, now) != nil {
 		return w, source, finished, ErrArtifactDenied
 	}
-	proof := workspace.TransferEvidence{Identity: phaseIdentity(w, stage), TransferID: source.StageID, GitTree: source.GitTree, WireSHA256: source.WireSHA256, Files: source.Files, ContentBytes: source.ContentBytes}
-	// The journal applied the actual workspace capacity; here the canonical
-	// digest additionally proves exact stage identity and all proof fields.
-	digest, err := proof.Digest(256)
-	if err != nil || digest != w.StageSenderDigest {
+	resume, resumeDigest, err := workspaceResultSourceProof(tx, w, source, stage)
+	if err != nil {
 		return w, source, finished, ErrArtifactDenied
 	}
+
 	var receipt model.ExternalWorkload
 	if tx.Take(&receipt, "execution_id = ? AND session_id = ?", id, session).Error != nil ||
 		receipt.Binding != w.Binding || receipt.LaunchFence != w.LaunchFence || receipt.PodUID != agent.PodUID ||
@@ -141,7 +243,7 @@ func workspaceFacts(tx *gorm.DB, scope model.Scope, id, session uuid.UUID, bindi
 		receipt.TerminalDigest != agent.TerminalDigest || receipt.ContainerPhase != "Succeeded" || receipt.ContainerExitCode != 0 {
 		return w, source, finished, ErrArtifactDenied
 	}
-	finished = completedExecution{session: session, exit: 0, fence: w.LaunchFence, terminalDigest: receipt.TerminalDigest, workloadBinding: w.Binding, podUID: receipt.PodUID, finishedMillis: receipt.ContainerFinishedAt.UnixMilli()}
+	finished = completedExecution{session: session, exit: 0, fence: w.LaunchFence, terminalDigest: receipt.TerminalDigest, workloadBinding: w.Binding, podUID: receipt.PodUID, finishedMillis: receipt.ContainerFinishedAt.UnixMilli(), workspaceResumeBinding: resume, workspaceResumeDigest: resumeDigest}
 	return w, source, finished, nil
 }
 
@@ -157,10 +259,17 @@ func (s *ResultStore) PersistWorkspaceCandidate(tx *gorm.DB, scope model.Scope, 
 	p := candidate.payload
 	w, source, finished, err := workspaceFacts(tx, scope, id, session, p.Binding, p.BaseCommit)
 	if err != nil || w.FinalizedAt != nil || w.ReclaimRequestedAt != nil || w.ArtifactID != nil ||
-		candidate.base != (TransferProof{GitTree: source.GitTree, WireSHA256: source.WireSHA256, Files: source.Files, ContentBytes: source.ContentBytes}) ||
+		candidate.resume != finished.workspaceResumeBinding || candidate.base != (TransferProof{GitTree: source.GitTree, WireSHA256: source.WireSHA256, Files: source.Files, ContentBytes: source.ContentBytes}) ||
 		candidate.result != (TransferProof{GitTree: ev.GitTree, WireSHA256: ev.WireSHA256, Files: ev.Files, ContentBytes: ev.ContentBytes}) || candidate.output != (WorkspaceOutputProof{SHA256: ev.OutputSHA256, Bytes: ev.OutputBytes}) {
 		return ErrArtifactDenied
 	}
+	if candidate.resume.Valid() {
+		bound, e := workspace.New(tx).RestoredPlanBinding(tx.Statement.Context, workspace.Ref{ExecutionID: w.ExecutionID, SessionID: w.SessionID, HolderID: w.LaunchHolderID, Fence: w.LaunchFence, Binding: w.Binding})
+		if e != nil || bound != candidate.resume || finished.workspaceResumeDigest == "" || candidate.interactiveGeneration == uuid.Nil {
+			return ErrArtifactDenied
+		}
+	}
+
 	if w.AgentRunMode == env.WorkspaceInteractiveV1 {
 		var finish model.InteractiveFinishProof
 		if candidate.interactiveGeneration == uuid.Nil || tx.Take(&finish, "execution_id = ?", id).Error != nil || finish.GrantGeneration != candidate.interactiveGeneration || finish.SessionID != session || finish.OwnerID != scope.Owner || finish.TeamID != scope.Team || finish.Fence != w.LaunchFence || finish.Installation != w.Binding || !validSHA256Digest(finish.Digest) || finish.AcceptedMillis <= 0 || finish.AcceptedMillis > finished.finishedMillis {
@@ -190,6 +299,7 @@ func (s *ResultStore) PersistWorkspaceCandidate(tx *gorm.DB, scope model.Scope, 
 	p.ExitCode, p.TerminalFence, p.TerminalDigest, p.WorkloadBinding, p.PodUID, p.FinishedMillis = finished.exit, finished.fence, finished.terminalDigest, finished.workloadBinding, finished.podUID, finished.finishedMillis
 	p.WorkspaceStageID = &source.StageID
 	p.WorkspaceCollectorDigest = digest
+	p.WorkspaceResumeDigest = finished.workspaceResumeDigest
 	finished.workspaceStageID, finished.workspaceCollectorDigest = source.StageID, digest
 	var previous model.ExecutionArtifact
 	err = tx.Take(&previous, "execution_id = ?", id).Error

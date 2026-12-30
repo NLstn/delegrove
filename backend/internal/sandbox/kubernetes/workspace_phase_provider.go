@@ -44,6 +44,7 @@ type WorkspacePhaseProvider struct {
 	agentPolicy               *WorkspaceAgentPolicy
 	interactivePolicy         *WorkspaceInteractivePolicy
 	restoredInteractivePolicy *WorkspaceRestoredInteractivePolicy
+	cleanupOnly               bool
 }
 
 type PhaseGuard func(context.Context) error
@@ -120,6 +121,9 @@ func (p *WorkspacePhaseProvider) assertSecretAbsent(ctx context.Context, g Phase
 // AlreadyExists and lost responses are uncertain. A successor may read, but
 // never repeat a create, through RecoverPrepared.
 func (p *WorkspacePhaseProvider) Prepare(ctx context.Context, g PhaseGuard) (Handle, error) {
+	if p == nil || p.cleanupOnly {
+		return Handle{}, ErrUncertain
+	}
 	h := Handle{Name: p.expected.Name}
 	if e := p.assertSecretAbsent(ctx, g); e != nil {
 		return h, e
@@ -254,6 +258,9 @@ func (p *WorkspacePhaseProvider) InstallCredential(ctx context.Context, h Handle
 	return p.installPhaseData(ctx, h, data, fingerprint, g)
 }
 func (p *WorkspacePhaseProvider) installPhaseData(ctx context.Context, h Handle, data map[string][]byte, fingerprint string, g PhaseGuard) (WorkspacePhaseSecretReceipt, error) {
+	if p == nil || p.cleanupOnly {
+		return WorkspacePhaseSecretReceipt{}, ErrUncertain
+	}
 	var zero WorkspacePhaseSecretReceipt
 	pod, e := p.readPod(ctx, h, g)
 	if e != nil || p.validateActive(pod, h, false) != nil || pod.Status.Phase == core.PodSucceeded || pod.Status.Phase == core.PodFailed || pod.Status.Phase == core.PodUnknown {
@@ -309,6 +316,9 @@ func (p *WorkspacePhaseProvider) RecoverCredential(ctx context.Context, h Handle
 // installing that Secret. Thus a fast scheduler cannot run the helper
 // against a broker whose durable phase is still inactive.
 func (p *WorkspacePhaseProvider) Activate(ctx context.Context, h Handle, g PhaseGuard) error {
+	if p == nil || p.cleanupOnly {
+		return ErrUncertain
+	}
 	pod, e := p.readPod(ctx, h, g)
 	if e != nil || ValidateAdmission(p.expected, pod, p.rc) != nil {
 		return ErrUncertain
@@ -334,6 +344,9 @@ func (p *WorkspacePhaseProvider) Activate(ctx context.Context, h Handle, g Phase
 	return p.check(ctx, g)
 }
 func (p *WorkspacePhaseProvider) ObserveActivated(ctx context.Context, h Handle, g PhaseGuard) error {
+	if p == nil || p.cleanupOnly {
+		return ErrUncertain
+	}
 	o, e := p.readPod(ctx, h, g)
 	if e != nil || p.validateActive(o, h, false) != nil || o.Status.Phase == core.PodSucceeded || o.Status.Phase == core.PodFailed || o.Status.Phase == core.PodUnknown {
 		return ErrUncertain
