@@ -13,6 +13,9 @@
         "interactive-v1"
       ]
     },
+    "restorableInteractive": {
+      "type": "boolean"
+    },
     "confirmDisposable": {
       "type": "boolean"
     },

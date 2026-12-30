@@ -516,7 +516,7 @@ func testWorkspaceLiveSession(t *testing.T, process, installed bool, options ...
 		_, e = rand.Read(runtimeRoot)
 		combinedMust(t, e)
 		defer clear(runtimeRoot)
-		reserved = &installedInteractiveQualification{issuer: makeWorkloadCAWithLifetime(t, issuerLifetime), runtimeRoot: runtimeRoot, controlDB: controlDB}
+		reserved = &installedInteractiveQualification{restorable: os.Getenv("DELEGROVE_WORKSPACE_LIVE_RESTORABLE") == "1", issuer: makeWorkloadCAWithLifetime(t, issuerLifetime), runtimeRoot: runtimeRoot, controlDB: controlDB}
 	}
 	resultStore, e := artifact.NewResultStore(controlDB, artifact.ResultKeyring{Active: "combined-fixture", Keys: map[string][]byte{"combined-fixture": key}}, b.github, b.GitHubCredentials(), artifact.DefaultResultConfig())
 	combinedMust(t, e)
@@ -635,7 +635,11 @@ func testWorkspaceLiveSession(t *testing.T, process, installed bool, options ...
 			runtimeImages.InteractiveInstallation = r.Binding
 			runtimeImages.InteractiveIssuerDigest = reserved.issuerDigest()
 		}
-		runtimeObjects, e := kube.WorkspaceRuntimeAdmissionObjects(policy, runtimeImages, template, controllerNS, controlNS.UID, actorNS, "probe")
+		runtimeFactory := kube.WorkspaceRuntimeAdmissionObjects
+		if reserved != nil && reserved.restorable {
+			runtimeFactory = kube.WorkspaceRestoredRuntimeAdmissionObjects
+		}
+		runtimeObjects, e := runtimeFactory(policy, runtimeImages, template, controllerNS, controlNS.UID, actorNS, "probe")
 
 		combinedMust(t, e)
 		admissionObjects = append(admissionObjects, runtimeObjects...)

@@ -125,7 +125,11 @@ func runControl(ctx context.Context, db *gorm.DB, c config, s startup) error {
 		if c.OwnerManagement != nil {
 			management = &broker.PrivateOwnerManagement{Listener: broker.PrivateListener{Address: c.OwnerManagement.Listener.Address, TLS: s.ownerManagementTLS}, ClientCA: s.ownerManagementCA, DatabaseRole: c.DatabaseRole}
 		}
-		servers, e := broker.NewPrivateInteractiveServers(services, broker.PrivateInteractiveInstallation{
+		factory := broker.NewPrivateInteractiveServers
+		if c.RestoredInteractive {
+			factory = broker.NewPrivateRestorableInteractiveServers
+		}
+		servers, e := factory(services, broker.PrivateInteractiveInstallation{
 			Controller: broker.PrivateListener{Address: c.Controller.Address, TLS: s.controllerTLS}, Transfer: broker.PrivateListener{Address: c.Transfer.Address, TLS: s.transferTLS}, Runtime: broker.PrivateListener{Address: c.Inference.Address, TLS: s.inferenceTLS},
 			PhaseCA: s.phaseCA, LegacyWorkloadCA: s.workloadCA, InteractiveCA: s.interactiveCA, InteractiveKey: s.interactiveKey, RuntimeKeys: s.runtimeKeys, ResultKeys: s.keyring, ModelConnection: c.InferenceConnection, TransferParent: c.TransferParent, OwnerManagement: management,
 		})

@@ -45,6 +45,7 @@ func TestInstalledManagementServiceAddressesDistinct(t *testing.T) {
 
 type installedManagementFixture struct {
 	serviceIP, apiNamespace, binding string
+	restorable                       bool
 	listener                         map[string]string
 	clientCAPath                     string
 	clientFiles                      map[string][]byte

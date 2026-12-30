@@ -85,3 +85,16 @@ test("SSE resumes from a scoped Delegrove ID, parses split UTF-8 frames, and ded
  const denied=interactiveClient(session,team,async()=>json({private:"do not expose"},403));
  await assert.rejects(denied.stream(execution,1,signal,()=>{}),e=>e.status===403&&!e.message.includes("do not expose"));
 });
+
+
+test("lifecycle hints and typed suspend/resume acknowledgements are bounded and exact",async()=>{
+ const calls=[];const successor=id(42);
+ const c=interactiveClient(session,team,async(path,opts)=>{calls.push([path,opts]);if(path.endsWith("/availability"))return json({available:true,executionId:execution,canResume:true});if(path.endsWith("/suspend"))return json({id:command,state:"requested"});if(path.endsWith("/resume"))return json({id:command,state:"queued",executionId:successor});throw Error("unexpected");});
+ assert.deepEqual(await c.availabilityDetails(signal),{executionId:execution,canSuspend:false,canResume:true});
+ await c.suspend(execution,ready,command,signal);assert.equal(await c.resume(execution,command,signal),successor);
+ assert.deepEqual(calls.slice(1).map(([p,o])=>[p.split("/").at(-1),JSON.parse(o.body)]),[["suspend",{id:command,readyId:ready}],["resume",{id:command}]]);
+ const malformed=v=>interactiveClient(session,team,async()=>json(v));
+ await assert.rejects(malformed({available:true,executionId:execution,canResume:true,canSuspend:true}).availabilityDetails(signal),InteractiveError);
+ await assert.rejects(malformed({id:command,state:"suspended"}).suspend(execution,ready,command,signal),InteractiveError);
+ await assert.rejects(malformed({id:command,state:"queued",executionId:execution}).resume(execution,command,signal),InteractiveError);
+});

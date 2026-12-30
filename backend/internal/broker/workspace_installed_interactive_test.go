@@ -45,6 +45,7 @@ type installedInteractiveQualification struct {
 	controlDB   *gorm.DB
 	firstModel  *interactivePilotModel
 	beforeChat  int64
+	restorable  bool
 }
 
 func (q *installedInteractiveQualification) issuerDigest() string {
@@ -179,7 +180,16 @@ func verifyInstalledInteractivePilot(t *testing.T, ctx context.Context, admin *k
 		return c, ids
 	}
 	first, idsA := run(first, second, false)
+	var paused *installedSuspendedCase
+	if reserved.restorable {
+		paused = runInstalledSuspend(t, ctx, admin, policy, node, f, m, first, second, browserAPI, reserved, ready)
+	}
 	second, idsB := run(second, first, true)
+	var resumedCase liveTeamCase
+	var resumeIDs []string
+	if paused != nil {
+		resumedCase, resumeIDs = runInstalledResume(t, ctx, admin, policy, node, f, m, results, *paused, second, browserAPI, reserved, ready)
+	}
 	browserAPI.verifyCompleted(t, first, second, results, ctx)
 	// Both separate synthetic browser profiles render the actual installed
 	// compiled application through its real OIDC cookie and scoped API.
@@ -195,6 +205,9 @@ func verifyInstalledInteractivePilot(t *testing.T, ctx context.Context, admin *k
 	proxy := httputil.NewSingleHostReverseProxy(upstream)
 	for _, c := range []liveTeamCase{first, second} {
 		testbrowser.Run(t, ctx, proxy, chrome, browserAPI.ownerCookie(c), c.Scope.Team, c.Ref.SessionID, []string{interactivePilotEdited, interactivePilotFinished}, "retained")
+	}
+	if paused != nil {
+		testbrowser.Run(t, ctx, proxy, chrome, browserAPI.ownerCookie(resumedCase), resumedCase.Scope.Team, resumedCase.Ref.SessionID, []string{interactivePilotEdited, interactivePilotResumed}, "retained")
 	}
 	// Current upstream repository entitlement is checked for retained
 	// plaintext, not just for active model requests. Revoke synthetic
@@ -289,11 +302,17 @@ func verifyInstalledInteractivePilot(t *testing.T, ctx context.Context, admin *k
 		t.Fatal("interactive reservation retained")
 	}
 	combinedMust(t, db.Model(&model.ExecutionUsage{}).Count(&count).Error)
-	if count != 3 {
+	wantUsage, wantArtifacts, wantIDs := int64(3), int64(2), 11
+	if paused != nil {
+		wantUsage += 2
+		wantArtifacts++
+		wantIDs += 8
+	}
+	if count != wantUsage {
 		t.Fatal("incorrect usage receipts")
 	}
 	combinedMust(t, db.Model(&model.ExecutionArtifact{}).Count(&count).Error)
-	if count != 2 {
+	if count != wantArtifacts {
 		t.Fatal("incorrect artifact count")
 	}
 	pods, e := admin.CoreV1().Pods(policy.Namespace).List(ctx, meta.ListOptions{})
@@ -304,6 +323,7 @@ func verifyInstalledInteractivePilot(t *testing.T, ctx context.Context, admin *k
 		t.Fatal("interactive fixture retained provider state or unexpected upstream calls")
 	}
 	ids := append(append(idsA, idsB...), idsRevoked...)
+	ids = append(ids, resumeIDs...)
 	seen := map[string]bool{}
 	for _, id := range ids {
 		if seen[id] {
@@ -311,7 +331,7 @@ func verifyInstalledInteractivePilot(t *testing.T, ctx context.Context, admin *k
 		}
 		seen[id] = true
 	}
-	if len(ids) != 11 {
+	if len(ids) != wantIDs {
 		t.Fatal("incorrect actual runsc witness count")
 	}
 	combinedMust(t, os.WriteFile(receiptsPath, []byte(strings.Join(ids, "\n")+"\n"), 0600))
@@ -322,7 +342,7 @@ func verifyInstalledInteractivePilot(t *testing.T, ctx context.Context, admin *k
 	t.Log("Installed interactive worker completed two isolated OIDC-authorized native read/approved edit/follow-up/finish sessions and aborted an actively revoked model stream; exact cleanup and OIDC owner patches verified")
 }
 
-func verifyInteractiveInstalledResult(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, node string, f *githubBrokerFixture, results *artifact.ResultStore, c liveTeamCase, foreign model.Scope, bridgeID string, grant model.InteractiveRuntimeGrant) []string {
+func verifyInteractiveInstalledResult(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, node string, f *githubBrokerFixture, results *artifact.ResultStore, c liveTeamCase, foreign model.Scope, bridgeID string, grant model.InteractiveRuntimeGrant, expectedAttempts ...int) []string {
 	t.Helper()
 	db := f.f.db
 	ref := c.Ref
@@ -368,7 +388,7 @@ func verifyInteractiveInstalledResult(t *testing.T, ctx context.Context, admin *
 		expectedKey = bobKey
 		otherSource = f.a.binding.Owner
 	}
-	if got.BaseCommit != c.Repo.commit || got.BaseTree != c.Repo.tree || got.ResultTree == c.Repo.tree || !bytes.Contains(got.Patch, []byte(c.Edit)) || !bytes.Contains(got.Patch, []byte("private synthetic source "+c.Repo.binding.Owner)) || bytes.Contains(got.Patch, []byte("private synthetic source "+otherSource)) || len(got.Changes) != 1 || got.Changes[0].Path != "nested/source.txt" || got.TestOutput != "Interactive session completion was requested.\n" || strings.Contains(got.TestOutput, expectedKey) {
+	if got.BaseCommit != c.Repo.commit || got.BaseTree != c.Repo.tree || got.ResultTree == c.Repo.tree || !interactivePatchAdds(got.Patch, c.Edit) || !bytes.Contains(got.Patch, []byte("private synthetic source "+c.Repo.binding.Owner)) || bytes.Contains(got.Patch, []byte("private synthetic source "+otherSource)) || len(got.Changes) != 1 || got.Changes[0].Path != "nested/source.txt" || got.TestOutput != "Interactive session completion was requested.\n" || strings.Contains(got.TestOutput, expectedKey) {
 		t.Fatal("incorrect or unsafe interactive patch")
 	}
 	if _, e = results.Get(ctx, foreign, ref.ExecutionID); !errors.Is(e, artifact.ErrArtifactDenied) {
@@ -384,8 +404,12 @@ func verifyInteractiveInstalledResult(t *testing.T, ctx context.Context, admin *
 	}
 	var attempts []model.InferenceAttempt
 	combinedMust(t, db.Where("execution_id = ?", ref.ExecutionID).Find(&attempts).Error)
-	if len(attempts) != 4 {
-		t.Fatalf("expected 4 attributed native model attempts, got %d", len(attempts))
+	want := 4
+	if len(expectedAttempts) == 1 {
+		want = expectedAttempts[0]
+	}
+	if len(attempts) != want {
+		t.Fatalf("expected %d attributed native model attempts, got %d", want, len(attempts))
 	}
 	for _, a := range attempts {
 		if a.OwnerID != c.Scope.Owner || a.TeamID != c.Scope.Team || a.SessionID != ref.SessionID || a.GatewayUser != c.GatewayUser || a.GatewayTeam != c.GatewayTeam || a.ModelAlias != c.ModelAlias || a.GatewayTarget != c.GatewayTarget || a.GatewayKeyDigest != digestKey(expectedKey) || a.State != "completed" || a.GatewayCallID == nil || a.GenerationID == nil || grant.ModelGenerationID == nil || *a.GenerationID != *grant.ModelGenerationID {
@@ -411,4 +435,13 @@ func verifyInteractiveInstalledResult(t *testing.T, ctx context.Context, admin *
 		t.Fatal("interactive PV retained")
 	}
 	return ids
+}
+
+func interactivePatchAdds(patch []byte, edit string) bool {
+	for _, line := range strings.Split(strings.TrimSuffix(edit, "\n"), "\n") {
+		if !bytes.Contains(patch, []byte("+"+line+"\n")) {
+			return false
+		}
+	}
+	return true
 }

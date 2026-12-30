@@ -387,6 +387,9 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "restorable": {
+          "type": "boolean"
+        },
         "enabled": {
           "type": "boolean"
         },

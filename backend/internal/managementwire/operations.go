@@ -43,7 +43,7 @@ func DecodeOperation(path string, raw []byte) (any, error) {
 		if decode(&v) == nil && v.ID != uuid.Nil && len(v.Text) > 0 && len(v.Text) <= interactive.TextLimit && utf8.ValidString(v.Text) && strings.TrimSpace(v.Text) != "" {
 			return v, nil
 		}
-	case MessageStatusPath, ReadPermissionPath:
+	case MessageStatusPath, ReadPermissionPath, ResumePath:
 		var v IDRequest
 		if decode(&v) == nil && v.ID != uuid.Nil {
 			return v, nil
@@ -58,7 +58,7 @@ func DecodeOperation(path string, raw []byte) (any, error) {
 		if decode(&v) == nil && v.PermissionID != uuid.Nil && v.ID != uuid.Nil && (v.Decision == "once" || v.Decision == "reject") {
 			return v, nil
 		}
-	case FinishPath:
+	case FinishPath, SuspendPath:
 		var v FinishRequest
 		if decode(&v) == nil && v.ReadyID != uuid.Nil && v.ID != uuid.Nil {
 			return v, nil

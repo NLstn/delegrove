@@ -183,8 +183,8 @@ func (b *Broker) interactiveOwnerRoute(ctx context.Context, owner interactiveOwn
 // Still private and unmounted. The default ordinary installer does not
 // select this combined handler. Historical root replay remains subject
 // to the original exact single-segment guard; no mutations use an old grant.
-func (b *Broker) newResumeCapableManagementOwnerHandler(role string, verifier *managementwire.Verifier, keys *resumeStageKeys) (http.Handler, error) {
-	if b == nil || b.github == nil || verifier == nil || keys == nil || keys.runtime == nil || keys.native == nil || keys.workspace == nil || CheckManagementLoginRole(b.db, role) != nil {
+func (b *Broker) newResumeCapableManagementOwnerHandler(role string, verifier *managementwire.Verifier, keys *resumeStageKeys, parent string) (http.Handler, error) {
+	if b == nil || b.github == nil || parent == "" || verifier == nil || keys == nil || keys.runtime == nil || keys.native == nil || keys.workspace == nil || CheckManagementLoginRole(b.db, role) != nil {
 		return nil, ErrInvalid
 	}
 	journal, e := interactive.NewJournal(b.db, keys.native)
@@ -194,12 +194,35 @@ func (b *Broker) newResumeCapableManagementOwnerHandler(role string, verifier *m
 	root, restored := b.ordinaryManagementOperation(journal, keys.runtime), b.restoredManagementOperation(keys)
 	stopped, finalized := b.retainedRestoredManagementOperation(keys, false), b.retainedRestoredManagementOperation(keys, true)
 	return verifiedManagementHandler(verifier, func(ctx context.Context, owner interactiveOwnerProof, path string, body any) (any, error) {
+		// Resume starts from the independently authenticated stopped root,
+		// not from the live runtime route. A partly prepared successor may
+		// already exist after a lost response; only the keyed exact request
+		// can finish admission while the logical session is still suspended.
+		if path == managementwire.ResumePath {
+			p := body.(managementwire.IDRequest)
+			id, e := b.ownerQueueResume(ctx, owner, keys, parent, p.ID)
+			if e != nil {
+				return nil, e
+			}
+			return managementwire.ResumeAccepted{ID: p.ID, ExecutionID: id, State: "queued"}, nil
+		}
 		route, e := b.interactiveOwnerRoute(ctx, owner)
 		if e != nil {
 			return nil, interactive.ErrDenied
 		}
 		switch route {
 		case ordinaryInteractiveRoute:
+			if path == managementwire.SuspendPath {
+				p := body.(managementwire.FinishRequest)
+				v, e := b.ownerReserveSuspend(ctx, journal, keys.runtime, owner, p.ReadyID, p.ID)
+				if e != nil {
+					return nil, e
+				}
+				if v.RequestID != p.ID || v.ReadyID != p.ReadyID {
+					return nil, interactive.ErrUnavailable
+				}
+				return managementwire.SuspendAccepted{ID: p.ID, State: "requested"}, nil
+			}
 			return root(ctx, owner, path, body)
 		case restoredInteractiveRoute:
 			return restored(ctx, owner, path, body)

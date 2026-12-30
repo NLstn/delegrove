@@ -110,6 +110,9 @@ spec:
             {{- end }}
             {{- if .Values.ownerManagement.enabled }}
             - {name: OWNER_MANAGEMENT_CONFIRM_DISPOSABLE, value: "1"}
+            {{- if .Values.ownerManagement.restorable }}
+            - {name: OWNER_MANAGEMENT_RESTORABLE, value: "1"}
+            {{- end }}
             - {name: OWNER_MANAGEMENT_ORIGIN, value: {{ printf "https://%s:9445" .Values.ownerManagement.serviceIP | quote }}}
             - {name: OWNER_MANAGEMENT_BINDING, value: {{ .Values.ownerManagement.binding | quote }}}
             - {name: OWNER_MANAGEMENT_CLIENT_CERT_FILE, value: /run/owner-management/client.pem}

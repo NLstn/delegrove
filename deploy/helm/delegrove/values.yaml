@@ -42,6 +42,7 @@ results:
 # remains demo-only; the existing interactive target must be privately assigned.
 ownerManagement:
   enabled: false
+  restorable: false
   binding: ""
   serviceIP: ""
   clientSecretRef: ""

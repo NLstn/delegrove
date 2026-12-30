@@ -62,7 +62,7 @@ capabilities:
 {{- range concat .Values.database.egress .Values.apiEgress -}}
 {{- if eq (int .port) 9445 }}{{ fail "owner management egress must use only the exact private control pod selector" }}{{ end -}}
 {{- end -}}
-{{- else if or $management.binding $management.serviceIP $management.clientSecretRef $management.controlNamespace $management.controlRelease }}{{ fail "disabled owner management must not name an installation, Secret or control identity" }}
+{{- else if or $management.restorable $management.binding $management.serviceIP $management.clientSecretRef $management.controlNamespace $management.controlRelease }}{{ fail "disabled owner management must not name an installation, Secret or control identity" }}
 {{- end -}}
 {{- end -}}
 {{- define "delegrove.dbEnv" -}}

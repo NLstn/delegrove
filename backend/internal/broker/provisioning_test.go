@@ -22,6 +22,10 @@ import (
 
 func controllerCredential(t *testing.T, ca workloadCA, binding string, holder uuid.UUID) tls.Certificate {
 	t.Helper()
+	return controllerCredentialWithLifetime(t, ca, binding, holder, 20*time.Minute)
+}
+func controllerCredentialWithLifetime(t *testing.T, ca workloadCA, binding string, holder uuid.UUID, lifetime time.Duration) tls.Certificate {
+	t.Helper()
 	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if e != nil {
 		t.Fatal(e)
@@ -34,7 +38,7 @@ func controllerCredential(t *testing.T, ca workloadCA, binding string, holder uu
 	if e != nil {
 		t.Fatal(e)
 	}
-	tmpl := &x509.Certificate{SerialNumber: serial, NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(20 * time.Minute), URIs: []*url.URL{u}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+	tmpl := &x509.Certificate{SerialNumber: serial, NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(lifetime), URIs: []*url.URL{u}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
 	der, e := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &key.PublicKey, ca.key)
 	if e != nil {
 		t.Fatal(e)

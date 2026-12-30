@@ -27,6 +27,7 @@ import (
 	"github.com/nlstn/delegrove/backend/internal/artifact"
 	"github.com/nlstn/delegrove/backend/internal/capacity"
 	"github.com/nlstn/delegrove/backend/internal/interactive"
+	mw "github.com/nlstn/delegrove/backend/internal/managementwire"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	"github.com/nlstn/delegrove/backend/internal/runtimegrant"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
@@ -48,7 +49,7 @@ func (w dropSuspendedAck) WriteHeader(status int) {
 // The provider is synthetic; the complete current collector mTLS, fresh
 // upstream source, exact native proof, restricted DB roles and encrypted
 // tree/manifest/receipt persistence are real.
-func testSuspendedFullTreeCollector(t *testing.T, b *Broker, admin *gorm.DB, worker *workspace.Journal, ref workspace.Ref, stage workspace.PhaseIdentity, stageBytes []byte, stageProof artifact.TransferProof, ca workloadCA, authority *workspace.PhaseAuthority, controllerCA workloadCA, keys *runtimegrant.RuntimeCapabilityKeyring, nativeKeys *interactive.Keyring, secrets runtimegrant.RuntimeGrantSecrets, f *githubBrokerFixture, inference *inferenceFixture, interruptTransfer, typedRestore, denyDelivery, admissionCase bool) {
+func testSuspendedFullTreeCollector(t *testing.T, b *Broker, admin *gorm.DB, worker *workspace.Journal, ref workspace.Ref, stage workspace.PhaseIdentity, stageBytes []byte, stageProof artifact.TransferProof, ca workloadCA, authority *workspace.PhaseAuthority, controllerCA workloadCA, keys *runtimegrant.RuntimeCapabilityKeyring, nativeKeys *interactive.Keyring, secrets runtimegrant.RuntimeGrantSecrets, f *githubBrokerFixture, inference *inferenceFixture, interruptTransfer, typedRestore, denyDelivery, admissionCase bool, lifecycle *managementNativeFixture) {
 	t.Helper()
 	ctx := t.Context()
 	must := func(e error) {
@@ -342,6 +343,80 @@ func testSuspendedFullTreeCollector(t *testing.T, b *Broker, admin *gorm.DB, wor
 	must(admin.Model(&model.Execution{}).Where("session_id = ?", ref.SessionID).Count(&count).Error)
 	if count != 1 {
 		t.Fatal("read-only retained proof admitted replacement execution")
+	}
+	if lifecycle != nil {
+		m := lifecycle
+		req := uuid.New()
+		if _, e := m.client.Resume(ctx, m.foreignLogin, m.foreignScope, req); !errors.Is(e, interactive.ErrDenied) {
+			t.Fatal("foreign owner queued resume", e)
+		}
+		f.mode.Store("revoked")
+		if _, e := m.client.Resume(ctx, m.login, m.scope, req); !errors.Is(e, interactive.ErrDenied) {
+			t.Fatal("revoked source queued resume", e)
+		}
+		f.mode.Store("")
+		original := model.PlatformQuota{ID: 1, Config: access.DefaultPlatformQuota()}
+		if e := admin.Take(&original, "id=1").Error; e != nil && !errors.Is(e, gorm.ErrRecordNotFound) {
+			t.Fatal(e)
+		}
+		disabled := original
+		zero := int64(0)
+		disabled.Config.UserCeiling.Queued = &zero
+		must(admin.Save(&disabled).Error)
+		if _, e := m.client.Resume(ctx, m.login, m.scope, req); !errors.Is(e, interactive.ErrDenied) {
+			t.Fatal("quota-disabled resume", e)
+		}
+		must(admin.Save(&original).Error)
+		must(admin.Model(&model.InteractiveResumeIntent{}).Where("session_id=?", ref.SessionID).Count(&count).Error)
+		if count != 0 {
+			t.Fatal("failed atomic resume retained an intent")
+		}
+		type reply struct {
+			v mw.ResumeAccepted
+			e error
+		}
+		ch := make(chan reply, 2)
+		for range 2 {
+			go func() { v, e := m.client.Resume(ctx, m.login, m.scope, req); ch <- reply{v, e} }()
+		}
+		accepted := 0
+		var admitted uuid.UUID
+		for range 2 {
+			r := <-ch
+			if r.e == nil {
+				if !r.v.Valid(req, ref.ExecutionID) {
+					t.Fatal("invalid typed accepted successor")
+				}
+				admitted = r.v.ExecutionID
+				accepted++
+			} else if !errors.Is(r.e, interactive.ErrDenied) && !errors.Is(r.e, interactive.ErrConflict) {
+				t.Fatal(r.e)
+			}
+		}
+		if accepted != 1 {
+			t.Fatal("concurrent typed admission count", accepted)
+		}
+		var queued model.Session
+		var successor model.Execution
+		var admission model.WorkspaceResumeAdmission
+		must(admin.Take(&queued, "id=?", ref.SessionID).Error)
+		must(admin.Take(&successor, "id=?", admitted).Error)
+		must(admin.Take(&admission, "execution_id=?", admitted).Error)
+		if queued.Status != model.Queued || successor.Status != model.Queued || successor.StartedAt != nil || admission.PredecessorExecutionID != ref.ExecutionID {
+			t.Fatal("typed resume not atomically queued")
+		}
+		must(admin.Model(&model.WorkerLease{}).Where("session_id=?", ref.SessionID).Count(&count).Error)
+		if count != 1 {
+			t.Fatal("typed resume reserved compute")
+		}
+		must(admin.Model(&model.InteractiveRuntimeGrant{}).Where("session_id=?", ref.SessionID).Count(&count).Error)
+		if count != 1 {
+			t.Fatal("typed resume minted live grant")
+		}
+		if _, e := m.client.Resume(ctx, m.login, m.scope, uuid.New()); e == nil {
+			t.Fatal("second successor admitted")
+		}
+		return
 	}
 	// Resume intent only: every request reopens both actual retained
 	// candidates under current owner/source/model authorization. This

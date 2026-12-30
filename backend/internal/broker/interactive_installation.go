@@ -194,7 +194,7 @@ func newPrivateInteractiveServers(s WorkspaceControlServices, o PrivateInteracti
 		}
 		var h http.Handler
 		if restorable {
-			h, e = s.Broker.newResumeCapableManagementOwnerHandler(m.DatabaseRole, v, resumeKeys)
+			h, e = s.Broker.newResumeCapableManagementOwnerHandler(m.DatabaseRole, v, resumeKeys, o.TransferParent)
 		} else {
 			h, e = s.Broker.newManagementOwnerHandler(m.DatabaseRole, v, o.RuntimeKeys, eventKeys)
 		}

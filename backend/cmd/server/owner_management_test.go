@@ -21,6 +21,11 @@ func TestConfiguredOwnerManagement(t *testing.T) {
 	if c, b, e := configuredOwnerManagement(get); c != nil || b != "" || e != nil {
 		t.Fatal("default management enabled", e)
 	}
+	values[managementRestorableEnv] = "1"
+	if _, _, e := configuredOwnerManagement(get); e == nil {
+		t.Fatal("restorable flag alone accepted")
+	}
+	delete(values, managementRestorableEnv)
 	values[managementConfirmEnv] = "1"
 	if _, _, e := configuredOwnerManagement(get); e == nil {
 		t.Fatal("partial configuration accepted")
@@ -80,8 +85,16 @@ func TestConfiguredOwnerManagement(t *testing.T) {
 		t.Fatal("qualified private management client rejected", e)
 	}
 	c.Close()
+	values[managementRestorableEnv] = "1"
+	c, b, e = configuredOwnerManagement(get)
+	if e != nil || c == nil || b != binding {
+		t.Fatal("explicit restorable config rejected", e)
+	}
+	c.Close()
+	delete(values, managementRestorableEnv)
 	for _, bad := range []struct{ k, v string }{
 		{managementConfirmEnv, "0"},
+		{managementRestorableEnv, "true"},
 		{managementOriginEnv, "https://external.example.test:443"},
 		{managementOriginEnv, "https://127.0.0.1:19445/path"},
 		{managementBindingEnv, "sha256:" + strings.Repeat("b", 64)},

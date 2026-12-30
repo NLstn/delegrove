@@ -3,6 +3,8 @@ mode: disposable-private
 confirmDisposable: false
 # Explicit reserved interactive pilot mode; ordinary one-shot by default.
 agentRunMode: ""
+# Explicit synthetic-only restore-capable installation; never default.
+restorableInteractive: false
 image: ""
 trustedNodePool: ""
 gatewayNamespace: ""

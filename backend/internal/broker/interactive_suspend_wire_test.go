@@ -17,7 +17,7 @@ import (
 // database role are exercised; the native JSON is synthetic schema fixture
 // content. The separate pinned runner test compares actual direct HTTP
 // export to the CLI. This test never stops a real or installed workload.
-func testTypedSuspendCapture(t *testing.T, client *wire.Client, j *interactive.Journal, b *Broker, keys *runtimegrant.RuntimeCapabilityKeyring, proof interactiveOwnerProof, scope interactive.Scope, f *githubBrokerFixture, admin *gorm.DB, drop *atomic.Bool) {
+func testTypedSuspendCapture(t *testing.T, client *wire.Client, j *interactive.Journal, b *Broker, keys *runtimegrant.RuntimeCapabilityKeyring, proof interactiveOwnerProof, scope interactive.Scope, f *githubBrokerFixture, admin *gorm.DB, drop *atomic.Bool, management *managementNativeFixture) {
 	t.Helper()
 	ctx := t.Context()
 	create, e := client.BeginNative(ctx)
@@ -68,8 +68,29 @@ func testTypedSuspendCapture(t *testing.T, client *wire.Client, j *interactive.J
 	ready, e := bound.ObserveIdle(ctx, probe.Challenge)
 	combinedMust(t, e)
 	request := uuid.New()
-	reservation, e := b.ownerReserveSuspend(ctx, j, keys, proof, ready.ReadyID, request)
-	combinedMust(t, e)
+	var reservation interactive.SuspendReservation
+	if management == nil {
+		reservation, e = b.ownerReserveSuspend(ctx, j, keys, proof, ready.ReadyID, request)
+		combinedMust(t, e)
+	} else {
+		m := management
+		if _, e := m.client.Suspend(ctx, m.foreignLogin, m.foreignScope, ready.ReadyID, request); !errors.Is(e, interactive.ErrDenied) {
+			t.Fatal("foreign owner suspended", e)
+		}
+		got, e := m.client.Suspend(ctx, m.login, m.scope, ready.ReadyID, request)
+		combinedMust(t, e)
+		same, e := m.client.Suspend(ctx, m.login, m.scope, ready.ReadyID, request)
+		combinedMust(t, e)
+		if got != same || !got.Valid(request) {
+			t.Fatal("non-idempotent typed suspend acknowledgement")
+		}
+		if _, e := m.client.Suspend(ctx, m.login, m.scope, ready.ReadyID, uuid.New()); !errors.Is(e, interactive.ErrConflict) {
+			t.Fatal("different suspend request accepted", e)
+		}
+		var intent model.InteractiveSuspendIntent
+		combinedMust(t, admin.Take(&intent, "execution_id=?", scope.ExecutionID).Error)
+		reservation = interactive.SuspendReservation{ReadyID: intent.ReadyID, RequestID: intent.RequestID, CheckpointID: intent.CheckpointID, CaptureByMillis: intent.CaptureByMillis, RetainUntilMillis: intent.RetainUntilMillis}
+	}
 	p, e := bound.ProbeSuspend(ctx)
 	combinedMust(t, e)
 	if p == nil || p.Reservation.CheckpointID != reservation.CheckpointID || p.Reservation.RequestID != request || p.Challenge != probe.Challenge {

@@ -542,6 +542,7 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 	var management *installedManagementFixture
 	if reserved != nil {
 		management = provisionInstalledManagementFixture(t, ctx, admin, f.f.db, controlRole, trustedNS, ref.Binding, cfiles)
+		management.restorable = reserved.restorable
 	}
 	browserAPI := startInstalledAPI(t, ctx, admin, trustedNS, kubeconfig, kubeContext, helm, image, upstreams, f, key, upstreamEgress, management)
 
@@ -604,7 +605,11 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 		"ControllerCAFile": cfiles.put(t, "controller-issuer.pem", installedPEMCert(controllerCA.cert.Raw)), "WorkloadCAFile": cfiles.put(t, "workload-issuer.pem", installedPEMCert(workloadCA.cert.Raw)), "WorkloadKeyFile": cfiles.signer(t, "workload-key.pem", workloadCA.key), "PhaseCAFile": phaseIssuerCA, "PhaseKeyFile": phaseIssuerKey,
 		"Controller": ctrl, "Transfer": phase, "Inference": inference, "BrokerPolicyFile": cfiles.put(t, "policy.json", policyBytes), "VaultOrigin": upstreams.vaultEndpoint.URL, "VaultMount": "secret", "VaultTokenFile": cfiles.put(t, "vault-token", vaultToken), "TrustedCAFile": cfiles.put(t, "upstream-ca.pem", installedPEMCert(upstreams.root.cert.Raw)), "InferenceConnection": "litellm-personal", "ResultKeyringFile": cfiles.put(t, "result-keyring.json", keyring), "TransferParent": pilotpackage.TransferParent, "WorkspaceTextCatalogDir": pilotpackage.Catalog,
 	}
-	cert := controllerCredential(t, controllerCA, ref.Binding, ref.HolderID)
+	// The installed multi-session fixture can take the full 29-minute Go
+	// test deadline under shared CI load. Use a disposable controller leaf
+	// that covers the complete bounded test; production credential lifetimes
+	// and all per-execution/phase capability deadlines remain unchanged.
+	cert := controllerCredentialWithLifetime(t, controllerCA, ref.Binding, ref.HolderID, 45*time.Minute)
 	worker := map[string]any{
 		"ExpectedBinding": ref.Binding, "Sandbox": policy, "ProbeKubeconfig": wfiles.put(t, "probe.yaml", probe()), "ProbeContext": kubeContext, "HostObservations": pilotpackage.Observations, "AllowCanaries": allow, "DenyCanaries": deny, "StorageTemplate": template,
 		"RunnerAPIOrigin": runnerOrigin, "RunnerAPICAPath": wfiles.put(t, "api-ca.pem", cfg.CAData), "StorageTokenPath": wfiles.put(t, "storage-token", []byte(token("provisioner"))),
@@ -624,6 +629,10 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 		combinedMust(t, e)
 		control["InteractiveRuntimeKeyringFile"] = cfiles.put(t, "interactive-runtime-keyring.json", rawRuntime)
 		worker["RunMode"] = env.WorkspaceInteractiveV1
+		if reserved.restorable {
+			control["RestoredInteractive"] = true
+			worker["RestoredInteractive"] = true
+		}
 		worker["InteractiveIssuerPath"] = wfiles.put(t, "interactive-issuer.pem", installedPEMCert(reserved.issuer.cert.Raw))
 		worker["InteractiveIssuerDigest"] = reserved.issuerDigest()
 	}
@@ -668,6 +677,9 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 		values["ownerManagement"] = map[string]any{"enabled": true, "serviceIP": management.serviceIP, "apiNamespace": management.apiNamespace, "apiRelease": "installed-api"}
 
 		values["agentRunMode"] = env.WorkspaceInteractiveV1
+		if reserved.restorable {
+			values["restorableInteractive"] = true
+		}
 		delete(values["control"].(map[string]any), "textCatalogSecretRef")
 	}
 	dir := t.TempDir()
@@ -747,7 +759,7 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 		// New immutable bundle, distinct holder and fresh static tokens,
 		// all issued only after exact original process and Pod death.
 		successor := uuid.New()
-		fresh := controllerCredential(t, controllerCA, ref.Binding, successor)
+		fresh := controllerCredentialWithLifetime(t, controllerCA, ref.Binding, successor, 45*time.Minute)
 		proof, e := VerifyWorkspaceControllerIdentity(fresh, controllerCA.cert)
 		combinedMust(t, e)
 		if proof.Binding != ref.Binding || proof.HolderID != successor || successor == ref.HolderID || !proof.ExpiresAt.After(time.Now().Add(13*time.Minute)) {

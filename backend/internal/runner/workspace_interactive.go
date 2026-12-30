@@ -199,17 +199,21 @@ func startRestoredWorkspaceInteractive(ctx context.Context, raw []byte, digest, 
 	in, e := environment.DecodeWorkspaceResumeInput(raw, digest)
 	if e != nil || !validCapability(capability) || !validCapability(password) || capability == password ||
 		port < 0 || port > 65535 || ctx.Err() != nil || !freshInteractivePaths(root, scratch) || fixedSource(root) != nil {
-		return nil, errWorkspaceInteractive
+		return nil, restoredFailure("agent-fresh-paths", errWorkspaceInteractive)
 	}
 	// No prompt, fake placeholder or implicit inherited local configuration.
 	fields := WorkspaceAgentInput{RunMode: environment.WorkspaceInteractiveV1, Resolution: in.Resolution}
 	config, e := renderWorkspaceAgentConfigFields(fields, origin, "")
 	if e != nil {
-		return nil, errWorkspaceInteractive
+		return nil, restoredFailure("agent-config", errWorkspaceInteractive)
 	}
-	processEnv, e := prepareWorkspaceProcessEnvironment(ctx, config, in.Resolution.Manifest.ModelAlias, root, scratch, binary, capability, origin)
+	processEnv, e := prepareWorkspaceProcessEnvironment(ctx, config, in.Resolution.Manifest.ModelAlias, root, scratch, binary, capability, origin, true)
 	if e != nil {
-		return nil, errWorkspaceInteractive
+		return nil, restoredFailure("agent-environment", e)
 	}
-	return launchInteractiveProcess(ctx, processEnv, in.Resolution.Manifest.ModelAlias, root, binary, password, port)
+	native, e := launchInteractiveProcess(ctx, processEnv, in.Resolution.Manifest.ModelAlias, root, binary, password, port)
+	if e != nil {
+		return nil, restoredFailure("agent-launch", e)
+	}
+	return native, nil
 }

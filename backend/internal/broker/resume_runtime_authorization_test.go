@@ -1359,7 +1359,7 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 	mgmtHandler, e := b.newActivatedResumeOwnerHandler(role, mgmtVerifier, keys)
 	must(e)
 	if typedRestore {
-		mgmtHandler, e = b.newResumeCapableManagementOwnerHandler(role, mgmtVerifier, keys)
+		mgmtHandler, e = b.newResumeCapableManagementOwnerHandler(role, mgmtVerifier, keys, t.TempDir())
 		must(e)
 	}
 	mgmtServer := httptest.NewUnstartedServer(mgmtHandler)

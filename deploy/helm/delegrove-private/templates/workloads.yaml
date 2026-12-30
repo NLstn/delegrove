@@ -55,6 +55,9 @@ spec:
         - {name: DELEGROVE_GATEWAY_NAMESPACE, value: {{ $root.Values.gatewayNamespace | quote }}}
         - {name: DELEGROVE_VERIFICATION_ENDPOINTS, value: {{ include "private.verificationEndpoints" $root | quote }}}
         - {name: DELEGROVE_WORKSPACE_RUN_MODE, value: {{ $root.Values.agentRunMode | quote }}}
+        {{- if $root.Values.restorableInteractive }}
+        - {name: DELEGROVE_WORKSPACE_RESTORABLE, value: "1"}
+        {{- end }}
         {{- if $control }}
         {{- if $root.Values.ownerManagement.enabled }}
         - {name: DELEGROVE_OWNER_MANAGEMENT_ORIGIN, value: {{ printf "https://%s:9445" $root.Values.ownerManagement.serviceIP | quote }}}
