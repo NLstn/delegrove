@@ -1,8 +1,10 @@
 package leaseworker
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,6 +12,19 @@ import (
 	"github.com/nlstn/delegrove/backend/internal/model"
 	"gorm.io/gorm"
 )
+
+// Catch a stale operator schema pin even on test runs without PostgreSQL.
+// The PostgreSQL suite below still proves actual old/new revision rejection.
+func TestPilotRetentionScriptMatchesManagedSchema(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "scripts", "pilot-expire-events.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("AND EXISTS (SELECT 1 FROM schema_revisions WHERE id = 1 AND revision = %d)", model.ManagedSchemaRevision)
+	if strings.Count(string(raw), want) != 1 {
+		t.Fatalf("operator retention script must pin exactly managed schema revision %d", model.ManagedSchemaRevision)
+	}
+}
 
 // The operator script is validated on a real, disposable PostgreSQL schema.
 // It must be dry-run by default, bounded and never remove recovery evidence.
