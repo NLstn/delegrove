@@ -538,7 +538,13 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 		return map[string]any{"cidr": ip.String() + "/32", "port": port, "protocol": "TCP"}
 	}
 	upstreamEgress = append(upstreamEgress, endpointRule(upstreams.vaultEndpoint.URL), endpointRule(m.gateway.URL), endpointRule(m.jira.URL))
-	browserAPI := startInstalledAPI(t, ctx, admin, trustedNS, kubeconfig, kubeContext, helm, image, upstreams, f, key, upstreamEgress)
+	cfiles := installedFiles{}
+	var management *installedManagementFixture
+	if reserved != nil {
+		management = provisionInstalledManagementFixture(t, ctx, admin, f.f.db, controlRole, trustedNS, ref.Binding, cfiles)
+	}
+	browserAPI := startInstalledAPI(t, ctx, admin, trustedNS, kubeconfig, kubeContext, helm, image, upstreams, f, key, upstreamEgress, management)
+
 	// The same reviewed probe identity is used by independently verified
 	// processes with independently issued short-lived tokens; static storage,
 	// manager and inspection identities stay separate.
@@ -579,7 +585,6 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 	if e = pilotpackage.ValidateVerificationEndpoints(allow, deny, strings.Join(append(append([]string(nil), allow...), deny...), ",")); e != nil {
 		t.Fatal("wrong installed baseline canaries")
 	}
-	cfiles := installedFiles{}
 	wfiles := installedFiles{}
 	ctrl := cfiles.listener(t, "control", installedControlIP, 9444, 9444)
 	phase := cfiles.listener(t, "phase", phaseIP.String(), 9443, 8443)
@@ -607,6 +612,8 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 		"ControllerOrigin": ctrl["Origin"], "ControllerServerCAPath": wfiles.put(t, "control-ca.pem", cfiles["control-ca.pem"]), "ControllerCertPath": wfiles.put(t, "client-cert.pem", installedPEMCert(cert.Certificate[0])), "ControllerKeyPath": wfiles.signer(t, "client-key.pem", cert.PrivateKey.(*ecdsa.PrivateKey)), "ControllerIssuerPath": wfiles.put(t, "controller-issuer.pem", installedPEMCert(controllerCA.cert.Raw)), "WorkloadIssuerPath": wfiles.put(t, "workload-issuer.pem", installedPEMCert(workloadCA.cert.Raw)), "PhaseIssuerPath": wfiles.put(t, "phase-issuer.pem", installedPEMCert(phaseCA.cert.Raw)), "ControlNamespace": controlNS, "ControlNamespaceUID": controlUID, "LeaseSeconds": 120, "RuntimeSeconds": 600, "APIQPS": 20, "APIBurst": 40,
 	}
 	if reserved != nil {
+		control["OwnerManagement"] = map[string]any{"Listener": management.listener, "ClientCAFile": management.clientCAPath}
+
 		delete(control, "WorkloadKeyFile")
 		delete(cfiles, "workload-key.pem")
 		delete(control, "WorkspaceTextCatalogDir")
@@ -658,6 +665,8 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 		"control": map[string]any{"serviceIP": installedControlIP, "bundleSecretRef": "control-bundle", "databaseSecretRef": "control-db", "textCatalogSecretRef": "text-catalog", "systemTrustBundleConfigMap": "synthetic-system-trust", "upstreamEgress": upstreamEgress}, "worker": map[string]any{"enabled": false, "bundleSecretRef": "worker-bundle", "databaseSecretRef": "worker-db"},
 	}
 	if reserved != nil {
+		values["ownerManagement"] = map[string]any{"enabled": true, "serviceIP": management.serviceIP, "apiNamespace": management.apiNamespace, "apiRelease": "installed-api"}
+
 		values["agentRunMode"] = env.WorkspaceInteractiveV1
 		delete(values["control"].(map[string]any), "textCatalogSecretRef")
 	}
@@ -706,7 +715,8 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 	controlPod := installedReadyPod(t, ctx, admin, trustedNS, release, "control")
 	originalWorker := installedReadyPod(t, ctx, admin, trustedNS, release, "worker")
 	if reserved != nil {
-		verifyInstalledInteractivePilot(t, ctx, admin, policy, node, f, m, results, receiptsPath, first, second, browserAPI, reserved, key, func() {
+		verifyInstalledManagementEgress(t, ctx, kubeconfig, kubeContext, trustedNS, originalWorker.Name, management.serviceIP)
+		verifyInstalledInteractivePilot(t, ctx, admin, policy, node, f, m, results, receiptsPath, first, second, browserAPI, reserved, func() {
 			p := installedReadyPod(t, ctx, admin, trustedNS, release, "worker")
 			if p.UID != originalWorker.UID || p.Status.ContainerStatuses[0].ContainerID != originalWorker.Status.ContainerStatuses[0].ContainerID {
 				t.Fatal("installed interactive worker replaced unexpectedly")
