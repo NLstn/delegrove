@@ -88,6 +88,20 @@ func (s *PublicationStore) currentWriteLocked(ctx context.Context, tx *gorm.DB, 
 // loadLocked uses the same authenticated payload and completed-execution
 // rules as Get; read authority alone can never qualify a publication.
 func (s *PublicationStore) loadLocked(ctx context.Context, tx *gorm.DB, scope model.Scope, id uuid.UUID) (publicationQualification, error) {
+	q, e := s.readLocked(ctx, tx, scope, id)
+	if e != nil {
+		return publicationQualification{}, e
+	}
+	q.write, q.writeRef, e = s.currentWriteLocked(ctx, tx, scope, q.review, q.readRef)
+	if e != nil {
+		return publicationQualification{}, e
+	}
+	return q, nil
+}
+
+// Read-only historical status uses the same artifact/source witness without
+// resolving a write grant, minting a token or authorizing publication.
+func (s *PublicationStore) readLocked(ctx context.Context, tx *gorm.DB, scope model.Scope, id uuid.UUID) (publicationQualification, error) {
 	var empty publicationQualification
 	row, e := s.results.rowLocked(tx, scope, id)
 	if e != nil {
@@ -109,21 +123,27 @@ func (s *PublicationStore) loadLocked(ctx context.Context, tx *gorm.DB, scope mo
 	if e != nil {
 		return empty, e
 	}
-	write, ref, e := s.currentWriteLocked(ctx, tx, scope, review, read)
-	if e != nil {
-		return empty, e
-	}
 	epoch, e := scope.AccessEpoch(tx)
 	if e != nil {
 		return empty, ErrArtifactDenied
 	}
-	return publicationQualification{row: row, finished: finished, review: review, readRef: read, writeRef: ref, write: write, epoch: epoch}, nil
+	return publicationQualification{row: row, finished: finished, review: review, readRef: read, epoch: epoch}, nil
 }
 
 // checkLocked is called only under a current membership/access-policy lock.
 // Preserve the exact artifact, completion proof, source credential, write
 // credential and epoch across all network requests and the final transaction.
 func (s *PublicationStore) checkLocked(ctx context.Context, tx *gorm.DB, q publicationQualification) error {
+	if e := s.checkReadLocked(ctx, tx, q); e != nil {
+		return e
+	}
+	write, ref, e := s.currentWriteLocked(ctx, tx, q.review.Scope, q.review, q.readRef)
+	if e != nil || write != q.write || ref != q.writeRef {
+		return ErrArtifactDenied
+	}
+	return nil
+}
+func (s *PublicationStore) checkReadLocked(ctx context.Context, tx *gorm.DB, q publicationQualification) error {
 	scope := q.review.Scope
 	id := q.review.ExecutionID
 	row, e := s.results.rowLocked(tx, scope, id)
@@ -136,10 +156,6 @@ func (s *PublicationStore) checkLocked(ctx context.Context, tx *gorm.DB, q publi
 	}
 	read, e := refFor(ctx, tx, s.results, scope, q.review.Source)
 	if e != nil || read != q.readRef {
-		return ErrArtifactDenied
-	}
-	write, ref, e := s.currentWriteLocked(ctx, tx, scope, q.review, read)
-	if e != nil || write != q.write || ref != q.writeRef {
 		return ErrArtifactDenied
 	}
 	epoch, e := scope.AccessEpoch(tx)
