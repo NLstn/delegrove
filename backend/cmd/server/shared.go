@@ -32,8 +32,8 @@ func sharedAssignment(get func(string) string) (string, string, error) {
 }
 func validateMode(local bool, addr string) error {
 	if local {
-		if brokerConfigured(os.Getenv) || inferenceConfigured(os.Getenv) || os.Getenv(resultKeyringEnv) != "" {
-			return errors.New("connection broker and retained artifacts require OIDC mode")
+		if brokerConfigured(os.Getenv) || inferenceConfigured(os.Getenv) || os.Getenv(resultKeyringEnv) != "" || managementConfigured(os.Getenv) {
+			return errors.New("connection broker, retained artifacts and owner management require OIDC mode")
 		}
 		if os.Getenv("SHARED_EXECUTION_ADAPTER") != "" || os.Getenv("SHARED_EXECUTION_BINDING") != "" {
 			return errors.New("shared adapter configuration cannot be combined with local development")
@@ -80,9 +80,21 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 	if err != nil {
 		return nil, nil, err
 	}
+	ownerManagement, managementBinding, err := configuredOwnerManagement(os.Getenv)
+	if err != nil {
+		closeResult()
+		return nil, nil, err
+	}
+	closeManagement := func() {
+		if ownerManagement != nil {
+			ownerManagement.Close()
+		}
+	}
+
 	initialized := false
 	defer func() {
 		if !initialized {
+			closeManagement()
 			closeResult()
 		}
 	}()
@@ -110,6 +122,15 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 		defer cancel()
 		artifactHandler.ServeHTTP(w, r.WithContext(work))
 	}))
+	if ownerManagement != nil {
+		managementHandler, e := service.InteractiveOwnerHandler(managementBinding, ownerManagement)
+		if e != nil {
+			_ = frontend.Close()
+			return nil, nil, e
+		}
+		mux.Handle("/interactive/", managementHandler)
+	}
+
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -142,7 +163,7 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 	}
 	log.Printf("OIDC mode enabled. Shared execution adapter: %s (synthetic only).", adapter)
 	initialized = true
-	return mux, func() error { closeResult(); return frontend.Close() }, nil
+	return mux, func() error { closeManagement(); closeResult(); return frontend.Close() }, nil
 }
 
 func updateUser(db *gorm.DB, args []string) error {
