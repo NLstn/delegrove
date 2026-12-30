@@ -293,3 +293,26 @@ route. The one-shot installed qualification remains unchanged. This test
 requires actual hosted Kubernetes execution; local chart rendering and
 the separately qualified native/compiled API fixtures are not a claim
 that the installed management end-to-end job has passed.
+
+The scoped owner SSE route now exposes only completed, retained assistant
+responses. It uses the Delegrove journal sequence as the SSE ID; after an
+explicit normal end the browser reconnects from that ID using the same
+team header and current OIDC access. Every batch and heartbeat makes an
+independently authorized management call and rechecks the owner login and
+workspace scope. An open stream fails closed on revoked entitlement,
+logout, or ambiguous delivery; the UI discards visible private output.
+The installed synthetic qualification includes a real HTTP stream and
+reconnect through the chart-installed API, and retains the one-shot adapter
+unchanged. Actual hosted results must be verified before claiming the gate
+passed. Further capacity testing and explicit operator approval are needed
+before real user admission.
+
+The optional local dashboard smoke uses actual pinned Chromium, a disposable
+profile, the compiled frontend, scoped OData API, a synthetic OIDC cookie
+and the typed private mTLS control fixture. It checks that completed SSE
+responses appear, then disappear when authorization fails and on closing
+the conversation. The hosted interactive test also opens the actual
+installed dashboard independently as each of two synthetic owners and
+checks retained transcript rendering and close behavior, using a pinned
+browser outside the runner Pods. No real login, user repository, model
+credential or production dispatch is involved.
