@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -62,6 +63,47 @@ func TestCollectPodCgroupCounters(t *testing.T) {
 		if podUID(bad) != "" {
 			t.Fatalf("bad pod cgroup accepted: %s", bad)
 		}
+	}
+}
+
+func TestScanCgroupDisappearsDuringCounterRead(t *testing.T) {
+	root := t.TempDir()
+	for _, uid := range []string{fixtureUID, otherUID} {
+		dir := filepath.Join(root, "pod"+uid)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		file(t, dir, "pids.max", "128\n")
+		file(t, dir, "pids.events", "max 2\n")
+		file(t, dir, "memory.max", "max\n")
+	}
+	for _, tc := range []struct {
+		name    string
+		err     error
+		missing bool
+	}{
+		{"deleted before open", syscall.ENOENT, true},
+		{"deleted after open", syscall.ENODEV, true},
+		{"permission denied", syscall.EACCES, false},
+		{"unexpected I/O", syscall.EIO, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := scan(root, "fixture-worker", time.Now().UTC(), func(dir, resource string) (uint64, map[string]uint64, error) {
+				if podUID(filepath.Base(dir)) == fixtureUID && resource == "pids" {
+					return 0, nil, &os.PathError{Op: "read", Path: filepath.Join(dir, "pids.events"), Err: tc.err}
+				}
+				return resourceEvents(dir, resource)
+			})
+			if !tc.missing {
+				if !errors.Is(err, tc.err) {
+					t.Fatalf("unexpected failure swallowed: %v", err)
+				}
+				return
+			}
+			if err != nil || len(got) != 1 || got[0].PodUID != otherUID || got[0].Resource != "pids" || got[0].Count != 2 || got[0].Limit != 128 {
+				t.Fatalf("missing counter must not create evidence or suppress another Pod: %+v, %v", got, err)
+			}
+		})
 	}
 }
 
