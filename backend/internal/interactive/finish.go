@@ -493,7 +493,8 @@ func (j *Journal) PruneFinishes(ctx context.Context, owner model.Scope, sessionI
 		if tx.Model(&model.WorkerLease{}).Where("session_id = ? AND phase <> ?", sessionID, "terminal").Count(&active).Error != nil || active != 0 {
 			return ErrDenied
 		}
-		if _, e = cursor(tx, sessionID, owner, false); e != nil {
+		c, e := cursor(tx, sessionID, owner, false)
+		if e != nil {
 			return e
 		}
 		now, e := capacity.Now(tx)
@@ -501,13 +502,13 @@ func (j *Journal) PruneFinishes(ctx context.Context, owner model.Scope, sessionI
 			return ErrUnavailable
 		}
 		var ids []uuid.UUID
-		if tx.Model(&model.InteractiveFinish{}).Where("session_id = ? AND owner_id = ? AND team_id = ? AND retain_until_millis <= ?", sessionID, owner.Owner, owner.Team, now.UnixMilli()).Order("retain_until_millis,execution_id").Limit(32).Pluck("execution_id", &ids).Error != nil {
+		if tx.Model(&model.InteractiveFinish{}).Where("session_id = ? AND owner_id = ? AND team_id = ? AND execution_id = ? AND fence = ? AND retain_until_millis <= ?", sessionID, owner.Owner, owner.Team, c.ExecutionID, c.Fence, now.UnixMilli()).Order("retain_until_millis,execution_id").Limit(32).Pluck("execution_id", &ids).Error != nil {
 			return ErrUnavailable
 		}
 		if len(ids) == 0 {
 			return nil
 		}
-		res := tx.Where("session_id = ? AND owner_id = ? AND team_id = ? AND execution_id IN ? AND retain_until_millis <= ?", sessionID, owner.Owner, owner.Team, ids, now.UnixMilli()).Delete(&model.InteractiveFinish{})
+		res := tx.Where("session_id = ? AND owner_id = ? AND team_id = ? AND execution_id = ? AND fence = ? AND execution_id IN ? AND retain_until_millis <= ?", sessionID, owner.Owner, owner.Team, c.ExecutionID, c.Fence, ids, now.UnixMilli()).Delete(&model.InteractiveFinish{})
 		if res.Error != nil || res.RowsAffected != int64(len(ids)) {
 			return ErrUnavailable
 		}

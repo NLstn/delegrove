@@ -100,7 +100,7 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	}
 	// Upgrade the previously qualified revision 2 without changing its
 	// durable authorization epoch or manufacturing journal rows.
-	if err := db.Migrator().DropTable(&InteractivePermission{}, &InteractiveCommand{}, &InteractiveEvent{}, &InteractiveCursor{}); err != nil {
+	if err := db.Migrator().DropTable(&InteractivePermission{}, &InteractiveCommand{}, &InteractiveEvent{}, &LegacyInteractiveCursor{}, &InteractiveCursor{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Exec("UPDATE schema_revisions SET revision=2 WHERE id=1").Error; err != nil {
@@ -115,7 +115,7 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	if got, err := scope.AccessEpoch(db); err != nil || got != 52 {
 		t.Fatalf("journal migration moved existing fence: %d %v", got, err)
 	}
-	for _, table := range []any{&InteractiveCursor{}, &InteractiveEvent{}, &InteractiveCommand{}, &InteractivePermission{}} {
+	for _, table := range []any{&LegacyInteractiveCursor{}, &InteractiveCursor{}, &InteractiveEvent{}, &InteractiveCommand{}, &InteractivePermission{}} {
 		if !db.Migrator().HasTable(table) {
 			t.Fatal("private interactive journal table missing")
 		}
@@ -149,7 +149,7 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	if err := MigrateManaged(db); err != nil {
 		t.Fatal(err)
 	}
-	var c InteractiveCursor
+	var c LegacyInteractiveCursor
 	if err := db.Take(&c, "session_id = ?", sid).Error; err != nil || c.LastSequence != 7 || c.ReplayFloor != 3 || c.LastCommandSequence != 0 || c.OwnerID != scope.Owner || c.TeamID != scope.Team {
 		t.Fatal("command migration changed event cursor", err)
 	}
@@ -173,7 +173,7 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	if err := db.Create(&command).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Model(&InteractiveCursor{}).Where("session_id = ?", sid).UpdateColumn("last_command_sequence", 1).Error; err != nil {
+	if err := db.Model(&LegacyInteractiveCursor{}).Where("session_id = ?", sid).UpdateColumn("last_command_sequence", 1).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Exec("UPDATE schema_revisions SET revision=4 WHERE id=1").Error; err != nil {
@@ -376,19 +376,19 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	}
 	// Revision 11's session-wide cursors must acquire an exact binding
 	// from durable evidence only, without resetting their counters.
-	legacyCursor := func() InteractiveCursor {
-		return InteractiveCursor{SessionID: uuid.New(), OwnerID: scope.Owner, TeamID: scope.Team, LastSequence: 2, ReplayFloor: 1, LastCommandSequence: 3}
+	legacyCursor := func() LegacyInteractiveCursor {
+		return LegacyInteractiveCursor{SessionID: uuid.New(), OwnerID: scope.Owner, TeamID: scope.Team, LastSequence: 2, ReplayFloor: 1, LastCommandSequence: 3}
 	}
 	single, mixed, empty, foreign, stable, grantOnly := legacyCursor(), legacyCursor(), legacyCursor(), legacyCursor(), legacyCursor(), legacyCursor()
 	stableID := uuid.New()
 	stable.ExecutionID = &stableID
 	stable.Fence = 7
-	for _, v := range []*InteractiveCursor{&single, &mixed, &empty, &foreign, &stable, &grantOnly} {
+	for _, v := range []*LegacyInteractiveCursor{&single, &mixed, &empty, &foreign, &stable, &grantOnly} {
 		if e := db.Create(v).Error; e != nil {
 			t.Fatal("cursor fixture", e)
 		}
 	}
-	seed := func(c InteractiveCursor, seq int64, execution, owner uuid.UUID, fence int64) {
+	seed := func(c LegacyInteractiveCursor, seq int64, execution, owner uuid.UUID, fence int64) {
 		tag := strings.ReplaceAll(uuid.NewString(), "-", "")
 		row := InteractiveEvent{SessionID: c.SessionID, Sequence: seq, ExecutionID: execution, OwnerID: owner, TeamID: c.TeamID, Fence: fence, KeyID: "fixture", SourceTag: tag + tag, ContentTag: strings.Repeat("b", 64), CreatedMillis: 1, ExpiresMillis: 2, CipherBytes: 3, Ciphertext: []byte{1, 2, 3}}
 		if e := db.Create(&row).Error; e != nil {
@@ -412,9 +412,9 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	if e := MigrateManaged(db); e != nil {
 		t.Fatal("cursor binding migration failed", e)
 	}
-	checkCursor := func(before InteractiveCursor, id *uuid.UUID, fence int64) {
+	checkCursor := func(before LegacyInteractiveCursor, id *uuid.UUID, fence int64) {
 		t.Helper()
-		var after InteractiveCursor
+		var after LegacyInteractiveCursor
 		if e := db.Take(&after, "session_id = ?", before.SessionID).Error; e != nil {
 			t.Fatal(e)
 		}
@@ -426,7 +426,7 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	}
 	checkCursor(single, &singleID, 4)
 	checkCursor(stable, &stableID, 7)
-	for _, v := range []InteractiveCursor{mixed, empty, foreign, grantOnly} {
+	for _, v := range []LegacyInteractiveCursor{mixed, empty, foreign, grantOnly} {
 		checkCursor(v, nil, 0)
 	}
 	// A later retention pass removing one mixed row cannot make a
@@ -538,6 +538,103 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	var fabricated int64
 	if e := db.Model(&ExecutionWorkspace{}).Where("suspend_verified_at IS NOT NULL OR suspend_receipt_tag <> ''").Count(&fabricated).Error; e != nil || fabricated != 0 {
 		t.Fatal("migration fabricated pre-reclaim verification", e)
+	}
+	// Revision 18 -> 19: migration preserves a fully pruned, bound
+	// cursor as well as an exact retained one. It must not synthesize
+	// a segment for conflicting evidence or duplicate execution IDs.
+	pruned := legacyCursor()
+	prunedID := uuid.New()
+	pruned.ExecutionID, pruned.Fence, pruned.ReplayFloor = &prunedID, 6, pruned.LastSequence
+	conflict := legacyCursor()
+	conflictID := uuid.New()
+	conflict.ExecutionID, conflict.Fence = &conflictID, 3
+	duplicateA, duplicateB := legacyCursor(), legacyCursor()
+	duplicateID := uuid.New()
+	duplicateA.ExecutionID, duplicateA.Fence = &duplicateID, 1
+	duplicateB.ExecutionID, duplicateB.Fence = &duplicateID, 1
+	for _, v := range []*LegacyInteractiveCursor{&pruned, &conflict, &duplicateA, &duplicateB} {
+		if e := db.Create(v).Error; e != nil {
+			t.Fatal(e)
+		}
+	}
+	seed(conflict, 2, uuid.New(), scope.Owner, conflict.Fence)
+	if e := db.Exec("UPDATE schema_revisions SET revision=18 WHERE id=1").Error; e != nil || RequireManagedSchema(db) == nil {
+		t.Fatal("revision 18 accepted before segment migration", e)
+	}
+	if e := MigrateManaged(db); e != nil {
+		t.Fatal(e)
+	}
+	checkSegment := func(v LegacyInteractiveCursor, execution uuid.UUID, fence int64) {
+		t.Helper()
+		var seg InteractiveCursor
+		if e := db.Take(&seg, "session_id = ?", v.SessionID).Error; e != nil || seg.ExecutionID == nil || *seg.ExecutionID != execution || seg.Fence != fence || seg.OwnerID != v.OwnerID || seg.TeamID != v.TeamID || seg.Ordinal != 1 || seg.OriginSequence != 0 || seg.OriginCommandSequence != 0 || seg.PredecessorExecutionID != nil || seg.CheckpointID != nil || seg.LastSequence != v.LastSequence || seg.ReplayFloor != v.ReplayFloor || seg.LastCommandSequence != v.LastCommandSequence {
+			t.Fatal("segment scope or watermarks changed", e)
+		}
+	}
+	checkSegment(pruned, prunedID, 6)
+	checkSegment(single, singleID, 4)
+	for _, v := range []LegacyInteractiveCursor{mixed, empty, foreign, stable, grantOnly, conflict, duplicateA, duplicateB} {
+		var count int64
+		if e := db.Model(&InteractiveCursor{}).Where("session_id = ?", v.SessionID).Count(&count).Error; e != nil || count != 0 {
+			t.Fatal("migration manufactured segment for ambiguous history", e)
+		}
+	}
+	// Later removal of conflicting data does not cause a second migration
+	// to reconsider quarantined histories; the committed revision is final.
+	if e := db.Where("session_id = ?", conflict.SessionID).Delete(&InteractiveEvent{}).Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := MigrateManaged(db); e != nil {
+		t.Fatal(e)
+	}
+	var count int64
+	if e := db.Model(&InteractiveCursor{}).Where("session_id = ?", conflict.SessionID).Count(&count).Error; e != nil || count != 0 {
+		t.Fatal("quarantined history rebound", e)
+	}
+	checkSegment(pruned, prunedID, 6)
+	checkSegment(single, singleID, 4)
+	if e := db.Model(&InteractiveCursor{}).Where("execution_id = ?", prunedID).Update("origin_sequence", 1).Error; e == nil {
+		t.Fatal("root segment accepted a nonzero origin")
+	}
+	// Revision 19 -> 20 only adds private intent storage. No existing
+	// checkpoint can be turned into resume authorization by migration.
+	if e := db.Migrator().DropTable(&InteractiveResumeIntent{}); e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=19 WHERE id=1").Error; e != nil || RequireManagedSchema(db) == nil {
+		t.Fatal("revision 19 accepted before resume-intent migration", e)
+	}
+	for range 2 {
+		if e := MigrateManaged(db); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var resumeCount int64
+	if e := db.Model(&InteractiveResumeIntent{}).Count(&resumeCount).Error; e != nil || resumeCount != 0 {
+		t.Fatal("migration fabricated resume intent", e)
+	}
+	// Revision 20 -> 21 installs the non-claimable narrow preparation
+	// function and revokes its default PUBLIC execute privilege in the
+	// same migration transaction. Neither old state nor intent creates
+	// a successor during migration.
+	if e := db.Exec("DROP FUNCTION prepare_interactive_resume_execution(uuid,uuid,text)").Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=20 WHERE id=1").Error; e != nil || RequireManagedSchema(db) == nil {
+		t.Fatal("revision 20 accepted before preparation function migration", e)
+	}
+	for range 2 {
+		if e := MigrateManaged(db); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var publicAllowed bool
+	if e := db.Raw("SELECT has_function_privilege(?, 'prepare_interactive_resume_execution(uuid,uuid,text)', 'EXECUTE')", reader).Scan(&publicAllowed).Error; e != nil || publicAllowed {
+		t.Fatal("function inherited PUBLIC execute", e)
+	}
+	var pendingCount int64
+	if e := db.Model(&Execution{}).Where("status = ?", ResumePending).Count(&pendingCount).Error; e != nil || pendingCount != 0 {
+		t.Fatal("migration prepared execution", e)
 	}
 	if CheckManagedRuntimeRole(db) == nil {
 		t.Fatal("migration owner accepted as runtime")

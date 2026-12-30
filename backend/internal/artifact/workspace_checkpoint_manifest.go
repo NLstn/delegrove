@@ -82,13 +82,21 @@ func (c *WorkspaceCheckpointCipher) openWorkspaceManifest(r WorkspaceCheckpointR
 // candidate against the fresh base. Neither plaintext nor authority
 // to restore a workspace crosses this private boundary.
 func (c *WorkspaceCheckpointCipher) RecoverProvenWorkspaceExpectation(ctx context.Context, tx *gorm.DB, source *GitHubSource, partial WorkspaceCheckpointExpectation, now time.Time, l Limits, canaries [][]byte) (WorkspaceCheckpointExpectation, error) {
+	x, opened, e := c.recoverProvenWorkspaceTransfer(ctx, tx, source, partial, now, l, canaries)
+	clear(opened)
+	return x, e
+}
+
+// Internal common path returns plaintext only after authenticating the
+// manifest, receipt, full frame and unchanged independently supplied base.
+func (c *WorkspaceCheckpointCipher) recoverProvenWorkspaceTransfer(ctx context.Context, tx *gorm.DB, source *GitHubSource, partial WorkspaceCheckpointExpectation, now time.Time, l Limits, canaries [][]byte) (WorkspaceCheckpointExpectation, []byte, error) {
 	if c == nil || tx == nil || partial.Result != (TransferProof{}) {
-		return WorkspaceCheckpointExpectation{}, ErrArtifactDenied
+		return WorkspaceCheckpointExpectation{}, nil, ErrArtifactDenied
 	}
 	tx = tx.WithContext(ctx).Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)})
 	row, e := lookupWorkspaceCheckpoint(tx, partial)
 	if e != nil {
-		return WorkspaceCheckpointExpectation{}, ErrArtifactDenied
+		return WorkspaceCheckpointExpectation{}, nil, ErrArtifactDenied
 	}
 	defer clear(row.Ciphertext)
 	defer clear(row.ManifestCiphertext)
@@ -96,16 +104,16 @@ func (c *WorkspaceCheckpointCipher) RecoverProvenWorkspaceExpectation(ctx contex
 	defer clear(record.Ciphertext)
 	defer clear(record.ManifestCiphertext)
 	if !ok {
-		return WorkspaceCheckpointExpectation{}, ErrArtifactDenied
+		return WorkspaceCheckpointExpectation{}, nil, ErrArtifactDenied
 	}
 	x, e := c.openWorkspaceManifest(record, partial, now, l)
 	if e != nil {
-		return WorkspaceCheckpointExpectation{}, e
+		return WorkspaceCheckpointExpectation{}, nil, e
 	}
 	opened, e := c.OpenProvenWorkspaceCheckpoint(ctx, tx, source, x, now, l, canaries)
-	clear(opened)
 	if e != nil {
-		return WorkspaceCheckpointExpectation{}, e
+		clear(opened)
+		return WorkspaceCheckpointExpectation{}, nil, e
 	}
-	return x, nil
+	return x, opened, nil
 }

@@ -27,9 +27,13 @@ func CheckWorkspaceWorkerRole(ctx context.Context, db *gorm.DB) error {
       FROM pg_roles WHERE rolname = current_user`).Scan(&acceptable).Error; e != nil || !acceptable {
 		return denied
 	}
+	var resumeAllowed bool
+	if e := tx.Raw("SELECT has_function_privilege(current_user, 'prepare_interactive_resume_execution(uuid,uuid,text)', 'EXECUTE')").Scan(&resumeAllowed).Error; e != nil || resumeAllowed {
+		return denied
+	}
 	// Require that the new schema actually exists and reject grants even
 	// when the private tables happen to be empty.
-	private := []string{"credentials", "browser_sessions", "management_login_sessions", "login_attempts", "access_events", "connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "mcp_invocations", "execution_artifacts", "interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_native_checkpoints", "interactive_suspend_intents", "interactive_workspace_checkpoints", "interactive_finishes", "source_stage_receipts", "workspace_capability_grants"}
+	private := []string{"credentials", "browser_sessions", "management_login_sessions", "login_attempts", "access_events", "connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "mcp_invocations", "execution_artifacts", "interactive_cursors", "interactive_segment_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_native_checkpoints", "interactive_suspend_intents", "interactive_resume_intents", "interactive_workspace_checkpoints", "interactive_finishes", "source_stage_receipts", "workspace_capability_grants"}
 	for _, table := range private {
 		var broad bool
 		e := tx.Raw(`SELECT has_any_column_privilege(current_user, ?, 'SELECT, INSERT, UPDATE, REFERENCES') OR

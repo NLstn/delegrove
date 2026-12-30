@@ -320,3 +320,50 @@ func TestWorkspaceSchedulerRevokesOnPolicyChange(t *testing.T) {
 	}
 	assertStatus(t, db, sn.ID, x.ID, model.Cancelled)
 }
+
+func TestWorkspaceSchedulerNeverClaimsUnqualifiedResume(t *testing.T) {
+	db, dsn := pgDB(t)
+	f, plan := workspaceFixture(t, db)
+	binding := "sha256:" + strings.Repeat("a", 64)
+	a := wsStore(t, restrictedWorkspaceDB(t, db, dsn), binding, plan)
+	sn, old := queueWorkspace(t, f, binding)
+	now := time.Now().UTC()
+	if e := db.Model(&model.Execution{}).Where("id = ?", old.ID).Updates(map[string]any{"status": model.Suspended, "started_at": now, "finished_at": now}).Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Model(&model.Session{}).Where("id = ?", sn.ID).Update("status", model.Suspended).Error; e != nil {
+		t.Fatal(e)
+	}
+	pending := model.Execution{ID: uuid.New(), SessionID: sn.ID, OwnerID: old.OwnerID, TeamID: old.TeamID, Status: model.ResumePending}
+	if e := db.Create(&pending).Error; e != nil {
+		t.Fatal(e)
+	}
+	if c, g, e := a.claimWorkspace(t.Context()); !errors.Is(e, ErrIdle) || c != nil || g != nil {
+		t.Fatalf("pending successor became claimable: %v", e)
+	}
+	// Deliberately simulate a mistakenly queued successor using the
+	// disposable migration-owner fixture, not a supported API action.
+	if e := db.Model(&model.Session{}).Where("id = ?", sn.ID).Update("status", model.Queued).Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Model(&model.Execution{}).Where("id = ?", pending.ID).Update("status", model.Queued).Error; e != nil {
+		t.Fatal(e)
+	}
+	if c, g, e := a.claimWorkspace(t.Context()); !errors.Is(e, ErrIdle) || c != nil || g != nil {
+		t.Fatalf("ordinary source workflow claimed resume: %v", e)
+	}
+	var n int64
+	if e := db.Model(&model.WorkerLease{}).Where("execution_id = ?", pending.ID).Count(&n).Error; e != nil || n != 0 {
+		t.Fatal("unqualified resume reserved capacity", e)
+	}
+	var current model.Session
+	if e := db.Take(&current, "id = ?", sn.ID).Error; e != nil || current.QueueReason != "Waiting for qualified resume restore support" {
+		t.Fatal("resume block not visible", e)
+	}
+	_, normal := queueWorkspace(t, f, binding)
+	c, g, e := a.claimWorkspace(t.Context())
+	if e != nil || c == nil || g == nil || c.Execution.ID != normal.ID {
+		t.Fatalf("blocked resume starved ordinary work: %v", e)
+	}
+	defer g.Close()
+}

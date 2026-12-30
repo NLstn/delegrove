@@ -144,39 +144,48 @@ func scopedCursor(tx *gorm.DB, scope Scope, create bool) (model.InteractiveCurso
 
 func cursorForScope(tx *gorm.DB, sessionID uuid.UUID, owner model.Scope, expected *Scope, create bool) (model.InteractiveCursor, error) {
 	var c model.InteractiveCursor
-	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Take(&c, "session_id = ?", sessionID).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+	// This migration step permits exactly one root segment. A successor
+	// is never created implicitly by a runtime or replay lookup. The
+	// subsequent admission implementation must explicitly prove lineage.
+	var rows []model.InteractiveCursor
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("session_id = ?", sessionID).Limit(2).Find(&rows).Error; err != nil {
+		return c, ErrUnavailable
+	}
+	if len(rows) > 1 {
+		return c, ErrDenied
+	}
+	if len(rows) == 1 {
+		c = rows[0]
+	} else {
+		// An unmigrated/quarantined legacy row is not a new conversation.
+		var count int64
+		if tx.Model(&model.LegacyInteractiveCursor{}).Where("session_id = ?", sessionID).Count(&count).Error != nil {
+			return c, ErrUnavailable
+		}
+		if count != 0 {
+			return c, ErrDenied
+		}
 		// A missing cursor alongside retained data indicates inconsistent
 		// storage, not a fresh stream. Never reset an existing sequence.
-		var count int64
-		if tx.Model(&model.InteractiveEvent{}).Where("session_id = ?", sessionID).Count(&count).Error != nil || count != 0 {
-			return c, ErrUnavailable
+		for _, table := range []any{&model.InteractiveEvent{}, &model.InteractiveCommand{}, &model.InteractivePermission{}, &model.InteractiveFinish{}, &model.InteractiveNativeSession{}} {
+			if tx.Model(table).Where("session_id = ?", sessionID).Count(&count).Error != nil || count != 0 {
+				return c, ErrUnavailable
+			}
 		}
-		if tx.Model(&model.InteractiveCommand{}).Where("session_id = ?", sessionID).Count(&count).Error != nil || count != 0 {
-			return c, ErrUnavailable
-		}
-		if tx.Model(&model.InteractivePermission{}).Where("session_id = ?", sessionID).Count(&count).Error != nil || count != 0 {
-			return c, ErrUnavailable
-		}
-		if tx.Model(&model.InteractiveFinish{}).Where("session_id = ?", sessionID).Count(&count).Error != nil || count != 0 {
-			return c, ErrUnavailable
-		}
-		if tx.Model(&model.InteractiveNativeSession{}).Where("session_id = ?", sessionID).Count(&count).Error != nil || count != 0 {
-			return c, ErrUnavailable
-		}
-		c = model.InteractiveCursor{SessionID: sessionID, OwnerID: owner.Owner, TeamID: owner.Team}
+		c = model.InteractiveCursor{SessionID: sessionID, OwnerID: owner.Owner, TeamID: owner.Team, Ordinal: 1}
 		if expected != nil {
 			id := expected.ExecutionID
 			c.ExecutionID = &id
 			c.Fence = expected.Fence
 		}
-		if create && tx.Create(&c).Error != nil {
+		if create && (expected == nil || tx.Create(&c).Error != nil) {
 			return c, ErrUnavailable
 		}
-	} else if err != nil {
-		return c, ErrUnavailable
 	}
-	if c.OwnerID != owner.Owner || c.TeamID != owner.Team || c.ReplayFloor < 0 || c.LastSequence < c.ReplayFloor || c.LastCommandSequence < 0 {
+	if c.OwnerID != owner.Owner || c.TeamID != owner.Team || c.Ordinal != 1 || c.PredecessorExecutionID != nil || c.CheckpointID != nil || c.OriginSequence != 0 || c.OriginCommandSequence != 0 || c.ReplayFloor < 0 || c.LastSequence < c.ReplayFloor || c.LastCommandSequence < 0 {
+		return c, ErrDenied
+	}
+	if len(rows) != 0 && (c.ExecutionID == nil || *c.ExecutionID == uuid.Nil || c.Fence <= 0) {
 		return c, ErrDenied
 	}
 	if expected != nil && (c.ExecutionID == nil || *c.ExecutionID != expected.ExecutionID || c.Fence != expected.Fence) {
@@ -418,7 +427,7 @@ func (j *Journal) PruneExpired(ctx context.Context, owner model.Scope, sessionID
 			return ErrUnavailable
 		}
 		var rows []model.InteractiveEvent
-		if tx.Select("session_id", "sequence", "owner_id", "team_id", "expires_millis").Where("session_id = ? AND owner_id = ? AND team_id = ? AND sequence > ?", sessionID, owner.Owner, owner.Team, c.ReplayFloor).Order("sequence").Limit(replayLimit).Find(&rows).Error != nil {
+		if tx.Select("session_id", "sequence", "owner_id", "team_id", "expires_millis").Where("session_id = ? AND owner_id = ? AND team_id = ? AND execution_id = ? AND fence = ? AND sequence > ?", sessionID, owner.Owner, owner.Team, c.ExecutionID, c.Fence, c.ReplayFloor).Order("sequence").Limit(replayLimit).Find(&rows).Error != nil {
 			return ErrUnavailable
 		}
 		floor := c.ReplayFloor
@@ -437,11 +446,11 @@ func (j *Journal) PruneExpired(ctx context.Context, owner model.Scope, sessionID
 		if floor == c.ReplayFloor {
 			return nil
 		}
-		res := tx.Where("session_id = ? AND owner_id = ? AND team_id = ? AND sequence > ? AND sequence <= ? AND expires_millis <= ?", sessionID, owner.Owner, owner.Team, c.ReplayFloor, floor, now.UnixMilli()).Delete(&model.InteractiveEvent{})
+		res := tx.Where("session_id = ? AND owner_id = ? AND team_id = ? AND execution_id = ? AND fence = ? AND sequence > ? AND sequence <= ? AND expires_millis <= ?", sessionID, owner.Owner, owner.Team, c.ExecutionID, c.Fence, c.ReplayFloor, floor, now.UnixMilli()).Delete(&model.InteractiveEvent{})
 		if res.Error != nil || res.RowsAffected != floor-c.ReplayFloor {
 			return ErrUnavailable
 		}
-		update := tx.Model(&model.InteractiveCursor{}).Where("session_id = ? AND owner_id = ? AND team_id = ? AND replay_floor = ? AND last_sequence = ?", sessionID, owner.Owner, owner.Team, c.ReplayFloor, c.LastSequence).UpdateColumn("replay_floor", floor)
+		update := tx.Model(&model.InteractiveCursor{}).Where("session_id = ? AND owner_id = ? AND team_id = ? AND execution_id = ? AND fence = ? AND replay_floor = ? AND last_sequence = ?", sessionID, owner.Owner, owner.Team, c.ExecutionID, c.Fence, c.ReplayFloor, c.LastSequence).UpdateColumn("replay_floor", floor)
 		if update.Error != nil || update.RowsAffected != 1 {
 			return ErrUnavailable
 		}

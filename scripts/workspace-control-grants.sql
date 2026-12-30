@@ -23,7 +23,11 @@ GRANT SELECT, INSERT, UPDATE ON workspace_capability_grants, source_stage_receip
 GRANT SELECT, INSERT, DELETE ON execution_artifacts TO delegrove_workspace_control;
 -- Only the trusted control may retain encrypted interactive events.
 -- Event rows are immutable, and the monotonic cursor cannot be deleted.
-GRANT SELECT, INSERT, UPDATE (last_sequence, replay_floor, last_command_sequence) ON interactive_cursors TO delegrove_workspace_control;
+-- Legacy cursor rows are immutable quarantine/migration witnesses.
+REVOKE ALL ON interactive_cursors FROM delegrove_workspace_control;
+REVOKE UPDATE (last_sequence, replay_floor, last_command_sequence) ON interactive_cursors FROM delegrove_workspace_control;
+GRANT SELECT ON interactive_cursors TO delegrove_workspace_control;
+GRANT SELECT, INSERT, UPDATE (last_sequence, replay_floor, last_command_sequence) ON interactive_segment_cursors TO delegrove_workspace_control;
 GRANT SELECT, INSERT, DELETE ON interactive_events TO delegrove_workspace_control;
 -- Only command transition evidence may be changed after admission.
 GRANT SELECT, INSERT, DELETE, UPDATE (state, claimed_millis, acknowledged_millis) ON interactive_commands TO delegrove_workspace_control;
@@ -38,6 +42,8 @@ GRANT SELECT, INSERT, DELETE, UPDATE (ready_id, request_id, state, native_revisi
 -- Immutable nonsecret positive finish proof, never authored by the worker.
 GRANT SELECT, INSERT ON interactive_finish_proofs TO delegrove_workspace_control;
 GRANT SELECT, INSERT ON interactive_suspend_intents TO delegrove_workspace_control;
+GRANT SELECT, INSERT ON interactive_resume_intents TO delegrove_workspace_control;
+GRANT EXECUTE ON FUNCTION prepare_interactive_resume_execution(uuid,uuid,text) TO delegrove_workspace_control;
 GRANT SELECT, INSERT ON interactive_suspend_stop_proofs TO delegrove_workspace_control;
 GRANT SELECT, INSERT ON interactive_native_checkpoints TO delegrove_workspace_control;
 GRANT SELECT, INSERT ON interactive_workspace_checkpoints TO delegrove_workspace_control;

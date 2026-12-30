@@ -125,10 +125,10 @@ Keep the preview service private and do not add a public LoadBalancer.
 2. As the database owner, grant the API role schema `USAGE`, table SELECT,
    INSERT, UPDATE, DELETE and required sequences within the dedicated schema;
    grant marker-table `schema_revisions` SELECT **only** (revoke all write
-   grants). Revoke **all** privileges on `interactive_cursors`,
+   grants). Revoke **all** privileges on `interactive_cursors`, `interactive_segment_cursors`,
    `interactive_events`, `interactive_commands`, `interactive_permissions`
    `interactive_runtime_grants`, `interactive_native_sessions`, `interactive_finishes`,
-   `interactive_finish_proofs`, `interactive_native_checkpoints`, `interactive_suspend_intents`, `interactive_workspace_checkpoints`, `interactive_workspace_checkpoint_proofs`, `interactive_suspend_stop_proofs` and `management_login_sessions` from the API role (including
+   `interactive_finish_proofs`, `interactive_native_checkpoints`, `interactive_suspend_intents`, `interactive_resume_intents`, `interactive_workspace_checkpoints`, `interactive_workspace_checkpoint_proofs`, `interactive_suspend_stop_proofs` and `management_login_sessions` from the API role (including
    inherited or column grants). The API refuses to start if any of those
    tables is accessible. Do not grant CREATE on the database/schema or role
    memberships.

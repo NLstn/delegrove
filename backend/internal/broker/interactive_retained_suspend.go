@@ -2,6 +2,8 @@ package broker
 
 import (
 	"context"
+	"errors"
+	"github.com/google/uuid"
 
 	"github.com/nlstn/delegrove/backend/internal/artifact"
 	"github.com/nlstn/delegrove/backend/internal/capacity"
@@ -70,6 +72,13 @@ func (b *Broker) retainedSuspensionLocked(tx *gorm.DB, owner interactiveOwnerPro
 // installed route. Both retained ciphertexts and manifest are reopened,
 // but no plaintext or old workload credential is delivered.
 func (b *Broker) verifyRetainedSuspension(ctx context.Context, owner interactiveOwnerProof, keys *runtimegrant.RuntimeCapabilityKeyring, nativeKeys *interactive.Keyring, cipher *artifact.WorkspaceCheckpointCipher, parent string) (retainedSuspensionEvidence, error) {
+	return b.withRetainedSuspension(ctx, owner, keys, nativeKeys, cipher, parent, nil)
+}
+
+// The callback runs only after both exact candidates have been reopened
+// under the same current authorization transaction. It is not a public
+// extension point; only the trusted controller may use it.
+func (b *Broker) withRetainedSuspension(ctx context.Context, owner interactiveOwnerProof, keys *runtimegrant.RuntimeCapabilityKeyring, nativeKeys *interactive.Keyring, cipher *artifact.WorkspaceCheckpointCipher, parent string, accept func(*gorm.DB, retainedSuspensionEvidence) error) (retainedSuspensionEvidence, error) {
 	var zero retainedSuspensionEvidence
 	if cipher == nil {
 		return zero, ErrDenied
@@ -136,10 +145,76 @@ func (b *Broker) verifyRetainedSuspension(ctx context.Context, owner interactive
 		if e != nil || recovered.Scope != current.partial.Scope {
 			return ErrDenied
 		}
+		if accept != nil {
+			return accept(tx, current)
+		}
 		return nil
 	})
 	if e != nil {
 		return zero, e
 	}
 	return first, nil
+}
+
+// reserveRetainedResume is a private control-side qualification, not an
+// installed owner route. Each call, including an exact retry, checks the
+// actual retained source and models again before obtaining the immutable
+// intent. It does not create an execution or reserve any capacity.
+func (b *Broker) reserveRetainedResume(ctx context.Context, owner interactiveOwnerProof, keys *runtimegrant.RuntimeCapabilityKeyring, nativeKeys *interactive.Keyring, cipher *artifact.WorkspaceCheckpointCipher, parent string, requestID uuid.UUID) (interactive.ResumeReservation, error) {
+	var out interactive.ResumeReservation
+	if requestID == uuid.Nil {
+		return out, ErrDenied
+	}
+	_, e := b.withRetainedSuspension(ctx, owner, keys, nativeKeys, cipher, parent, func(tx *gorm.DB, current retainedSuspensionEvidence) error {
+		var err error
+		out, err = nativeKeys.ReserveResumeInTransaction(tx, current.native, current.proof, requestID, current.source.modelPin, current.source.pin.Binding.AccessEpoch)
+		switch {
+		case err == nil:
+			return nil
+		case errors.Is(err, interactive.ErrConflict):
+			return ErrConflict
+		case errors.Is(err, interactive.ErrDenied):
+			return ErrDenied
+		default:
+			return ErrUnavailable
+		}
+	})
+	if e != nil {
+		return interactive.ResumeReservation{}, e
+	}
+	return out, nil
+}
+
+// prepareRetainedResumeExecution requalifies an existing request against
+// both stored checkpoints and current source. The narrow managed function
+// inserts only a non-claimable pending successor. It does not queue a
+// session, create a lease, grant inference, or open any runtime route.
+func (b *Broker) prepareRetainedResumeExecution(ctx context.Context, owner interactiveOwnerProof, keys *runtimegrant.RuntimeCapabilityKeyring, nativeKeys *interactive.Keyring, cipher *artifact.WorkspaceCheckpointCipher, parent string, requestID uuid.UUID) (uuid.UUID, error) {
+	if b == nil || b.db == nil || b.db.Dialector.Name() != "postgres" || requestID == uuid.Nil {
+		return uuid.Nil, ErrDenied
+	}
+	var out uuid.UUID
+	_, e := b.withRetainedSuspension(ctx, owner, keys, nativeKeys, cipher, parent, func(tx *gorm.DB, current retainedSuspensionEvidence) error {
+		existing, err := nativeKeys.ExistingResumeInTransaction(tx, current.native, current.proof, requestID, current.source.modelPin, current.source.pin.Binding.AccessEpoch)
+		if err != nil {
+			return ErrDenied
+		}
+		var intent model.InteractiveResumeIntent
+		if tx.Take(&intent, "predecessor_execution_id = ? AND request_id = ? AND successor_execution_id = ?", owner.scope.ExecutionID, requestID, existing.SuccessorExecutionID).Error != nil {
+			return ErrDenied
+		}
+		var result string
+		if tx.Raw("SELECT prepare_interactive_resume_execution(?,?,?)::text", owner.scope.ExecutionID, requestID, intent.IntentTag).Scan(&result).Error != nil {
+			return ErrDenied
+		}
+		out, err = uuid.Parse(result)
+		if err != nil || out != existing.SuccessorExecutionID {
+			return ErrDenied
+		}
+		return nil
+	})
+	if e != nil {
+		return uuid.Nil, e
+	}
+	return out, nil
 }

@@ -65,7 +65,7 @@ func TestBrokerInteractiveJournal(t *testing.T) {
 	j := interactiveJournal(t, db, keys)
 	scope := interactiveFixture(t, f, f.alice, uuid.Nil, 1)
 	metadata := f.request(t, f.alice, "GET", "/odata/$metadata", "", 200)
-	if bytes.Contains(metadata, []byte("InteractiveEvent")) || bytes.Contains(metadata, []byte("InteractiveCursor")) {
+	if bytes.Contains(metadata, []byte("InteractiveEvent")) || bytes.Contains(metadata, []byte("InteractiveCursor")) || bytes.Contains(metadata, []byte("LegacyInteractiveCursor")) {
 		t.Fatal("private journal exposed in OData metadata")
 	}
 	ctx := t.Context()
@@ -445,11 +445,54 @@ func TestBrokerInteractiveJournalBoundEmptyCursorDeniesLaterScope(t *testing.T) 
 	}
 	// The operator migration may quarantine an unprovable historical
 	// cursor. Live control may never turn that absence into authorization.
-	combinedMust(t, f.db.Model(&row).Updates(map[string]any{"execution_id": nil, "fence": 0}).Error)
+	combinedMust(t, f.db.Delete(&row).Error)
+	combinedMust(t, f.db.Create(&model.LegacyInteractiveCursor{SessionID: row.SessionID, OwnerID: row.OwnerID, TeamID: row.TeamID, LastSequence: row.LastSequence, ReplayFloor: row.ReplayFloor, LastCommandSequence: row.LastCommandSequence}).Error)
 	if p, e := j.Replay(t.Context(), scope, 0, fixtureOwner); !errors.Is(e, interactive.ErrDenied) || p.LastSequence != 0 {
 		t.Fatal("unbound cursor replay", e)
 	}
 	if _, e := j.AppendCompleted(t.Context(), fixtureLive(scope), "fixture:unbound", []string{"synthetic"}, [][]byte{[]byte("synthetic-canary")}); !errors.Is(e, interactive.ErrDenied) {
 		t.Fatal("unbound cursor rebound", e)
+	}
+}
+
+func TestBrokerInteractiveJournalUnqualifiedSegmentDenied(t *testing.T) {
+	f := makeBrokerFixture(t)
+	db := f.db
+	if os.Getenv("DELEGROVE_TEST_POSTGRES") != "" {
+		db, _ = processControlDB(t, f.db)
+	}
+	keys, _ := interactiveKeys(t)
+	j := interactiveJournal(t, db, keys)
+	scope := interactiveFixture(t, f, f.alice, uuid.Nil, 1)
+	canaries := [][]byte{[]byte("fixture-sensitive-canary")}
+	if r, e := j.AppendCompleted(t.Context(), fixtureLive(scope), "fixture:root", []string{"root event"}, canaries); e != nil || r.Sequence != 1 {
+		t.Fatal("root segment append", e)
+	}
+	root := scope.ExecutionID
+	var c model.InteractiveCursor
+	combinedMust(t, f.db.Take(&c, "execution_id = ?", root).Error)
+	if c.Ordinal != 1 || c.LastSequence != 1 || c.OriginSequence != 0 || c.PredecessorExecutionID != nil {
+		t.Fatal("root cursor not independently bound")
+	}
+	// The schema can describe a future exact successor but the runtime has
+	// no authority to open one merely because a row has been inserted.
+	other, checkpoint := uuid.New(), uuid.New()
+	successor := model.InteractiveCursor{SessionID: scope.SessionID, ExecutionID: &other, OwnerID: scope.OwnerID, TeamID: scope.TeamID, Fence: 2, Ordinal: 2, PredecessorExecutionID: &root, CheckpointID: &checkpoint, OriginSequence: 1, LastSequence: 1, ReplayFloor: 1}
+	combinedMust(t, f.db.Create(&successor).Error)
+	third := uuid.New()
+	branch := successor
+	branch.ExecutionID, branch.Ordinal = &third, 3
+	if e := f.db.Create(&branch).Error; e == nil {
+		t.Fatal("database accepted a second successor for one predecessor")
+	}
+	if p, e := j.Replay(t.Context(), scope, 0, fixtureOwner); !errors.Is(e, interactive.ErrDenied) || p.LastSequence != 0 || len(p.Items) != 0 {
+		t.Fatal("unqualified successor allowed replay metadata", e)
+	}
+	if _, e := j.AppendCompleted(t.Context(), fixtureLive(scope), "fixture:no", []string{"denied"}, canaries); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("unqualified successor allowed new history", e)
+	}
+	combinedMust(t, f.db.Delete(&successor).Error)
+	if p, e := j.Replay(t.Context(), scope, 0, fixtureOwner); e != nil || p.LastSequence != 1 || len(p.Items) != 1 || p.Items[0].Event.Text != "root event" {
+		t.Fatal("root history changed", e)
 	}
 }
