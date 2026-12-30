@@ -92,7 +92,7 @@ func interactiveCredentialData(c WorkspaceInteractiveCredentials, fingerprint st
 		"interactive-bearer": []byte(c.Bearer), "local-capability": []byte(c.LocalCapability), "native-password": []byte(c.NativePassword), "input.json": c.Input}, nil
 }
 func (p *WorkspacePhaseProvider) InstallInteractiveCredential(ctx context.Context, h Handle, c WorkspaceInteractiveCredentials, fingerprint string, g PhaseGuard) (WorkspacePhaseSecretReceipt, error) {
-	if p == nil || p.phase != "agent" || p.interactivePolicy == nil || p.agentPolicy != nil {
+	if p == nil || p.phase != "agent" || p.interactivePolicy == nil || p.restoredInteractivePolicy != nil || p.agentPolicy != nil {
 		return WorkspacePhaseSecretReceipt{}, ErrUncertain
 	}
 	data, e := interactiveCredentialData(c, fingerprint, *p.interactivePolicy, p.allocation.ExecutionID, h)

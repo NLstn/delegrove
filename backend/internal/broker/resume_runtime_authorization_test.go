@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"math/big"
@@ -37,10 +38,10 @@ import (
 )
 
 // The migration owner simulates a distinct new active phase and immutable
-// grant only in this disposable fixture. Real authenticated TLS and
-// restricted-control journal/DB checks then qualify the new workload and
-// previous retained history. No ordinary or restored issuer is enabled.
-func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *workspace.Journal, f *githubBrokerFixture, ref workspace.Ref, keys *resumeStageKeys, modelPin model.InteractiveModelPin, oldStageCA workloadCA, oldStageLeaf tls.Certificate, expected completedResumeQualification, x *inferenceFixture, interruptTransfer, typedRestore bool) {
+// grant in the legacy disposable fixtures. The typed restored fixture uses
+// the actual separate mTLS issuer, restricted journal and current source
+// qualification. No production issuer is installed.
+func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *workspace.Journal, f *githubBrokerFixture, ref workspace.Ref, keys *resumeStageKeys, modelPin model.InteractiveModelPin, oldStageCA workloadCA, oldStageLeaf tls.Certificate, expected completedResumeQualification, input []byte, x *inferenceFixture, interruptTransfer, typedRestore, denyDelivery bool) {
 	t.Helper()
 	ctx := t.Context()
 	must := func(e error) {
@@ -92,18 +93,266 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 	planDigest := strings.Repeat("e", 64)
 	phase := model.WorkspacePhase{ExecutionID: ref.ExecutionID, Phase: workspace.Agent, LaunchFence: ref.Fence, NamespaceUID: w.NamespaceUID, PodName: name, PlanDigest: planDigest, RunSeconds: 240, PodUID: pod.String(), CreateRequestedAt: &prior, BoundAt: &prior, ActivationRequestedAt: &prior, ActivatedAt: &prior, AgentCredentialRequestedAt: &prior, CredentialIssuedAt: &now, CredentialExpiresAt: &expiry, CredentialDigest: fingerprint}
 	receipt := model.ExternalWorkload{ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, Binding: ref.Binding, LaunchFence: ref.Fence, Namespace: allocation.Namespace, NamespaceUID: w.NamespaceUID, Name: name, PlanDigest: planDigest, RunSeconds: 240, PodUID: pod.String(), PlannedAt: prior, CreateRequestedAt: &prior, BoundAt: &prior, ActivationRequestedAt: &prior, ActivatedAt: &prior}
+	if typedRestore {
+		phase.AgentCredentialRequestedAt = nil
+		phase.CredentialIssuedAt = nil
+		phase.CredentialExpiresAt = nil
+		phase.CredentialDigest = ""
+	}
 	must(admin.Create(&phase).Error)
 	must(admin.Create(&receipt).Error)
 	must(admin.Model(&model.WorkerLease{}).Where("execution_id = ?", ref.ExecutionID).Updates(map[string]any{"phase": workspace.Executing, "work_started_at": prior}).Error)
 	bind := runtimegrant.RuntimeBinding{Scope: runtimegrant.Scope{SessionID: ref.SessionID, ExecutionID: ref.ExecutionID, OwnerID: w.OwnerID, TeamID: w.TeamID, Fence: ref.Fence}, HolderID: ref.HolderID, PodID: pod, Installation: ref.Binding, InputDigest: w.AgentInputDigest, PhasePlanDigest: planDigest, CertificateDigest: fingerprint, AccessEpoch: w.AccessRevision, Mode: env.WorkspaceInteractiveV1}
-	pin, e := keys.runtime.NewPin(bind, now, expiry)
-	must(e)
-	secret, e := keys.runtime.SecretsForPin(pin, bind, now)
-	must(e)
-	grant := model.InteractiveRuntimeGrant{ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, OwnerID: w.OwnerID, TeamID: w.TeamID, Fence: ref.Fence, HolderID: ref.HolderID, PodID: pod, Installation: ref.Binding, InputDigest: bind.InputDigest, PhasePlanDigest: planDigest, CertificateDigest: fingerprint, AccessEpoch: w.AccessRevision, Mode: bind.Mode, Generation: pin.Generation, KeyID: pin.KeyID, IssuedMillis: pin.IssuedMillis, ExpiresMillis: pin.ExpiresMillis}
-	grant.BindModel(modelPin)
-	must(admin.Create(&grant).Error)
 	id := workspace.PhaseIdentity{ExecutionID: ref.ExecutionID, Binding: ref.Binding, LaunchFence: ref.Fence, NamespaceUID: w.NamespaceUID, ClaimUID: w.ClaimUID, PVUID: w.PVUID, VolumeDigest: w.VolumeDigest, Phase: workspace.Agent, Name: name, PlanDigest: planDigest, PodUID: pod.String()}
+	var pin runtimegrant.RuntimeGrantPin
+	var secret runtimegrant.RuntimeGrantSecrets
+	var grant model.InteractiveRuntimeGrant
+	if typedRestore {
+		// In this disposable fixture, provider activation is synthetic but
+		// the restricted worker request and control's grant+leaf issue are
+		// now real journal transactions rather than migration-owner inserts.
+		signer := workspace.New(b.db)
+		bound := expected.binding
+		badBound := bound
+		badBound.CheckpointID = uuid.New()
+		if _, e = b.qualifyResumeIssuance(ctx, ref, keys, pod, nil); e == nil {
+			t.Fatal("unrequested restored issuer authorized")
+		}
+		if e = worker.RequestInteractiveCredential(ctx, ref, id); e == nil {
+			t.Fatal("ordinary request accepted restored input")
+		}
+		if e = worker.RequestRestoredInteractiveCredential(ctx, ref, id, badBound); e == nil {
+			t.Fatal("foreign restore input requested credential")
+		}
+		if e = signer.RequestRestoredInteractiveCredential(ctx, ref, id, bound); e == nil {
+			t.Fatal("signer wrote coordinator intent")
+		}
+		must(worker.RequestRestoredInteractiveCredential(ctx, ref, id, bound))
+		if e = worker.RequestRestoredInteractiveCredential(ctx, ref, id, bound); e == nil {
+			t.Fatal("repeated restored issuance intent")
+		}
+		// The separate issuer proof verifies the real current approved
+		// source, historical native checkpoint and exact activated Pod
+		// before entering the signing transaction.
+		if _, e = b.qualifyResumeIssuance(ctx, ref, keys, uuid.New(), nil); e == nil {
+			t.Fatal("foreign restored Pod authorized issuance")
+		}
+		f.mode.Store("revoked")
+		if _, e = b.qualifyResumeIssuance(ctx, ref, keys, pod, nil); e == nil {
+			t.Fatal("revoked source authorized restored issuance")
+		}
+		f.mode.Store("")
+		preIssue, e := b.qualifyResumeIssuance(ctx, ref, keys, pod, nil)
+		must(e)
+		if preIssue != expected {
+			t.Fatal("restored issuance qualification changed exact source")
+		}
+		token, e := b.GitHubCredentials().Read(ctx, preIssue.destination.scope, preIssue.destination.github.credential)
+		must(e)
+		var issuedPin *runtimegrant.RuntimeGrantPin
+		authorizeResume := func(tx *gorm.DB) (env.WorkspaceResumeBinding, error) {
+			current, err := b.resumeIssuanceQualificationLocked(tx, ref, keys, pod, issuedPin, token)
+			if err != nil || current != preIssue {
+				return env.WorkspaceResumeBinding{}, ErrDenied
+			}
+			return current.binding, nil
+		}
+		authorizeModel := b.interactiveModelAuthorizer("litellm-personal")
+		var signs int
+		sign := func(binding runtimegrant.RuntimeBinding, issued, expires time.Time) (string, error) {
+			if binding.Scope != bind.Scope || binding.HolderID != bind.HolderID || binding.PodID != bind.PodID || binding.InputDigest != bind.InputDigest || binding.PhasePlanDigest != bind.PhasePlanDigest || binding.Installation != bind.Installation {
+				return "", ErrDenied
+			}
+			signs++
+			now, expiry = issued, expires
+			cert, fingerprint = leafFor(pod)
+			return fingerprint, nil
+		}
+		if _, _, e = signer.IssueInteractiveCredential(ctx, ref, id, keys.runtime, expiry, authorizeModel, sign); e == nil {
+			t.Fatal("ordinary issue accepted restored input")
+		}
+		if _, _, e = signer.IssueRestoredInteractiveCredential(ctx, ref, id, keys.runtime, expiry, nil, authorizeModel, sign); e == nil {
+			t.Fatal("restored issuance without trusted source guard")
+		}
+		if _, _, e = signer.IssueRestoredInteractiveCredential(ctx, ref, id, keys.runtime, expiry, func(*gorm.DB) (env.WorkspaceResumeBinding, error) { return badBound, nil }, authorizeModel, sign); e == nil {
+			t.Fatal("wrong keyed source binding issued credential")
+		}
+		badModel := func(tx *gorm.DB, scope model.Scope, alias string) (model.InteractiveModelPin, error) {
+			p, e := authorizeModel(tx, scope, alias)
+			p.GenerationID = uuid.New()
+			return p, e
+		}
+		if _, _, e = signer.IssueRestoredInteractiveCredential(ctx, ref, id, keys.runtime, expiry, authorizeResume, badModel, sign); e == nil {
+			t.Fatal("different model generation issued")
+		}
+		if signs != 0 {
+			t.Fatal("denied restored issuance called signer")
+		}
+		legacyCA := makeWorkloadCA(t)
+		authority, e := newInteractiveWorkloadAuthority(activeCA.cert, controllerCA.cert, legacyCA.cert, oldStageCA.cert, activeCA.key, ref.Binding)
+		must(e)
+		restoredHandler, e := authority.restoredHandler(b, "litellm-personal", keys)
+		must(e)
+		ordinaryHandler, e := authority.handler(b, "litellm-personal", keys.runtime)
+		must(e)
+		issuerServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == privateRestoredInteractiveIssuePath {
+				restoredHandler.ServeHTTP(w, r)
+				return
+			}
+			ordinaryHandler.ServeHTTP(w, r)
+		}))
+		issuerServer.TLS = &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: controllerCA.pool}
+		issuerServer.StartTLS()
+		defer issuerServer.Close()
+		serverRoots := x509.NewCertPool()
+		serverRoots.AddCert(issuerServer.Certificate())
+		controller := controllerCredential(t, controllerCA, ref.Binding, ref.HolderID)
+		provisioner, e := NewInteractiveIssuerClient(issuerServer.URL, serverRoots, controller, controllerCA.cert, activeCA.cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issuerServer.Certificate().Raw}))
+		must(e)
+		defer provisioner.Close()
+		issuerHash := sha256.Sum256(activeCA.cert.Raw)
+		policy := kube.WorkspaceInteractivePolicy{WorkspaceAgentPolicy: kube.WorkspaceAgentPolicy{
+			Sandbox:    kube.Policy{Namespace: allocation.Namespace, RuntimeClass: "runsc", Handler: "runsc", Pool: "fixture", ProbeImage: "registry.example.test/probe@sha256:" + strings.Repeat("a", 64), PIDLimit: 16, Routes: []kube.Route{{Name: "broker", Namespace: "delegrove-control", Port: 8443}}},
+			AgentImage: w.AgentImage, BridgeImage: "registry.example.test/bridge@sha256:" + strings.Repeat("e", 64), BrokerOrigin: "https://10.42.0.4:8443", ModelAlias: w.AgentModelAlias, ManifestDigest: w.EnvironmentDigest, InputDigest: w.AgentInputDigest, RunMode: w.AgentRunMode},
+			Installation: ref.Binding, InteractiveIssuerDigest: hex.EncodeToString(issuerHash[:])}
+		refClient := ExecutionRef{ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, HolderID: ref.HolderID, Fence: ref.Fence, PodUID: pod.String(), Binding: ref.Binding}
+		deny := func(c *InteractiveIssuerClient, r ExecutionRef, p kube.WorkspaceInteractivePolicy, data []byte) {
+			t.Helper()
+			got, err := c.ProvisionRestored(ctx, r, p, data, lease.Deadline)
+			if err == nil || got.Generation != uuid.Nil || len(got.Material.Certificate) != 0 {
+				t.Fatal("denied restored issuer returned credential")
+			}
+		}
+		wrongRef := refClient
+		wrongRef.PodUID = uuid.NewString()
+		deny(provisioner, wrongRef, policy, input)
+		wrongRef = refClient
+		wrongRef.HolderID = uuid.New()
+		deny(provisioner, wrongRef, policy, input)
+		wrongPolicy := policy
+		wrongPolicy.InteractiveIssuerDigest = strings.Repeat("0", 64)
+		deny(provisioner, refClient, wrongPolicy, input)
+		deny(provisioner, refClient, policy, []byte("wrong input"))
+		foreignController := controllerCredential(t, controllerCA, ref.Binding, wrongRef.HolderID)
+		foreignClient, e := NewInteractiveIssuerClient(issuerServer.URL, serverRoots, foreignController, controllerCA.cert, activeCA.cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issuerServer.Certificate().Raw}))
+		must(e)
+		defer foreignClient.Close()
+		deny(foreignClient, wrongRef, policy, input)
+		if _, e = provisioner.Provision(ctx, refClient, policy, input, lease.Deadline); e == nil {
+			t.Fatal("ordinary mTLS issuer accepted restored input")
+		}
+		f.mode.Store("revoked")
+		deny(provisioner, refClient, policy, input)
+		f.mode.Store("")
+		var before int64
+		must(admin.Model(&model.InteractiveRuntimeGrant{}).Where("execution_id = ?", ref.ExecutionID).Count(&before).Error)
+		if before != 0 {
+			t.Fatal("denied mTLS requests persisted a grant")
+		}
+		if denyDelivery {
+			// The upstream fixture revokes installation access only after
+			// the actual restricted issuer committed its immutable grant.
+			// Every real upstream request runs this independent witness.
+			var observed, failed atomic.Bool
+			hook := func(path string) {
+				if path != "/user/installations" {
+					return
+				}
+				var n int64
+				if admin.Model(&model.InteractiveRuntimeGrant{}).Where("execution_id = ?", ref.ExecutionID).Count(&n).Error != nil {
+					failed.Store(true)
+					return
+				}
+				if n == 1 {
+					observed.Store(true)
+					f.mode.Store("revoked")
+				}
+			}
+			f.onPath.Store(&hook)
+			deny(provisioner, refClient, policy, input)
+			f.onPath.Store(nil)
+			f.mode.Store("")
+			if failed.Load() || !observed.Load() {
+				t.Fatal("did not witness post-commit upstream revocation")
+			}
+			must(admin.Take(&grant, "execution_id = ?", ref.ExecutionID).Error)
+			must(admin.Take(&phase, "execution_id = ? AND phase = ?", ref.ExecutionID, workspace.Agent).Error)
+			if grant.Generation == uuid.Nil || phase.CredentialIssuedAt == nil || grant.CertificateDigest != phase.CredentialDigest || phase.SecretCreateRequestedAt != nil || phase.SecretObservedAt != nil {
+				t.Fatal("failed delivery did not retain only issued evidence")
+			}
+			deny(provisioner, refClient, policy, input)
+			var retained model.InteractiveRuntimeGrant
+			must(admin.Take(&retained, "execution_id = ?", ref.ExecutionID).Error)
+			if retained.Generation != grant.Generation || retained.CertificateDigest != grant.CertificateDigest {
+				t.Fatal("retry replaced ambiguous grant")
+			}
+			for _, table := range []any{&model.InteractiveNativeSession{}, &model.InteractiveCursor{}, &model.InteractiveResumeActivationProof{}} {
+				var n int64
+				must(admin.Model(table).Where("execution_id = ?", ref.ExecutionID).Count(&n).Error)
+				if n != 0 {
+					t.Fatal("denied delivery created native activity")
+				}
+			}
+			return
+		}
+		issued, e := provisioner.ProvisionRestored(ctx, refClient, policy, input, lease.Deadline)
+		must(e)
+		cert, e = tls.X509KeyPair(issued.Material.Certificate, issued.Material.PrivateKey)
+		must(e)
+		leaf, e := x509.ParseCertificate(cert.Certificate[0])
+		must(e)
+		leafHash := sha256.Sum256(leaf.Raw)
+		fingerprint = hex.EncodeToString(leafHash[:])
+		must(admin.Take(&grant, "execution_id = ?", ref.ExecutionID).Error)
+		bind.CertificateDigest = fingerprint
+		pin = runtimegrant.RuntimeGrantPin{Binding: bind, Generation: grant.Generation, KeyID: grant.KeyID, IssuedMillis: grant.IssuedMillis, ExpiresMillis: grant.ExpiresMillis}
+		now = time.UnixMilli(pin.IssuedMillis).UTC()
+		expiry = time.UnixMilli(pin.ExpiresMillis).UTC()
+		secret, e = keys.runtime.SecretsForPin(pin, bind, time.Now())
+		must(e)
+		if issued.Generation != pin.Generation || issued.Fingerprint != fingerprint || issued.ExpiresAt != expiry || leaf.CheckSignatureFrom(activeCA.cert) != nil || !bytes.Equal(cert.Certificate[1], activeCA.cert.Raw) || !bytes.Equal(issued.Material.Input, input) || grant.CertificateDigest != fingerprint || grant.PodID != pod || secret.InteractiveBearer != issued.Material.Bearer || secret.LocalCapability != issued.Material.LocalCapability || secret.ServerPassword != issued.Material.NativePassword {
+			t.Fatal("restored issuer mTLS delivery disagrees with durable grant")
+		}
+		deny(provisioner, refClient, policy, input)
+
+		issuedPin = &pin
+		if _, e = b.qualifyResumeIssuance(ctx, ref, keys, pod, nil); e == nil {
+			t.Fatal("issued restored grant remained pre-issuance eligible")
+		}
+		f.mode.Store("revoked")
+		if _, e = b.qualifyResumeIssuance(ctx, ref, keys, pod, issuedPin); e == nil {
+			t.Fatal("revoked source authorized restored grant delivery")
+		}
+		f.mode.Store("")
+		postIssue, e := b.qualifyResumeIssuance(ctx, ref, keys, pod, issuedPin)
+		must(e)
+		if postIssue != preIssue {
+			t.Fatal("issued restored source changed")
+		}
+		must(admin.Take(&grant, "execution_id = ?", ref.ExecutionID).Error)
+		if grant.Generation != pin.Generation || grant.ModelPin() != modelPin {
+			t.Fatal("wrong frozen restored model pin")
+		}
+		must(signer.VerifyIssuedRestoredInteractiveGrant(ctx, ref, pin, authorizeResume, authorizeModel))
+		if e = signer.VerifyIssuedInteractiveGrant(ctx, ref, pin, authorizeModel); e == nil {
+			t.Fatal("ordinary verified a restored issue")
+		}
+		if e = signer.VerifyIssuedRestoredInteractiveGrant(ctx, ref, pin, authorizeResume, badModel); e == nil {
+			t.Fatal("changed model after restored issue verified")
+		}
+		if _, _, e = signer.IssueRestoredInteractiveCredential(ctx, ref, id, keys.runtime, expiry, authorizeResume, authorizeModel, sign); e == nil || signs != 0 {
+			t.Fatal("restored grant reissued")
+		}
+	} else {
+		pin, e = keys.runtime.NewPin(bind, now, expiry)
+		must(e)
+		secret, e = keys.runtime.SecretsForPin(pin, bind, now)
+		must(e)
+		grant = model.InteractiveRuntimeGrant{ExecutionID: ref.ExecutionID, SessionID: ref.SessionID, OwnerID: w.OwnerID, TeamID: w.TeamID, Fence: ref.Fence, HolderID: ref.HolderID, PodID: pod, Installation: ref.Binding, InputDigest: bind.InputDigest, PhasePlanDigest: planDigest, CertificateDigest: fingerprint, AccessEpoch: w.AccessRevision, Mode: bind.Mode, Generation: pin.Generation, KeyID: pin.KeyID, IssuedMillis: pin.IssuedMillis, ExpiresMillis: pin.ExpiresMillis}
+		grant.BindModel(modelPin)
+		must(admin.Create(&grant).Error)
+	}
 	clientCAs := x509.NewCertPool()
 	clientCAs.AddCert(activeCA.cert)
 	clientCAs.AddCert(oldStageCA.cert)
@@ -460,6 +709,12 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 	// the synthetic migration owner inserted the fixture credential.
 	must(worker.RequestPhaseSecret(ctx, ref, id))
 	must(worker.ObservePhaseSecret(ctx, ref, id, kube.WorkspacePhaseSecretReceipt{Name: name + "-agent", UID: types.UID(uuid.NewString()), CertificateDigest: fingerprint, DataDigest: strings.Repeat("a", 64)}))
+	if typedRestore {
+		if _, e = b.qualifyResumeIssuance(ctx, ref, keys, pod, &pin); e == nil {
+			t.Fatal("already projected restored grant eligible for first issuer delivery")
+		}
+	}
+
 	call(client, secret.LocalCapability, 403)
 	openCall(secret.LocalCapability, 403)
 	wrongLeaf, _ := leafFor(pod)

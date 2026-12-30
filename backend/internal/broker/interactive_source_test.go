@@ -44,33 +44,36 @@ import (
 // synthetic reserved agent receipt is NOT an installed runtime attestation.
 func TestPrivateInteractiveSourceAuthorization(t *testing.T) {
 	t.Run("typed", func(t *testing.T) {
-		testPrivateInteractiveSourceAuthorization(t, "", false, false, false, false, false, false)
+		testPrivateInteractiveSourceAuthorization(t, "", false, false, false, false, false, false, false)
 	})
 	if binary := os.Getenv("DELEGROVE_TEST_OPENCODE"); binary != "" {
 		t.Run("native", func(t *testing.T) {
-			testPrivateInteractiveSourceAuthorization(t, binary, false, false, false, false, false, false)
+			testPrivateInteractiveSourceAuthorization(t, binary, false, false, false, false, false, false, false)
 		})
 		t.Run("lost-native-create", func(t *testing.T) {
-			testPrivateInteractiveSourceAuthorization(t, binary, true, false, false, false, false, false)
+			testPrivateInteractiveSourceAuthorization(t, binary, true, false, false, false, false, false, false)
 		})
 		t.Run("native-finish", func(t *testing.T) {
-			testPrivateInteractiveSourceAuthorization(t, binary, false, true, false, false, false, false)
+			testPrivateInteractiveSourceAuthorization(t, binary, false, true, false, false, false, false, false)
 		})
 		t.Run("native-process-loop", func(t *testing.T) {
-			testPrivateInteractiveSourceAuthorization(t, binary, false, true, true, false, false, false)
+			testPrivateInteractiveSourceAuthorization(t, binary, false, true, true, false, false, false, false)
 		})
 	}
 }
 func TestPrivateInteractiveSourceSuspendCapture(t *testing.T) {
-	testPrivateInteractiveSourceAuthorization(t, "", false, false, false, true, false, false)
+	testPrivateInteractiveSourceAuthorization(t, "", false, false, false, true, false, false, false)
 }
 func TestPrivateInteractiveSourceSuspendTransferInterrupted(t *testing.T) {
-	testPrivateInteractiveSourceAuthorization(t, "", false, false, false, true, true, false)
+	testPrivateInteractiveSourceAuthorization(t, "", false, false, false, true, true, false, false)
 }
 func TestPrivateInteractiveSourceTypedRestore(t *testing.T) {
-	testPrivateInteractiveSourceAuthorization(t, "", false, false, false, true, false, true)
+	testPrivateInteractiveSourceAuthorization(t, "", false, false, false, true, false, true, false)
 }
-func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lostCreate, finishCase, processCase, suspendCase, interruptTransfer, typedRestore bool) {
+func TestPrivateRestoredIssuerRevokedBeforeDelivery(t *testing.T) {
+	testPrivateInteractiveSourceAuthorization(t, "", false, false, false, true, false, true, true)
+}
+func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lostCreate, finishCase, processCase, suspendCase, interruptTransfer, typedRestore, denyDelivery bool) {
 	x := makeInferenceFixture(t)
 	x.f.b = x.broker
 	f := makeGitHubBrokerFixtureOn(t, x.f)
@@ -603,7 +606,7 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 		must(workerJournal.RequestPhaseSecretRemoval(ctx, ref, id, stop, agentSecret))
 		must(workerJournal.ObservePhaseSecretRemoved(ctx, ref, id, stop, agentSecret))
 		must(workerJournal.ObserveAbsent(ctx, ref, id, stopDigest))
-		testSuspendedFullTreeCollector(t, b, admin, workerJournal, ref, stage, stageBytes, transfer, phaseCA, phaseAuthority, controllerCA, keys, journalKeys, secrets, f, x, interruptTransfer, typedRestore)
+		testSuspendedFullTreeCollector(t, b, admin, workerJournal, ref, stage, stageBytes, transfer, phaseCA, phaseAuthority, controllerCA, keys, journalKeys, secrets, f, x, interruptTransfer, typedRestore, denyDelivery)
 		return
 	}
 	var management *managementNativeFixture

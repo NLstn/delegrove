@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -87,10 +88,11 @@ func TestWorkspaceRuntimeAdmissionPinned(t *testing.T) {
 // exact disposable GitHub-hosted kind fixture. All Pods in this test remain
 // gated, or use dry run, and all identities/credentials are synthetic.
 func TestWorkspaceRuntimeAdmissionAPIServer(t *testing.T) {
-	t.Run("one-shot", func(t *testing.T) { testWorkspaceRuntimeAdmissionAPIServer(t, false) })
-	t.Run("interactive", func(t *testing.T) { testWorkspaceRuntimeAdmissionAPIServer(t, true) })
+	t.Run("one-shot", func(t *testing.T) { testWorkspaceRuntimeAdmissionAPIServer(t, false, false) })
+	t.Run("interactive", func(t *testing.T) { testWorkspaceRuntimeAdmissionAPIServer(t, true, false) })
+	t.Run("restored", func(t *testing.T) { testWorkspaceRuntimeAdmissionAPIServer(t, true, true) })
 }
-func testWorkspaceRuntimeAdmissionAPIServer(t *testing.T, private bool) {
+func testWorkspaceRuntimeAdmissionAPIServer(t *testing.T, private, restoredAllowed bool) {
 	path := os.Getenv("DELEGROVE_TEST_KUBECONFIG")
 	expectedContext := "delegrove-local-envtest"
 	hosted := false
@@ -185,6 +187,10 @@ func testWorkspaceRuntimeAdmissionAPIServer(t *testing.T, private bool) {
 	}
 	expected, e := WorkspaceRuntimeAdmissionObjects(policy, images, template, control.Name, control.UID, trustedNS, "probe")
 	must(e)
+	if restoredAllowed {
+		expected, e = WorkspaceRestoredRuntimeAdmissionObjects(policy, images, template, control.Name, control.UID, trustedNS, "probe")
+		must(e)
+	}
 	for _, o := range expected {
 		switch v := o.(type) {
 		case *admission.ValidatingAdmissionPolicy:
@@ -304,6 +310,53 @@ func testWorkspaceRuntimeAdmissionAPIServer(t *testing.T, private bool) {
 		}
 	}
 	if private {
+		// The same exact agent principal and storage must not let an
+		// ordinary installation select a restored command or mount.
+		// The reserved restored installation permits both exact shapes,
+		// but not a mixed executable pair, input kind or extra mount.
+		modelAlias := agentPolicy.ModelAlias
+		resolution, e := env.Resolve(env.PlatformPolicy{ID: "platform", Version: 1, Image: agentPolicy.AgentImage, CLI: env.OpenCodeVersion, AllowedModels: []string{modelAlias}, Defaults: env.Preferences{Model: &modelAlias}}, env.TeamPolicy{ID: "team", Version: 1, AllowedModels: []string{modelAlias}}, nil, nil)
+		must(e)
+		input, digest, e := env.EncodeWorkspaceResumeInput(env.WorkspaceResumeInput{Kind: env.WorkspaceResumeInputKind, Resolution: resolution, Binding: env.WorkspaceResumeBinding{SessionID: uuid.New(), ExecutionID: a.ExecutionID, Fence: a.Fence, PredecessorExecutionID: uuid.New(), PredecessorFence: 1, CheckpointID: uuid.New(), IntentTag: strings.Repeat("a", 64), StageID: uuid.New(), StageDigest: strings.Repeat("b", 64), BaseCommit: strings.Repeat("c", 40), BaseTree: strings.Repeat("d", 40), RestoredTree: strings.Repeat("e", 40), RestoredWireSHA256: strings.Repeat("f", 64)}})
+		must(e)
+		p := agentPolicy
+		p.ManifestDigest = resolution.ManifestDigest
+		p.InputDigest = digest
+		restoredPolicy, e := NewWorkspaceRestoredInteractivePolicy(WorkspaceInteractivePolicy{WorkspaceAgentPolicy: p, Installation: images.InteractiveInstallation, InteractiveIssuerDigest: images.InteractiveIssuerDigest}, input)
+		must(e)
+		restoredPod, e := BuildWorkspaceRestoredInteractivePod(restoredPolicy, a, plan, bound)
+		must(e)
+		if restoredAllowed {
+			if _, e = agent.CoreV1().Pods(ns.Name).Create(ctx, restoredPod.DeepCopy(), dry); e != nil {
+				t.Fatalf("exact restored Pod denied: %v", e)
+			}
+		} else {
+			deny(agent, restoredPod.DeepCopy(), "storage, credential projection or phase shape")
+		}
+		mixed := restoredPod.DeepCopy()
+		mixed.Spec.Containers[0].Command = pod.Spec.Containers[0].Command
+		deny(agent, mixed, "storage, credential projection or phase shape")
+		mixed = restoredPod.DeepCopy()
+		mixed.Spec.InitContainers[0].Command = pod.Spec.InitContainers[0].Command
+		deny(agent, mixed, "storage, credential projection or phase shape")
+		mixed = restoredPod.DeepCopy()
+		delete(mixed.Annotations, "delegrove.io/agent-input-kind")
+		deny(agent, mixed, "storage, credential projection or phase shape")
+		mixed = restoredPod.DeepCopy()
+		mixed.Annotations["delegrove.io/agent-input-kind"] = "unknown"
+		deny(agent, mixed, "storage, credential projection or phase shape")
+		mixed = restoredPod.DeepCopy()
+		mixed.Spec.InitContainers[0].VolumeMounts[2] = core.VolumeMount{Name: workspaceVolume, MountPath: "/workspace", ReadOnly: true}
+		deny(agent, mixed, "storage, credential projection or phase shape")
+		mixed = restoredPod.DeepCopy()
+		mixed.Spec.InitContainers[0].VolumeMounts[2].ReadOnly = false
+		deny(agent, mixed, "storage, credential projection or phase shape")
+		mixed = restoredPod.DeepCopy()
+		mixed.Spec.InitContainers[0].VolumeMounts = mixed.Spec.InitContainers[0].VolumeMounts[:2]
+		deny(agent, mixed, "storage, credential projection or phase shape")
+		mixed = pod.DeepCopy()
+		mixed.Spec.InitContainers[0].VolumeMounts = append(mixed.Spec.InitContainers[0].VolumeMounts, restoredPod.Spec.InitContainers[0].VolumeMounts[2])
+		deny(agent, mixed, "storage, credential projection or phase shape")
 		deny(agent, legacyPod, "container requests violate isolation constraints")
 		wrongIssuer := pod.DeepCopy()
 		wrongIssuer.Annotations["delegrove.io/interactive-issuer-digest"] = strings.Repeat("0", 64)
@@ -525,5 +578,44 @@ func TestWorkspaceInteractiveRuntimeAdmissionPinned(t *testing.T) {
 	images.RunMode = ""
 	if images.Validate(policy.ProbeImage) == nil {
 		t.Fatal("legacy allowed interactive pin")
+	}
+}
+
+func TestWorkspaceRestoredRuntimeAdmissionIsSeparate(t *testing.T) {
+	p := capabilityFixture(t)
+	p.Workspace.NamespaceUID = types.UID(uuid.NewString())
+	template := p.Workspace
+	template.ExecutionID, template.LaunchFence, template.SizeMiB = uuid.Nil, 0, 0
+	policy := testPolicy()
+	policy.Namespace = template.Namespace
+	images := testRuntimeImages()
+	if _, e := WorkspaceRestoredRuntimeAdmissionObjects(policy, images, template, p.ControlNamespace, p.ControlNamespaceUID, "trusted-control", "probe"); e == nil {
+		t.Fatal("one-shot installation admitted restored plan")
+	}
+	images.RunMode = env.WorkspaceInteractiveV1
+	images.InteractiveInstallation = "sha256:" + strings.Repeat("a", 64)
+	images.InteractiveIssuerDigest = strings.Repeat("d", 64)
+	ordinary, e := WorkspaceRuntimeAdmissionObjects(policy, images, template, p.ControlNamespace, p.ControlNamespaceUID, "trusted-control", "probe")
+	if e != nil {
+		t.Fatal(e)
+	}
+	restored, e := WorkspaceRestoredRuntimeAdmissionObjects(policy, images, template, p.ControlNamespace, p.ControlNamespaceUID, "trusted-control", "probe")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(ordinary) != 6 || len(restored) != 6 || !reflect.DeepEqual(ordinary[1:], restored[1:]) {
+		t.Fatal("restored policy changed update or Secret boundaries")
+	}
+	a := ordinary[0].(*admission.ValidatingAdmissionPolicy)
+	b := restored[0].(*admission.ValidatingAdmissionPolicy)
+	if a.Name != b.Name || len(a.Spec.Validations) != len(b.Spec.Validations) || !reflect.DeepEqual(a.Spec.Validations[:len(a.Spec.Validations)-1], b.Spec.Validations[:len(b.Spec.Validations)-1]) {
+		t.Fatal("restored policy changed non-shape validations")
+	}
+	normalShape := a.Spec.Validations[len(a.Spec.Validations)-1].Expression
+	restoredShape := b.Spec.Validations[len(b.Spec.Validations)-1].Expression
+	for _, piece := range []string{"restored-interactive-agent", "restored-interactive-bridge", "workspace-resume-v1", "size(object.spec.initContainers[0].volumeMounts) == 3"} {
+		if strings.Contains(normalShape, piece) || !strings.Contains(restoredShape, piece) {
+			t.Fatalf("restored shape not separate: %s", piece)
+		}
 	}
 }

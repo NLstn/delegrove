@@ -49,6 +49,21 @@ func (i WorkspaceRuntimeImages) Validate(probe string) error {
 // and gated activation remain mandatory journal/controller checks.
 // The trusted operator still owns the dedicated cluster and its admission.
 func WorkspaceRuntimeAdmissionObjects(sandbox Policy, images WorkspaceRuntimeImages, template WorkspacePlan, controlNamespace string, controlUID types.UID, probeNamespace, probeAccount string) ([]runtime.Object, error) {
+	return workspaceRuntimeAdmissionObjects(sandbox, images, template, controlNamespace, controlUID, probeNamespace, probeAccount, false)
+}
+
+// WorkspaceRestoredRuntimeAdmissionObjects describes the reserved future
+// private restored-capable installation. Ordinary and restored interactive
+// plans have distinct exact shape branches. No existing installer invokes
+// this constructor; enabling it alone provides no dispatch authority.
+func WorkspaceRestoredRuntimeAdmissionObjects(sandbox Policy, images WorkspaceRuntimeImages, template WorkspacePlan, controlNamespace string, controlUID types.UID, probeNamespace, probeAccount string) ([]runtime.Object, error) {
+	if images.RunMode != env.WorkspaceInteractiveV1 {
+		return nil, ErrUncertain
+	}
+	return workspaceRuntimeAdmissionObjects(sandbox, images, template, controlNamespace, controlUID, probeNamespace, probeAccount, true)
+}
+
+func workspaceRuntimeAdmissionObjects(sandbox Policy, images WorkspaceRuntimeImages, template WorkspacePlan, controlNamespace string, controlUID types.UID, probeNamespace, probeAccount string, restored bool) ([]runtime.Object, error) {
 	if sandbox.Validate() != nil || images.Validate(sandbox.ProbeImage) != nil || sandbox.Namespace != template.Namespace ||
 		template.ExecutionID != uuid.Nil || template.LaunchFence != 0 || template.SizeMiB != 0 ||
 		!nameOK(controlNamespace) || !strings.HasPrefix(controlNamespace, "delegrove-workspace-control-") ||
@@ -179,13 +194,26 @@ func WorkspaceRuntimeAdmissionObjects(sandbox Policy, images WorkspaceRuntimeIma
 		agentMountCount = 5
 		agentMounts += " || " + mount("local-capability", "/run/local", true)
 	}
+	agentCommandCheck := "object.spec.containers[0].command == ['" + agentCommand + "']"
+	bridgeCommandCheck := "object.spec.initContainers[0].command == ['" + bridgeCommand + "']"
+	bridgeMounts := mount("bridge-credentials", "/run/bridge", true) + " || " + mount("local-capability", "/run/local", true)
+	bridgeMountCheck := "size(object.spec.initContainers[0].volumeMounts) == 2 && object.spec.initContainers[0].volumeMounts.all(m, " + bridgeMounts + ")"
+	restoredMarker := "has(object.metadata.annotations) && 'delegrove.io/agent-input-kind' in object.metadata.annotations"
+	if restored {
+		// Its immutable input-kind selects both exact commands AND the
+		// exact additional read-only input mount. An arbitrary marker or
+		// mixed ordinary/restored command pair cannot authorize a Pod.
+		agentCommandCheck = "(" + restoredMarker + " ? object.spec.containers[0].command == ['/restored-interactive-agent'] : " + agentCommandCheck + ")"
+		bridgeCommandCheck = "(" + restoredMarker + " ? object.spec.initContainers[0].command == ['/restored-interactive-bridge'] : " + bridgeCommandCheck + ")"
+		bridgeMountCheck = "(" + restoredMarker + " ? (size(object.spec.initContainers[0].volumeMounts) == 3 && object.spec.initContainers[0].volumeMounts.all(m, " + bridgeMounts + " || " + mount("agent-input", "/run/agent", true) + ")) : (" + bridgeMountCheck + "))"
+	}
 	agentShape := join(
-		"size(object.spec.containers) == 1 && object.spec.containers[0].name == 'opencode' && object.spec.containers[0].image == '"+images.Agent+"' && object.spec.containers[0].command == ['"+agentCommand+"']",
-		"has(object.spec.initContainers) && size(object.spec.initContainers) == 1 && object.spec.initContainers[0].name == 'inference-bridge' && object.spec.initContainers[0].image == '"+images.Bridge+"' && object.spec.initContainers[0].command == ['"+bridgeCommand+"'] && object.spec.initContainers[0].restartPolicy == 'Always'",
+		"size(object.spec.containers) == 1 && object.spec.containers[0].name == 'opencode' && object.spec.containers[0].image == '"+images.Agent+"' && "+agentCommandCheck,
+		"has(object.spec.initContainers) && size(object.spec.initContainers) == 1 && object.spec.initContainers[0].name == 'inference-bridge' && object.spec.initContainers[0].image == '"+images.Bridge+"' && "+bridgeCommandCheck+" && object.spec.initContainers[0].restartPolicy == 'Always'",
 		"object.spec.activeDeadlineSeconds <= 600",
 		"size(object.spec.volumes) == 5 && object.spec.volumes.all(v, ("+allowedScratch+") || ("+allowedClaim+" && "+claimWritable+") || "+bridgeVolume+" || "+localVolume+" || "+inputVolume+")",
 		fmt.Sprintf("size(object.spec.containers[0].volumeMounts) == %d && object.spec.containers[0].volumeMounts.all(m, %s)", agentMountCount, agentMounts),
-		"size(object.spec.initContainers[0].volumeMounts) == 2 && object.spec.initContainers[0].volumeMounts.all(m, "+mount("bridge-credentials", "/run/bridge", true)+" || "+mount("local-capability", "/run/local", true)+")",
+		bridgeMountCheck,
 		get("secrets", "object.metadata.name + '-agent'"),
 	)
 	annotations := "has(object.metadata.annotations) && 'delegrove.io/workspace-claim-uid' in object.metadata.annotations && 'delegrove.io/workspace-volume-digest' in object.metadata.annotations"
@@ -193,6 +221,11 @@ func WorkspaceRuntimeAdmissionObjects(sandbox Policy, images WorkspaceRuntimeIma
 	agentAnnotations := "size(object.metadata.annotations) == 4 && 'delegrove.io/manifest-digest' in object.metadata.annotations && 'delegrove.io/agent-input-digest' in object.metadata.annotations"
 	if images.RunMode == env.WorkspaceInteractiveV1 {
 		agentAnnotations = "size(object.metadata.annotations) == 7 && 'delegrove.io/manifest-digest' in object.metadata.annotations && 'delegrove.io/agent-input-digest' in object.metadata.annotations && 'delegrove.io/agent-run-mode' in object.metadata.annotations && object.metadata.annotations['delegrove.io/agent-run-mode'] == 'interactive-v1' && 'delegrove.io/interactive-installation' in object.metadata.annotations && object.metadata.annotations['delegrove.io/interactive-installation'] == '" + images.InteractiveInstallation + "' && 'delegrove.io/interactive-issuer-digest' in object.metadata.annotations && object.metadata.annotations['delegrove.io/interactive-issuer-digest'] == '" + images.InteractiveIssuerDigest + "'"
+	}
+	if restored {
+		const ordinaryCount = "size(object.metadata.annotations) == 7"
+		agentAnnotations = strings.Replace(agentAnnotations, ordinaryCount,
+			"("+restoredMarker+" ? (size(object.metadata.annotations) == 8 && object.metadata.annotations['delegrove.io/agent-input-kind'] == '"+env.WorkspaceResumeInputKind+"') : "+ordinaryCount+")", 1)
 	}
 	agentShape = join(agentShape, annotations, agentAnnotations)
 	shape := fmt.Sprintf("(%s ? (%s) : (%s ? (%s) : (%s)))", probeUser, probeShape, agentUser, agentShape, transferShape)

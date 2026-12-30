@@ -50,9 +50,21 @@ func (b *Broker) qualifyResumePredecessorLocked(tx *gorm.DB, destination sourceA
 	return b.qualifyResumePredecessorWithRuntimeLocked(tx, destination, keys, sourceToken, nil, nil, nil, resumeBeforeImport)
 }
 func (b *Broker) qualifyResumePredecessorWithRuntimeLocked(tx *gorm.DB, destination sourceAuthorization, keys *resumeStageKeys, sourceToken string, live *workspace.InteractiveRuntimeAuthorization, visit interactive.RetainedNativeExportVisitor, imported []byte, mode resumeRuntimeCheckMode) (resumeSourceQualification, error) {
+	return b.qualifyResumePredecessorModeLocked(tx, destination, keys, sourceToken, live, visit, imported, mode, nil)
+}
 
+// Issuer-only modes are never selected by the workload runtime listener.
+const (
+	resumeIssuing resumeRuntimeCheckMode = resumeActivated + 1
+	resumeIssued                         = resumeIssuing + 1
+)
+
+func (b *Broker) qualifyResumePredecessorModeLocked(tx *gorm.DB, destination sourceAuthorization, keys *resumeStageKeys, sourceToken string, live *workspace.InteractiveRuntimeAuthorization, visit interactive.RetainedNativeExportVisitor, imported []byte, mode resumeRuntimeCheckMode, issuedPin *runtimegrant.RuntimeGrantPin) (resumeSourceQualification, error) {
 	var out resumeSourceQualification
-	if b == nil || keys == nil || keys.runtime == nil || keys.native == nil || keys.workspace == nil || (mode != resumeBeforeImport && (live == nil || visit != nil || imported != nil)) || mode > resumeActivated {
+	issuer := mode == resumeIssuing || mode == resumeIssued
+	if b == nil || keys == nil || keys.runtime == nil || keys.native == nil || keys.workspace == nil || mode > resumeIssued ||
+		(!issuer && mode != resumeBeforeImport && (live == nil || visit != nil || imported != nil)) ||
+		(issuer && (live != nil || visit != nil || imported != nil)) || ((mode == resumeIssued) != (issuedPin != nil)) {
 		return out, ErrDenied
 	}
 	ref := destination.ref
@@ -97,7 +109,23 @@ func (b *Broker) qualifyResumePredecessorWithRuntimeLocked(tx *gorm.DB, destinat
 	ns := interactive.NativeScope{Scope: interactive.Scope(oldScope), Generation: historical.auth.pin.Generation}
 	next := interactive.Scope{SessionID: ref.SessionID, ExecutionID: ref.ExecutionID, OwnerID: destination.scope.Owner, TeamID: destination.scope.Team, Fence: ref.Fence}
 	var native interactive.StoppedSuspendEvidence
-	if live == nil {
+	if mode == resumeIssuing {
+		native, e = keys.native.VerifyRetainedSuspendForIssuingSuccessorInTransaction(tx, func(*gorm.DB) (interactive.NativeScope, error) { return ns, nil }, next, canaries)
+	} else if mode == resumeIssued {
+		if issuedPin == nil || interactive.Scope(issuedPin.Binding.Scope) != next {
+			return out, ErrDenied
+		}
+		now, err := capacity.Now(tx)
+		if err != nil {
+			return out, ErrDenied
+		}
+		material, err := keys.runtime.SecretsForPin(*issuedPin, issuedPin.Binding, now)
+		if err != nil {
+			return out, ErrDenied
+		}
+		canaries = append(canaries, material.Canaries()...)
+		native, e = keys.native.VerifyRetainedSuspendForIssuedSuccessorInTransaction(tx, func(*gorm.DB) (interactive.NativeScope, error) { return ns, nil }, *issuedPin, historical.auth.modelPin, canaries)
+	} else if live == nil {
 		native, e = keys.native.VerifyRetainedSuspendForSuccessorInTransaction(tx, func(*gorm.DB) (interactive.NativeScope, error) { return ns, nil }, next, canaries)
 	} else {
 		if interactive.Scope(live.Pin.Binding.Scope) != next {
