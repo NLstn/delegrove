@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"gorm.io/driver/postgres"
@@ -314,6 +315,39 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	var proofCount int64
 	if err := db.Model(&InteractiveFinishProof{}).Count(&proofCount).Error; err != nil || proofCount != 0 {
 		t.Fatal("legacy execution got positive finish proof", err)
+	}
+	// Revision 9 browsers remain signed in for ordinary operations.
+	// Migration creates no management login for an old opaque cookie.
+	if err := db.Exec("DROP VIEW management_login_sessions").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("ALTER TABLE browser_sessions DROP COLUMN management_id").Error; err != nil {
+		t.Fatal(err)
+	}
+	oldLogin := "fixture-opaque-cookie-digest"
+	oldUser := uuid.New()
+	if err := db.Exec("INSERT INTO browser_sessions (token_digest,user_id,session_version,expires_at) VALUES (?,?,?,?)", oldLogin, oldUser, 7, time.Now().Add(time.Hour)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE schema_revisions SET revision=9 WHERE id=1").Error; err != nil || RequireManagedSchema(db) == nil {
+		t.Fatal("revision 9 accepted before migration", err)
+	}
+	for range 2 {
+		if err := MigrateManaged(db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var legacy BrowserSession
+	if err := db.Take(&legacy, "token_digest = ?", oldLogin).Error; err != nil || legacy.ManagementID != nil || legacy.UserID != oldUser || legacy.SessionVersion != 7 {
+		t.Fatal("legacy login changed", err)
+	}
+	var fields []string
+	if err := db.Raw("SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='management_login_sessions' ORDER BY ordinal_position").Scan(&fields).Error; err != nil || !reflect.DeepEqual(fields, []string{"id", "user_id", "session_version", "expires_at"}) {
+		t.Fatal("management view fields differ", fields, err)
+	}
+	var loginCount int64
+	if err := db.Raw("SELECT count(*) FROM management_login_sessions").Scan(&loginCount).Error; err != nil || loginCount != 0 {
+		t.Fatal("legacy browser received attestation authority", err)
 	}
 	if CheckManagedRuntimeRole(db) == nil {
 		t.Fatal("migration owner accepted as runtime")
