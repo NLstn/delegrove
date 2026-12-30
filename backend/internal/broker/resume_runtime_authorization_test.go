@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"math/big"
 	"net/http"
@@ -100,6 +101,99 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 			return
 		}
 		bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if r.URL.Path == "/fixture-activation" || r.URL.Path == "/fixture-activation-rollback" {
+			if r.Method != http.MethodPost || r.ContentLength != 0 {
+				w.WriteHeader(400)
+				return
+			}
+			if r.URL.Path == "/fixture-activation-rollback" {
+				qualified, err := b.qualifyInitializedResumeRuntime(r.Context(), keys, proof, bearer)
+				if err != nil {
+					w.WriteHeader(403)
+					return
+				}
+				var proofWritten bool
+				err = b.trustedTx(r.Context(), func(tx *gorm.DB) error {
+					got, err := b.recordInitializedResumeActivationLocked(tx, keys, proof, bearer, qualified)
+					if err != nil {
+						return err
+					}
+					proofWritten = got.ExecutionID == ref.ExecutionID && got.Ordinal == 2 && got.ActivationTag != ""
+					return errors.New("synthetic activation rollback")
+				})
+				if !proofWritten || err == nil {
+					w.WriteHeader(500)
+					return
+				}
+				w.WriteHeader(204)
+				return
+			}
+			got, err := b.recordInitializedResumeActivation(r.Context(), keys, proof, bearer)
+			if err != nil {
+				w.WriteHeader(403)
+				return
+			}
+			if got.ExecutionID != ref.ExecutionID || got.PredecessorExecutionID != expected.intent.PredecessorExecutionID || got.CheckpointID != expected.intent.CheckpointID || got.OriginSequence != expected.intent.EventSequence || got.OriginCommandSequence != expected.intent.CommandSequence || got.GrantGeneration != pin.Generation || got.ActivationTag == "" {
+				w.WriteHeader(500)
+				return
+			}
+			w.WriteHeader(204)
+			return
+		}
+		if r.URL.Path == "/fixture-initialized" {
+			q, err := b.qualifyInitializedResumeRuntime(r.Context(), keys, proof, bearer)
+			if err != nil {
+				w.WriteHeader(403)
+				return
+			}
+			if q.pin != pin || q.modelPin != modelPin || q.binding != expected.binding || q.predecessor.native != expected.predecessor.native {
+				w.WriteHeader(500)
+				return
+			}
+			w.WriteHeader(204)
+			return
+		}
+		if r.URL.Path == "/fixture-history" || r.URL.Path == "/fixture-history-rollback" {
+			var receipt wire.NativeResumeAckReceipt
+			if r.Method != http.MethodPost || wire.DecodeCanonical(http.MaxBytesReader(w, r.Body, 1024), &receipt) != nil {
+				w.WriteHeader(400)
+				return
+			}
+			if r.URL.Path == "/fixture-history-rollback" {
+				qualified, e := b.qualifyResumeRuntime(r.Context(), keys, proof, bearer)
+				if e != nil {
+					w.WriteHeader(403)
+					return
+				}
+				initialized := false
+				e = b.trustedTx(r.Context(), func(tx *gorm.DB) error {
+					got, err := b.initializeResumeHistoryLocked(tx, keys, proof, bearer, qualified, receipt)
+					if err != nil {
+						return err
+					}
+					initialized = got.ExecutionID == ref.ExecutionID && got.OriginSequence == expected.intent.EventSequence
+					return errors.New("synthetic rollback")
+				})
+				if !initialized || e == nil {
+					w.WriteHeader(500)
+					return
+				}
+				w.WriteHeader(204)
+				return
+			}
+			initialized, e := b.initializeResumeHistory(r.Context(), keys, proof, bearer, receipt)
+			if e != nil {
+				w.WriteHeader(403)
+				return
+			}
+			if initialized.ExecutionID != ref.ExecutionID || initialized.PredecessorExecutionID != expected.intent.PredecessorExecutionID || initialized.CheckpointID != expected.intent.CheckpointID || initialized.Ordinal != expected.intent.SegmentOrdinal+1 || initialized.OriginSequence != expected.intent.EventSequence || initialized.OriginCommandSequence != expected.intent.CommandSequence {
+				w.WriteHeader(500)
+				return
+			}
+			w.WriteHeader(204)
+			return
+		}
+
 		if r.URL.Path == "/fixture-reserve" {
 			candidate, reservation, e := b.reserveResumeNativeDelivery(r.Context(), keys, proof, bearer)
 			if e != nil {
@@ -333,6 +427,7 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 	}
 	must(admin.Model(&model.InteractiveResumeDelivery{}).Where("execution_id = ?", ref.ExecutionID).Update("delivery_tag", delivery.DeliveryTag).Error)
 	must(checkDelivery())
+	var ackReceipt wire.NativeResumeAckReceipt
 	if interruptTransfer {
 		must(admin.Model(&model.InteractiveResumeDeliverySent{}).Where("execution_id = ?", ref.ExecutionID).Count(&count).Error)
 		if count != 0 {
@@ -427,6 +522,7 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 		}
 		imported, e := transferClient.AcknowledgeNativeResume(ctx, ack)
 		must(e)
+		ackReceipt = imported
 		var row model.InteractiveResumeImportProof
 		must(admin.Take(&row, "execution_id = ?", ref.ExecutionID).Error)
 		exportSum := sha256.Sum256(reExport)
@@ -503,6 +599,192 @@ func testResumeLiveRuntime(t *testing.T, b *Broker, admin *gorm.DB, worker *work
 		must(admin.Model(table).Where("execution_id = ?", ref.ExecutionID).Count(&n).Error)
 		if n != 0 {
 			t.Fatal("qualification created new activity")
+		}
+	}
+	initializeCall := func(path, token string, receipt wire.NativeResumeAckReceipt, want int) {
+		t.Helper()
+		data, e := json.Marshal(receipt)
+		must(e)
+		req, e := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+path, bytes.NewReader(data))
+		must(e)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		response, e := client.Do(req)
+		must(e)
+		io.Copy(io.Discard, response.Body)
+		response.Body.Close()
+		if response.StatusCode != want {
+			t.Fatalf("private history initialization %d want %d", response.StatusCode, want)
+		}
+	}
+	initializedCall := func(c *http.Client, token string, want int) {
+		t.Helper()
+		req, e := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/fixture-initialized", nil)
+		must(e)
+		req.Header.Set("Authorization", "Bearer "+token)
+		response, e := c.Do(req)
+		must(e)
+		io.Copy(io.Discard, response.Body)
+		response.Body.Close()
+		if response.StatusCode != want {
+			t.Fatalf("initialized resume qualification %d want %d", response.StatusCode, want)
+		}
+	}
+	activationCall := func(c *http.Client, path, token string, want int) {
+		t.Helper()
+		req, e := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+path, nil)
+		must(e)
+		req.Header.Set("Authorization", "Bearer "+token)
+		response, e := c.Do(req)
+		must(e)
+		body, e := io.ReadAll(response.Body)
+		response.Body.Close()
+		must(e)
+		if response.StatusCode != want || len(body) != 0 {
+			t.Fatalf("private resume activation %d want %d", response.StatusCode, want)
+		}
+	}
+	activationCall(client, "/fixture-activation", secret.InteractiveBearer, 403)
+	initializedCall(client, secret.InteractiveBearer, 403)
+	if interruptTransfer {
+		var n int64
+		must(admin.Model(&model.InteractiveResumeActivationProof{}).Where("execution_id = ?", ref.ExecutionID).Count(&n).Error)
+		if n != 0 {
+			t.Fatal("interrupted transfer has activation proof")
+		}
+		initializeCall("/fixture-history", secret.InteractiveBearer, wire.NativeResumeAckReceipt{DeliveryID: delivery.DeliveryID, ImportTag: strings.Repeat("a", 64), ImportedMillis: now.UnixMilli()}, 403)
+		return
+	}
+	var oldCursor model.InteractiveCursor
+	must(admin.Take(&oldCursor, "execution_id = ?", expected.intent.PredecessorExecutionID).Error)
+	forgedReceipt := ackReceipt
+	forgedReceipt.ImportTag = strings.Repeat("0", 64)
+	initializeCall("/fixture-history", secret.InteractiveBearer, forgedReceipt, 403)
+	initializeCall("/fixture-history", secret.LocalCapability, ackReceipt, 403)
+	f.mode.Store("revoked")
+	initializeCall("/fixture-history", secret.InteractiveBearer, ackReceipt, 403)
+	f.mode.Store("")
+	initializeCall("/fixture-history-rollback", secret.InteractiveBearer, ackReceipt, 204)
+	for _, table := range []any{&model.InteractiveCursor{}, &model.InteractiveNativeSession{}} {
+		var n int64
+		must(admin.Model(table).Where("execution_id = ?", ref.ExecutionID).Count(&n).Error)
+		if n != 0 {
+			t.Fatal("rollback left partial initialization")
+		}
+	}
+	initializeCall("/fixture-history", secret.InteractiveBearer, ackReceipt, 204)
+	activationCall(client, "/fixture-activation", secret.LocalCapability, 403)
+	activationCall(inferenceClient(t, srv, wrongLeaf), "/fixture-activation", secret.InteractiveBearer, 403)
+	f.mode.Store("revoked")
+	activationCall(client, "/fixture-activation", secret.InteractiveBearer, 403)
+	f.mode.Store("")
+	activationCall(client, "/fixture-activation-rollback", secret.InteractiveBearer, 204)
+	var activatedCount int64
+	must(admin.Model(&model.InteractiveResumeActivationProof{}).Where("execution_id = ?", ref.ExecutionID).Count(&activatedCount).Error)
+	if activatedCount != 0 {
+		t.Fatal("rollback retained activation proof")
+	}
+	activationCall(client, "/fixture-activation", secret.InteractiveBearer, 204)
+	activationCall(client, "/fixture-activation", secret.InteractiveBearer, 403)
+	var activation model.InteractiveResumeActivationProof
+	must(admin.Take(&activation, "execution_id = ?", ref.ExecutionID).Error)
+	checkActivation := func() error {
+		return b.trustedTx(ctx, func(tx *gorm.DB) error {
+			got, e := keys.native.CheckNativeResumeActivationProofInTransaction(tx, pin, modelPin)
+			if e != nil || got != activation {
+				return ErrDenied
+			}
+			return nil
+		})
+	}
+	must(checkActivation())
+	if activation.ImportTag != ackReceipt.ImportTag || activation.ActivatedMillis < ackReceipt.ImportedMillis || activation.KeyID == "" || activation.InitialNativeTag == "" {
+		t.Fatal("activation did not bind verified import and initial native state")
+	}
+	must(admin.Model(&model.InteractiveResumeActivationProof{}).Where("execution_id = ?", ref.ExecutionID).Update("activation_tag", strings.Repeat("0", 64)).Error)
+	if checkActivation() == nil {
+		t.Fatal("forged activation accepted")
+	}
+	must(admin.Model(&model.InteractiveResumeActivationProof{}).Where("execution_id = ?", ref.ExecutionID).Update("activation_tag", activation.ActivationTag).Error)
+	must(checkActivation())
+	if e = b.db.Exec("UPDATE interactive_resume_activation_proofs SET activation_tag='' WHERE FALSE").Error; e == nil {
+		t.Fatal("control can update immutable activation")
+	}
+	if e = b.db.Exec("DELETE FROM interactive_resume_activation_proofs WHERE FALSE").Error; e == nil {
+		t.Fatal("control can delete immutable activation")
+	}
+	initializedCall(client, secret.InteractiveBearer, 204)
+	initializedCall(client, secret.LocalCapability, 403)
+	f.mode.Store("revoked")
+	initializedCall(client, secret.InteractiveBearer, 403)
+	f.mode.Store("")
+	initializeCall("/fixture-history", secret.InteractiveBearer, ackReceipt, 403)
+	var newCursor, preserved model.InteractiveCursor
+	must(admin.Take(&newCursor, "execution_id = ?", ref.ExecutionID).Error)
+	must(admin.Take(&preserved, "execution_id = ?", expected.intent.PredecessorExecutionID).Error)
+	if newCursor.Ordinal != 2 || newCursor.OriginSequence != oldCursor.LastSequence || newCursor.ReplayFloor != oldCursor.LastSequence || newCursor.LastSequence != oldCursor.LastSequence || newCursor.OriginCommandSequence != oldCursor.LastCommandSequence || newCursor.LastCommandSequence != oldCursor.LastCommandSequence || preserved.LastSequence != oldCursor.LastSequence || preserved.LastCommandSequence != oldCursor.LastCommandSequence || preserved.ReplayFloor != oldCursor.ReplayFloor {
+		t.Fatal("initialization altered prior history or reset watermark")
+	}
+	var sent model.InteractiveResumeDeliverySent
+	var imported model.InteractiveResumeImportProof
+	must(admin.Take(&sent, "execution_id = ?", ref.ExecutionID).Error)
+	must(admin.Take(&imported, "execution_id = ?", ref.ExecutionID).Error)
+	inspect := func() error {
+		return b.trustedTx(ctx, func(tx *gorm.DB) error {
+			init, e := keys.native.InspectNativeResumeInitializationInTransaction(tx, delivery, sent, imported, pin, modelPin)
+			if e != nil {
+				return e
+			}
+			if init.ExecutionID != ref.ExecutionID || init.Ordinal != 2 || init.ImportTag != ackReceipt.ImportTag {
+				return ErrDenied
+			}
+			return nil
+		})
+	}
+	must(inspect())
+	must(admin.Model(&model.InteractiveCursor{}).Where("execution_id = ?", ref.ExecutionID).Update("checkpoint_id", uuid.New()).Error)
+	if inspect() == nil {
+		t.Fatal("tampered immutable segment lineage accepted")
+	}
+	initializedCall(client, secret.InteractiveBearer, 403)
+	must(admin.Model(&model.InteractiveCursor{}).Where("execution_id = ?", ref.ExecutionID).Update("checkpoint_id", expected.intent.CheckpointID).Error)
+	must(inspect())
+	must(admin.Model(&model.InteractiveResumeImportProof{}).Where("execution_id = ?", ref.ExecutionID).Update("import_tag", strings.Repeat("0", 64)).Error)
+	initializedCall(client, secret.InteractiveBearer, 403)
+	must(admin.Model(&model.InteractiveResumeImportProof{}).Where("execution_id = ?", ref.ExecutionID).Update("import_tag", imported.ImportTag).Error)
+	var oldNative model.InteractiveNativeCheckpoint
+	must(admin.Take(&oldNative, "execution_id = ?", expected.intent.PredecessorExecutionID).Error)
+	changed := append([]byte(nil), oldNative.Ciphertext...)
+	changed[0] ^= 1
+	must(admin.Model(&model.InteractiveNativeCheckpoint{}).Where("execution_id = ?", expected.intent.PredecessorExecutionID).Update("ciphertext", changed).Error)
+	initializedCall(client, secret.InteractiveBearer, 403)
+	must(admin.Model(&model.InteractiveNativeCheckpoint{}).Where("execution_id = ?", expected.intent.PredecessorExecutionID).Update("ciphertext", oldNative.Ciphertext).Error)
+	initializedCall(client, secret.InteractiveBearer, 204)
+	call(client, secret.InteractiveBearer, 403)
+	// The existing ordinary journal still deliberately rejects mixed
+	// history and must not replay the initial prompt on the new execution.
+	journal, e := interactive.NewJournal(b.db, keys.native)
+	must(e)
+	scope := interactive.Scope(pin.Binding.Scope)
+	if _, e = journal.AdmitInitialMessage(ctx, func(*gorm.DB) (interactive.Scope, string, error) { return scope, "must not replay initial prompt", nil }); e == nil {
+		t.Fatal("ordinary initial prompt replay admitted")
+	}
+	for _, sc := range []interactive.Scope{scope, expected.predecessor.native.Scope.Scope} {
+		page, e := journal.Replay(ctx, sc, 0, func(*gorm.DB, model.Scope, uuid.UUID) error { return nil })
+		if e == nil || len(page.Items) != 0 {
+			t.Fatal("ordinary mixed replay exposed history")
+		}
+	}
+	if v, e := journal.NativeSession(ctx, func(*gorm.DB) (interactive.NativeScope, error) {
+		return interactive.NativeScope{Scope: scope, Generation: pin.Generation}, nil
+	}); e == nil || v != nil {
+		t.Fatal("ordinary native binding exposed initialized history")
+	}
+	for _, table := range []any{&model.InteractiveCommand{}, &model.InteractiveEvent{}, &model.InteractivePermission{}, &model.InferenceAttempt{}} {
+		var n int64
+		must(admin.Model(table).Where("execution_id = ?", ref.ExecutionID).Count(&n).Error)
+		if n != 0 {
+			t.Fatal("initialization admitted activity")
 		}
 	}
 }

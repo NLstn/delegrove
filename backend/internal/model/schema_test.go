@@ -737,6 +737,35 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	if e := db.Raw("SELECT has_any_column_privilege(?, 'interactive_resume_import_proofs', 'SELECT,INSERT,UPDATE,REFERENCES')", reader).Scan(&publicImport).Error; e != nil || publicImport {
 		t.Fatal("import proof exposed through PUBLIC", e)
 	}
+	// Revision 25 -> 26 preserves the verified import proof, but cannot
+	// manufacture positive initialized activation evidence.
+	importProof := InteractiveResumeImportProof{ExecutionID: spent.ExecutionID, SessionID: spent.SessionID, OwnerID: spent.OwnerID, TeamID: spent.TeamID, Fence: spent.Fence, GrantGeneration: spent.GrantGeneration, CheckpointID: spent.CheckpointID, DeliveryID: spent.DeliveryID, DeliveryTag: spent.DeliveryTag, SentTag: witness.SentTag, HeaderSHA256: witness.HeaderSHA256, NativeContentTag: spent.NativeContentTag, ReExportSHA256: strings.Repeat("3", 64), ReExportBytes: 42, ImportedMillis: witness.SentMillis, KeyID: "fixture", ImportTag: strings.Repeat("4", 64)}
+	if e := db.Create(&importProof).Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("DROP TABLE interactive_resume_activation_proofs").Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=25 WHERE id=1").Error; e != nil || RequireManagedSchema(db) == nil {
+		t.Fatal("old schema accepted without activation proof", e)
+	}
+	for range 2 {
+		if e := MigrateManaged(db); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var preservedImport InteractiveResumeImportProof
+	if e := db.Take(&preservedImport, "execution_id = ?", spent.ExecutionID).Error; e != nil || preservedImport != importProof {
+		t.Fatal("import proof changed during migration", e)
+	}
+	var activations int64
+	if e := db.Model(&InteractiveResumeActivationProof{}).Count(&activations).Error; e != nil || activations != 0 {
+		t.Fatal("migration manufactured activation proof", e)
+	}
+	var publicActivation bool
+	if e := db.Raw("SELECT has_any_column_privilege(?, 'interactive_resume_activation_proofs', 'SELECT,INSERT,UPDATE,REFERENCES')", reader).Scan(&publicActivation).Error; e != nil || publicActivation {
+		t.Fatal("activation proof exposed through PUBLIC", e)
+	}
 	if CheckManagedRuntimeRole(db) == nil {
 		t.Fatal("migration owner accepted as runtime")
 	}

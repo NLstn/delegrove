@@ -26,6 +26,9 @@ func (b *Broker) resumeRuntimeLocked(tx *gorm.DB, keys *resumeStageKeys, proof i
 	return b.resumeRuntimeWithExportLocked(tx, keys, proof, bearer, sourceToken, nil, nil)
 }
 func (b *Broker) resumeRuntimeWithExportLocked(tx *gorm.DB, keys *resumeStageKeys, proof interactiveWorkloadProof, bearer, sourceToken string, visit interactive.RetainedNativeExportVisitor, imported []byte) (resumeRuntimeQualification, error) {
+	return b.resumeRuntimeModeLocked(tx, keys, proof, bearer, sourceToken, visit, imported, false)
+}
+func (b *Broker) resumeRuntimeModeLocked(tx *gorm.DB, keys *resumeStageKeys, proof interactiveWorkloadProof, bearer, sourceToken string, visit interactive.RetainedNativeExportVisitor, imported []byte, initialized bool) (resumeRuntimeQualification, error) {
 
 	var zero resumeRuntimeQualification
 	if b == nil || keys == nil || keys.runtime == nil || proof.executionID == uuid.Nil || proof.podID == uuid.Nil {
@@ -48,7 +51,7 @@ func (b *Broker) resumeRuntimeWithExportLocked(tx *gorm.DB, keys *resumeStageKey
 		return zero, ErrDenied
 	}
 	defer checked.Clear()
-	q, e := b.qualifyResumePredecessorWithRuntimeLocked(tx, dest.source, keys, sourceToken, &checked, visit, imported)
+	q, e := b.qualifyResumePredecessorWithRuntimeLocked(tx, dest.source, keys, sourceToken, &checked, visit, imported, initialized)
 	if e != nil || q.destination.resume != dest.source.resume || q.predecessor.partial.Base != dest.base || q.intent != dest.intent {
 		return zero, ErrDenied
 	}
@@ -63,16 +66,31 @@ func (b *Broker) qualifyResumeRuntime(ctx context.Context, keys *resumeStageKeys
 	return b.withQualifiedResumeRuntime(ctx, keys, proof, bearer, nil)
 }
 func (b *Broker) withQualifiedResumeRuntime(ctx context.Context, keys *resumeStageKeys, proof interactiveWorkloadProof, bearer string, perform func(resumeRuntimeQualification, string) error) (resumeRuntimeQualification, error) {
+	return b.withResumeRuntimeMode(ctx, keys, proof, bearer, perform, false)
+}
+
+// An initialized qualification is distinct from a pre-import result.
+// It confers no ordinary journal, model or runtime admission authority.
+type initializedResumeQualification struct{ resumeRuntimeQualification }
+
+func (b *Broker) qualifyInitializedResumeRuntime(ctx context.Context, keys *resumeStageKeys, proof interactiveWorkloadProof, bearer string) (initializedResumeQualification, error) {
+	q, e := b.withResumeRuntimeMode(ctx, keys, proof, bearer, nil, true)
+	if e != nil {
+		return initializedResumeQualification{}, e
+	}
+	return initializedResumeQualification{q}, nil
+}
+func (b *Broker) withResumeRuntimeMode(ctx context.Context, keys *resumeStageKeys, proof interactiveWorkloadProof, bearer string, perform func(resumeRuntimeQualification, string) error, initialized bool) (resumeRuntimeQualification, error) {
 
 	var zero resumeRuntimeQualification
-	if b == nil {
+	if b == nil || (initialized && perform != nil) {
 		return zero, ErrDenied
 	}
 	check := func(ctx context.Context, token string) (resumeRuntimeQualification, error) {
 		var out resumeRuntimeQualification
 		e := b.trustedTx(ctx, func(tx *gorm.DB) error {
 			var err error
-			out, err = b.resumeRuntimeLocked(tx, keys, proof, bearer, token)
+			out, err = b.resumeRuntimeModeLocked(tx, keys, proof, bearer, token, nil, nil, initialized)
 			return err
 		})
 		return out, e
