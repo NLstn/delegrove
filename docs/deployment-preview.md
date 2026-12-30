@@ -106,6 +106,11 @@ Keep the preview service private and do not add a public LoadBalancer.
    Schema revision 6 adds a reserved immutable interactive mode pin and
    a separate private runtime grant. Legacy one-shot input/Pod encodings
    remain unchanged; no normal admission or interactive dispatch is enabled.
+   Schema revision 10 adds a nullable independent browser login identifier
+   and a restricted read-only management-login view. Existing sign-ins
+   continue to work for ordinary API operations; only a newly authenticated
+   browser can obtain a private management attestation. No public owner route
+   or shared dispatch is enabled by the migration.
    Schema revision 9 adds private explicit finish evidence and a restricted
    control-written workspace proof. No historical run receives a finish
    proof; one-shot runs retain the existing terminal semantics.
@@ -122,7 +127,8 @@ Keep the preview service private and do not add a public LoadBalancer.
    grant marker-table `schema_revisions` SELECT **only** (revoke all write
    grants). Revoke **all** privileges on `interactive_cursors`,
    `interactive_events`, `interactive_commands`, `interactive_permissions`
-   `interactive_runtime_grants` and `interactive_native_sessions` from the API role (including
+   `interactive_runtime_grants`, `interactive_native_sessions`, `interactive_finishes`,
+   `interactive_finish_proofs` and `management_login_sessions` from the API role (including
    inherited or column grants). The API refuses to start if any of those
    tables is accessible. Do not grant CREATE on the database/schema or role
    memberships.
