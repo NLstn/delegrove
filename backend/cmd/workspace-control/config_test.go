@@ -281,6 +281,39 @@ func TestControlExplicitInteractiveConfiguration(t *testing.T) {
 			t.Fatal("unsafe reserved startup")
 		}
 	}
+	_, _, managementCA := fixtureCA(t)
+	management := ownerManagementConfig{
+		Listener:     fixtureServer(t, dir, "owner-management", "127.0.0.1:19445", "https://127.0.0.1:19445", "127.0.0.1"),
+		ClientCAFile: put(t, filepath.Join(dir, "management-client-ca"), managementCA, 0600),
+	}
+	configured := c
+	configured.OwnerManagement = &management
+	ms, e := configured.load()
+	must(t, e)
+	defer ms.clearKeys()
+	if ms.ownerManagementCA == nil || len(ms.ownerManagementTLS.Certificate) == 0 {
+		t.Fatal("management TLS files not loaded")
+	}
+	ordinary := fixtureConfig(t)
+	ordinary.OwnerManagement = &management
+	if ordinary.validate() == nil {
+		t.Fatal("ordinary one-shot configuration accepted management listener")
+	}
+	for _, bad := range []func(*ownerManagementConfig){
+		func(x *ownerManagementConfig) { x.Listener.Address = c.Inference.Address },
+		func(x *ownerManagementConfig) { x.Listener.Origin = c.Transfer.Origin },
+		func(x *ownerManagementConfig) { x.ClientCAFile = c.InteractiveCAFile },
+		func(x *ownerManagementConfig) { x.Listener.Address = "0.0.0.0:19445" },
+	} {
+		m := management
+		bad(&m)
+		changed := c
+		changed.OwnerManagement = &m
+		if loaded, e := changed.load(); e == nil {
+			loaded.clearKeys()
+			t.Fatal("unsafe management listener accepted")
+		}
+	}
 	// A different path cannot conceal identical result/runtime root bytes.
 	result, e := os.ReadFile(c.ResultKeyringFile)
 	must(t, e)
