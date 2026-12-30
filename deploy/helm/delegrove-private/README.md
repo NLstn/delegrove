@@ -225,3 +225,23 @@ ordinary input. The private control collector independently verifies the
 exact stopped grant and finish evidence and rejects files containing its
 retained runtime secrets. Browser owner authorization and the live
 installed interactive Pod qualification remain separate prerequisites.
+
+### Optional private owner management listener
+
+For the isolated interactive-v1 installation only, set
+`ownerManagement.enabled=true`, reserve a distinct private IPv4
+`ownerManagement.serviceIP`, and name the exact trusted OIDC API deployment
+using `ownerManagement.apiNamespace` and `ownerManagement.apiRelease`.
+This creates a separate ClusterIP Service on TCP 9445. Ingress matches both
+that namespace and API pod labels, not runner, gateway or worker identities.
+The control bundle must explicitly include the `OwnerManagement` listener
+with initial address `127.0.0.1:9445`, origin equal to the new Service IP,
+its separate server certificate/key/CA and the separate management client
+CA. The package init checks the exact origin and rewrites only the bind
+address to the private Pod IP. Missing or unexpected settings fail closed.
+Grant the designated control DB role the optional
+`scripts/workspace-management-login-grants.sql` projection before startup.
+Do not place the API's management client private key in the control bundle.
+The default chart has no such service or listener. This does not enable
+public shared task assignment. Verify actual CNI ingress and API egress
+before using the optional endpoint.
