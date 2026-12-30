@@ -80,7 +80,7 @@ func TestManagedPreviewServerProcess(t *testing.T) {
 	must("GRANT USAGE ON SCHEMA " + schema + " TO " + runtime)
 	must("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA " + schema + " TO " + runtime)
 	must("REVOKE INSERT,UPDATE,DELETE ON " + schema + ".schema_revisions FROM " + runtime)
-	must("REVOKE ALL ON " + schema + ".interactive_cursors, " + schema + ".interactive_events, " + schema + ".interactive_commands, " + schema + ".interactive_permissions, " + schema + ".interactive_runtime_grants, " + schema + ".interactive_native_sessions, " + schema + ".interactive_finishes, " + schema + ".interactive_finish_proofs FROM " + runtime)
+	must("REVOKE ALL ON " + schema + ".management_login_sessions, " + schema + ".interactive_cursors, " + schema + ".interactive_events, " + schema + ".interactive_commands, " + schema + ".interactive_permissions, " + schema + ".interactive_runtime_grants, " + schema + ".interactive_native_sessions, " + schema + ".interactive_finishes, " + schema + ".interactive_finish_proofs FROM " + runtime)
 	if command([]string{"DATABASE_URL=" + roleURL(runtime)}, "migrate").Run() == nil {
 		t.Fatal("API role could migrate")
 	}
