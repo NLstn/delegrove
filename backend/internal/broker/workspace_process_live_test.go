@@ -591,7 +591,7 @@ func observeHeldLiveCase(t *testing.T, ctx context.Context, admin *kubernetes.Cl
 	return bridgeID, lease
 }
 
-func verifyRevokedLiveCase(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, node string, f *githubBrokerFixture, results *artifact.ResultStore, first, second, revoked liveTeamCase, hold *heldInferenceFixture, done <-chan error, joined *bool, logText func() string) []string {
+func verifyRevokedLiveCase(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, policy kube.Policy, node string, f *githubBrokerFixture, results *artifact.ResultStore, first, second, revoked liveTeamCase, hold *heldInferenceFixture, done <-chan error, joined *bool, logText func() string, unrelated ...model.Scope) []string {
 	t.Helper()
 	r := revoked.Ref
 	bridgeID, lease := observeHeldLiveCase(t, ctx, admin, policy, f, revoked, hold, done, joined, logText)
@@ -601,8 +601,18 @@ func verifyRevokedLiveCase(t *testing.T, ctx context.Context, admin *kubernetes.
 	// Exercise the real restricted worker and TLS broker after an unrelated
 	// authorization mutation. Require a later heartbeat and a still-open
 	// provider stream before the actual membership revocation.
-	combinedMust(t, accessStore.SetManualRole(ctx, operator.ID, second.Scope.Team, second.Scope.Owner, model.TeamAdmin))
-	combinedMust(t, accessStore.SetManualRole(ctx, operator.ID, second.Scope.Team, second.Scope.Owner, model.TeamAdmin))
+	other := second.Scope
+	if len(unrelated) > 1 {
+		t.Fatal("unexpected unrelated mutation scope")
+	}
+	if len(unrelated) == 1 {
+		other = unrelated[0]
+	}
+	if other == revoked.Scope {
+		t.Fatal("unrelated mutation shares revoked scope")
+	}
+	combinedMust(t, accessStore.SetManualRole(ctx, operator.ID, other.Team, other.Owner, model.TeamAdmin))
+	combinedMust(t, accessStore.SetManualRole(ctx, operator.ID, other.Team, other.Owner, model.TeamAdmin))
 	previousExpiry := lease.ExpiresAt
 	waitHeartbeat := time.Now().Add(12 * time.Second)
 	for {
