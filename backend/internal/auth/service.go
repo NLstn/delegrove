@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/access"
 	"github.com/nlstn/delegrove/backend/internal/model"
 	"golang.org/x/oauth2"
@@ -230,18 +231,39 @@ func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if err := db.Where("expires_at <= ?", time.Now()).Delete(&model.BrowserSession{}).Error; err != nil {
-		fail(w, r, "prune browser sessions")
+	sessionToken := rand.Text()
+	managementID, err := uuid.NewRandom()
+	if err != nil {
+		fail(w, r, "create browser login identity")
 		return
 	}
-	sessionToken := rand.Text()
 	session := model.BrowserSession{
 		TokenDigest:    digest(sessionToken),
+		ManagementID:   &managementID,
 		UserID:         user.ID,
 		SessionVersion: user.SessionVersion,
 		ExpiresAt:      time.Now().Add(sessionTTL),
 	}
 	if err := db.Transaction(func(tx *gorm.DB) error {
+		// Serialize login replacement with private management admission and
+		// account suspension. No provider or network operation under the lock.
+		if err := model.LockAccessPolicy(tx); err != nil {
+			return err
+		}
+		var current model.User
+		if err := tx.Select("id", "session_version", "access_reset_at").Take(&current, "id = ? AND issuer = ? AND session_version = ? AND suspended = ?", user.ID, s.issuer, user.SessionVersion, false).Error; err != nil {
+			return err
+		}
+		if current.AccessResetAt != nil && !attempt.CreatedAt.After(*current.AccessResetAt) {
+			return errAccessDenied
+		}
+		prune := tx.Where("expires_at <= ?", time.Now())
+		if tx.Dialector.Name() == "postgres" {
+			prune = tx.Where("expires_at <= clock_timestamp()")
+		}
+		if err := prune.Delete(&model.BrowserSession{}).Error; err != nil {
+			return err
+		}
 		if err := deleteSession(tx, r); err != nil {
 			return err
 		}
@@ -286,19 +308,24 @@ func (s *Service) account(db *gorm.DB, subject string, claims identityClaims) (m
 }
 
 func (s *Service) currentUser(r *http.Request) (model.User, error) {
+	user, _, err := s.currentLogin(r)
+	return user, err
+}
+
+func (s *Service) currentLogin(r *http.Request) (model.User, model.BrowserSession, error) {
 	cookie, err := r.Cookie(sessionCookie)
 	if err != nil {
-		return model.User{}, gorm.ErrRecordNotFound
+		return model.User{}, model.BrowserSession{}, gorm.ErrRecordNotFound
 	}
 	db := s.db.WithContext(r.Context())
 	var session model.BrowserSession
 	if err := db.Where("token_digest = ? AND expires_at > ?", digest(cookie.Value), time.Now()).Take(&session).Error; err != nil {
-		return model.User{}, err
+		return model.User{}, model.BrowserSession{}, err
 	}
 	var user model.User
 	err = db.Where("id = ? AND issuer = ? AND session_version = ? AND suspended = ?",
 		session.UserID, s.issuer, session.SessionVersion, false).Take(&user).Error
-	return user, err
+	return user, session, err
 }
 
 func (s *Service) status(w http.ResponseWriter, r *http.Request) {
@@ -325,6 +352,11 @@ func (s *Service) status(w http.ResponseWriter, r *http.Request) {
 func (s *Service) logout(w http.ResponseWriter, r *http.Request) {
 	db := s.db.WithContext(r.Context())
 	if err := db.Transaction(func(tx *gorm.DB) error {
+		// A logout that commits before the private journal admission must
+		// invalidate the attested login inside that admission transaction.
+		if err := model.LockAccessPolicy(tx); err != nil {
+			return err
+		}
 		if err := deleteSession(tx, r); err != nil {
 			return err
 		}
