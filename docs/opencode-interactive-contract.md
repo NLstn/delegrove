@@ -189,3 +189,107 @@ The original one-shot qualification remains a separate job. These
 fixtures require a successful hosted execution before claiming installed
 interactive qualification; local builds and admission checks alone are
 not that evidence. No production dispatch or real credentials are enabled.
+
+### Owner authorization boundary (private building block)
+
+Owner actions and retained replay have distinct authorization paths from
+the workload's bearer. A trusted current owner proof must be checked
+inside each transaction. The live path reconstructs the scoped active
+runtime and positively observed credential projection, and checks the
+original immutable grant without impersonating the workload. Follow-ups
+require that the reserved initial submission was positively acknowledged;
+they cannot insert an earlier or replacement initial prompt. Both paths
+authorize the exact original repository/commit/tree through the current
+approved source connection. Retained replay checks the original grant,
+workspace and activated phase, current access epoch and frozen
+environment, and rejects mixed-execution journal history. It can operate
+after the runtime and its credentials are gone; it does not mint or recover
+a runtime credential. Every bounded page is authorized ahead of the
+transaction and again before delivering content. Source or owner
+revocation withholds the page rather than delivering stale authorization.
+
+The trusted owner callback used in tests is **not** a browser/management
+authenticator. A separate management mTLS ingress, per-request current
+OIDC login attestation with logout invalidation, and public API/UI adapter
+must be qualified before exposing these operations. The management API
+must not obtain journal tables, workload capabilities, runtime-signing
+keys or upstream provider secrets. The private control must not receive
+browser cookies, their token digests, or general login table access.
+
+Private owner operations now enumerate only bounded unexpired, undecided
+read projections for the live execution, expose no native identifier,
+support exactly once/reject, and return scoped command and finish status.
+The local pinned process fixture uses these guarded operations for the
+actual read approval, follow-up, replay and explicit finish; its identity
+proof and readiness polling are synthetic. No public UI or management
+listener is enabled by this fixture.
+
+
+The managed login boundary uses a separate random UUID for each newly
+authenticated browser login. It is not a bearer token, not public UI data
+and not derived from the session cookie. The optional private management
+control grant reads only the four-column management-login view; it must
+not read the cookie digest table or write the projection. Every management
+owner check must validate the current account, session version, membership
+and login expiry under the same access-policy lock as journal admission.
+OIDC logout and callback replacement take that lock. Legacy cookies retain
+ordinary API access but require a new sign-in for private management.
+
+A separate fixed-purpose mTLS protocol now signs each operation with the
+current independent login identifier, effective owner/team, exact
+session/execution/fence, installation, path, body digest, certificate
+digest, random nonce and short expiry. The control checks the actual
+direct management issuer and the signed body before any provider I/O.
+Inside each journal transaction the login view, account, membership,
+installation pin and database clock are checked again. The local pinned
+native test exercised the actual private mTLS client and handler, owner
+read approval, follow-up, explicit finish, retained replay and logout
+during replay delivery. The browser-facing adapter separately verifies
+an actual synthetic OIDC cookie and effective team and resolves the
+immutable workspace target without giving the browser a fence or raw
+credential. It rechecks the login and target before returning content.
+These components do not by themselves install or activate an endpoint.
+
+For the explicitly reviewed disposable manual-process configuration,
+`workspace-control` can add a fourth `OwnerManagement` listener only in
+interactive-v1 mode. It requires its own client CA, server certificate,
+private address and distinct non-runner port, plus the optional projection
+grant. The API can opt in with `OWNER_MANAGEMENT_CONFIRM_DISPOSABLE=1`,
+`OWNER_MANAGEMENT_ORIGIN`, `OWNER_MANAGEMENT_BINDING`,
+`OWNER_MANAGEMENT_CLIENT_CERT_FILE`, `OWNER_MANAGEMENT_CLIENT_KEY_FILE`
+and `OWNER_MANAGEMENT_SERVER_CA_FILE` in externally managed OIDC mode.
+The client certificate file contains the direct management leaf and issuer
+chain; the private key is protected and server roots cannot reuse the
+client authority. Shared task admission still accepts demo only.
+The compiled API fixture tested default route absence, opt-in OIDC cookies
+and exact signed management scopes over mTLS with a synthetic private
+response, foreign/anonymous access and logout. The private Helm chart now has an explicit interactive-only optional fourth
+Service, pinned private IP and exact API namespace/release/component ingress.
+The controller bundle must include only the reviewed new server files and
+management client CA; the package init fails closed on a mismatch. The API
+chart mount and full installed OIDC-to-native qualification are separate.
+
+The synthetic preview chart's optional `ownerManagement` values mount the
+API-only client certificate chain, protected private key and distinct
+server CA through a memory-backed init projection. Its fixed private
+management Service IP and binding are operator values, not browser input.
+Only the API Pod receives this projection; migration and demo worker do
+not. API egress matches the exact private-control namespace, release and
+component on TCP 9445. Default mode still exposes no management route or
+credentials and shared admission remains synthetic demo. Actual CNI and
+installed interactive end-to-end qualification are separate hosted gates.
+
+The separate disposable installed interactive CI fixture now exercises
+owner commands through the actual chart-installed OIDC API and private
+management mTLS Service, not a synthetic journal owner callback. Its two
+independent synthetic browser accounts approve a read, send one follow-up,
+request Finish, and retrieve exact retained replay/status. It checks
+foreign-account denials, provider source revocation and restoration, an
+unrelated scope mutation followed by real active membership revocation,
+and actual browser logout during retained delivery. It also checks the
+installed worker can reach the original controller port but not the new
+management port. Positive owner control access witnesses the API CNI
+route. The one-shot installed qualification remains unchanged. This test
+requires actual hosted Kubernetes execution; local chart rendering and
+the separately qualified native/compiled API fixtures are not a claim
+that the installed management end-to-end job has passed.
