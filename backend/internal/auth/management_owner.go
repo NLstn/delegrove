@@ -23,10 +23,15 @@ import (
 // exposes no raw workload/native or broker operations, accepts no caller
 // identity/fence/installation, and never reads the private journal tables.
 func (s *Service) InteractiveOwnerHandler(binding string, client *mw.Client) (http.Handler, error) {
-	if s == nil || client == nil || !model.ValidExecutionBinding(binding) {
+	return s.interactiveOwnerHandler(binding, client, newOwnerStreamGate(ownerStreamPoll, ownerStreamLifetime))
+}
+
+func (s *Service) interactiveOwnerHandler(binding string, client *mw.Client, stream *ownerStreamGate) (http.Handler, error) {
+	if s == nil || client == nil || stream == nil || !model.ValidExecutionBinding(binding) {
 		return nil, mw.ErrInvalid
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /interactive/sessions/{session}/executions/{execution}/stream", func(w http.ResponseWriter, r *http.Request) { s.managementStream(w, r, binding, client, stream) })
 	for _, rule := range []struct{ pattern, path string }{
 		{"GET /interactive/sessions/{session}/executions/{execution}/replay", mw.ReplayPath},
 		{"POST /interactive/sessions/{session}/executions/{execution}/messages", mw.MessagePath},
@@ -41,7 +46,78 @@ func (s *Service) InteractiveOwnerHandler(binding string, client *mw.Client) (ht
 			s.handleManagementOwner(w, r, binding, client, rule.path)
 		})
 	}
+	mux.HandleFunc("GET /interactive/sessions/{session}/availability", func(w http.ResponseWriter, r *http.Request) { s.managementAvailability(w, r, binding) })
+
 	return s.Tasks(mux), nil
+}
+
+// Availability is a local, inexpensive routing discovery only. It never
+// reads a journal, calls a source provider, or grants access to output.
+func (s *Service) managementAvailability(w http.ResponseWriter, r *http.Request, binding string) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.URL.RawPath != "" || r.URL.RawQuery != "" || r.URL.ForceQuery || r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+		browserManagementFailure(w, mw.ErrInvalid)
+		return
+	}
+	id, e := parseCanonicalID(r.PathValue("session"))
+	o, ok := model.RequestScope(r.Context())
+	if e != nil || !ok || !o.Valid() || o.Local() {
+		browserManagementFailure(w, interactive.ErrDenied)
+		return
+	}
+	type availability struct {
+		Available   bool       `json:"available"`
+		ExecutionID *uuid.UUID `json:"executionId,omitempty"`
+	}
+	var out availability
+	e = s.db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		if e := o.CheckMembership(tx, true); e != nil {
+			return interactive.ErrDenied
+		}
+		var session model.Session
+		if e := o.Rows(tx).Select("id", "owner_id", "team_id", "execution_adapter", "execution_binding", "runner_mode").Take(&session, "id = ?", id).Error; e != nil {
+			return interactive.ErrDenied
+		}
+		if session.ExecutionAdapter != model.WorkspaceAdapter || session.ExecutionBinding != binding || session.RunnerMode != "shared" {
+			return nil
+		}
+		// Choose only the latest scoped execution. Never fall back to an
+		// older retained workspace when a new execution exists.
+		var ex model.Execution
+		e := o.Rows(tx).Select("id", "session_id", "owner_id", "team_id").Where("session_id = ?", id).Order("created_at desc, id desc").Take(&ex).Error
+		if errors.Is(e, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if e != nil {
+			return interactive.ErrUnavailable
+		}
+		var row model.ExecutionWorkspace
+		e = o.Rows(tx).Select("execution_id", "session_id", "owner_id", "team_id", "binding", "launch_fence", "agent_run_mode").Take(&row, "execution_id = ? AND session_id = ?", ex.ID, id).Error
+		if errors.Is(e, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if e != nil {
+			return interactive.ErrUnavailable
+		}
+		if row.Binding != binding || row.LaunchFence < 1 || row.AgentRunMode != env.WorkspaceInteractiveV1 {
+			return nil
+		}
+		out = availability{Available: true, ExecutionID: &ex.ID}
+		return nil
+	})
+	if e != nil {
+		browserManagementFailure(w, e)
+		return
+	}
+	if out.Available {
+		if _, e := s.CurrentManagementLogin(r); e != nil {
+			browserManagementFailure(w, model.ErrManagementLogin)
+			return
+		}
+	}
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 func parseCanonicalID(v string) (uuid.UUID, error) {
