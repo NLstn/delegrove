@@ -27,6 +27,17 @@ spec:
       podSelector:
         matchLabels: {delegrove.io/sandbox-route: broker}
     ports: [{port: 8443, protocol: TCP}]
+  {{- if .Values.ownerManagement.enabled }}
+  - from:
+    - namespaceSelector:
+        matchLabels: {kubernetes.io/metadata.name: {{ .Values.ownerManagement.apiNamespace | quote }}}
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: delegrove
+          app.kubernetes.io/instance: {{ .Values.ownerManagement.apiRelease | quote }}
+          app.kubernetes.io/component: api
+    ports: [{port: 9445, protocol: TCP}]
+  {{- end }}
   egress: {{- include "private.approvedEgress" (concat .Values.databaseEgress .Values.runnerAPIEgress .Values.verificationEgress .Values.dnsEgress .Values.control.upstreamEgress) | nindent 2 }}
 {{- if .Values.worker.enabled }}
 ---
