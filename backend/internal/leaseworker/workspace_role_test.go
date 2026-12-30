@@ -20,6 +20,9 @@ import (
 // coordinator, not a separately maintained approximation of its privileges.
 func restrictedWorkspaceDB(t *testing.T, admin *gorm.DB, dsn string) *gorm.DB {
 	t.Helper()
+	if err := model.MigrateManaged(admin); err != nil {
+		t.Fatal(err)
+	}
 	parsed, err := url.Parse(dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +102,7 @@ func restrictedWorkspaceDB(t *testing.T, admin *gorm.DB, dsn string) *gorm.DB {
 	}
 	for _, q := range []string{
 		"SELECT prompt FROM sessions LIMIT 1", "SELECT title FROM sessions LIMIT 1",
-		"SELECT secret_ref FROM credentials LIMIT 1", "SELECT token_digest FROM browser_sessions LIMIT 1",
+		"SELECT secret_ref FROM credentials LIMIT 1", "SELECT token_digest FROM browser_sessions LIMIT 1", "SELECT id FROM management_login_sessions LIMIT 1",
 		"UPDATE sessions SET execution_binding = '' WHERE FALSE",
 		"SELECT group_policy FROM access_policies LIMIT 1", "UPDATE access_epochs SET revision = 0 WHERE FALSE", "DELETE FROM access_epochs WHERE FALSE", "INSERT INTO access_epochs(key,revision) SELECT 'fixture',0 WHERE FALSE", "UPDATE users SET suspended = FALSE WHERE FALSE",
 		"UPDATE worker_leases SET binding = '' WHERE FALSE",
@@ -120,7 +123,7 @@ func restrictedWorkspaceDB(t *testing.T, admin *gorm.DB, dsn string) *gorm.DB {
 	} {
 		denied(q)
 	}
-	for _, table := range []string{"connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "execution_artifacts", "interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_finishes", "source_stage_receipts", "workspace_capability_grants", "browser_sessions", "credentials"} {
+	for _, table := range []string{"connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "execution_artifacts", "interactive_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_finishes", "source_stage_receipts", "workspace_capability_grants", "browser_sessions", "management_login_sessions", "credentials"} {
 		denied("SELECT 1 FROM " + table + " LIMIT 1")
 		denied("DELETE FROM " + table + " WHERE FALSE")
 		var hasWrite bool
@@ -164,6 +167,7 @@ func TestWorkspaceRoleRejectsAccidentalBroadGrant(t *testing.T) {
 		"SELECT (prompt) ON sessions",
 		"SELECT ON workspace_capability_grants",
 		"SELECT ON interactive_events",
+		"SELECT ON management_login_sessions",
 		"UPDATE (last_sequence) ON interactive_cursors",
 		"SELECT ON interactive_commands",
 		"SELECT ON interactive_permissions",
