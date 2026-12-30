@@ -107,6 +107,31 @@ func TestNewInspectorFixtureWaitOnlyRetriesForbidden(t *testing.T) {
 	}
 }
 
+// fixtureManagerDenialsObserved requires the precise admission denial
+// from all three dry-runs; a successful or generic RBAC/transport response
+// cannot qualify a manager fixture.
+func fixtureManagerDenialsObserved(roleCreate, roleDelete, bindingCreate error) bool {
+	for _, e := range []error{roleCreate, roleDelete, bindingCreate} {
+		if e == nil || !strings.Contains(e.Error(), "workspace manager may only mutate the installation's reclaim reader") {
+			return false
+		}
+	}
+	return true
+}
+
+func TestFixtureManagerDenialsNeedBothPolicies(t *testing.T) {
+	denied := errors.New("workspace manager may only mutate the installation's reclaim reader")
+	generic := errors.New("forbidden by RBAC")
+	if !fixtureManagerDenialsObserved(denied, denied, denied) {
+		t.Fatal("all exact denials not accepted")
+	}
+	for _, got := range [][3]error{{nil, denied, denied}, {denied, nil, denied}, {denied, denied, nil}, {denied, denied, generic}} {
+		if fixtureManagerDenialsObserved(got[0], got[1], got[2]) {
+			t.Fatal("incomplete or wrong denial qualified manager fixture")
+		}
+	}
+}
+
 // Dedicated TLS server behind a fixed TCP relay on the disposable kind
 // bridge. The TLS peer is the phase or workload, never the relay.
 func combinedFixtureServer(t *testing.T, target string, ip net.IP, factory func(string, tls.Certificate) (*http.Server, error)) []byte {
@@ -633,12 +658,19 @@ func testWorkspaceLiveSession(t *testing.T, process, installed bool, options ...
 			}
 			return guardReader.Check(ctx, admissionObjects)
 		}
+		// Both resource-specific policies/bindings are independently cached
+		// by the API server. Observing the role-create denial alone cannot
+		// prove the binding policy has converged. Require the exact CEL
+		// denial for every negative dry-run witness before using the
+		// real manager client. Never create or delete these as the manager.
+		other, e := admin.RbacV1().ClusterRoles().Create(ctx, &rbac.ClusterRole{ObjectMeta: meta.ObjectMeta{Name: "unrelated-" + suffix}}, meta.CreateOptions{})
+		combinedMust(t, e)
 		wait(60*time.Second, func() (bool, error) {
 			if verifyManagementAdmission(ctx) != nil {
 				return false, nil
 			}
-			for _, verb := range []string{"create", "delete"} {
-				review, e := managerClient.AuthorizationV1().SelfSubjectAccessReviews().Create(ctx, &authz.SelfSubjectAccessReview{Spec: authz.SelfSubjectAccessReviewSpec{ResourceAttributes: &authz.ResourceAttributes{Group: "rbac.authorization.k8s.io", Resource: "clusterroles", Verb: verb}}}, meta.CreateOptions{})
+			for _, action := range []struct{ resource, verb string }{{"clusterroles", "create"}, {"clusterroles", "delete"}, {"clusterrolebindings", "create"}} {
+				review, e := managerClient.AuthorizationV1().SelfSubjectAccessReviews().Create(ctx, &authz.SelfSubjectAccessReview{Spec: authz.SelfSubjectAccessReviewSpec{ResourceAttributes: &authz.ResourceAttributes{Group: "rbac.authorization.k8s.io", Resource: action.resource, Verb: action.verb}}}, meta.CreateOptions{})
 				if e != nil {
 					return false, e
 				}
@@ -646,20 +678,12 @@ func testWorkspaceLiveSession(t *testing.T, process, installed bool, options ...
 					return false, nil
 				}
 			}
-			// Dry-run must be denied by this actual CEL policy, not RBAC.
-			_, e = managerClient.RbacV1().ClusterRoles().Create(ctx, &rbac.ClusterRole{ObjectMeta: meta.ObjectMeta{Name: "unrelated-" + suffix}}, meta.CreateOptions{DryRun: []string{meta.DryRunAll}})
-			return e != nil && strings.Contains(e.Error(), "workspace manager may only mutate the installation's reclaim reader"), nil
+			// Dry-runs must be denied by their actual CEL policy, not RBAC.
+			_, roleCreate := managerClient.RbacV1().ClusterRoles().Create(ctx, &rbac.ClusterRole{ObjectMeta: meta.ObjectMeta{Name: "unrelated-create-" + suffix}}, meta.CreateOptions{DryRun: []string{meta.DryRunAll}})
+			roleDelete := managerClient.RbacV1().ClusterRoles().Delete(ctx, other.Name, meta.DeleteOptions{DryRun: []string{meta.DryRunAll}})
+			_, bindingCreate := managerClient.RbacV1().ClusterRoleBindings().Create(ctx, &rbac.ClusterRoleBinding{ObjectMeta: meta.ObjectMeta{Name: "unrelated-binding-" + suffix}, RoleRef: rbac.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: ns.Name + "-capability-manager"}, Subjects: []rbac.Subject{{Kind: "ServiceAccount", Namespace: trustedNS, Name: "manager"}}}, meta.CreateOptions{DryRun: []string{meta.DryRunAll}})
+			return fixtureManagerDenialsObserved(roleCreate, roleDelete, bindingCreate), nil
 		})
-		other, e := admin.RbacV1().ClusterRoles().Create(ctx, &rbac.ClusterRole{ObjectMeta: meta.ObjectMeta{Name: "unrelated-" + suffix}}, meta.CreateOptions{})
-		combinedMust(t, e)
-		e = managerClient.RbacV1().ClusterRoles().Delete(ctx, other.Name, meta.DeleteOptions{DryRun: []string{meta.DryRunAll}})
-		if e == nil || !strings.Contains(e.Error(), "workspace manager may only mutate the installation's reclaim reader") {
-			t.Fatal("unrelated role delete was not rejected by admission")
-		}
-		_, e = managerClient.RbacV1().ClusterRoleBindings().Create(ctx, &rbac.ClusterRoleBinding{ObjectMeta: meta.ObjectMeta{Name: "unrelated-binding-" + suffix}, RoleRef: rbac.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: ns.Name + "-capability-manager"}, Subjects: []rbac.Subject{{Kind: "ServiceAccount", Namespace: trustedNS, Name: "manager"}}}, meta.CreateOptions{DryRun: []string{meta.DryRunAll}})
-		if e == nil || !strings.Contains(e.Error(), "workspace manager may only mutate the installation's reclaim reader") {
-			t.Fatal("unrelated role binding was not rejected by admission")
-		}
 		t.Log("Separate restricted control DB, actual manager and storage-inspection Kubernetes tokens and active fail-closed RBAC admission guard configured")
 	}
 	if installed {
