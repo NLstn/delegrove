@@ -122,3 +122,49 @@ for invalid in (
         'worker.replicas=0', 'extraEnv.ALLOW_LOCAL_DEV=1' ):
     render('--set', invalid, success=False)
 print('Helm preview admission, secret isolation, restricted pods and exact egress checks passed')
+
+# Owner management is a separate optional API-only client identity. Neither
+# raw TLS files nor the control/runtime authorities are shared with workers.
+owner = (
+    '--set', 'ownerManagement.enabled=true',
+    '--set', 'ownerManagement.binding=sha256:' + 'b'*64,
+    '--set', 'ownerManagement.serviceIP=10.96.1.41',
+    '--set', 'ownerManagement.clientSecretRef=management-client',
+    '--set', 'ownerManagement.controlNamespace=delegrove-trusted-fixture',
+    '--set', 'ownerManagement.controlRelease=fixture',
+)
+management = render(*owner)
+mapipod, mworker, mmigration = [template(management,c) for c in ('api','worker','migration')]
+main = mapipod['containers'][0]
+menv = {e['name']:e.get('value') for e in main['env']}
+assert menv['OWNER_MANAGEMENT_ORIGIN']=='https://10.96.1.41:9445'
+assert menv['OWNER_MANAGEMENT_CONFIRM_DISPOSABLE']=='1' and menv['RUNNER_MODE']=='demo' and 'SHARED_EXECUTION_ADAPTER' not in menv
+assert menv['OWNER_MANAGEMENT_CLIENT_KEY_FILE']=='/run/owner-management/client.key'
+mv = {v['name']:v for v in mapipod['volumes']}
+assert mv['management-bootstrap']['secret']['secretName']=='management-client'
+assert mv['management-bootstrap']['secret']['defaultMode']==0o440
+assert mv['management-bootstrap']['secret']['items']==[{'key':'client.pem','path':'client.pem'},{'key':'client.key','path':'client.key'},{'key':'server-ca.pem','path':'server-ca.pem'}]
+assert mv['management-runtime']['emptyDir']=={'medium':'Memory','sizeLimit':'1Mi'}
+assert {'management-runtime'} <= {v['name'] for v in main['volumeMounts']}
+assert 'management-bootstrap' not in {v['name'] for v in main['volumeMounts']}
+minit={c['name']:c for c in mapipod['initContainers']}
+assert {m['name'] for m in minit['prepare-owner-management']['volumeMounts']}=={'management-bootstrap','management-runtime'}
+assert 'chmod 600' in minit['prepare-owner-management']['args'][0]
+assert {m['name'] for m in minit['prepare-vault-token']['volumeMounts']}=={'vault-bootstrap','vault-runtime'}
+for pod in (mworker,mmigration):
+    assert not any(v['name'].startswith('management-') for v in pod['volumes'])
+    assert not any(e['name'].startswith('OWNER_MANAGEMENT_') for e in pod['containers'][0]['env'])
+for d in management:
+    if d['kind']!='NetworkPolicy': continue
+    component=d['spec']['podSelector']['matchLabels']['app.kubernetes.io/component']
+    rules=[r for r in d['spec']['egress'] if {'port':9445,'protocol':'TCP'} in r['ports']]
+    if component=='api':
+        assert rules==[{'to':[{'namespaceSelector':{'matchLabels':{'kubernetes.io/metadata.name':'delegrove-trusted-fixture'}},'podSelector':{'matchLabels':{'app.kubernetes.io/name':'delegrove-private','app.kubernetes.io/instance':'fixture','app.kubernetes.io/component':'control'}}}],'ports':[{'protocol':'TCP','port':9445}]}]
+    else: assert not rules
+assert not any(v['name'].startswith('management-') for v in api['volumes'])
+no_broker=render('--set','broker.enabled=false,broker.reconcileUsage=false',*owner)
+assert [c['name'] for c in template(no_broker,'api')['initContainers']]==['prepare-owner-management']
+for bad in ('ownerManagement.clientSecretRef=test-api','ownerManagement.clientSecretRef=test-vault','ownerManagement.serviceIP=8.8.8.8','ownerManagement.controlNamespace=default','ownerManagement.controlRelease=','apiEgress[0].port=9445','database.egress[0].port=9445','api.enabled=false,worker.enabled=false,ingress.enabled=false'):
+    render(*owner,'--set',bad,success=False)
+render('--set','ownerManagement.serviceIP=10.96.1.41',success=False)
+print('Private owner management opt-in, exact control egress and client key isolation validated')
