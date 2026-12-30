@@ -1,25 +1,34 @@
 package auth
 
 import (
+	"bufio"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/api"
 	env "github.com/nlstn/delegrove/backend/internal/environment"
 	mw "github.com/nlstn/delegrove/backend/internal/managementwire"
 	"github.com/nlstn/delegrove/backend/internal/model"
+	"github.com/nlstn/delegrove/backend/internal/testbrowser"
 	"gorm.io/gorm"
 )
 
@@ -125,6 +134,11 @@ func TestInteractiveOwnerBrowserProxy(t *testing.T) {
 	}
 	var calls atomic.Int64
 	var logoutOnReply atomic.Bool
+	var replayLast, replayFloor atomic.Int64
+	replayLast.Store(1)
+	var holdAfterTwo atomic.Bool
+	var browserExercise atomic.Bool
+	holdEntered, holdRelease := make(chan struct{}, 1), make(chan struct{})
 	command := uuid.New()
 	wanted := mw.Scope{OwnerID: aid, TeamID: team.ID, SessionID: session, ExecutionID: execution, Fence: 3}
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -151,11 +165,48 @@ func TestInteractiveOwnerBrowserProxy(t *testing.T) {
 		switch proof.Path() {
 		case mw.ReplayPath:
 			p := value.(mw.ReplayRequest)
-			if p.After != 0 {
+			if browserExercise.Load() && p.After == 1 {
+				replayLast.Store(2)
+			}
+			if browserExercise.Load() && p.After == 2 {
+				select {
+				case <-time.After(750 * time.Millisecond):
+				case <-r.Context().Done():
+					return
+				}
+				w.WriteHeader(403)
+				raw, _ := json.Marshal(mw.Failure{Code: "denied"})
+				_, _ = w.Write(raw)
+				return
+			}
+			last, floor := replayLast.Load(), replayFloor.Load()
+			if p.After > last {
 				w.WriteHeader(400)
 				return
 			}
-			result = mw.ReplayResponse{ReplayFloor: 0, LastSequence: 1, Items: []mw.ReplayItem{{Sequence: 1, Kind: "assistant.completed", Text: "private synthetic reply"}}}
+			if p.After == 2 && holdAfterTwo.Swap(false) {
+				holdEntered <- struct{}{}
+				select {
+				case <-holdRelease:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			page := mw.ReplayResponse{ReplayFloor: floor, LastSequence: last, Gap: p.After < floor, Items: []mw.ReplayItem{}}
+			if !page.Gap {
+				for seq := p.After + 1; seq <= last; seq++ {
+					text := "private synthetic reply"
+					if seq > 1 {
+						text = fmt.Sprintf("private synthetic reply %d", seq)
+					}
+					page.Items = append(page.Items, mw.ReplayItem{Sequence: seq, Kind: "assistant.completed", Text: text})
+				}
+			}
+			result = page
+		case mw.PendingPermissionsPath:
+			result = mw.PendingPermissions{Items: []mw.Permission{}}
+		case mw.FinishStatusPath:
+			result = mw.FinishResponse{}
 		case mw.MessagePath:
 			p := value.(mw.MessageRequest)
 			if p.ID != command || p.Text != "synthetic follow-up" {
@@ -194,7 +245,8 @@ func TestInteractiveOwnerBrowserProxy(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer client.Close()
-	handler, e := s.InteractiveOwnerHandler(binding, client)
+	gate := newOwnerStreamGate(250*time.Millisecond, 60*time.Second)
+	handler, e := s.interactiveOwnerHandler(binding, client, gate)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -217,6 +269,25 @@ func TestInteractiveOwnerBrowserProxy(t *testing.T) {
 		}
 		return w
 	}
+	availabilityPath := "/interactive/sessions/" + session.String() + "/availability"
+	w := request(alice, "GET", availabilityPath, "", testOrigin, 200)
+	if !strings.Contains(w.Body.String(), execution.String()) || calls.Load() != 0 {
+		t.Fatal("local discovery failed or contacted control")
+	}
+	request(bob, "GET", availabilityPath, "", testOrigin, 403)
+	// A newer queued execution must not expose an older retained transcript as
+	// the current conversation, even before its workspace record exists.
+	newest := uuid.New()
+	if e = rows.Create(&model.Execution{ID: newest, SessionID: session, OwnerID: &aid, TeamID: &team.ID, Status: model.Queued, CreatedAt: time.Now().Add(time.Minute)}).Error; e != nil {
+		t.Fatal(e)
+	}
+	if !strings.Contains(request(alice, "GET", availabilityPath, "", testOrigin, 200).Body.String(), `"available":false`) {
+		t.Fatal("fell back to older execution")
+	}
+	if e = rows.Delete(&model.Execution{}, "id = ?", newest).Error; e != nil {
+		t.Fatal(e)
+	}
+
 	if !strings.Contains(request(alice, "GET", base+"/replay?after=0", "", testOrigin, 200).Body.String(), "private synthetic reply") {
 		t.Fatal("owner content missing")
 	}
@@ -240,16 +311,209 @@ func TestInteractiveOwnerBrowserProxy(t *testing.T) {
 		t.Fatal(e)
 	}
 	request(alice, "GET", base+"/replay", "", testOrigin, 403)
+	if !strings.Contains(request(alice, "GET", availabilityPath, "", testOrigin, 200).Body.String(), `"available":false`) {
+		t.Fatal("one-shot target available")
+	}
 	if e = db.Model(&model.ExecutionWorkspace{}).Where("execution_id = ?", execution).Update("agent_run_mode", env.WorkspaceInteractiveV1).Error; e != nil {
 		t.Fatal(e)
 	}
 	if calls.Load() != before {
 		t.Fatal("one-shot target touched management control")
 	}
+	// Real HTTP connection with an authenticated cookie, distinct owner and
+	// scoped team header. A browser can reconnect using only the last
+	// Delegrove journal ID, not re-deliver an acknowledged item.
+	streamServer := httptest.NewServer(handler)
+	defer streamServer.Close()
+	open := func(cookie *http.Cookie, after, header string, want int) (*http.Response, context.CancelFunc) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamServer.URL+base+"/stream"+after, nil)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		req.Header.Set("X-Delegrove-Team", team.ID.String())
+		req.Header.Set("Accept", "text/event-stream")
+		if header != "" {
+			req.Header.Set("Last-Event-ID", header)
+		}
+		resp, err := streamServer.Client().Do(req)
+		if err != nil || resp.StatusCode != want {
+			cancel()
+			if resp != nil {
+				resp.Body.Close()
+			}
+			t.Fatalf("unexpected stream status: %v", err)
+		}
+		if want == 200 && (resp.Header.Get("Content-Type") != "text/event-stream; charset=utf-8" || resp.Header.Get("Cache-Control") != "no-store") {
+			resp.Body.Close()
+			cancel()
+			t.Fatal("wrong SSE headers")
+		}
+		return resp, cancel
+	}
+	readFrame := func(rd *bufio.Reader) string {
+		t.Helper()
+		var frame strings.Builder
+		for {
+			line, err := rd.ReadString('\n')
+			if err != nil {
+				t.Fatal("incomplete SSE frame", err)
+			}
+			if line == "\n" {
+				return frame.String()
+			}
+			frame.WriteString(line)
+		}
+	}
+	waitReleased := func() {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			gate.mu.Lock()
+			_, active := gate.owners[aid]
+			gate.mu.Unlock()
+			if !active {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("stream slot not released")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	closeResponse := func(resp *http.Response, cancel context.CancelFunc) { cancel(); resp.Body.Close() }
+	for _, bad := range []struct {
+		cookie        *http.Cookie
+		after, header string
+		status        int
+	}{{nil, "", "", 401}, {bob, "", "", 403}, {alice, "?after=0", "1", 400}, {alice, "?after=01", "", 400}, {alice, "", "-1", 400}, {alice, "?after=0&other=1", "", 400}} {
+		resp, cancel := open(bad.cookie, bad.after, bad.header, bad.status)
+		closeResponse(resp, cancel)
+	}
+	resp, cancel := open(alice, "?after=0", "", 200)
+	frame := readFrame(bufio.NewReader(resp.Body))
+	if !strings.Contains(frame, "id: 1\nevent: replay\n") || !strings.Contains(frame, "private synthetic reply") {
+		t.Fatal("first SSE page missing")
+	}
+	duplicate, stopDuplicate := open(alice, "", "1", 429)
+	closeResponse(duplicate, stopDuplicate)
+	closeResponse(resp, cancel)
+	waitReleased()
+	replayLast.Store(2)
+	holdAfterTwo.Store(true)
+	resp, cancel = open(alice, "", "1", 200)
+	rd := bufio.NewReader(resp.Body)
+	frame = readFrame(rd)
+	if !strings.Contains(frame, "id: 2\nevent: replay\n") || !strings.Contains(frame, "private synthetic reply 2") || strings.Contains(frame, `"sequence":1`) {
+		t.Fatal("reconnect duplicated or skipped a journal item")
+	}
+	select {
+	case <-holdEntered:
+	case <-time.After(4 * time.Second):
+		closeResponse(resp, cancel)
+		t.Fatal("next private reauthorization did not start")
+	}
+	// Revoke membership while the private controller reply is held. The
+	// API's post-replay scope/login recheck must close without any new
+	// private bytes, heartbeat or normal-success end marker.
+	if e = s.access.SetManualRole(t.Context(), aid, team.ID, aid, ""); e != nil {
+		close(holdRelease)
+		closeResponse(resp, cancel)
+		t.Fatal(e)
+	}
+	close(holdRelease)
+	rest, err := io.ReadAll(rd)
+	if err != nil || len(rest) != 0 {
+		t.Fatal("revoked stream delivered bytes", err)
+	}
+	closeResponse(resp, cancel)
+	waitReleased()
+	resp, cancel = open(alice, "", "2", 403)
+	closeResponse(resp, cancel)
+	if e = s.access.SetManualRole(t.Context(), aid, team.ID, aid, model.TeamMember); e != nil {
+		t.Fatal(e)
+	}
+	// A gap is an explicit event with no replacement ID; continuing below
+	// the floor requires the client to make a new authorized request.
+	replayFloor.Store(1)
+	resp, cancel = open(alice, "?after=0", "", 200)
+	frame = readFrame(bufio.NewReader(resp.Body))
+	if !strings.Contains(frame, "event: gap") || strings.Contains(frame, "id:") {
+		t.Fatal("SSE gap not explicit")
+	}
+	closeResponse(resp, cancel)
+	waitReleased()
+	replayFloor.Store(0)
+	replayLast.Store(1)
+	resp, cancel = open(alice, "", "1", 200)
+	rd = bufio.NewReader(resp.Body)
+	frame = readFrame(rd)
+	if !strings.Contains(frame, "event: heartbeat") || strings.Contains(frame, "private") {
+		t.Fatal("authorized heartbeat invalid")
+	}
+	rest, err = io.ReadAll(rd)
+	if err != nil || !strings.Contains(string(rest), "event: end") {
+		t.Fatal("bounded stream did not finish normally", err)
+	}
+	closeResponse(resp, cancel)
+	waitReleased()
+	// Optional local product smoke. It uses the actual compiled dashboard,
+	// scoped OData API, OIDC cookie and private mTLS owner SSE route, not a
+	// mocked frontend fetch. The control response remains synthetic.
+	if chrome := os.Getenv("DELEGROVE_TEST_CHROME"); chrome != "" {
+		frontend, err := filepath.Abs("../../../frontend/dist")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = os.Stat(filepath.Join(frontend, "index.html")); err != nil {
+			t.Fatal("build frontend before synthetic browser smoke")
+		}
+		tasks, err := api.NewShared(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mux := http.NewServeMux()
+		mux.Handle("/auth/", authHandler)
+		mux.Handle("/access/", s.AccessHandler())
+		mux.Handle("/interactive/", handler)
+		mux.Handle("/odata/", s.Tasks(tasks))
+		mux.Handle("/", http.FileServer(http.Dir(frontend)))
+		browserExercise.Store(true)
+		testbrowser.Run(t, t.Context(), mux, chrome, alice, team.ID, session, []string{"private synthetic reply", "private synthetic reply 2"}, "live-revocation")
+		browserExercise.Store(false)
+		waitReleased()
+		// The retained test additionally goes through the same loopback
+		// reverse-proxy gateway as the installed Helm fixture.
+		if err = db.Model(&model.Session{}).Where("id = ?", session).Update("status", model.Succeeded).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err = db.Model(&model.Execution{}).Where("id = ?", execution).Update("status", model.Succeeded).Error; err != nil {
+			t.Fatal(err)
+		}
+		up := httptest.NewServer(mux)
+		defer up.Close()
+		target, err := url.Parse(up.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		testbrowser.Run(t, t.Context(), httputil.NewSingleHostReverseProxy(target), chrome, alice, team.ID, session, []string{"private synthetic reply", "private synthetic reply 2"}, "retained")
+		if err = db.Model(&model.Session{}).Where("id = ?", session).Update("status", model.Running).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err = db.Model(&model.Execution{}).Where("id = ?", execution).Update("status", model.Running).Error; err != nil {
+			t.Fatal(err)
+		}
+		replayLast.Store(1)
+	}
 	// A response that was authorized by control just before browser logout
 	// must still be withheld by the API before delivery.
 	logoutOnReply.Store(true)
-	w := request(alice, "GET", base+"/replay", "", testOrigin, 401)
+	w = request(alice, "GET", base+"/replay", "", testOrigin, 401)
 	if strings.Contains(w.Body.String(), "private synthetic reply") {
 		t.Fatal("logged-out browser received private output")
 	}
