@@ -59,15 +59,35 @@ func preparePackage(source, parent, catalogSource, podIP, observations, transfer
 		return invalid
 	}
 	mode := ""
-	if len(expectedMode) > 1 {
+	if len(expectedMode) > 2 {
 		return invalid
 	}
-	if len(expectedMode) == 1 {
+	if len(expectedMode) >= 1 {
 		mode = expectedMode[0]
 	}
 	if mode != "" && mode != env.WorkspaceInteractiveV1 || c.RuntimeImages.RunMode != mode {
 		return invalid
 	}
+	managementOrigin := ""
+	if len(expectedMode) == 2 {
+		managementOrigin = expectedMode[1]
+	}
+	if managementOrigin == "" {
+		if c.OwnerManagement != nil {
+			return invalid
+		}
+	} else {
+		m := c.OwnerManagement
+		if mode != env.WorkspaceInteractiveV1 || m == nil || m.Listener.Address != "127.0.0.1:9445" || m.Listener.Origin != managementOrigin {
+			return invalid
+		}
+		u, e := privateOrigin(managementOrigin, false)
+		if e != nil || u.Port() != "9445" || u.Hostname() == origin.Hostname() {
+			return invalid
+		}
+		m.Listener.Address = net.JoinHostPort(ip.String(), "9445")
+	}
+
 	if e = c.validate(); e != nil {
 		return invalid
 	}
@@ -77,6 +97,11 @@ func preparePackage(source, parent, catalogSource, podIP, observations, transfer
 	} else {
 		paths = append(paths, c.WorkloadKeyFile)
 	}
+	if c.OwnerManagement != nil {
+		m := c.OwnerManagement
+		paths = append(paths, m.ClientCAFile, m.Listener.CertificateFile, m.Listener.KeyFile, m.Listener.CAFile)
+	}
+
 	if c.TrustedCAFile != "" {
 		paths = append(paths, c.TrustedCAFile)
 	}
