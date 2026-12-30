@@ -131,7 +131,7 @@ SET search_path=preview;
 GRANT USAGE ON SCHEMA preview TO delegrove_preview_api,delegrove_preview_worker;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA preview TO delegrove_preview_api;
 REVOKE INSERT,UPDATE,DELETE ON schema_revisions FROM delegrove_preview_api;
-REVOKE ALL ON management_login_sessions, interactive_cursors, interactive_events, interactive_commands, interactive_permissions, interactive_runtime_grants, interactive_native_sessions, interactive_native_checkpoints, interactive_suspend_intents, interactive_workspace_checkpoints, interactive_suspend_stop_proofs, interactive_finishes, interactive_finish_proofs FROM delegrove_preview_api;
+REVOKE ALL ON management_login_sessions, interactive_cursors, interactive_events, interactive_commands, interactive_permissions, interactive_runtime_grants, interactive_native_sessions, interactive_native_checkpoints, interactive_suspend_intents, interactive_workspace_checkpoints, interactive_workspace_checkpoint_proofs, interactive_suspend_stop_proofs, interactive_finishes, interactive_finish_proofs FROM delegrove_preview_api;
 SQL
 { echo 'SET search_path=preview;'; cat "$root/scripts/preview-worker-grants.sql"; } | psql_fixture
 result_flags=(--set "broker.enabled=true,broker.policyConfigMap=preview-empty-broker,broker.vaultOrigin=https://$hostbridge:$issuer_port,broker.vaultTokenSecretRef=preview-vault-fixture,results.enabled=true,results.keyringSecretRef=preview-results,worker.enabled=true")

@@ -61,6 +61,27 @@ func (j *Journal) VerifyStoppedSuspendForCollection(ctx context.Context, guard S
 // claimed terminal status. Verify every persisted phase and grant binding
 // and decrypt/requalify the exact candidate before returning provenance.
 func (k *Keyring) VerifyStoppedSuspendInTransaction(tx *gorm.DB, guard StoppedSuspendGuard, canaries [][]byte) (StoppedSuspendEvidence, error) {
+	return k.verifyStoppedSuspend(tx, guard, canaries, 0)
+}
+
+// VerifyReclaimedSuspendInTransaction additionally requires the durable
+// exact reclaim and prior cryptographic verification marker; current
+// settlement authentication is mandatory in the caller's guard.
+func (k *Keyring) VerifyReclaimedSuspendInTransaction(tx *gorm.DB, guard StoppedSuspendGuard, canaries [][]byte) (StoppedSuspendEvidence, error) {
+	return k.verifyStoppedSuspend(tx, guard, canaries, 1)
+}
+
+// VerifyRetainedSuspendInTransaction is only for independently authorized
+// current owner/source resume qualification. The old lease must already be
+// terminal suspended and its storage positively reclaimed and finalized.
+// Historical lease expiry is expected; retained ciphertext expiry remains
+// strict. This never renews authority or admits a replacement execution.
+func (k *Keyring) VerifyRetainedSuspendInTransaction(tx *gorm.DB, guard StoppedSuspendGuard, canaries [][]byte) (StoppedSuspendEvidence, error) {
+	return k.verifyStoppedSuspend(tx, guard, canaries, 2)
+}
+func (k *Keyring) verifyStoppedSuspend(tx *gorm.DB, guard StoppedSuspendGuard, canaries [][]byte, mode int) (StoppedSuspendEvidence, error) {
+	retained := mode == 2
+	reclaimed := mode >= 1
 	var out StoppedSuspendEvidence
 	if tx == nil || k == nil || guard == nil || len(canaries) == 0 {
 		return out, ErrDenied
@@ -76,18 +97,18 @@ func (k *Keyring) VerifyStoppedSuspendInTransaction(tx *gorm.DB, guard StoppedSu
 	nowMS := now.UnixMilli()
 	owner := model.Scope{Owner: s.Scope.OwnerID, Team: s.Scope.TeamID}
 	session, e := scopedSession(tx, s.Scope.SessionID, owner, true)
-	if e != nil || session.Status != model.Running {
+	if e != nil || (retained && session.Status != model.Suspended) || (!retained && session.Status != model.Running) {
 		return out, ErrDenied
 	}
 	var lease model.WorkerLease
 	if tx.Clauses(clause.Locking{Strength: "UPDATE"}).Take(&lease, "execution_id = ? AND session_id = ? AND owner_id = ? AND team_id = ?", s.Scope.ExecutionID, s.Scope.SessionID, s.Scope.OwnerID, s.Scope.TeamID).Error != nil ||
 		lease.Fence != s.Scope.Fence || lease.Adapter != session.ExecutionAdapter || lease.Binding != session.ExecutionBinding ||
-		lease.Phase != "cleaning" || lease.Result != model.Suspended || !now.Before(lease.ExpiresAt) || !now.Before(lease.Deadline) {
+		lease.Result != model.Suspended || (retained && lease.Phase != "terminal") || (!retained && (lease.Phase != "cleaning" || !now.Before(lease.ExpiresAt) || !now.Before(lease.Deadline))) {
 		return out, ErrDenied
 	}
 	var execution model.Execution
 	if tx.Select("id", "status", "finished_at").Take(&execution, "id = ? AND session_id = ? AND owner_id = ? AND team_id = ?", s.Scope.ExecutionID, s.Scope.SessionID, s.Scope.OwnerID, s.Scope.TeamID).Error != nil ||
-		execution.Status != model.Running || execution.FinishedAt != nil {
+		(retained && (execution.Status != model.Suspended || execution.FinishedAt == nil)) || (!retained && (execution.Status != model.Running || execution.FinishedAt != nil)) {
 		return out, ErrDenied
 	}
 	epoch, e := owner.AccessEpoch(tx)
@@ -97,8 +118,19 @@ func (k *Keyring) VerifyStoppedSuspendInTransaction(tx *gorm.DB, guard StoppedSu
 	var w model.ExecutionWorkspace
 	if tx.Clauses(clause.Locking{Strength: "UPDATE"}).Take(&w, "execution_id = ? AND session_id = ? AND owner_id = ? AND team_id = ?", s.Scope.ExecutionID, s.Scope.SessionID, s.Scope.OwnerID, s.Scope.TeamID).Error != nil ||
 		w.AgentRunMode != env.WorkspaceInteractiveV1 || w.Binding != lease.Binding || !model.ValidExecutionBinding(w.Binding) || w.LaunchFence != s.Scope.Fence || w.LaunchHolderID != lease.HolderID || w.AccessRevision != epoch ||
-		w.AbortedAt != nil || w.FinalizedAt != nil || w.ReclaimRequestedAt != nil || w.ReclaimedAt != nil || w.ArtifactID != nil || w.ArtifactDigest != "" ||
+		w.AbortedAt != nil || (retained != (w.FinalizedAt != nil)) || w.ArtifactID != nil || w.ArtifactDigest != "" ||
 		!validTag(w.StageSenderDigest) || w.StageSenderDigest != w.StageReceiverDigest {
+		return out, ErrDenied
+	}
+	if reclaimed {
+		if w.ReclaimRequestedAt == nil || w.ReclaimedAt == nil || w.SuspendVerifiedAt == nil || !validTag(w.SuspendReceiptTag) || !validTag(w.ReclaimProofDigest) ||
+			w.SuspendVerifiedAt.After(*w.ReclaimRequestedAt) || w.ReclaimRequestedAt.After(*w.ReclaimedAt) {
+			return out, ErrDenied
+		}
+		if retained && (execution.FinishedAt.Before(*w.ReclaimedAt) || w.FinalizedAt.Before(*w.ReclaimedAt)) {
+			return out, ErrDenied
+		}
+	} else if w.ReclaimRequestedAt != nil || w.ReclaimedAt != nil {
 		return out, ErrDenied
 	}
 	var phase model.WorkspacePhase

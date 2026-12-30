@@ -120,7 +120,13 @@ func NewPrivateInteractiveServers(s WorkspaceControlServices, o PrivateInteracti
 	if e != nil {
 		return nil, e
 	}
-	result, e := WorkspaceResultControllerHandler(s.ControllerCA, s.ResultStore)
+	checkpointCipher, e := artifact.NewWorkspaceCheckpointCipher(o.ResultKeys)
+	if e != nil {
+		return nil, e
+	}
+	collectionKeys := &suspendedCollectionKeys{native: eventKeys, workspace: checkpointCipher}
+	settlement := &suspensionSettlement{broker: s.Broker, parent: o.TransferParent, keys: o.RuntimeKeys, checkpoints: collectionKeys}
+	result, e := workspaceResultControllerHandler(s.ControllerCA, s.ResultStore, settlement)
 	if e != nil {
 		return nil, e
 	}
@@ -130,7 +136,7 @@ func NewPrivateInteractiveServers(s WorkspaceControlServices, o PrivateInteracti
 	}
 	control, e := privateControllerRoutes(s.Binding, s.ControllerCA, map[string]http.Handler{
 		workspacePhaseIssuePath: phase, privateInteractiveInputPath: input, privateInteractiveIssuePath: issuer,
-		workspaceObserveResultPath: result, workspaceFinishResultPath: result,
+		workspaceObserveResultPath: result, workspaceFinishResultPath: result, workspaceObserveSuspendPath: result, workspaceFinishSuspendPath: result,
 		workspaceAcquireCapabilityPath: capability, workspaceRetireCapabilityPath: capability, workspaceActiveCapabilityPath: capability,
 	})
 	if e != nil {
@@ -140,7 +146,7 @@ func NewPrivateInteractiveServers(s WorkspaceControlServices, o PrivateInteracti
 	if e != nil {
 		return nil, e
 	}
-	t, e := newWorkspaceTransferServer(o.Transfer.Address, o.Transfer.TLS, o.PhaseCA, s.Broker, o.TransferParent, s.ResultStore, o.RuntimeKeys)
+	t, e := newWorkspaceTransferServer(o.Transfer.Address, o.Transfer.TLS, o.PhaseCA, s.Broker, o.TransferParent, s.ResultStore, o.RuntimeKeys, collectionKeys)
 	if e != nil {
 		return nil, e
 	}

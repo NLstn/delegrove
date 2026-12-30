@@ -298,6 +298,7 @@ type PhaseGrant struct {
 	Ref        Ref
 	Identity   PhaseIdentity
 	ContentMiB int64
+	Suspended  bool
 }
 
 // AuthorizePhase checks the exact active certificate and returns the bounded
@@ -314,7 +315,7 @@ func (j *Journal) AuthorizePhase(ctx context.Context, c PhaseCredential, kind st
 		if content < 1 {
 			return ErrUncertain
 		}
-		grant = PhaseGrant{Ref: c.ref, Identity: id, ContentMiB: content}
+		grant = PhaseGrant{Ref: c.ref, Identity: id, ContentMiB: content, Suspended: c.phase == Collector && l.lease.Result == model.Suspended}
 		return nil
 	})
 	if e != nil {

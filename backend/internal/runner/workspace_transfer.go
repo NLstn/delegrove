@@ -184,5 +184,13 @@ func (c *WorkspacePhaseClient) Collect(ctx context.Context, mount *os.Root, limi
 	if !emptyAcknowledgement(res) || encodeErr != nil {
 		return errWorkspaceTransfer
 	}
+	if string(output) == artifact.WorkspaceSuspendedOutput {
+		// The committed receipt is millisecond-precision, while
+		// Kubernetes terminal timestamps round to seconds. Wait a
+		// full monotonic bucket after successful collection ACK.
+		if e = waitProviderFinishTimestamp(ctx); e != nil {
+			return errWorkspaceTransfer
+		}
+	}
 	return nil
 }

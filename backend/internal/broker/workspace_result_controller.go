@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -17,6 +18,8 @@ import (
 
 const workspaceObserveResultPath = "/internal/workspaces/observe-result"
 const workspaceFinishResultPath = "/internal/workspaces/finish-result"
+const workspaceObserveSuspendPath = "/internal/workspaces/observe-suspension"
+const workspaceFinishSuspendPath = "/internal/workspaces/finish-suspension"
 
 type workspaceResultRequest struct {
 	ExecutionID uuid.UUID `json:"execution_id"`
@@ -29,6 +32,9 @@ type workspaceResultRequest struct {
 // artifact DB access; the worker gets only an empty acknowledgement. Pin the
 // dedicated controller issuer even if the TLS listener trusts additional CAs.
 func WorkspaceResultControllerHandler(issuer *x509.Certificate, store *artifact.ResultStore) (http.Handler, error) {
+	return workspaceResultControllerHandler(issuer, store, nil)
+}
+func workspaceResultControllerHandler(issuer *x509.Certificate, store *artifact.ResultStore, suspension *suspensionSettlement) (http.Handler, error) {
 	if issuer == nil || !issuer.IsCA || issuer.KeyUsage&x509.KeyUsageCertSign == 0 || len(issuer.Raw) == 0 || store == nil {
 		return nil, ErrInvalid
 	}
@@ -44,8 +50,9 @@ func WorkspaceResultControllerHandler(issuer *x509.Certificate, store *artifact.
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		finish := r.URL.Path == workspaceFinishResultPath
-		if r.Method != http.MethodPost || (!finish && r.URL.Path != workspaceObserveResultPath) {
+		suspend := r.URL.Path == workspaceObserveSuspendPath || r.URL.Path == workspaceFinishSuspendPath
+		finish := r.URL.Path == workspaceFinishResultPath || r.URL.Path == workspaceFinishSuspendPath
+		if r.Method != http.MethodPost || (suspend && suspension == nil) || (!suspend && !finish && r.URL.Path != workspaceObserveResultPath) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
@@ -61,16 +68,30 @@ func WorkspaceResultControllerHandler(issuer *x509.Certificate, store *artifact.
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		ctx, cancel := context.WithDeadline(r.Context(), minTime(time.Now().Add(10*time.Second), proof.expiresAt))
+		timeout := 10 * time.Second
+		if suspend {
+			timeout = 2 * time.Minute
+		}
+		ctx, cancel := context.WithDeadline(r.Context(), minTime(time.Now().Add(timeout), proof.expiresAt))
 		defer cancel()
 		ref := workspace.Ref{ExecutionID: request.ExecutionID, SessionID: request.SessionID, HolderID: proof.holder, Fence: request.Fence, Binding: proof.binding}
-		if finish {
+		if suspend {
+			if finish {
+				e = suspension.Finish(ctx, ref)
+			} else {
+				e = suspension.Observe(ctx, ref)
+			}
+		} else if finish {
 			e = store.FinishWorkspace(ctx, ref)
 		} else {
 			e = store.ObserveWorkspaceResult(ctx, ref)
 		}
 		if e != nil {
-			w.WriteHeader(http.StatusForbidden)
+			if suspend && !errors.Is(e, workspace.ErrSuspensionAccessRevoked) && !errors.Is(e, workspace.ErrSuspensionCandidateInvalid) && !errors.Is(e, ErrDenied) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			} else {
+				w.WriteHeader(http.StatusForbidden)
+			}
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -141,4 +162,11 @@ func (c *ControllerClient) ObserveWorkspaceResult(ctx context.Context, ref works
 }
 func (c *ControllerClient) FinishWorkspace(ctx context.Context, ref workspace.Ref) error {
 	return c.workspaceResult(ctx, workspaceFinishResultPath, ref)
+}
+
+func (c *ControllerClient) ObserveWorkspaceSuspension(ctx context.Context, ref workspace.Ref) error {
+	return c.workspaceResult(ctx, workspaceObserveSuspendPath, ref)
+}
+func (c *ControllerClient) FinishWorkspaceSuspension(ctx context.Context, ref workspace.Ref) error {
+	return c.workspaceResult(ctx, workspaceFinishSuspendPath, ref)
 }

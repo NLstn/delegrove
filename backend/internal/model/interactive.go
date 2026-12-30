@@ -270,8 +270,8 @@ func (InteractiveSuspendIntent) String() string   { return "[private suspend int
 func (InteractiveSuspendIntent) GoString() string { return "[private suspend intent]" }
 
 // InteractiveWorkspaceCheckpoint is an inactive encrypted full-tree
-// candidate, independent from public reviewable artifacts. Only migration
-// owners currently access this table. It cannot prove stopped/reclaimed
+// candidate, independent from public reviewable artifacts. Only trusted
+// control may read or insert it. It cannot prove stopped/reclaimed
 // evidence, release quota or authorize restoration by itself.
 type InteractiveWorkspaceCheckpoint struct {
 	ExecutionID     uuid.UUID `gorm:"type:uuid;primaryKey" json:"-"`
@@ -286,6 +286,12 @@ type InteractiveWorkspaceCheckpoint struct {
 	ExpiresMillis   int64     `gorm:"not null;index;check:interactive_tree_expiry,expires_millis>created_millis AND expires_millis-created_millis<=604800000" json:"-"`
 	CipherBytes     int64     `gorm:"not null;check:interactive_tree_size,cipher_bytes>0 AND cipher_bytes<=33554496 AND cipher_bytes=length(ciphertext)" json:"-"`
 	Ciphertext      []byte    `gorm:"not null" json:"-"`
+	// The separate bounded encrypted transfer manifest permits fresh
+	// settlement/restore to recover the result proof without trusting a
+	// client or indexing plaintext tree hashes. Legacy rows remain
+	// deliberately unqualified (empty manifest), never backfilled.
+	ManifestBytes      int64  `gorm:"not null;default:0;check:interactive_tree_manifest_size,manifest_bytes>=0 AND manifest_bytes<=512 AND (manifest_bytes=0 OR manifest_bytes=length(manifest_ciphertext))" json:"-"`
+	ManifestCiphertext []byte `json:"-"`
 }
 
 func (InteractiveWorkspaceCheckpoint) String() string {
@@ -321,3 +327,32 @@ type InteractiveSuspendStopProof struct {
 
 func (InteractiveSuspendStopProof) String() string   { return "[private suspend stop authorization]" }
 func (InteractiveSuspendStopProof) GoString() string { return "[private suspend stop authorization]" }
+
+// InteractiveWorkspaceCheckpointProof is an immutable non-plaintext
+// receipt for a sealed full-tree candidate and exact collector transfer.
+// It does not by itself prove actual provider termination/reclamation,
+// successful suspension, or authorization to resume.
+type InteractiveWorkspaceCheckpointProof struct {
+	ExecutionID      uuid.UUID `gorm:"type:uuid;primaryKey" json:"-"`
+	SessionID        uuid.UUID `gorm:"type:uuid;not null;index" json:"-"`
+	OwnerID          uuid.UUID `gorm:"type:uuid;not null" json:"-"`
+	TeamID           uuid.UUID `gorm:"type:uuid;not null" json:"-"`
+	Fence            int64     `gorm:"not null;check:interactive_tree_proof_fence,fence>0" json:"-"`
+	GrantGeneration  uuid.UUID `gorm:"type:uuid;not null;uniqueIndex" json:"-"`
+	CheckpointID     uuid.UUID `gorm:"type:uuid;not null;uniqueIndex" json:"-"`
+	KeyID            string    `gorm:"size:64;not null" json:"-"`
+	CollectorDigest  string    `gorm:"size:64;not null" json:"-"`
+	TerminalDigest   string    `gorm:"size:64;not null" json:"-"`
+	ReservationTag   string    `gorm:"size:64;not null" json:"-"`
+	NativeContentTag string    `gorm:"size:64;not null" json:"-"`
+	ReceiptTag       string    `gorm:"size:64;not null" json:"-"`
+	CreatedMillis    int64     `gorm:"not null;check:interactive_tree_proof_created,created_millis>0" json:"-"`
+	ExpiresMillis    int64     `gorm:"not null;check:interactive_tree_proof_expiry,expires_millis>created_millis AND expires_millis-created_millis<=604800000" json:"-"`
+}
+
+func (InteractiveWorkspaceCheckpointProof) String() string {
+	return "[private sealed workspace checkpoint proof]"
+}
+func (InteractiveWorkspaceCheckpointProof) GoString() string {
+	return "[private sealed workspace checkpoint proof]"
+}

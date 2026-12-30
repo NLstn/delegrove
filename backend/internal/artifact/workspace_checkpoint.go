@@ -65,17 +65,20 @@ type WorkspaceCheckpointRecord struct {
 	KeyID                        string
 	CreatedMillis, ExpiresMillis int64
 	Ciphertext                   []byte
+	ManifestCiphertext           []byte
 }
 
 func (WorkspaceCheckpointRecord) String() string   { return "[private encrypted workspace checkpoint]" }
 func (WorkspaceCheckpointRecord) GoString() string { return "[private encrypted workspace checkpoint]" }
 func (r WorkspaceCheckpointRecord) valid() bool {
-	return r.Scope.valid() && keyIDPattern.MatchString(r.KeyID) && r.CreatedMillis > 0 && r.ExpiresMillis > r.CreatedMillis && r.ExpiresMillis-r.CreatedMillis <= maxWorkspaceCheckpointRetention && len(r.Ciphertext) > 0 && len(r.Ciphertext) <= MaxWorkspaceCheckpointFrame+64
+	return r.Scope.valid() && keyIDPattern.MatchString(r.KeyID) && r.CreatedMillis > 0 && r.ExpiresMillis > r.CreatedMillis && r.ExpiresMillis-r.CreatedMillis <= maxWorkspaceCheckpointRetention && len(r.Ciphertext) > 0 && len(r.Ciphertext) <= MaxWorkspaceCheckpointFrame+64 && len(r.ManifestCiphertext) > 0 && len(r.ManifestCiphertext) <= 512
 }
 
 type WorkspaceCheckpointCipher struct {
-	active string
-	keys   map[string]cipher.AEAD
+	active       string
+	keys         map[string]cipher.AEAD
+	receiptKeys  map[string][]byte
+	manifestKeys map[string]cipher.AEAD
 }
 
 // Derive a separate AEAD domain from the existing operator result keyring.
@@ -84,7 +87,7 @@ func NewWorkspaceCheckpointCipher(root ResultKeyring) (*WorkspaceCheckpointCiphe
 	if ValidateResultKeyring(root) != nil {
 		return nil, ErrArtifactUnavailable
 	}
-	out := &WorkspaceCheckpointCipher{active: root.Active, keys: make(map[string]cipher.AEAD, len(root.Keys))}
+	out := &WorkspaceCheckpointCipher{active: root.Active, keys: make(map[string]cipher.AEAD, len(root.Keys)), receiptKeys: make(map[string][]byte, len(root.Keys)), manifestKeys: make(map[string]cipher.AEAD, len(root.Keys))}
 	for id, secret := range root.Keys {
 		raw, e := hkdf.Key(sha256.New, secret, nil, "delegrove:workspace-checkpoint:v1:encryption:"+id, 32)
 		if e != nil {
@@ -99,6 +102,25 @@ func NewWorkspaceCheckpointCipher(root ResultKeyring) (*WorkspaceCheckpointCiphe
 		if e != nil {
 			return nil, ErrArtifactUnavailable
 		}
+		receiptKey, e := hkdf.Key(sha256.New, secret, nil, "delegrove:workspace-checkpoint:v1:receipt:"+id, 32)
+		if e != nil {
+			return nil, ErrArtifactUnavailable
+		}
+		manifestKey, e := hkdf.Key(sha256.New, secret, nil, "delegrove:workspace-checkpoint:v1:manifest:"+id, 32)
+		if e != nil {
+			return nil, ErrArtifactUnavailable
+		}
+		manifestBlock, e := aes.NewCipher(manifestKey)
+		clear(manifestKey)
+		if e != nil {
+			return nil, ErrArtifactUnavailable
+		}
+		manifestAEAD, e := cipher.NewGCMWithRandomNonce(manifestBlock)
+		if e != nil {
+			return nil, ErrArtifactUnavailable
+		}
+		out.manifestKeys[id] = manifestAEAD
+		out.receiptKeys[id] = receiptKey
 		out.keys[id] = aead
 	}
 	return out, nil
@@ -191,6 +213,11 @@ func (c *WorkspaceCheckpointCipher) SealWorkspaceCheckpoint(ctx context.Context,
 		return WorkspaceCheckpointRecord{}, ErrArtifactUnavailable
 	}
 	r.Ciphertext = key.Seal(nil, nil, frame.Bytes(), workspaceCheckpointAAD(r, x))
+	if e = c.sealWorkspaceManifest(&r, x); e != nil {
+		clear(r.Ciphertext)
+		return WorkspaceCheckpointRecord{}, e
+	}
+
 	if !r.valid() {
 		clear(r.Ciphertext)
 		return WorkspaceCheckpointRecord{}, ErrArtifactUnavailable
@@ -205,6 +232,12 @@ func (c *WorkspaceCheckpointCipher) SealWorkspaceCheckpoint(ctx context.Context,
 // runtime authorization are performed here.
 func (c *WorkspaceCheckpointCipher) OpenWorkspaceCheckpoint(ctx context.Context, source *GitHubSource, r WorkspaceCheckpointRecord, x WorkspaceCheckpointExpectation, now time.Time, l Limits, canaries [][]byte) ([]byte, error) {
 	if c == nil || !r.valid() || r.Scope != x.Scope || now.UnixMilli() < r.CreatedMillis || now.UnixMilli() >= r.ExpiresMillis || checkpointBaseAuthorized(ctx, source, x, l, canaries) != nil {
+		return nil, ErrArtifactDenied
+	}
+	partial := x
+	partial.Result = TransferProof{}
+	recovered, e := c.openWorkspaceManifest(r, partial, now, l)
+	if e != nil || recovered != x {
 		return nil, ErrArtifactDenied
 	}
 	key := c.keys[r.KeyID]

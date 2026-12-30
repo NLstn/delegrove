@@ -86,7 +86,7 @@ func digest(v any) (string, error) {
 }
 func sameUUID(a *uuid.UUID, b uuid.UUID) bool { return a != nil && *a == b }
 func validResult(v string) bool {
-	return v == model.Succeeded || v == model.Failed || v == model.Cancelled
+	return v == model.Succeeded || v == model.Suspended || v == model.Failed || v == model.Cancelled
 }
 func validRef(r Ref) bool {
 	return r.ExecutionID != uuid.Nil && r.SessionID != uuid.Nil && r.HolderID != uuid.Nil && r.Fence > 0 && model.ValidExecutionBinding(r.Binding)
@@ -179,7 +179,9 @@ func (j *Journal) transaction(ctx context.Context, r Ref, requireRow bool, fn fu
 				(w.StageSenderDigest != "" && !hashValid(w.StageSenderDigest, 32)) ||
 				(w.StageReceiverDigest != "" && !hashValid(w.StageReceiverDigest, 32)) ||
 				(w.StageSenderDigest != "" && w.StageReceiverDigest != "" && w.StageSenderDigest != w.StageReceiverDigest) ||
-				(w.CollectorDigest != "" && !hashValid(w.CollectorDigest, 32)) {
+				(w.CollectorDigest != "" && !hashValid(w.CollectorDigest, 32)) ||
+				(w.SuspendVerifiedAt == nil) != (w.SuspendReceiptTag == "") ||
+				(w.SuspendVerifiedAt != nil && (w.AgentRunMode != env.WorkspaceInteractiveV1 || w.ArtifactID != nil || !hashValid(w.SuspendReceiptTag, 32) || !hashValid(w.CollectorDigest, 32))) {
 				return ErrUncertain
 			}
 			if w.BoundAt != nil {
@@ -429,6 +431,7 @@ func (l *locked) phases() (map[string]*model.WorkspacePhase, error) {
 		((w.StageSenderDigest != "" || w.StageReceiverDigest != "") && out[Stage] == nil) ||
 		(w.CollectorDigest != "" && out[Collector] == nil) ||
 		(w.ArtifactID != nil && !completed(out[Collector])) ||
+		(w.SuspendVerifiedAt != nil && !completed(out[Collector])) ||
 		(w.ReclaimRequestedAt != nil && !stopped(out)) {
 		return nil, ErrUncertain
 	}
@@ -472,11 +475,20 @@ func (l *locked) readyFor(phase string, all map[string]*model.WorkspacePhase) er
 			return ErrUncertain
 		}
 	case Collector:
-		if w.AgentRunMode == env.WorkspaceInteractiveV1 && !l.interactiveFinishProven(l.now) {
+		if l.lease.Phase != Cleaning || !completed(all[Stage]) || !completed(all[Agent]) ||
+			!hashValid(w.StageSenderDigest, 32) || w.StageSenderDigest != w.StageReceiverDigest {
 			return ErrUncertain
 		}
-		if l.lease.Phase != Cleaning || l.lease.Result != model.Succeeded || !completed(all[Stage]) || !completed(all[Agent]) ||
-			!hashValid(w.StageSenderDigest, 32) || w.StageSenderDigest != w.StageReceiverDigest {
+		if l.lease.Result == model.Suspended {
+			// A suspend is not a successful ordinary Finish. Require
+			// exact provider terminal and absence, including the removed
+			// agent secret and the immutable stop authorization.
+			p := all[Agent]
+			if w.AgentRunMode != env.WorkspaceInteractiveV1 || w.ArtifactID != nil || w.ArtifactDigest != "" ||
+				!l.suspendStopProven(*p.TerminalFinishedAt) || VerifyCompletedProviderPhase(l.identity(p), *p, l.now) != nil {
+				return ErrUncertain
+			}
+		} else if l.lease.Result != model.Succeeded || (w.AgentRunMode == env.WorkspaceInteractiveV1 && !l.interactiveFinishProven(l.now)) {
 			return ErrUncertain
 		}
 	default:
@@ -738,7 +750,7 @@ func (l *locked) recordTransfer(p *model.WorkspacePhase, kind string, evidence T
 		}
 		field, prior, other = "stage_receiver_digest", w.StageReceiverDigest, w.StageSenderDigest
 	case CollectorProof:
-		if p.Phase != Collector || l.lease.Phase != Cleaning || l.lease.Result != model.Succeeded {
+		if p.Phase != Collector || l.lease.Phase != Cleaning || (l.lease.Result != model.Succeeded && l.lease.Result != model.Suspended) {
 			return ErrUncertain
 		}
 		field, prior = "collector_digest", w.CollectorDigest
@@ -833,7 +845,7 @@ func (j *Journal) Abort(ctx context.Context, r Ref, result string) error {
 func (j *Journal) ObserveTerminal(ctx context.Context, r Ref, evidence TerminalEvidence) (string, error) {
 	var out string
 	err := j.transaction(ctx, r, true, func(l *locked) error {
-		p, _, e := l.phaseFor(evidence.Identity, false)
+		p, all, e := l.phaseFor(evidence.Identity, false)
 		if e != nil {
 			return e
 		}
@@ -856,16 +868,24 @@ func (j *Journal) ObserveTerminal(ctx context.Context, r Ref, evidence TerminalE
 		success := evidence.Phase == "Succeeded" && evidence.ExitCode == 0
 		w := l.row
 		advance := success && p.ActivatedAt != nil && l.authorize() == nil
+		suspended := false
 		switch p.Phase {
 		case Stage:
 			advance = advance && l.lease.Phase == Starting && hashValid(w.StageSenderDigest, 32) && w.StageSenderDigest == w.StageReceiverDigest
 		case Agent:
 			advance = advance && l.lease.Phase == Executing
 			if w.AgentRunMode == env.WorkspaceInteractiveV1 {
-				advance = advance && l.interactiveFinishProven(evidence.FinishedAt)
+				finished := l.interactiveFinishProven(evidence.FinishedAt)
+				suspended = !finished && l.suspendStopProven(evidence.FinishedAt) && completed(all[Stage]) && all[Collector] == nil && w.ArtifactID == nil && w.ArtifactDigest == ""
+				advance = advance && (finished || suspended)
 			}
 		case Collector:
-			advance = advance && l.lease.Phase == Cleaning && l.lease.Result == model.Succeeded && hashValid(w.CollectorDigest, 32)
+			advance = advance && l.lease.Phase == Cleaning && hashValid(w.CollectorDigest, 32)
+			if l.lease.Result == model.Suspended {
+				advance = advance && l.suspendCollectionProven(all, evidence.FinishedAt, true)
+			} else {
+				advance = advance && l.lease.Result == model.Succeeded
+			}
 		default:
 			return ErrUncertain
 		}
@@ -880,6 +900,9 @@ func (j *Journal) ObserveTerminal(ctx context.Context, r Ref, evidence TerminalE
 			return l.abort(model.Failed)
 		}
 		if p.Phase == Agent {
+			if suspended {
+				return l.leaseUpdate(map[string]any{"phase": Cleaning, "result": model.Suspended, "end_reason": model.UsageSuspended})
+			}
 			return l.leaseUpdate(map[string]any{"phase": Cleaning, "result": model.Succeeded, "end_reason": model.UsageCompleted})
 		}
 		return nil
@@ -1047,10 +1070,18 @@ func (l *locked) readyForReclaim(all map[string]*model.WorkspacePhase) error {
 		return ErrUncertain
 	}
 	if l.row.AbortedAt == nil {
-		if l.lease.Result != model.Succeeded || !l.completedAll(all) {
+		if l.lease.Result == model.Suspended {
+			// A live receipt is required before reclaim intent. After
+			// intent, its exact historical proof permits completing
+			// physical reclamation even if retention lapses; settlement
+			// still reauthenticates and must not report expired success.
+			if !l.completedSuspended(all, l.row.ReclaimRequestedAt == nil) || !l.suspendedVerified(all) {
+				return ErrUncertain
+			}
+		} else if l.lease.Result != model.Succeeded || !l.completedAll(all) {
 			return ErrUncertain
 		}
-	} else if l.lease.Result == model.Succeeded {
+	} else if l.lease.Result == model.Succeeded || l.lease.Result == model.Suspended {
 		return ErrUncertain
 	}
 	return nil
@@ -1177,6 +1208,15 @@ func (j *Journal) FinalizationReady(ctx context.Context, r Ref) error {
 // cancellation during cleanup overrides success. This is still only a
 // private primitive; the future real adapter is not assignable/claimable.
 func (j *Journal) Finish(ctx context.Context, r Ref, verify ...ResultVerifier) error {
+	return j.finish(ctx, r, verify, nil, false)
+}
+func (j *Journal) FinishSuspension(ctx context.Context, r Ref, verify SuspensionVerifier) error {
+	if verify == nil {
+		return ErrUncertain
+	}
+	return j.finish(ctx, r, nil, verify, true)
+}
+func (j *Journal) finish(ctx context.Context, r Ref, verify []ResultVerifier, suspendVerify SuspensionVerifier, suspension bool) error {
 	return j.transaction(ctx, r, true, func(l *locked) error {
 		all, e := l.phases()
 		if e != nil {
@@ -1186,6 +1226,12 @@ func (j *Journal) Finish(ctx context.Context, r Ref, verify ...ResultVerifier) e
 			return e
 		}
 		result, reason := l.lease.Result, l.lease.EndReason
+		// Separate trusted controller routes cannot be substituted
+		// for one another, even on a failed or cancelled cleanup.
+		if suspension != (result == model.Suspended) {
+			return ErrUncertain
+		}
+
 		if l.session.Status == model.CancelRequested {
 			result, reason = model.Cancelled, model.UsageCancelled
 		} else if e = l.scope.CheckMembership(l.tx, false); errors.Is(e, model.ErrTeamAccessDenied) {
@@ -1194,7 +1240,7 @@ func (j *Journal) Finish(ctx context.Context, r Ref, verify ...ResultVerifier) e
 			return e
 		} else if !l.now.Before(l.lease.Deadline) && result != model.Cancelled {
 			result, reason = model.Failed, model.UsageDeadline
-		} else if result == model.Succeeded {
+		} else if result == model.Succeeded || result == model.Suspended {
 			// A later policy change must not look like a successful export
 			// under a no-longer-approved submission.
 			frozen, e := model.CheckSessionEnvironment(l.tx, l.session.ID, l.scope)
@@ -1217,6 +1263,29 @@ func (j *Journal) Finish(ctx context.Context, r Ref, verify ...ResultVerifier) e
 				return ErrUncertain
 			}
 		}
+		if result == model.Suspended {
+			var receipt model.InteractiveWorkspaceCheckpointProof
+			// A last reauthorization/AEAD verification can fail without
+			// releasing prematurely. Expired checkpoints can never be
+			// reported as suspended; after actual reclaim they settle
+			// as failed rather than occupying quota indefinitely.
+			if e = l.tx.Take(&receipt, "execution_id = ?", l.execution.ID).Error; e != nil {
+				return ErrUncertain
+			}
+			if l.now.UnixMilli() >= receipt.ExpiresMillis {
+				result, reason = model.Failed, model.UsageInfrastructureFailure
+			} else if suspendVerify == nil {
+				return ErrUncertain
+			} else if e = suspendVerify(l.tx, l.scope, l.session.ID, receipt); e != nil {
+				if errors.Is(e, ErrSuspensionAccessRevoked) {
+					result, reason = model.Cancelled, model.UsageAccessRevoked
+				} else if errors.Is(e, ErrSuspensionCandidateInvalid) {
+					result, reason = model.Failed, model.UsageInfrastructureFailure
+				} else {
+					return ErrUncertain
+				}
+			}
+		}
 		if reason == "" {
 			switch result {
 			case model.Succeeded:
@@ -1228,12 +1297,12 @@ func (j *Journal) Finish(ctx context.Context, r Ref, verify ...ResultVerifier) e
 			}
 		}
 		workspaceUpdates := map[string]any{"finalized_at": l.now}
-		if result != model.Succeeded && l.row.AbortedAt == nil {
+		if result != model.Succeeded && result != model.Suspended && l.row.AbortedAt == nil {
 			workspaceUpdates["aborted_at"] = l.now
 		}
 		// A prefinal candidate is private and must not survive unsuccessful
 		// finalization. Scope the deletion to the exact execution/owner/team.
-		if result != model.Succeeded {
+		if result != model.Succeeded && result != model.Suspended {
 			if e = l.tx.Where("execution_id = ? AND session_id = ? AND owner_id = ? AND team_id = ?", l.execution.ID, l.session.ID, l.scope.Owner, l.scope.Team).Delete(&model.ExecutionArtifact{}).Error; e != nil {
 				return e
 			}
@@ -1309,9 +1378,20 @@ func (j *Journal) Heartbeat(ctx context.Context, r Ref, ttl time.Duration) (bool
 		// deadline while it is active must transition to abort, preventing
 		// new transfer and allowing guarded cancellation. After collector
 		// absence or reclaim intent, finalization rechecks authorization.
-		collectorPending := cleaning && l.lease.Result == model.Succeeded && l.row.AbortedAt == nil && l.row.ReclaimRequestedAt == nil &&
+		collectorPending := cleaning && (l.lease.Result == model.Succeeded || l.lease.Result == model.Suspended) && l.row.AbortedAt == nil && l.row.ReclaimRequestedAt == nil &&
 			(all[Collector] == nil || all[Collector].AbsentAt == nil)
-		if (!cleaning || collectorPending) && l.authorize() != nil {
+		// A suspended allocation still has a useful candidate only
+		// while current and authentic. Before reclaim, revoke/deadline
+		// or an expired/malformed completed receipt must enter abort
+		// cleanup. Once reclaim has begun, allow the historical
+		// proof to complete physical cleanup; finalization rechecks.
+		suspendBeforeReclaim := cleaning && l.lease.Result == model.Suspended && l.row.AbortedAt == nil && l.row.ReclaimRequestedAt == nil
+		suspendBad := suspendBeforeReclaim && completed(all[Collector]) && !l.completedSuspended(all, true)
+		if cleaning && l.lease.Result == model.Suspended && l.row.AbortedAt == nil && l.row.ReclaimRequestedAt != nil && stopped(all) && (!l.completedSuspended(all, false) || !l.suspendedVerified(all)) {
+			suspendBad = true
+		}
+
+		if ((!cleaning || collectorPending || suspendBeforeReclaim) && l.authorize() != nil) || suspendBad {
 			result := model.Failed
 			if l.session.Status == model.CancelRequested || l.scope.CheckMembership(l.tx, false) != nil ||
 				l.row.AccessRevision != l.revision {
