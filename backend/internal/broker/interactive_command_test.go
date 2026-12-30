@@ -75,10 +75,12 @@ func TestBrokerInteractiveCommandAdmissionAndObservation(t *testing.T) {
 	if _, e := j.AdmitMessage(ctx, nil, id, prompt); !errors.Is(e, interactive.ErrDenied) {
 		t.Fatal("unguarded owner admitted")
 	}
-	if _, e := j.GetMessageStatus(ctx, f.bob, scope.SessionID, id, fixtureOwner); !errors.Is(e, interactive.ErrDenied) {
+	foreignStatus := scope
+	foreignStatus.OwnerID, foreignStatus.TeamID = f.bob.Owner, f.bob.Team
+	if _, e := j.GetMessageStatus(ctx, foreignStatus, id, fixtureOwner); !errors.Is(e, interactive.ErrDenied) {
 		t.Fatal("foreign owner status")
 	}
-	if _, e := j.GetMessageStatus(ctx, f.alice, scope.SessionID, id, func(*gorm.DB, model.Scope, uuid.UUID) error { return errors.New("source denied") }); !errors.Is(e, interactive.ErrDenied) {
+	if _, e := j.GetMessageStatus(ctx, scope, id, func(*gorm.DB, model.Scope, uuid.UUID) error { return errors.New("source denied") }); !errors.Is(e, interactive.ErrDenied) {
 		t.Fatal("repository guard ignored")
 	}
 	if _, e := j.ObserveMessageAdmission(ctx, fixtureLive(scope), id, fixtureRuntimeID(id), prompt); !errors.Is(e, interactive.ErrDenied) {
@@ -165,16 +167,15 @@ func TestBrokerInteractiveCommandAdmissionAndObservation(t *testing.T) {
 	if _, e = j.ObserveMessageAdmission(ctx, fixtureLive(newScope), second, fixtureRuntimeID(second), "second message"); !errors.Is(e, interactive.ErrDenied) {
 		t.Fatal("new fence acknowledged old source")
 	}
-	if ref, e := j.ClaimedMessage(ctx, fixtureLive(newScope)); ref != nil || !errors.Is(e, interactive.ErrAmbiguous) {
+	if ref, e := j.ClaimedMessage(ctx, fixtureLive(newScope)); ref != nil || !errors.Is(e, interactive.ErrDenied) {
 		t.Fatal("new fence received old source identity")
 	}
 
 	third := uuid.New()
-	s, e = j.AdmitMessage(ctx, fixtureMessageOwner(newScope), third, "third message")
-	if e != nil || s.Sequence != 3 {
-		t.Fatal("fixture admission failed", e)
+	if _, e = j.AdmitMessage(ctx, fixtureMessageOwner(newScope), third, "third message"); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("new fence admitted third message into old cursor", e)
 	}
-	if d, e = j.ClaimMessage(ctx, fixtureLive(newScope)); d != nil || !errors.Is(e, interactive.ErrAmbiguous) {
+	if d, e = j.ClaimMessage(ctx, fixtureLive(newScope)); d != nil || !errors.Is(e, interactive.ErrDenied) {
 		t.Fatal("changed fence bypassed ambiguous old admission")
 	}
 	// Current membership revocation denies every entrance, including
@@ -185,7 +186,7 @@ func TestBrokerInteractiveCommandAdmissionAndObservation(t *testing.T) {
 		}
 		return tx.Where("user_id = ? AND team_id = ?", f.alice.Owner, f.alice.Team).Delete(&model.Membership{}).Error
 	}))
-	if _, e = j.GetMessageStatus(ctx, f.alice, scope.SessionID, id, fixtureOwner); !errors.Is(e, interactive.ErrDenied) {
+	if _, e = j.GetMessageStatus(ctx, scope, id, fixtureOwner); !errors.Is(e, interactive.ErrDenied) {
 		t.Fatal("revoked metadata access")
 	}
 	if _, e = j.AdmitMessage(ctx, fixtureMessageOwner(newScope), uuid.New(), "new"); !errors.Is(e, interactive.ErrDenied) {
@@ -242,7 +243,7 @@ func TestBrokerInteractiveCommandExpiryAndRetention(t *testing.T) {
 		t.Fatalf("short claim: %+v %v", d, e)
 	}
 	awaitExpiry(claimed)
-	s, e = j.GetMessageStatus(ctx, f.alice, scope.SessionID, claimedID, fixtureOwner)
+	s, e = j.GetMessageStatus(ctx, scope, claimedID, fixtureOwner)
 	if e != nil || s.State != "indeterminate" {
 		t.Fatalf("lost response not visible: %+v %v", s, e)
 	}
@@ -290,17 +291,19 @@ func TestBrokerInteractiveCommandExpiryAndRetention(t *testing.T) {
 	if e != nil || n != 0 {
 		t.Fatal("repeat prune changed retained rows")
 	}
-	if _, e = j.GetMessageStatus(ctx, f.alice, scope.SessionID, oldID, fixtureOwner); !errors.Is(e, interactive.ErrDenied) {
+	if _, e = j.GetMessageStatus(ctx, scope, oldID, fixtureOwner); !errors.Is(e, interactive.ErrDenied) {
 		t.Fatal("pruned status exposed")
 	}
-	s, e = j.GetMessageStatus(ctx, f.alice, scope.SessionID, claimedID, fixtureOwner)
+	s, e = j.GetMessageStatus(ctx, scope, claimedID, fixtureOwner)
 	if e != nil || s.State != "acknowledged" {
 		t.Fatal("terminal owner status missing", e)
 	}
 	newScope := interactiveFixture(t, f, f.alice, scope.SessionID, 2)
-	s, e = j.AdmitMessage(ctx, fixtureMessageOwner(newScope), uuid.New(), "new execution message")
-	if e != nil || s.Sequence != 5 {
-		t.Fatalf("new execution reset sequence %+v %v", s, e)
+	if _, e = j.AdmitMessage(ctx, fixtureMessageOwner(newScope), uuid.New(), "new execution message"); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("new execution reused old cursor", e)
+	}
+	if _, e = j.GetMessageStatus(ctx, newScope, claimedID, fixtureOwner); !errors.Is(e, interactive.ErrDenied) {
+		t.Fatal("new execution read old command metadata", e)
 	}
 }
 

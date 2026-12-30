@@ -135,6 +135,16 @@ func (k *Keyring) openCommand(r model.InteractiveCommand, scope Scope, now time.
 	if k == nil || scope != commandScope(r) || !validCommand(r) || now.UnixMilli() < r.CreatedMillis || now.UnixMilli() >= r.ExpiresMillis {
 		return nil, ErrUnavailable
 	}
+	return k.authenticateCommand(r, scope)
+}
+
+// authenticateCommand checks immutable scope, exact metadata, and the
+// ciphertext. Only time/state-qualified private entrypoints may call it;
+// in particular, this helper does not establish any dispatch authority.
+func (k *Keyring) authenticateCommand(r model.InteractiveCommand, scope Scope) ([]byte, error) {
+	if k == nil || scope != commandScope(r) || !validCommand(r) {
+		return nil, ErrUnavailable
+	}
 	keys, ok := k.keys[r.KeyID]
 	if !ok || len(r.Ciphertext) < keys.commandCipher.Overhead() {
 		return nil, ErrUnavailable

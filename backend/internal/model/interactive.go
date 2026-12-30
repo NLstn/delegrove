@@ -11,12 +11,17 @@ import (
 // management API or the queue worker. Only the trusted control owns the
 // journal; an independent read service may be designed later.
 type InteractiveCursor struct {
-	SessionID           uuid.UUID `gorm:"type:uuid;primaryKey"`
-	OwnerID             uuid.UUID `gorm:"type:uuid;not null"`
-	TeamID              uuid.UUID `gorm:"type:uuid;not null"`
-	LastSequence        int64     `gorm:"not null;check:interactive_cursor_sequence,last_sequence >= replay_floor"`
-	ReplayFloor         int64     `gorm:"not null;check:interactive_cursor_floor,replay_floor >= 0"`
-	LastCommandSequence int64     `gorm:"not null;default:0;check:interactive_cursor_command,last_command_sequence >= 0"`
+	SessionID uuid.UUID `gorm:"type:uuid;primaryKey"`
+	OwnerID   uuid.UUID `gorm:"type:uuid;not null"`
+	TeamID    uuid.UUID `gorm:"type:uuid;not null"`
+	// A legacy cursor with insufficient or mixed durable evidence keeps
+	// a NULL execution and zero fence. It is unavailable to live/replay
+	// operations and can never be silently rebound by a runtime.
+	ExecutionID         *uuid.UUID `gorm:"type:uuid;index"`
+	Fence               int64      `gorm:"not null;default:0;check:interactive_cursor_scope,(execution_id IS NULL AND fence = 0) OR (execution_id IS NOT NULL AND fence > 0)"`
+	LastSequence        int64      `gorm:"not null;check:interactive_cursor_sequence,last_sequence >= replay_floor"`
+	ReplayFloor         int64      `gorm:"not null;check:interactive_cursor_floor,replay_floor >= 0"`
+	LastCommandSequence int64      `gorm:"not null;default:0;check:interactive_cursor_command,last_command_sequence >= 0"`
 }
 
 type InteractiveEvent struct {
@@ -206,3 +211,27 @@ type InteractiveFinishProof struct {
 	Digest          string    `gorm:"size:64;not null"`
 	AcceptedMillis  int64     `gorm:"not null;check:interactive_finish_proof_accepted,accepted_millis > 0"`
 }
+
+// InteractiveNativeCheckpoint retains only an authenticated encrypted
+// candidate. It is not a suspension, reclaim receipt, or resume authority.
+// There is at most one candidate per execution and grant generation; no
+// native IDs, prompts, paths or unkeyed content digests are indexed. No
+// runtime role is granted this table until the guarded lifecycle exists.
+type InteractiveNativeCheckpoint struct {
+	ExecutionID     uuid.UUID `gorm:"type:uuid;primaryKey" json:"-"`
+	SessionID       uuid.UUID `gorm:"type:uuid;not null;index" json:"-"`
+	OwnerID         uuid.UUID `gorm:"type:uuid;not null" json:"-"`
+	TeamID          uuid.UUID `gorm:"type:uuid;not null" json:"-"`
+	Fence           int64     `gorm:"not null;check:interactive_checkpoint_fence,fence > 0" json:"-"`
+	GrantGeneration uuid.UUID `gorm:"type:uuid;not null;uniqueIndex" json:"-"`
+	CheckpointID    uuid.UUID `gorm:"type:uuid;not null;uniqueIndex" json:"-"`
+	KeyID           string    `gorm:"size:64;not null;check:interactive_checkpoint_key,length(key_id) > 0" json:"-"`
+	ContentTag      string    `gorm:"size:64;not null;check:interactive_checkpoint_tag,length(content_tag) = 64" json:"-"`
+	CreatedMillis   int64     `gorm:"not null;check:interactive_checkpoint_created,created_millis > 0" json:"-"`
+	ExpiresMillis   int64     `gorm:"not null;index;check:interactive_checkpoint_expiry,expires_millis > created_millis AND expires_millis - created_millis <= 604800000" json:"-"`
+	CipherBytes     int64     `gorm:"not null;check:interactive_checkpoint_size,cipher_bytes > 0 AND cipher_bytes <= 524352 AND cipher_bytes = length(ciphertext)" json:"-"`
+	Ciphertext      []byte    `gorm:"not null" json:"-"`
+}
+
+func (InteractiveNativeCheckpoint) String() string   { return "[private encrypted native checkpoint]" }
+func (InteractiveNativeCheckpoint) GoString() string { return "[private encrypted native checkpoint]" }

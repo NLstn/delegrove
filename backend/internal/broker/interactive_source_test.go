@@ -642,7 +642,7 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 				must(err)
 				defer r.clear()
 				replayGuard := b.interactiveOwnerReplayGuard(r.auth, ownerProof)
-				page, err := journal.Replay(ctx, f.f.alice, ref.SessionID, 0, replayGuard)
+				page, err := journal.Replay(ctx, scope, 0, replayGuard)
 				must(err)
 				if page.Gap || len(page.Items) != 2 || page.Items[0].Event.Text != interactivePilotEdited || page.Items[1].Event.Text != interactivePilotFinished {
 					t.Fatal("retained owner replay not exact")
@@ -664,11 +664,13 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 				}
 				f.onPath.Store(nil)
 				f.mode.Store("")
-				if page, err = journal.Replay(ctx, f.f.bob, ref.SessionID, 0, replayGuard); !errors.Is(err, interactive.ErrDenied) || len(page.Items) != 0 {
+				foreignOwner := scope
+				foreignOwner.OwnerID, foreignOwner.TeamID = f.f.bob.Owner, f.f.bob.Team
+				if page, err = journal.Replay(ctx, foreignOwner, 0, replayGuard); !errors.Is(err, interactive.ErrDenied) || len(page.Items) != 0 {
 					t.Fatal("foreign owner retained replay", err)
 				}
 				ownerActive.Store(false)
-				if page, err = journal.Replay(ctx, f.f.alice, ref.SessionID, 0, replayGuard); !errors.Is(err, interactive.ErrDenied) || len(page.Items) != 0 {
+				if page, err = journal.Replay(ctx, scope, 0, replayGuard); !errors.Is(err, interactive.ErrDenied) || len(page.Items) != 0 {
 					t.Fatal("stale owner replay guard", err)
 				}
 				ownerActive.Store(true)
@@ -766,7 +768,7 @@ func testPrivateInteractiveSourceAuthorization(t *testing.T, binary string, lost
 	if anchored.Anchor != claimed.RuntimeMessageID || anchored.Revision != 2 || anchored.LastEventSequence != 0 {
 		t.Fatal("initial anchor not atomic with append")
 	}
-	replay, e := journal.Replay(ctx, f.f.alice, ref.SessionID, 0, func(*gorm.DB, model.Scope, uuid.UUID) error { return nil })
+	replay, e := journal.Replay(ctx, scope, 0, func(*gorm.DB, model.Scope, uuid.UUID) error { return nil })
 	must(e)
 	if len(replay.Items) != 1 || strings.Contains(replay.Items[0].Event.Text, githubAliceToken) || !replay.Items[0].Event.Redacted {
 		t.Fatal("exact encrypted dedupe/redaction not proved")

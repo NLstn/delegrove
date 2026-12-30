@@ -1,0 +1,338 @@
+package runner
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/nlstn/delegrove/backend/internal/artifact"
+	"github.com/nlstn/delegrove/backend/internal/environment"
+	"github.com/nlstn/delegrove/backend/internal/interactive"
+)
+
+func runCheckpointFixtureCLI(t *testing.T, ctx context.Context, binary, password, dir string, args ...string) ([]byte, error) {
+	t.Helper()
+	cliHome := t.TempDir()
+	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd.Dir = dir
+	cmd.Env = []string{"HOME=" + cliHome, "PATH=/usr/local/bin:/usr/bin:/bin", "XDG_CONFIG_HOME=" + filepath.Join(cliHome, "config"), "XDG_DATA_HOME=" + filepath.Join(cliHome, "data"), "XDG_CACHE_HOME=" + filepath.Join(cliHome, "cache"), "XDG_STATE_HOME=" + filepath.Join(cliHome, "state"), "OPENCODE_DISABLE_AUTOUPDATE=true", "OPENCODE_DISABLE_MODELS_FETCH=true", "OPENCODE_DISABLE_DEFAULT_PLUGINS=true", "OPENCODE_DISABLE_PROJECT_CONFIG=true", "OPENCODE_CONFIG_PROJECT_DISABLE=1", "OPENCODE_DISABLE_CLAUDE_CODE=1", "OPENCODE_DISABLE_FILEWATCHER=1", "OPENCODE_DISABLE_FFF=1", "OPENCODE_SERVER_USERNAME=opencode", "OPENCODE_SERVER_PASSWORD=" + password, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "CI=true"}
+	out, e := cmd.StdoutPipe()
+	if e != nil {
+		return nil, e
+	}
+	defer out.Close()
+	cmd.Stderr = io.Discard
+	if e = cmd.Start(); e != nil {
+		return nil, e
+	}
+	raw, e := io.ReadAll(io.LimitReader(out, (64<<10)+1))
+	if e != nil || len(raw) > 64<<10 {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		clear(raw)
+		return nil, errors.New("bounded synthetic native export exceeded")
+	}
+	if e = cmd.Wait(); e != nil {
+		clear(raw)
+		return nil, e
+	}
+	return raw, nil
+}
+
+// The actual native read+write tool result schema is a separate compatibility
+// witness from the simpler read-only contract. All files and calls synthetic.
+func TestPinnedOpenCodeCheckpointEditContract(t *testing.T) {
+	binary := os.Getenv("DELEGROVE_TEST_OPENCODE")
+	if binary == "" {
+		t.Skip("no checksum-verified pinned CLI")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	mount, scratch := t.TempDir(), t.TempDir()
+	work := filepath.Join(mount, "source")
+	if e := os.Mkdir(work, 0700); e != nil {
+		t.Fatal(e)
+	}
+	target := filepath.Join(work, "marker.txt")
+	if e := os.WriteFile(target, []byte("synthetic before\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	capability := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32))
+	password := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
+	resumedCapability := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{6}, 32))
+	resumedPassword := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{8}, 32))
+	var calls, unexpected atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+capability && r.Header.Get("Authorization") != "Bearer "+resumedCapability {
+			unexpected.Add(1)
+			w.WriteHeader(403)
+			return
+		}
+		if r.Method == "GET" && r.URL.Path == "/v1/models" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"data":[{"id":"small"}],"object":"list"}`)
+			return
+		}
+		if r.Method != "POST" || r.URL.Path != "/v1/chat/completions" {
+			unexpected.Add(1)
+			w.WriteHeader(404)
+			return
+		}
+		var req struct {
+			Model    string
+			Stream   bool
+			Messages []struct {
+				Role    string
+				Content json.RawMessage
+			}
+			Tools []struct {
+				Function struct {
+					Name       string
+					Parameters struct{ Properties map[string]json.RawMessage }
+				}
+			}
+		}
+		if json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&req) != nil || req.Model != "small" || !req.Stream {
+			unexpected.Add(1)
+			w.WriteHeader(422)
+			return
+		}
+		n := calls.Add(1)
+		outputs := []string{}
+		for _, msg := range req.Messages {
+			if msg.Role == "user" {
+				outputs = nil
+			}
+			if msg.Role == "tool" {
+				outputs = append(outputs, string(msg.Content))
+			}
+		}
+		finish := "stop"
+		delta := map[string]any{"role": "assistant", "content": "Synthetic write verified"}
+		tool := func(name string, args map[string]string) bool {
+			for _, v := range req.Tools {
+				if v.Function.Name == name {
+					field := "path"
+					if _, ok := v.Function.Parameters.Properties["filePath"]; ok {
+						field = "filePath"
+					}
+					args[field] = target
+					raw, _ := json.Marshal(args)
+					finish = "tool_calls"
+					delta = map[string]any{"role": "assistant", "tool_calls": []map[string]any{{"index": 0, "id": "call_checkpoint_" + name, "type": "function", "function": map[string]string{"name": name, "arguments": string(raw)}}}}
+					return true
+				}
+			}
+			return false
+		}
+		switch n {
+		case 1:
+			if len(outputs) != 0 || !tool("read", map[string]string{}) {
+				unexpected.Add(1)
+				w.WriteHeader(422)
+				return
+			}
+		case 2:
+			if len(outputs) != 1 || !strings.Contains(outputs[0], "synthetic before") || !tool("write", map[string]string{"content": "synthetic after\n"}) {
+				unexpected.Add(1)
+				w.WriteHeader(422)
+				return
+			}
+		case 3:
+			if len(outputs) != 2 || strings.Contains(strings.ToLower(outputs[1]), "error") {
+				unexpected.Add(1)
+				w.WriteHeader(422)
+				return
+			}
+		case 4:
+			// Fresh runtime receives the previously imported user, tool and
+			// assistant history plus only the newly admitted follow-up.
+			var priorPrompt, priorTool, priorAssistant, newPrompt bool
+			for _, msg := range req.Messages {
+				switch msg.Role {
+				case "user":
+					priorPrompt = priorPrompt || strings.Contains(string(msg.Content), "Read the synthetic file then replace its contents.")
+					newPrompt = newPrompt || strings.Contains(string(msg.Content), "Report the prior completed write.")
+				case "tool":
+					priorTool = priorTool || strings.Contains(string(msg.Content), "Wrote file successfully")
+				case "assistant":
+					priorAssistant = priorAssistant || strings.Contains(string(msg.Content), "Synthetic write verified")
+				}
+			}
+			if r.Header.Get("Authorization") != "Bearer "+resumedCapability || len(outputs) != 0 || !priorPrompt || !priorTool || !priorAssistant || !newPrompt {
+				unexpected.Add(1)
+				w.WriteHeader(422)
+				return
+			}
+			delta = map[string]any{"role": "assistant", "content": "Synthetic resumed follow-up verified"}
+		default:
+			unexpected.Add(1)
+			w.WriteHeader(422)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, choice := range []map[string]any{{"index": 0, "delta": delta, "finish_reason": nil}, {"index": 0, "delta": map[string]any{}, "finish_reason": finish}} {
+			raw, _ := json.Marshal(map[string]any{"id": "chatcmpl-fixture", "object": "chat.completion.chunk", "created": 1, "model": "small", "choices": []map[string]any{choice}})
+			fmt.Fprintf(w, "data: %s\n\n", raw)
+			w.(http.Flusher).Flush()
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+	in := agentInputFixture(t)
+	in.RunMode = environment.WorkspaceInteractiveV1
+	runtime, e := startWorkspaceInteractive(ctx, in, mount, scratch, binary, server.URL, capability, password, 0)
+	if e != nil {
+		t.Fatal("native edit fixture start", e)
+	}
+	defer runtime.stop()
+	native, e := runtime.client.create(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	prompt := "Read the synthetic file then replace its contents."
+	messageID := "msg_dg_11111111111141118111111111111112"
+	if e = native.prompt(ctx, messageID, prompt); e != nil {
+		t.Fatal(e)
+	}
+	var anchor string
+	approved := false
+	for ctx.Err() == nil {
+		pending, e := native.pending(ctx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if len(pending) > 0 {
+			if approved || len(pending) != 1 || pending[0].action != "read" || len(pending[0].resources) != 1 || pending[0].resources[0] != "marker.txt" {
+				t.Fatal("unexpected pending edit fixture permission")
+			}
+			if e = native.reply(ctx, pending[0].id, "once"); e != nil {
+				t.Fatal(e)
+			}
+			approved = true
+		}
+		snapshot, e := native.recentMessages(ctx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if len(snapshot) > 0 && snapshot[0].kind == "idle" {
+			if snapshot[0].outcome != "succeeded" {
+				t.Fatal("native write fixture failed")
+			}
+			anchor = snapshot[0].id
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	actual, e := os.ReadFile(target)
+	if e != nil || string(actual) != "synthetic after\n" || anchor == "" || !approved || calls.Load() != 3 || unexpected.Load() != 0 {
+		t.Fatal("actual synthetic read/write not exactly completed", e)
+	}
+	raw, e := runCheckpointFixtureCLI(t, ctx, binary, password, work, "session", "export", "--server", runtime.client.origin, native.id)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer clear(raw)
+	expected := interactive.NativeCheckpointExpectation{Scope: interactive.NativeScope{Scope: interactive.Scope{SessionID: uuid.New(), ExecutionID: uuid.New(), OwnerID: uuid.New(), TeamID: uuid.New(), Fence: 1}, Generation: uuid.New()}, CheckpointID: uuid.New(), RuntimeID: native.id, Anchor: anchor, ModelAlias: "small", WorkspaceDirectory: work, Prompts: []interactive.CheckpointPrompt{{ID: messageID, Text: prompt}}}
+	canaries := [][]byte{[]byte(capability), []byte(password), []byte("opencode:" + password), []byte(resumedCapability), []byte(resumedPassword), []byte("opencode:" + resumedPassword)}
+	keys, e := interactive.NewKeyring(artifact.ResultKeyring{Active: "fixture", Keys: map[string][]byte{"fixture": bytes.Repeat([]byte{25}, 32)}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	now := time.Now()
+	record, e := keys.SealNativeCheckpoint(raw, expected, now, now.Add(time.Hour), canaries)
+	if e != nil {
+		t.Fatal("actual pinned write checkpoint did not qualify", e)
+	}
+	opened, e := keys.OpenNativeCheckpoint(record, expected, now, canaries)
+	if e != nil {
+		t.Fatal("actual encrypted pinned write checkpoint did not open", e)
+	}
+	defer clear(opened)
+	if !bytes.Contains(opened, []byte("synthetic after")) || !bytes.Contains(opened, []byte("Synthetic write verified")) || calls.Load() != 3 {
+		t.Fatal("qualified checkpoint lost actual write history or triggered model")
+	}
+
+	// Synthetic fixed mount restoration in a fresh native runtime. Stop the
+	// old one first, remove and recreate its synthetic source directory,
+	// then import only the opened canonical local file into a fresh HOME.
+	runtime.stop()
+	if e = os.RemoveAll(work); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Mkdir(work, 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(target, actual, 0600); e != nil {
+		t.Fatal(e)
+	}
+	resumed, e := startWorkspaceInteractive(ctx, in, mount, t.TempDir(), binary, server.URL, resumedCapability, resumedPassword, 0)
+	if e != nil {
+		t.Fatal("fresh checkpoint runtime failed", e)
+	}
+	defer resumed.stop()
+	local := filepath.Join(t.TempDir(), "checkpoint.json")
+	if e = os.WriteFile(local, opened, 0600); e != nil {
+		t.Fatal(e)
+	}
+	defer os.Remove(local)
+	imported, e := runCheckpointFixtureCLI(t, ctx, binary, resumedPassword, work, "session", "import", "--server", resumed.client.origin, "--directory", work, local)
+	if e != nil || !bytes.Contains(imported, []byte(native.id)) || calls.Load() != 3 {
+		t.Fatal("native restored session identity or import triggered inference", e)
+	}
+	clear(imported)
+	freshNative := &openCodeServerSession{client: resumed.client, id: native.id}
+	pending, e := freshNative.pending(ctx)
+	if e != nil || len(pending) != 0 {
+		t.Fatal("old grants were present after import", e)
+	}
+	snapshot, e := freshNative.recentMessages(ctx)
+	if e != nil || len(snapshot) == 0 || snapshot[0].id != anchor || snapshot[0].kind != "idle" || snapshot[0].outcome != "succeeded" {
+		t.Fatal("restored native idle anchor differed", e)
+	}
+	reExport, e := runCheckpointFixtureCLI(t, ctx, binary, resumedPassword, work, "session", "export", "--server", resumed.client.origin, native.id)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer clear(reExport)
+	if !keys.VerifyRestoredNativeCheckpoint(record, reExport, expected, time.Now(), canaries) {
+		t.Fatal("restored native export differed from exact qualified payload")
+	}
+	// Only now admit a new synthetic prompt. The model must receive the old
+	// conversation as context, not re-execute a previous tool or command.
+	if e = freshNative.prompt(ctx, "msg_dg_11111111111141118111111111111113", "Report the prior completed write."); e != nil {
+		t.Fatal(e)
+	}
+	for ctx.Err() == nil {
+		snapshot, e = freshNative.recentMessages(ctx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if len(snapshot) > 0 && snapshot[0].kind == "idle" && snapshot[0].id != anchor {
+			if snapshot[0].outcome != "succeeded" {
+				t.Fatal("resumed follow-up did not succeed")
+			}
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	final, e := os.ReadFile(target)
+	if e != nil || !bytes.Equal(actual, final) || calls.Load() != 4 || unexpected.Load() != 0 || ctx.Err() != nil {
+		t.Fatal("restoration replayed work or lost follow-up context", e)
+	}
+	t.Log("Actual pinned read+write checkpoint qualified, encrypted, restored to a fresh fixed mount and native HOME; only the new synthetic follow-up invoked inference")
+}

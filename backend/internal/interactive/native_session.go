@@ -64,7 +64,7 @@ func (j *Journal) nativeContext(tx *gorm.DB, guard NativeGuard, create bool) (Na
 		lease.HolderID != grant.HolderID || lease.Binding != grant.Installation {
 		return scope, now, c, ErrDenied
 	}
-	c, e = cursor(tx, scope.Scope.SessionID, model.Scope{Owner: scope.Scope.OwnerID, Team: scope.Scope.TeamID}, create)
+	c, e = scopedCursor(tx, scope.Scope, create)
 	return scope, now, c, e
 }
 func (NativeSessionView) String() string   { return "[private native session checkpoint]" }

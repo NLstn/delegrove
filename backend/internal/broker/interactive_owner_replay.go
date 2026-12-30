@@ -123,8 +123,7 @@ func (b *Broker) replayInteractiveOwner(ctx context.Context, journal *interactiv
 		return interactive.ReplayPage{}, interactive.ErrDenied
 	}
 	defer first.clear()
-	owner := model.Scope{Owner: proof.scope.OwnerID, Team: proof.scope.TeamID}
-	page, err := journal.Replay(ctx, owner, proof.scope.SessionID, after, b.interactiveOwnerReplayGuard(first.auth, proof))
+	page, err := journal.Replay(ctx, interactive.Scope(proof.scope), after, b.interactiveOwnerReplayGuard(first.auth, proof))
 	if err != nil {
 		return interactive.ReplayPage{}, err
 	}

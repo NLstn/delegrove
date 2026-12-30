@@ -316,3 +316,21 @@ installed dashboard independently as each of two synthetic owners and
 checks retained transcript rendering and close behavior, using a pinned
 browser outside the runner Pods. No real login, user repository, model
 credential or production dispatch is involved.
+
+The pinned native contract now also qualifies raw/sanitized session export
+and raw import into an independent fresh runtime after a completed read.
+Sanitization erases ordinary context, while raw export preserves sensitive
+prompt/tool/path data. A successful import does not authorize suspension or
+resume: see [interactive suspension design](interactive-suspension-design.md)
+for the required private checkpoint, fresh authorization and segmented
+journal changes.
+
+The subsequent inactive checkpoint qualifier and independent encrypted
+native-state envelope were exercised against actual pinned read/write
+exports. A fresh synthetic runtime at the same fixed mount imports the
+qualified context, preserves its idle anchor, has no old pending permission,
+and receives only a new explicit follow-up. Native import changes just the
+monotonic updated timestamp in the tested exact re-export. That single
+metadata difference is allowed for restoration verification, not for capture
+idempotency. Actual suspended resource lifecycle and fresh authorization
+remain separate unimplemented gates.

@@ -84,7 +84,7 @@ func (j *Journal) permissionView(tx *gorm.DB, row model.InteractivePermission, r
 		if err != nil || (command.Kind != permissionOnceKind && command.Kind != permissionRejectKind) {
 			return PermissionView{}, ErrUnavailable
 		}
-		c, err := cursor(tx, r.Scope.SessionID, model.Scope{Owner: r.Scope.OwnerID, Team: r.Scope.TeamID}, false)
+		c, err := scopedCursor(tx, r.Scope, false)
 		if err != nil || command.Sequence > c.LastCommandSequence {
 			return PermissionView{}, ErrUnavailable
 		}
@@ -136,7 +136,7 @@ func (j *Journal) RegisterReadPermission(ctx context.Context, guard LiveGuard, p
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		if _, err = cursor(tx, scope.SessionID, model.Scope{Owner: scope.OwnerID, Team: scope.TeamID}, true); err != nil {
+		if _, err = scopedCursor(tx, scope, true); err != nil {
 			return err
 		}
 		tags, err := j.keys.permissionSourceTags(scope, p.RuntimeID)
@@ -226,7 +226,7 @@ func (j *Journal) GetReadPermission(ctx context.Context, guard MessageOwnerGuard
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		if _, err = cursor(tx, scope.SessionID, model.Scope{Owner: scope.OwnerID, Team: scope.TeamID}, false); err != nil {
+		if _, err = scopedCursor(tx, scope, false); err != nil {
 			return err
 		}
 		row, r, err := permissionLookup(tx, scope, id)
@@ -263,7 +263,7 @@ func (j *Journal) ListPendingReadPermissions(ctx context.Context, guard MessageO
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		if _, err = cursor(tx, scope.SessionID, model.Scope{Owner: scope.OwnerID, Team: scope.TeamID}, false); err != nil {
+		if _, err = scopedCursor(tx, scope, false); err != nil {
 			return err
 		}
 		var rows []model.InteractivePermission
@@ -311,7 +311,7 @@ func (j *Journal) AdmitPermissionDecision(ctx context.Context, guard MessageOwne
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		c, err := cursor(tx, scope.SessionID, model.Scope{Owner: scope.OwnerID, Team: scope.TeamID}, false)
+		c, err := scopedCursor(tx, scope, false)
 		if err != nil {
 			return err
 		}
@@ -363,7 +363,7 @@ func (j *Journal) AdmitPermissionDecision(ctx context.Context, guard MessageOwne
 		if res.Error != nil || res.RowsAffected != 1 {
 			return ErrUnavailable
 		}
-		res = tx.Model(&model.InteractiveCursor{}).Where("session_id = ? AND owner_id = ? AND team_id = ? AND last_command_sequence = ?", c.SessionID, c.OwnerID, c.TeamID, c.LastCommandSequence).UpdateColumn("last_command_sequence", row.Sequence)
+		res = tx.Model(&model.InteractiveCursor{}).Where("session_id = ? AND owner_id = ? AND team_id = ? AND execution_id = ? AND fence = ? AND last_command_sequence = ?", c.SessionID, c.OwnerID, c.TeamID, scope.ExecutionID, scope.Fence, c.LastCommandSequence).UpdateColumn("last_command_sequence", row.Sequence)
 		if res.Error != nil || res.RowsAffected != 1 {
 			return ErrUnavailable
 		}
@@ -432,7 +432,7 @@ func (j *Journal) ObservePermissionAdmission(ctx context.Context, guard LiveGuar
 		if err = checkLiveScope(tx, scope, now); err != nil {
 			return err
 		}
-		c, err := cursor(tx, scope.SessionID, model.Scope{Owner: scope.OwnerID, Team: scope.TeamID}, false)
+		c, err := scopedCursor(tx, scope, false)
 		if err != nil {
 			return err
 		}

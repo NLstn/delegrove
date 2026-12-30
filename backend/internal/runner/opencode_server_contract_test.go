@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -47,9 +48,10 @@ func TestPinnedOpenCodeServerContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	capability := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32))
-	var reads, turns atomic.Int32
+	newCapability := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{6}, 32))
+	var reads, turns, modelRequests atomic.Int32
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+capability {
+		if r.Header.Get("Authorization") != "Bearer "+capability && r.Header.Get("Authorization") != "Bearer "+newCapability {
 			w.WriteHeader(403)
 			return
 		}
@@ -62,6 +64,7 @@ func TestPinnedOpenCodeServerContract(t *testing.T) {
 			w.WriteHeader(404)
 			return
 		}
+		modelRequests.Add(1)
 		var req struct {
 			Model    string
 			Stream   bool
@@ -343,6 +346,129 @@ func TestPinnedOpenCodeServerContract(t *testing.T) {
 	if reads.Load() != 1 || turns.Load() != 2 {
 		t.Fatal("expected exactly one read result and two inference calls")
 	}
+	// The native export/import contract is a prerequisite for a future
+	// suspend checkpoint. It is not approval to store raw native data: the
+	// fixture proves that tool output and paths survive an unsanitized export,
+	// while --sanitize destroys even ordinary conversational content.
+	cli := func(password, dir string, args ...string) ([]byte, error) {
+		return runCheckpointFixtureCLI(t, ctx, binary, password, dir, args...)
+	}
+	beforeExport := modelRequests.Load()
+	plain, e := cli(pass, work, "session", "export", "--server", root, owner)
+	if e != nil {
+		t.Fatal("pinned raw session export unavailable", e)
+	}
+	defer clear(plain)
+	clean, e := cli(pass, work, "session", "export", "--sanitize", "--server", root, owner)
+	if e != nil {
+		t.Fatal("pinned sanitized export unavailable", e)
+	}
+	defer clear(clean)
+	keys := func(raw []byte) []string {
+		var m map[string]any
+		if json.Unmarshal(raw, &m) != nil {
+			return nil
+		}
+		var out []string
+		for k := range m {
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return out
+	}
+	for _, v := range [][]byte{plain, clean} {
+		if k := keys(v); len(k) != 2 || k[0] != "info" || k[1] != "messages" || bytes.Contains(v, []byte(capability)) || bytes.Contains(v, []byte(pass)) {
+			t.Fatal("unexpected synthetic export shape or credential canary")
+		}
+	}
+	for _, value := range []string{work, marker, "Please read the marker.", "Synthetic read verified"} {
+		if !bytes.Contains(plain, []byte(value)) || bytes.Contains(clean, []byte(value)) {
+			t.Fatal("native export or sanitizer contract changed")
+		}
+	}
+	if modelRequests.Load() != beforeExport {
+		t.Fatal("export performed model inference")
+	}
+	// The independently observed idle anchor scopes the narrow checkpoint
+	// validator; the exact original admitted prompt is not taken from export.
+	observed, e := (&openCodeServerSession{client: runtime.client, id: owner}).recentMessages(ctx)
+	if e != nil || len(observed) == 0 || observed[0].kind != "idle" || observed[0].outcome != "succeeded" {
+		t.Fatal("missing independently observed idle checkpoint anchor", e)
+	}
+	expected := interactive.NativeCheckpointExpectation{Scope: interactive.NativeScope{Scope: interactive.Scope{SessionID: uuid.New(), ExecutionID: uuid.New(), OwnerID: uuid.New(), TeamID: uuid.New(), Fence: 1}, Generation: uuid.New()}, CheckpointID: uuid.New(), RuntimeID: owner, Anchor: observed[0].id, ModelAlias: "small", WorkspaceDirectory: work, Prompts: []interactive.CheckpointPrompt{{ID: "msg_fixture_first", Text: "Please read the marker."}}}
+	checkpointCanaries := [][]byte{[]byte(capability), []byte(pass), []byte("opencode:" + pass), []byte(newCapability)}
+	qualified, e := interactive.QualifyNativeCheckpoint(plain, expected, checkpointCanaries)
+	if e != nil {
+		t.Fatal("actual pinned native export was not qualified", e)
+	}
+	clear(qualified)
+	if _, e = interactive.QualifyNativeCheckpoint(clean, expected, checkpointCanaries); e == nil {
+		t.Fatal("sanitized history incorrectly qualified as exact admitted context")
+	}
+	// Import only a local file into a fresh configured runtime with a new
+	// local capability/password. No source tree or HOME is reused.
+	targetMount, targetScratch := t.TempDir(), t.TempDir()
+	targetWork := filepath.Join(targetMount, "source")
+	if e = os.Mkdir(targetWork, 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(filepath.Join(targetWork, "marker.txt"), []byte(marker), 0600); e != nil {
+		t.Fatal(e)
+	}
+	newPassword := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{8}, 32))
+	fresh, e := startWorkspaceInteractive(ctx, in, targetMount, targetScratch, binary, mock.URL, newCapability, newPassword, 0)
+	if e != nil {
+		t.Fatal("fresh native launch failed", e)
+	}
+	defer fresh.stop()
+	exportPath := filepath.Join(t.TempDir(), "checkpoint.json")
+	if e = os.WriteFile(exportPath, plain, 0600); e != nil {
+		t.Fatal(e)
+	}
+	defer os.Remove(exportPath)
+	imported, e := cli(newPassword, targetWork, "session", "import", "--server", fresh.client.origin, "--directory", targetWork, exportPath)
+	if e != nil {
+		t.Fatal("pinned raw import unavailable", e)
+	}
+	defer clear(imported)
+	if !bytes.Contains(imported, []byte(owner)) || modelRequests.Load() != beforeExport {
+		t.Fatal("import changed native identity or performed inference")
+	}
+	var state map[string]any
+	if e = fresh.client.jsonCall(ctx, "GET", "/api/session", nil, 200, &state); e != nil {
+		t.Fatal("imported session listing unavailable", e)
+	}
+	listing, _ := json.Marshal(state)
+	defer clear(listing)
+	if !bytes.Contains(listing, []byte(owner)) || bytes.Contains(listing, []byte(other)) || bytes.Contains(listing, []byte(work)) || !bytes.Contains(listing, []byte(targetWork)) {
+		t.Fatal("native import did not scope listed session to fresh project")
+	}
+	reExport, e := cli(newPassword, targetWork, "session", "export", "--server", fresh.client.origin, owner)
+	if e != nil {
+		t.Fatal("native re-export unavailable", e)
+	}
+	defer clear(reExport)
+	for _, value := range []string{work, targetWork, marker, "Please read the marker.", "Synthetic read verified"} {
+		if !bytes.Contains(reExport, []byte(value)) {
+			t.Fatal("raw imported history changed unexpectedly")
+		}
+	}
+	for _, secret := range []string{capability, pass, newCapability, newPassword} {
+		if bytes.Contains(reExport, []byte(secret)) {
+			t.Fatal("synthetic credential canary present in imported fixture")
+		}
+	}
+	if modelRequests.Load() != beforeExport {
+		t.Fatal("checkpoint experiment triggered inference")
+	}
+	// Native import changes the project directory but not old tool-history
+	// paths. A moved mount must not qualify as an equivalent checkpoint.
+	expected.WorkspaceDirectory = targetWork
+	if _, e = interactive.QualifyNativeCheckpoint(reExport, expected, checkpointCanaries); e == nil {
+		t.Fatal("old tool path was accepted under a different mount")
+	}
+	fresh.stop()
+	t.Log("Pinned native raw export/import preserved synthetic history and old nested paths, sanitizer erased context, no model request on transfer; raw export is not a safe credential-free checkpoint")
 	// Duplicate source message ID returns the existing admission even with a
 	// different body. Delegrove must independently reject conflicting retries.
 	retry := prompt("msg_fixture_first", "Different retry body")
@@ -566,7 +692,7 @@ func TestPinnedOpenCodeServerContract(t *testing.T) {
 			}
 		}
 	}
-	replay, e := journal.j.Replay(ctx, journal.owner, journal.scope.SessionID, 0, journal.ownerRead)
+	replay, e := journal.j.Replay(ctx, journal.scope, 0, journal.ownerRead)
 	if e != nil || replay.Gap || len(replay.Items) != 1 || replay.Items[0].Sequence != 1 || replay.Items[0].Event.Text != "Synthetic read verified" {
 		t.Fatal("durable completed-message replay", e)
 	}

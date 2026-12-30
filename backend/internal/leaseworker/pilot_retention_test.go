@@ -161,6 +161,11 @@ func TestPilotTerminalEventRetention(t *testing.T) {
 	if wrong.CorrectTarget || wrong.RemovedInBatch != 0 {
 		t.Fatal("unsupported revision accepted")
 	}
+	must(db.Exec("UPDATE schema_revisions SET revision=? WHERE id=1", model.ManagedSchemaRevision-1).Error)
+	wrong = run(dbName, schemaName, "apply-30d")
+	if wrong.CorrectTarget || wrong.RemovedInBatch != 0 {
+		t.Fatal("prior revision accepted")
+	}
 	must(db.Exec("UPDATE schema_revisions SET revision=? WHERE id=1", model.ManagedSchemaRevision).Error)
 	dry := run(dbName, schemaName, "")
 	if !dry.CorrectTarget || dry.ApplyRequested || dry.EligibleInBatch != 500 || dry.RemovedInBatch != 0 {

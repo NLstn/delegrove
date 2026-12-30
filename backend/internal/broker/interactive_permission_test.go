@@ -145,7 +145,7 @@ func TestBrokerInteractivePermissionDecision(t *testing.T) {
 	if _, e = j.AdmitPermissionDecision(ctx, fixtureMessageOwner(scope), v.ID, uuid.New(), "always", canaries); !errors.Is(e, interactive.ErrDenied) {
 		t.Fatal("persistent grant", e)
 	}
-	if _, e = j.GetMessageStatus(ctx, f.alice, scope.SessionID, winner.s.ID, fixtureOwner); !errors.Is(e, interactive.ErrDenied) {
+	if _, e = j.GetMessageStatus(ctx, scope, winner.s.ID, fixtureOwner); !errors.Is(e, interactive.ErrDenied) {
 		t.Fatal("permission treated as message", e)
 	}
 	view, e := j.GetReadPermission(ctx, fixtureMessageOwner(scope), v.ID, canaries)
