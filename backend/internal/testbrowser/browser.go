@@ -77,7 +77,7 @@ func Run(t testing.TB, ctx context.Context, handler http.Handler, chrome string,
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=" + os.TempDir(), "LANG=C.UTF-8"}
 	out, e := cmd.CombinedOutput()
 	if e != nil || !strings.Contains(string(out), "PASS synthetic owner browser conversation") {
-		t.Fatalf("synthetic browser smoke failed: %v: %.256s; root=%d auth=%d wrongHost=%d", e, out, rootHits.Load(), authHits.Load(), wrongHost.Load())
+		t.Fatalf("synthetic browser smoke failed: %v: %.1024s; root=%d auth=%d wrongHost=%d", e, out, rootHits.Load(), authHits.Load(), wrongHost.Load())
 	}
 	if mode == "live-revocation" {
 		t.Log("Actual Chromium rendered live scoped output and cleared it after revocation")

@@ -265,7 +265,7 @@ export function SessionInteractive({session, team, status}: {session: string; te
     } catch (e) { fail(controller, e, pending); } finally { end(controller); }
   }
   if (!execution) return null;
-  return <section className="retained-result" aria-label="Interactive session">
+  return <section className="retained-result" aria-label="Interactive session" data-interactive-session-id={session}>
     <h4>Interactive session</h4>
     {status==="suspended" && canResume && !lifecyclePending && !pending && <p><button type="button" disabled={busy} onClick={()=>void changeLifecycle({kind:"resume",id:crypto.randomUUID(),from:status})}>Resume session</button> Starts a new runner from the retained checkpoint after access and quota checks.</p>}
     {lifecyclePending && <p role="status">{lifecycleAck?"Waiting for session status to update.":`Pending ${lifecyclePending.kind} request.`}{!lifecycleAck && <button type="button" className="outline" disabled={busy} onClick={()=>void changeLifecycle(lifecyclePending)}>Retry same request</button>}</p>}
