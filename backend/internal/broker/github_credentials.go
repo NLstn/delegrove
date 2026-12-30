@@ -44,8 +44,22 @@ func validGitHubMappings(subject string, repos []artifact.GitHubBinding) bool {
 	}
 	return true
 }
+func githubProvider(provider string) bool {
+	return provider == "github-app" || provider == "github-publication-app"
+}
+
+// Publication mapping must name exactly the already approved source
+// intersection, using an independent App and installation.
+func pairedPublication(source, write artifact.GitHubBinding) bool {
+	return source.Valid() && write.Valid() &&
+		source.AppID != write.AppID && source.InstallationID != write.InstallationID &&
+		source.UserID == write.UserID && source.OwnerID == write.OwnerID &&
+		source.RepositoryID == write.RepositoryID && source.Owner == write.Owner &&
+		source.Repository == write.Repository && source.Branch == write.Branch
+}
+
 func (b *Broker) connectionTimeout(a approved, otherwise time.Duration) time.Duration {
-	if a.binding.Provider == "github-app" {
+	if githubProvider(a.binding.Provider) {
 		// The public HTTP write deadline is 30 seconds; leave time for
 		// vault CAS, cleanup and the response rather than silently finishing
 		// a long connection attempt after the browser timed out.
@@ -73,14 +87,20 @@ func mapGitHubError(e error) error {
 // connection enrollment/test. A task independently proves its exact current
 // branch and pin again. No user-supplied identity assertions or Git remote.
 func (b *Broker) verifyConnectionIdentity(ctx context.Context, a approved, secret string, guard func(context.Context) error) error {
-	if a.binding.Provider != "github-app" {
+	if !githubProvider(a.binding.Provider) {
 		return verifyIdentity(ctx, b.http, a, secret)
 	}
 	if b.github == nil || !artifact.ValidGitHubUserToken(secret) || !validGitHubMappings(a.identity.Subject, a.githubRepositories) {
 		return ErrIdentity
 	}
 	for _, repo := range a.githubRepositories {
-		if e := b.github.VerifyRepository(ctx, repo, secret, guard); e != nil {
+		var e error
+		if a.binding.Provider == "github-publication-app" {
+			e = b.github.VerifyPublicationRepository(ctx, repo, secret, guard)
+		} else {
+			e = b.github.VerifyRepository(ctx, repo, secret, guard)
+		}
+		if e != nil {
 			if errors.Is(e, artifact.ErrRepositoryAccess) {
 				return ErrIdentity
 			}

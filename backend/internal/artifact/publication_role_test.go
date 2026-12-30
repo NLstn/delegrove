@@ -138,9 +138,43 @@ func TestPublicationManagedRoleSeparation(t *testing.T) {
 	if _, e = NewManagedPublicationStore(f.store, p.store.writeGitHub, p.creds, model.PublicationApprover, approverName); e == nil {
 		t.Fatal("migration role accepted")
 	}
+	// Both actors can verify only the narrow login projection, even though
+	// direct browser-session reads remain denied by the database itself.
+	loginID := uuid.New()
+	var accountVersion uint64
+	if e := f.db.Model(&model.User{}).Select("session_version").Where("id=?", f.alice.Owner).Scan(&accountVersion).Error; e != nil {
+		t.Fatal(e)
+	}
+	login := model.BrowserSession{TokenDigest: strings.Repeat("c", 64), ManagementID: &loginID, UserID: f.alice.Owner, SessionVersion: accountVersion, ExpiresAt: time.Now().Add(time.Hour)}
+	if e := f.db.Create(&login).Error; e != nil {
+		t.Fatal(e)
+	}
+	guarded := withPublicationLogin(t.Context(), publicationLogin{scope: f.alice, id: loginID, version: accountVersion, until: time.Now().Add(time.Minute)})
+	for _, store := range stores {
+		if e := store.results.tx(guarded, f.alice, func(*gorm.DB) error { return nil }); e != nil {
+			t.Fatal("restricted actor cannot check current login", e)
+		}
+	}
+	qualifyPrivatePublicationOwnerHTTP(t, p, stores, login)
+	for _, store := range stores {
+		if e := store.results.tx(guarded, f.alice, func(*gorm.DB) error { t.Fatal("revoked login reached transaction"); return nil }); !errors.Is(e, ErrArtifactDenied) {
+			t.Fatal("revoked login not denied", e)
+		}
+	}
 	request := uuid.New()
 	ctx := t.Context()
 	digest := p.review.Digest()
+	view, e := stores[0].ReviewForOwner(ctx, f.alice, f.aliceExec)
+	if e != nil || view.ReviewDigest != digest || !view.Draft {
+		t.Fatal("restricted approver cannot read proposed draft", e)
+	}
+	if _, e = stores[1].ReviewForOwner(ctx, f.alice, f.aliceExec); !errors.Is(e, ErrArtifactDenied) {
+		t.Fatal("publisher can serve review", e)
+	}
+	approvalView, e := stores[0].ApproveForOwner(ctx, f.alice, f.aliceExec, request, view.ReviewDigest)
+	if e != nil || approvalView.State != "approval_recorded" || approvalView.RequestID != request {
+		t.Fatal("restricted approver cannot record owner approval", e)
+	}
 	if _, e = stores[1].Approve(ctx, f.alice, f.aliceExec, request, digest); !errors.Is(e, ErrArtifactDenied) {
 		t.Fatal("publisher can approve", e)
 	}

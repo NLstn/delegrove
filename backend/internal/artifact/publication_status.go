@@ -129,6 +129,8 @@ func (s *PublicationStore) publicationStatusLocked(tx *gorm.DB, review Publicati
 		state := "approval_recorded"
 		if !now.Before(expiry) {
 			state = "approval_expired"
+		} else if intent.checkDurableLoginLocked(tx) != nil {
+			state = "approval_revoked"
 		}
 		return PublicationStatus{State: state, ApprovalExpiresAt: &expiry}, nil
 	}
@@ -154,6 +156,8 @@ func (s *PublicationStore) publicationStatusLocked(tx *gorm.DB, review Publicati
 		state := "claimed"
 		if !now.Before(expiry) {
 			state = "approval_expired"
+		} else if intent.checkDurableLoginLocked(tx) != nil {
+			state = "approval_revoked"
 		}
 		return PublicationStatus{State: state, ApprovalExpiresAt: &expiry}, nil
 	}
@@ -168,7 +172,18 @@ func (s *PublicationStore) publicationStatusLocked(tx *gorm.DB, review Publicati
 	if e = scope.Rows(tx).Where("execution_id=?", pin.ExecutionID).Order("ordinal").Limit(publicationMaxSteps + 1).Find(&receipts).Error; e != nil {
 		return empty, ErrArtifactUnavailable
 	}
-	return journalPublicationStatus(intent, pin, intents, receipts, now)
+	status, e := journalPublicationStatus(intent, pin, intents, receipts, now)
+	if e != nil {
+		return empty, e
+	}
+	// A complete historical receipt remains valid after login logout. An
+	// uncertain external write stays uncertain; never hide it behind a
+	// revoked label. A currently claimed and partially observed prefix
+	// cannot continue after the original browser login is invalidated.
+	if status.State == "publishing" && intent.checkDurableLoginLocked(tx) != nil {
+		status.State = "approval_revoked"
+	}
+	return status, nil
 }
 
 // Status rechecks the owner, exact authenticated artifact and current

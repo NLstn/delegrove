@@ -307,6 +307,10 @@ func (s *PublicationStore) issueClaimedInstallation(ctx context.Context, p claim
 	if s == nil || (s.role != "" && s.role != model.PublicationPublisher) || provider == nil || signer == nil || signer.appID != p.intent.Write.AppID {
 		return empty, ErrArtifactDenied
 	}
+	ctx, e := p.intent.withDurableLogin(ctx)
+	if e != nil {
+		return empty, e
+	}
 	if e := s.recheckClaimed(ctx, p); e != nil {
 		return empty, e
 	}

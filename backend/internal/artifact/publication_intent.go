@@ -26,6 +26,11 @@ type PublicationIntent struct {
 	Credential                   RepositoryCredentialRef
 	AccessEpoch                  uint64
 	CreatedMillis, ExpiresMillis int64
+	// Optional only for older dormant fixture records; an installed publisher
+	// must require a login-bound approval. The empty fields preserve the
+	// historical canonical encoding of those pre-service records.
+	LoginID      string `json:",omitempty"`
+	LoginVersion uint64 `json:",omitempty"`
 }
 
 // NewPublicationIntent binds exactly the review digest shown to the owner to
@@ -47,7 +52,7 @@ func NewPublicationIntent(owner model.Scope, request uuid.UUID, reviewedDigest s
 // state. The independent durable store must prevent replay and concurrent use;
 // a caller cannot grant itself publication merely by computing this record.
 func (p PublicationIntent) MatchesCurrent(owner model.Scope, current PublicationReview, write GitHubBinding, ref RepositoryCredentialRef, epoch uint64, now time.Time) bool {
-	return p.RequestID != uuid.Nil && p.Review.Scope == owner && p.Review.Matches(current, now) && p.ReviewDigest == current.Digest() && p.Write == write && publicationBinding(current, write) && p.Credential == ref && ref.valid() && p.AccessEpoch == epoch && p.CreatedMillis >= current.ArtifactCreatedMillis && p.CreatedMillis <= now.UnixMilli() && p.ExpiresMillis > now.UnixMilli() && p.ExpiresMillis <= current.ArtifactExpiresMillis && p.ExpiresMillis == min(p.CreatedMillis+publicationApprovalWindow.Milliseconds(), current.ArtifactExpiresMillis)
+	return p.validLoginBinding() && p.RequestID != uuid.Nil && p.Review.Scope == owner && p.Review.Matches(current, now) && p.ReviewDigest == current.Digest() && p.Write == write && publicationBinding(current, write) && p.Credential == ref && ref.valid() && p.AccessEpoch == epoch && p.CreatedMillis >= current.ArtifactCreatedMillis && p.CreatedMillis <= now.UnixMilli() && p.ExpiresMillis > now.UnixMilli() && p.ExpiresMillis <= current.ArtifactExpiresMillis && p.ExpiresMillis == min(p.CreatedMillis+publicationApprovalWindow.Milliseconds(), current.ArtifactExpiresMillis)
 }
 
 // Digest is domain separated from the review; it pins the access epoch,

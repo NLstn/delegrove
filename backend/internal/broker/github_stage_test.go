@@ -32,6 +32,7 @@ import (
 
 const githubAliceToken = "ghu_synthetic_alice_broker_not_a_real_token"
 const githubAliceRotated = "ghu_synthetic_alice_rotated_not_a_real_token"
+const githubPublicationToken = "ghu_synthetic_publication_broker_not_a_real_token"
 const githubBobToken = "ghu_synthetic_bob_broker_not_a_real_token"
 
 type sourceRepo struct {
@@ -142,9 +143,14 @@ func makeGitHubBrokerFixtureOn(t *testing.T, base *brokerFixture) *githubBrokerF
 			return
 		}
 		var repo sourceRepo
+		publication := false
 		switch r.Header.Get("Authorization") {
 		case "Bearer " + githubAliceToken, "Bearer " + githubAliceRotated:
 			repo = f.a
+		case "Bearer " + githubPublicationToken:
+			repo = f.a
+			repo.binding.AppID, repo.binding.InstallationID = 19, 303
+			publication = true
 		case "Bearer " + githubBobToken:
 			repo = f.b
 		default:
@@ -158,6 +164,13 @@ func makeGitHubBrokerFixtureOn(t *testing.T, base *brokerFixture) *githubBrokerF
 		b := repo.binding
 		path := r.URL.Path
 		send := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+		repoInfo := func() map[string]any {
+			v := nativeRepo(repo)
+			if publication && mode != "read-only-user" {
+				v["permissions"] = map[string]bool{"pull": true, "push": true}
+			}
+			return v
+		}
 		switch {
 		case path == "/user":
 			if mode == "duplicate-user" {
@@ -171,6 +184,9 @@ func makeGitHubBrokerFixtureOn(t *testing.T, base *brokerFixture) *githubBrokerF
 				return
 			}
 			permissions := map[string]string{"metadata": "read", "contents": "read"}
+			if publication {
+				permissions["contents"], permissions["pull_requests"] = "write", "write"
+			}
 			if mode == "write-permission" {
 				permissions["issues"] = "write"
 			}
@@ -180,9 +196,9 @@ func makeGitHubBrokerFixtureOn(t *testing.T, base *brokerFixture) *githubBrokerF
 			}
 			send(map[string]any{"total_count": 1, "installations": []any{map[string]any{"id": b.InstallationID, "app_id": app, "account": map[string]int64{"id": b.OwnerID}, "target_id": b.OwnerID, "suspended_at": nil, "permissions": permissions}}})
 		case path == fmt.Sprintf("/user/installations/%d/repositories", b.InstallationID):
-			send(map[string]any{"total_count": 1, "repositories": []any{nativeRepo(repo)}})
+			send(map[string]any{"total_count": 1, "repositories": []any{repoInfo()}})
 		case path == "/repos/"+b.Owner+"/"+b.Repository:
-			v := nativeRepo(repo)
+			v := repoInfo()
 			if mode == "wrong-repo" {
 				v["id"] = 99999
 			}

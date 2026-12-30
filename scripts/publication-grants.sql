@@ -7,11 +7,11 @@
 BEGIN;
 GRANT SELECT ON schema_revisions, access_epochs, memberships, connections, vault_generations,
  executions, worker_leases, external_workloads, execution_workspaces, workspace_phases,
- source_stage_receipts, execution_artifacts, publication_approvals, publication_operations
+ source_stage_receipts, execution_artifacts, publication_approvals, publication_operations, management_login_sessions
  TO delegrove_publication_approver, delegrove_publication_publisher;
 GRANT SELECT (id, revision), UPDATE (revision) ON access_policies
  TO delegrove_publication_approver, delegrove_publication_publisher;
-GRANT SELECT (id, suspended) ON users TO delegrove_publication_approver, delegrove_publication_publisher;
+GRANT SELECT (id, suspended, session_version) ON users TO delegrove_publication_approver, delegrove_publication_publisher;
 GRANT SELECT (id,owner_id,team_id,runner_mode,repository_commit,execution_binding,repository,status,execution_adapter) ON sessions
  TO delegrove_publication_approver, delegrove_publication_publisher;
 GRANT INSERT ON publication_approvals TO delegrove_publication_approver;

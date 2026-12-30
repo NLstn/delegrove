@@ -98,7 +98,7 @@ func (s *PublicationStore) Approve(ctx context.Context, scope model.Scope, execu
 		prior, e := readApproval(tx, scope, execution, request)
 		if e == nil {
 			intent, e := decodeApproval(prior, now)
-			if e != nil || !intent.MatchesCurrent(scope, q.review, q.write, q.writeRef, q.epoch, now) || intent.ReviewDigest != reviewedDigest {
+			if e != nil || !intent.MatchesCurrent(scope, q.review, q.write, q.writeRef, q.epoch, now) || intent.ReviewDigest != reviewedDigest || !intent.sameOwnerLogin(ctx) {
 				return ErrArtifactDenied
 			}
 			out = intent
@@ -118,6 +118,12 @@ func (s *PublicationStore) Approve(ctx context.Context, scope model.Scope, execu
 		}
 		intent, e := NewPublicationIntent(scope, request, reviewedDigest, q.review, q.write, q.writeRef, q.epoch, now)
 		if e != nil {
+			return e
+		}
+		if e = intent.bindOwnerLogin(ctx); e != nil {
+			return e
+		}
+		if e = intent.checkDurableLoginLocked(tx); e != nil {
 			return e
 		}
 		row, e := approvalRow(intent)
@@ -169,8 +175,12 @@ func (s *PublicationStore) Claim(ctx context.Context, scope model.Scope, executi
 		if e != nil {
 			return e
 		}
-		return nil
+		return stored.checkDurableLoginLocked(tx)
 	})
+	if e != nil {
+		return empty, e
+	}
+	ctx, e = stored.withDurableLogin(ctx)
 	if e != nil {
 		return empty, e
 	}
@@ -193,6 +203,9 @@ func (s *PublicationStore) Claim(ctx context.Context, scope model.Scope, executi
 		intent, e := decodeApproval(current, now)
 		if e != nil || intent != stored || !intent.MatchesCurrent(scope, q.review, q.write, q.writeRef, q.epoch, now) {
 			return ErrArtifactDenied
+		}
+		if e = intent.checkDurableLoginLocked(tx); e != nil {
+			return e
 		}
 		if e = operationAbsent(tx, scope, execution); e != nil {
 			return e
