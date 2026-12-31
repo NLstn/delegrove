@@ -318,7 +318,21 @@ Mount the dedicated controller client certificate and key. Its direct
 controller issuer must be distinct from the workload and phase issuers;
 the leaf URI is `spiffe://delegrove/controller/<64-hex-installation-binding>/<holder-uuid>`
 with client-auth usage only and adequate expiry for the runtime window.
-Every independent worker holder uses its own certificate/key. The worker
+Every independent worker holder uses its own certificate/key. Do not
+increase the replica count of an existing worker Deployment: that would
+duplicate its holder identity and mounted credentials. The disposable private
+chart supports a primary worker and up to three explicit additional worker
+entries, each with a distinct name, nonzero canonical holder UUID,
+configuration bundle Secret and separate database-login Secret. The primary
+also needs an explicit holder ID when adding workers. Set
+`ExpectedHolderID` in each typed configuration to that exact ID; package
+staging verifies the chart pin and startup independently verifies the
+controller certificate holder. Separate Secret names do not prove separate
+credential contents; provision separate database logins, scoped probe/storage
+tokens and unique controller keypairs through the reviewed installation.
+Upgrade or remove one worker's own entry only after its work and identity
+are safely drained or reconciled. The installed pilot is synthetic-only.
+The worker
 receives only public issuer/CA certificates and its own client key, not the
 control, workload or phase signing keys, reusable provider credentials or
 artifact encryption keys. Ensure the private controller, transfer and

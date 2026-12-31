@@ -113,12 +113,50 @@
         "databaseSecretRef": {
           "type": "string",
           "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$"
+        },
+        "holderID": {
+          "type": "string",
+          "pattern": "^$|^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "additional": {
+          "type": "array",
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([-a-z0-9]{0,7}[a-z0-9])?$"
+              },
+              "holderID": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+              },
+              "bundleSecretRef": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+              },
+              "databaseSecretRef": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+              }
+            },
+            "required": [
+              "name",
+              "holderID",
+              "bundleSecretRef",
+              "databaseSecretRef"
+            ]
+          }
         }
       },
       "required": [
         "enabled",
         "bundleSecretRef",
-        "databaseSecretRef"
+        "databaseSecretRef",
+        "holderID",
+        "additional"
       ]
     },
     "resources": {

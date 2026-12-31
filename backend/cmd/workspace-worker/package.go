@@ -42,7 +42,7 @@ func preparePackage(source, parent, observations, controllerOrigin, gatewayNames
 		return errConfig
 	}
 	mode := ""
-	if len(expectedMode) > 2 {
+	if len(expectedMode) > 3 {
 		return errConfig
 	}
 	if len(expectedMode) >= 1 {
@@ -52,10 +52,19 @@ func preparePackage(source, parent, observations, controllerOrigin, gatewayNames
 		return errConfig
 	}
 	flag := ""
-	if len(expectedMode) == 2 {
+	if len(expectedMode) >= 2 {
 		flag = expectedMode[1]
 	}
 	if (flag != "" && flag != "1") || c.RestoredInteractive != (flag == "1") {
+		return errConfig
+	}
+	holder := ""
+	if len(expectedMode) == 3 {
+		holder = expectedMode[2]
+	}
+	// The chart pins each independently configured worker to its own
+	// certificate holder; copying another bundle is not a scaling method.
+	if holder != c.ExpectedHolderID {
 		return errConfig
 	}
 	if e = c.validate(); e != nil {

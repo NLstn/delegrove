@@ -34,6 +34,7 @@ var errConfig = errors.New("invalid or incomplete disposable workspace configura
 // or database password in this document. No implicit defaults or kubeconfig.
 type config struct {
 	ExpectedBinding                                                                 string
+	ExpectedHolderID                                                                string `json:",omitempty"`
 	Sandbox                                                                         kube.Policy
 	ProbeKubeconfig, ProbeContext, HostObservations                                 string
 	AllowCanaries, DenyCanaries                                                     []string
@@ -89,6 +90,12 @@ func (c config) transferPolicy() kube.WorkspaceTransferPolicy {
 	return kube.WorkspaceTransferPolicy{Sandbox: c.Sandbox, HelperImage: c.TransferImage, BrokerOrigin: c.TransferOrigin}
 }
 func (c config) validate() error {
+	if c.ExpectedHolderID != "" {
+		id, e := uuid.Parse(c.ExpectedHolderID)
+		if e != nil || id == uuid.Nil || id.String() != c.ExpectedHolderID {
+			return errConfig
+		}
+	}
 	if !model.ValidExecutionBinding(c.ExpectedBinding) || c.ProbeContext == "" {
 		return errors.New("ExpectedBinding and explicit ProbeContext required")
 	}
@@ -258,7 +265,7 @@ func (c config) loadStartup() (leaseworker.DisposableWorkspaceOptions, verificat
 		return o, v, "", errConfig
 	}
 	proof, e := broker.VerifyWorkspaceControllerIdentity(identity, controllerIssuer)
-	if e != nil || proof.Binding != c.ExpectedBinding || !proof.ExpiresAt.After(time.Now().Add(time.Duration(c.RuntimeSeconds)*time.Second+3*time.Minute)) {
+	if e != nil || proof.Binding != c.ExpectedBinding || (c.ExpectedHolderID != "" && proof.HolderID.String() != c.ExpectedHolderID) || !proof.ExpiresAt.After(time.Now().Add(time.Duration(c.RuntimeSeconds)*time.Second+3*time.Minute)) {
 		return o, v, "", errors.New("controller certificate must match the binding, issuer, key and runtime window")
 	}
 	if bytes.Equal(controllerIssuer.Raw, workloadIssuer.Raw) || bytes.Equal(controllerIssuer.Raw, phaseIssuer.Raw) || bytes.Equal(workloadIssuer.Raw, phaseIssuer.Raw) {

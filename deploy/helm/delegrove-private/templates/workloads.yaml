@@ -1,14 +1,22 @@
 {{- include "private.validate" . -}}
 {{- $root := . -}}
-{{- range $role := list "control" "worker" -}}
-{{- if or (eq $role "control") $root.Values.worker.enabled -}}
-{{- $roleValues := index $root.Values $role -}}
+{{- $workloads := list (dict "role" "control" "component" "control" "values" .Values.control) -}}
+{{- if .Values.worker.enabled -}}
+{{- $workloads = append $workloads (dict "role" "worker" "component" "worker" "values" .Values.worker) -}}
+{{- range .Values.worker.additional -}}
+{{- $workloads = append $workloads (dict "role" "worker" "component" (printf "worker-%s" .name) "values" .) -}}
+{{- end -}}
+{{- end -}}
+{{- range $item := $workloads -}}
+{{- $role := $item.role -}}
+{{- $component := $item.component -}}
+{{- $roleValues := $item.values -}}
 {{- $control := eq $role "control" -}}
 {{ printf "\n---\n" }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ include "private.name" $root }}-{{ $role }}
+  name: {{ include "private.name" $root }}-{{ $component }}
   labels:
     {{- include "private.labels" $root | nindent 4 }}
 automountServiceAccountToken: false
@@ -16,7 +24,7 @@ automountServiceAccountToken: false
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "private.name" $root }}-{{ $role }}
+  name: {{ include "private.name" $root }}-{{ $component }}
   labels:
     {{- include "private.labels" $root | nindent 4 }}
 spec:
@@ -25,14 +33,14 @@ spec:
   selector:
     matchLabels:
       {{- include "private.labels" $root | nindent 6 }}
-      app.kubernetes.io/component: {{ $role }}
+      app.kubernetes.io/component: {{ $component }}
   template:
     metadata:
       labels:
         {{- include "private.labels" $root | nindent 8 }}
-        app.kubernetes.io/component: {{ $role }}
+        app.kubernetes.io/component: {{ $component }}
     spec:
-      serviceAccountName: {{ include "private.name" $root }}-{{ $role }}
+      serviceAccountName: {{ include "private.name" $root }}-{{ $component }}
       automountServiceAccountToken: false
       nodeSelector:
         delegrove.io/trusted-pool: {{ $root.Values.trustedNodePool | quote }}
@@ -57,6 +65,9 @@ spec:
         - {name: DELEGROVE_WORKSPACE_RUN_MODE, value: {{ $root.Values.agentRunMode | quote }}}
         {{- if $root.Values.restorableInteractive }}
         - {name: DELEGROVE_WORKSPACE_RESTORABLE, value: "1"}
+        {{- end }}
+        {{- if and (not $control) $roleValues.holderID }}
+        - {name: DELEGROVE_WORKER_HOLDER_ID, value: {{ $roleValues.holderID | quote }}}
         {{- end }}
         {{- if $control }}
         {{- if $root.Values.ownerManagement.enabled }}
@@ -161,7 +172,6 @@ spec:
       - name: ready
         emptyDir: {medium: Memory, sizeLimit: 1Mi}
       {{- end }}
-{{- end }}
 {{- end }}
 {{ printf "\n---\n" }}apiVersion: v1
 kind: Service

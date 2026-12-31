@@ -12,12 +12,16 @@ import (
 )
 
 func TestPreparePrivateWorkerPackage(t *testing.T) {
-	t.Run("one-shot", func(t *testing.T) { testPreparePrivateWorkerPackage(t, false, false) })
-	t.Run("interactive", func(t *testing.T) { testPreparePrivateWorkerPackage(t, true, false) })
-	t.Run("restorable", func(t *testing.T) { testPreparePrivateWorkerPackage(t, true, true) })
+	t.Run("one-shot", func(t *testing.T) { testPreparePrivateWorkerPackage(t, false, false, false) })
+	t.Run("interactive", func(t *testing.T) { testPreparePrivateWorkerPackage(t, true, false, false) })
+	t.Run("restorable", func(t *testing.T) { testPreparePrivateWorkerPackage(t, true, true, false) })
+	t.Run("pinned-worker", func(t *testing.T) { testPreparePrivateWorkerPackage(t, false, false, true) })
 }
-func testPreparePrivateWorkerPackage(t *testing.T, private, restorable bool) {
+func testPreparePrivateWorkerPackage(t *testing.T, private, restorable, pinned bool) {
 	c := fixtureConfig(t)
+	if pinned {
+		c.ExpectedHolderID = fixtureHolder(t, c)
+	}
 	c.RestoredInteractive = restorable
 	c.ControllerOrigin = "https://10.96.1.40:9444"
 	// The private controller origin is the exact reviewed Service; fixture
@@ -75,11 +79,21 @@ func testPreparePrivateWorkerPackage(t *testing.T, private, restorable bool) {
 	if e = preparePackage(source, parent, c.HostObservations, c.ControllerOrigin, "delegrove-gateways", endpoints, expectedMode, wrongFlag); e == nil {
 		t.Fatal("mismatched restore flag accepted")
 	}
-	must(t, preparePackage(source, parent, c.HostObservations, c.ControllerOrigin, "delegrove-gateways", endpoints, expectedMode, flag))
+	if pinned {
+		// Copying a correctly signed primary bundle to the secondary
+		// workload with a different expected holder must fail staging.
+		if e = preparePackage(source, parent, c.HostObservations, c.ControllerOrigin, "delegrove-gateways", endpoints, expectedMode, flag, "00000000-0000-4000-8000-000000000001"); e == nil {
+			t.Fatal("different chart holder accepted")
+		}
+		if e = preparePackage(source, parent, c.HostObservations, c.ControllerOrigin, "delegrove-gateways", endpoints, expectedMode, flag); e == nil {
+			t.Fatal("pinned bundle accepted without chart holder")
+		}
+	}
+	must(t, preparePackage(source, parent, c.HostObservations, c.ControllerOrigin, "delegrove-gateways", endpoints, expectedMode, flag, c.ExpectedHolderID))
 
 	staged, e := readConfig(filepath.Join(dest, "config.json"))
 	must(t, e)
-	if staged.ExpectedBinding != c.ExpectedBinding || staged.ControllerOrigin != c.ControllerOrigin {
+	if staged.ExpectedBinding != c.ExpectedBinding || staged.ControllerOrigin != c.ControllerOrigin || staged.ExpectedHolderID != c.ExpectedHolderID {
 		t.Fatal("binding changed")
 	}
 	o, _, _, e := staged.loadStartup()

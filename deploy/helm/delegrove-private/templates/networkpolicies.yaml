@@ -10,10 +10,13 @@ spec:
   policyTypes: [Ingress, Egress]
   ingress:
   - from:
+    {{- $root := . }}
+    {{- range $component := include "private.workerComponents" . | fromJsonArray }}
     - podSelector:
         matchLabels:
-          {{- include "private.labels" . | nindent 10 }}
-          app.kubernetes.io/component: worker
+          {{- include "private.labels" $root | nindent 10 }}
+          app.kubernetes.io/component: {{ $component }}
+    {{- end }}
     ports: [{port: 9444, protocol: TCP}]
   - from:
     - namespaceSelector:
@@ -40,24 +43,27 @@ spec:
   {{- end }}
   egress: {{- include "private.approvedEgress" (concat .Values.databaseEgress .Values.runnerAPIEgress .Values.verificationEgress .Values.dnsEgress .Values.control.upstreamEgress) | nindent 2 }}
 {{- if .Values.worker.enabled }}
+{{- $root := . }}
+{{- range $component := include "private.workerComponents" . | fromJsonArray }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "private.name" . }}-worker
+  name: {{ include "private.name" $root }}-{{ $component }}
 spec:
   podSelector:
     matchLabels:
-      {{- include "private.labels" . | nindent 6 }}
-      app.kubernetes.io/component: worker
+      {{- include "private.labels" $root | nindent 6 }}
+      app.kubernetes.io/component: {{ $component }}
   policyTypes: [Ingress, Egress]
   ingress: []
   egress:
   - to:
     - podSelector:
         matchLabels:
-          {{- include "private.labels" . | nindent 10 }}
+          {{- include "private.labels" $root | nindent 10 }}
           app.kubernetes.io/component: control
     ports: [{port: 9444, protocol: TCP}]
-  {{- include "private.approvedEgress" (concat .Values.databaseEgress .Values.runnerAPIEgress .Values.verificationEgress .Values.dnsEgress) | nindent 2 }}
+  {{- include "private.approvedEgress" (concat $root.Values.databaseEgress $root.Values.runnerAPIEgress $root.Values.verificationEgress $root.Values.dnsEgress) | nindent 2 }}
+{{- end }}
 {{- end }}

@@ -24,6 +24,20 @@ capabilities: {drop: [ALL]}
 {{- $refs := list (required "control configuration Secret required" .Values.control.bundleSecretRef) (required "control DB Secret required" .Values.control.databaseSecretRef) -}}
 {{- if .Values.control.textCatalogSecretRef }}{{ $refs = append $refs .Values.control.textCatalogSecretRef }}{{ end -}}
 {{- if .Values.worker.enabled }}{{ $refs = append $refs (required "worker configuration Secret required" .Values.worker.bundleSecretRef) }}{{ $refs = append $refs (required "worker DB Secret required" .Values.worker.databaseSecretRef) }}{{ end -}}
+{{- $workers := .Values.worker -}}
+{{- $zero := "00000000-0000-0000-0000-000000000000" -}}
+{{- if eq $workers.holderID $zero }}{{ fail "a nonzero worker holder is required" }}{{ end -}}
+{{- if and $workers.additional (or (not $workers.enabled) (not $workers.holderID)) }}{{ fail "additional workers require an enabled primary with an explicit holder ID" }}{{ end -}}
+{{- $holders := list $workers.holderID -}}
+{{- $names := list -}}
+{{- range $workers.additional -}}
+{{- if eq .holderID $zero }}{{ fail "nonzero additional worker holder required" }}{{ end -}}
+{{- $holders = append $holders .holderID -}}
+{{- $names = append $names .name -}}
+{{- $refs = append $refs .bundleSecretRef -}}
+{{- $refs = append $refs .databaseSecretRef -}}
+{{- end -}}
+{{- if or (ne (len $holders) (len (uniq $holders))) (ne (len $names) (len (uniq $names))) }}{{ fail "worker names and certificate holder IDs must be unique" }}{{ end -}}
 {{- if ne (len $refs) (len (uniq $refs)) }}{{ fail "all control, worker, catalog and DB Secrets must be distinct" }}{{ end -}}
 {{- if or (not .Values.databaseEgress) (not .Values.runnerAPIEgress) (not .Values.verificationEgress) }}{{ fail "explicit database, runner API and verification egress required" }}{{ end -}}
 {{- range concat .Values.databaseEgress .Values.runnerAPIEgress -}}
@@ -59,4 +73,12 @@ capabilities: {drop: [ALL]}
 {{- end -}}
 {{- if ne (len $endpoints) (len (uniq $endpoints)) }}{{ fail "duplicate verification endpoint" }}{{ end -}}
 {{- join "," $endpoints -}}
+{{- end -}}
+
+{{- define "private.workerComponents" -}}
+{{- $components := list "worker" -}}
+{{- range .Values.worker.additional -}}
+{{- $components = append $components (printf "worker-%s" .name) -}}
+{{- end -}}
+{{- toJson $components -}}
 {{- end -}}

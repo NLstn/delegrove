@@ -50,6 +50,35 @@ single-worker two-team tests cover actual pods, credential revocation,
 CSI reclaim, provider isolation and actual worker loss. Neither proves
 the other's boundary.
 
+## Installed multi-worker qualification case
+
+The separate `multi-rwop-csi` hosted case is designed to run the same
+synthetic two-team one-shot workload using **two distinct installed private
+worker processes** on an isolated kind/gVisor/Calico/CSI fixture. It is not
+a second deployment model or public dispatch. Each worker receives its own
+controller keypair and independently pinned holder, distinct bundle and
+database-login Secret, and independently issued probe/storage tokens. The
+private chart renders one replica per explicit worker identity; it must
+not scale a single credential bundle.
+
+The two exact synthetic assignments are released atomically only after
+both workers pass actual startup. The case requires distinct live lease
+holders, overlapping durable reservation intervals and overlapping
+positively observed provider-container intervals on the same disposable
+host clock. Each team's collected patch, Jira/model attribution and
+eight independent runsc container IDs must pass the existing exact scope,
+artifact, grant retirement and volume-reclamation checks. The case
+also rejects any remaining workspace Pod, Secret, claim, live lease or
+duplicate usage receipt. It emits only fixed labels and aggregate durations,
+not user or provider identifiers. The separate one-shot and interactive
+jobs retain their existing cancellation, worker-loss and resume tests.
+
+The Helm manifests, typed worker-holder pins and atomic fixture
+assignment checks are locally testable. **Actual hosted parallel-runtime
+results are pending** until this exact change reaches the reviewed CI
+train. This minimal two-worker case does not determine sustained
+throughput, higher concurrency, cloud limits or a production SLO.
+
 ## Remaining production envelope work
 
 - Repeat with independently provisioned control/worker identities and

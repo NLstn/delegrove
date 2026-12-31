@@ -96,6 +96,37 @@ func fixtureConfig(t *testing.T) config {
 	return c
 }
 
+func fixtureHolder(t *testing.T, c config) string {
+	t.Helper()
+	raw, e := os.ReadFile(c.ControllerCertPath)
+	must(t, e)
+	block, _ := pem.Decode(raw)
+	if block == nil {
+		t.Fatal("fixture certificate missing")
+	}
+	cert, e := x509.ParseCertificate(block.Bytes)
+	must(t, e)
+	if len(cert.URIs) != 1 {
+		t.Fatal("wrong fixture identity")
+	}
+	return filepath.Base(cert.URIs[0].Path)
+}
+
+func TestDisposableWorkspaceHolderPin(t *testing.T) {
+	c := fixtureConfig(t)
+	c.ExpectedHolderID = fixtureHolder(t, c)
+	if _, _, _, e := c.loadStartup(); e != nil {
+		t.Fatal("matching independently pinned holder rejected", e)
+	}
+	for _, bad := range []string{uuid.NewString(), uuid.Nil.String(), strings.ToUpper(c.ExpectedHolderID), "not-a-holder"} {
+		x := c
+		x.ExpectedHolderID = bad
+		if _, _, _, e := x.loadStartup(); e == nil {
+			t.Fatal("wrong or noncanonical certificate holder accepted")
+		}
+	}
+}
+
 func TestDisposableWorkspaceConfiguration(t *testing.T) {
 	c := fixtureConfig(t)
 	raw, e := json.Marshal(c)

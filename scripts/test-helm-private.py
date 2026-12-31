@@ -179,3 +179,41 @@ for d in with_management:
 assert [d for d in restored if d['kind']=='NetworkPolicy']==[d for d in with_management if d['kind']=='NetworkPolicy']
 control_only=render('--set','agentRunMode=interactive-v1','--set','control.textCatalogSecretRef=',*management,'--set','restorableInteractive=true','--set','worker.enabled=false')
 assert {d['spec']['template']['metadata']['labels']['app.kubernetes.io/component'] for d in control_only if d['kind']=='Deployment'}=={'control'}
+
+# Distinct worker components preserve the primary's immutable selector, and
+# each independently issued certificate/DB bundle gets its own Pod identity.
+primary_id='7f0ee6a1-f23a-423b-9a03-000000000001'
+secondary_id='7f0ee6a1-f23a-423b-9a03-000000000002'
+secondary=(
+    '--set','worker.holderID='+primary_id,
+    '--set','worker.additional[0].name=second',
+    '--set','worker.additional[0].holderID='+secondary_id,
+    '--set','worker.additional[0].bundleSecretRef=second-config',
+    '--set','worker.additional[0].databaseSecretRef=second-database',
+)
+multiple=render(*secondary)
+deployments={d['spec']['template']['metadata']['labels']['app.kubernetes.io/component']:d for d in multiple if d['kind']=='Deployment'}
+assert set(deployments)=={'control','worker','worker-second'}
+for component, holder, bundle, db in [('worker',primary_id,'worker-config','worker-database'),('worker-second',secondary_id,'second-config','second-database')]:
+    dep=deployments[component]
+    assert dep['spec']['replicas']==1 and dep['spec']['strategy']=={'type':'Recreate'}
+    pod=dep['spec']['template']['spec']
+    assert dep['spec']['selector']['matchLabels']['app.kubernetes.io/component']==component
+    assert pod['automountServiceAccountToken'] is False
+    assert {'name':'DELEGROVE_WORKER_HOLDER_ID','value':holder} in pod['initContainers'][0]['env']
+    assert next(v['secret']['secretName'] for v in pod['volumes'] if v['name']=='input')==bundle
+    assert pod['containers'][0]['env']==[{'name':'WORKSPACE_WORKER_DATABASE_URL','valueFrom':{'secretKeyRef':{'name':db,'key':'database-url'}}}]
+    assert not any(v['name'] in ('catalog','transfer','system-trust') for v in pod['volumes'])
+assert len({d['spec']['template']['spec']['serviceAccountName'] for d in deployments.values()})==3
+assert 'DELEGROVE_WORKER_HOLDER_ID' not in str(deployments['control'])
+multi_pol={d['spec']['podSelector']['matchLabels']['app.kubernetes.io/component']:d['spec'] for d in multiple if d['kind']=='NetworkPolicy'}
+assert set(multi_pol)==set(deployments)
+assert multi_pol['worker']['egress']==multi_pol['worker-second']['egress']
+assert multi_pol['worker-second']['ingress']==[]
+assert multi_pol['control']['ingress'][0]['ports']==[{'port':9444,'protocol':'TCP'}]
+assert {p['podSelector']['matchLabels']['app.kubernetes.io/component'] for p in multi_pol['control']['ingress'][0]['from']}=={'worker','worker-second'}
+assert {d['spec']['template']['metadata']['labels']['app.kubernetes.io/component']:d['spec']['selector'] for d in render() if d['kind']=='Deployment'}=={k:deployments[k]['spec']['selector'] for k in ('control','worker')}
+for bad in ('worker.holderID=', 'worker.enabled=false', 'worker.additional[0].holderID='+primary_id, 'worker.additional[0].holderID=00000000-0000-0000-0000-000000000000', 'worker.additional[0].bundleSecretRef=worker-config','worker.additional[0].databaseSecretRef=control-database','worker.additional[0].name=Invalid'):
+    render(*secondary,'--set',bad,success=False)
+render(*secondary,'--set','worker.additional[1].name=second','--set','worker.additional[1].holderID=7f0ee6a1-f23a-423b-9a03-000000000003','--set','worker.additional[1].bundleSecretRef=third-config','--set','worker.additional[1].databaseSecretRef=third-database',success=False)
+print('Multiple workers require distinct pinned holders, non-overlapping selectors and separate reviewed Secret references')
