@@ -426,13 +426,23 @@ An expired or revoked unclaimed approval can be reviewed and approved again;
 a claimed result cannot acquire another write approval.
 An already recorded draft receipt is historical, not a guarantee of
 current provider state. A long approval or large change may expire before
-publication completes; the retained patch remains the fallback. Continuing
-an expired partially written operation needs a separate explicit reviewed
-reconciliation workflow; that renewal is not implemented yet.
+publication completes; the retained patch remains the fallback. The explicit read-only upstream inspection can confirm an exact already
+recorded mutable intent under fresh source and write-user access, without
+minting a token, changing the journal, or authorizing another write.
+An unconfirmed inspection is not proof of absence. Continuing an expired
+partially written operation requires a separate explicit reviewed renewal;
+that renewal is not implemented yet.
 
-Qualification uses synthetic TLS GitHub responses, a disposable broker
-credential fixture, actual PostgreSQL role and journal checks, and
-Chromium component tests. Actual private publication actors and the
-browser API have not yet been jointly installed against a real provider;
-no production credentials or real GitHub repository writes have been
-validated by this workflow.
+Qualification uses synthetic TLS GitHub responses, actual read-only
+KV2 TLS fixture, actual PostgreSQL role and journal checks, and Chromium
+component tests. Two independently provisioned compiled private actors
+were exercised through their real role-specific mTLS protocol and
+asynchronous worker, including a lost draft reply. A compiled managed OIDC
+API, using a seeded disposable browser login and an independent runtime
+role without publication-table grants, completed review, approval and
+status through those actors; wrong origin, foreign access and logout were
+denied. A test-only build tag
+allows loopback fixture providers and cannot fall back to the real host;
+normal builds refuse alternate provider origin/CA variables. No production
+credentials or real GitHub repository writes have been validated by this
+workflow.

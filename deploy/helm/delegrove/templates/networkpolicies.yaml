@@ -46,6 +46,19 @@ spec:
       ports:
         - {protocol: TCP, port: 9445}
     {{- end }}
+    {{- if and (eq $component "api") $.Values.ownerPublication.enabled }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{ $.Values.ownerPublication.publicationNamespace | quote }}}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: delegrove-publication
+              app.kubernetes.io/instance: {{ $.Values.ownerPublication.publicationRelease | quote }}
+            matchExpressions:
+            - {key: app.kubernetes.io/component, operator: In, values: [approver, publisher]}
+      ports:
+        - {protocol: TCP, port: 9444}
+    {{- end }}
     {{- $destinations := $.Values.database.egress }}
     {{- if eq $component "api" }}{{ $destinations = concat $destinations $.Values.apiEgress }}{{ end }}
     {{- range $destinations }}

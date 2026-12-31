@@ -1,0 +1,6 @@
+apiVersion: v2
+name: delegrove-publication
+description: Explicit disposable private Delegrove publication actors
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

@@ -32,6 +32,7 @@ type config struct {
 	DatabaseRole              string
 	Binding                   string
 	Address                   string
+	Origin                    string `json:",omitempty"`
 	ServerCertificateFile     string
 	ServerKeyFile             string
 	ServerCAFile              string
@@ -113,10 +114,25 @@ func privateOrigin(raw string) bool {
 	u, e := url.Parse(raw)
 	return e == nil && u.Scheme == "https" && u.User == nil && u.Path == "" && u.RawPath == "" && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && u.Opaque == "" && privateAddress(u.Host) && u.String() == raw
 }
-func readConfig(path string) (config, error) {
+func readConfig(path string) (config, error) { return readPodConfig(path, "") }
+func readPodConfig(path, podIP string) (config, error) {
 	c, e := readJSON[config](path, true)
 	if e != nil {
 		return config{}, e
+	}
+	if podIP != "" {
+		// Only the trusted Pod's canonical private IP can complete a
+		// deployment template; the certificate's explicit private Service
+		// origin remains the independent verification target.
+		ip := net.ParseIP(podIP)
+		if c.Address != "" || ip == nil || !ip.IsPrivate() || ip.String() != podIP || !privateOrigin(c.Origin) {
+			return config{}, invalid
+		}
+		u, _ := url.Parse(c.Origin)
+		if !net.ParseIP(u.Hostname()).IsPrivate() {
+			return config{}, invalid
+		}
+		c.Address = net.JoinHostPort(ip.String(), u.Port())
 	}
 	if e = c.validate(); e != nil {
 		return config{}, e
@@ -126,6 +142,13 @@ func readConfig(path string) (config, error) {
 func (c config) validate() error {
 	if (c.Role != model.PublicationApprover && c.Role != model.PublicationPublisher) || !roleNamePattern.MatchString(c.DatabaseRole) || !model.ValidExecutionBinding(c.Binding) || !privateAddress(c.Address) || !privateOrigin(c.VaultOrigin) || c.VaultMount == "" || len(c.AppKeys) > 16 {
 		return invalid
+	}
+	if c.Origin != "" {
+		_, port, e := net.SplitHostPort(c.Address)
+		u, ue := url.Parse(c.Origin)
+		if e != nil || ue != nil || !privateOrigin(c.Origin) || u.Port() != port {
+			return invalid
+		}
 	}
 	if (c.Role == model.PublicationApprover && len(c.AppKeys) != 0) || (c.Role == model.PublicationPublisher && len(c.AppKeys) == 0) {
 		return invalid
@@ -215,6 +238,10 @@ func (c config) serverIdentity() (tls.Certificate, error) {
 		intermediates.AddCert(i)
 	}
 	host, _, _ := net.SplitHostPort(c.Address)
+	if c.Origin != "" {
+		u, _ := url.Parse(c.Origin)
+		host = u.Hostname()
+	}
 	if _, e = leaf.Verify(x509.VerifyOptions{DNSName: host, Roots: caPool(cs), Intermediates: intermediates, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}); e != nil {
 		return empty, invalid
 	}

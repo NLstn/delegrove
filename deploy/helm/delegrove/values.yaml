@@ -48,6 +48,15 @@ ownerManagement:
   clientSecretRef: ""
   controlNamespace: ""
   controlRelease: ""
+# Explicit disposable reviewed draft publication, separate private actors.
+ownerPublication:
+  enabled: false
+  binding: ""
+  approverServiceIP: ""
+  statusServiceIP: ""
+  clientSecretRef: ""
+  publicationNamespace: ""
+  publicationRelease: ""
 # First run with worker disabled, then grant the dedicated restricted role.
 worker:
   enabled: false
