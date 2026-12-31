@@ -73,11 +73,11 @@ def host_env(root, icd):
     return result
 
 
-def launch(binary, environment, directory, tree, *args):
+def launch(binary, environment, directory, tree, *args, timeout=30):
     cmd = [binary, "--tree", tree, "--scene", "session", *args,
            "--", "--plugin-dir", directory]
     return subprocess.run(cmd, check=True, env=environment, cwd=directory,
-                          capture_output=True, text=True, timeout=30)
+                          capture_output=True, text=True, timeout=timeout)
 
 
 class Witness:
