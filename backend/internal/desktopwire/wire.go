@@ -15,6 +15,7 @@ import (
 const (
 	Version         = 1
 	MaxPairFrame    = 256
+	MaxLiveSeconds  = 15 * 60
 	MaxFrame        = mw.MaxBody
 	MaxSafeSequence = int64(1<<53 - 1) // Exact integer in the Desktop JS host.
 )
@@ -69,13 +70,14 @@ type Approval struct {
 	Type        string    `json:"type"`
 	SessionID   uuid.UUID `json:"sessionId"`
 	ExecutionID uuid.UUID `json:"executionId"`
+	ExpiresIn   int       `json:"expiresIn"`
 }
 
-func EncodeApproval(session, execution uuid.UUID) ([]byte, error) {
-	if session == uuid.Nil || execution == uuid.Nil {
+func EncodeApproval(session, execution uuid.UUID, expiresIn int) ([]byte, error) {
+	if session == uuid.Nil || execution == uuid.Nil || expiresIn < 1 || expiresIn > MaxLiveSeconds {
 		return nil, ErrInvalid
 	}
-	return marshal(Approval{Version, "approved", session, execution}, MaxPairFrame)
+	return marshal(Approval{Version, "approved", session, execution, expiresIn}, MaxPairFrame)
 }
 
 type Replay struct {

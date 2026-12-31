@@ -7,24 +7,29 @@ import {tmpdir} from "node:os";
 import {join, isAbsolute} from "node:path";
 import {once} from "node:events";
 import {StringDecoder} from "node:string_decoder";
-const origin = "https://delegrove.example.test";
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 let phase = "input", raw="", navigationError="";
 for await (const chunk of process.stdin) {raw+=chunk;if(raw.length>16000) throw Error("fixture input limit");}
 const cfg=JSON.parse(raw);raw="";
-if(!isAbsolute(cfg.chrome)||!Number.isInteger(cfg.port)||cfg.port<1024||cfg.port>65535||!(/^[A-Za-z0-9+/]{43}=$/).test(cfg.pin)||!uuid.test(cfg.team)||!uuid.test(cfg.session)||typeof cfg.cookie!=="string"||cfg.cookie.length<1||cfg.cookie.length>4096||!Array.isArray(cfg.expected)||cfg.expected.length<1||cfg.expected.length>4||!cfg.expected.every(x=>typeof x==="string"&&x.length>0&&x.length<200)||!['retained','live-revocation','linked-retained','foreign-link'].includes(cfg.mode))throw Error("invalid synthetic browser fixture");
+if(!isAbsolute(cfg.chrome)||!Number.isInteger(cfg.port)||cfg.port<1024||cfg.port>65535||!(/^[A-Za-z0-9+/]{43}=$/).test(cfg.pin)||!uuid.test(cfg.team)||!uuid.test(cfg.session)||typeof cfg.cookie!=="string"||cfg.cookie.length<1||cfg.cookie.length>4096||!Array.isArray(cfg.expected)||cfg.expected.length<1||cfg.expected.length>4||!cfg.expected.every(x=>typeof x==="string"&&x.length>0&&x.length<200)||!['retained','live-revocation','linked-retained','foreign-link','desktop-pairing-owner','desktop-pairing-foreign'].includes(cfg.mode))throw Error("invalid synthetic browser fixture");
+// Loopback mode is restricted to the native product qualification fixture.
+if(cfg.loopback!==undefined&&(!cfg.mode.startsWith("desktop-pairing-")||cfg.loopback!==true))throw Error("invalid loopback pairing fixture");
+const origin=cfg.loopback?"https://localhost:"+cfg.port:"https://delegrove.example.test";
+const fixtureHost=cfg.loopback?"localhost":"delegrove.example.test";
 const dir=await mkdtemp(join(tmpdir(),"delegrove-browser-fixture-"));
-const browser=spawn(cfg.chrome,["--no-sandbox","--disable-gpu","--disable-dev-shm-usage","--disable-background-networking","--disable-extensions","--no-proxy-server","--proxy-server=direct://","--proxy-bypass-list=delegrove.example.test;127.0.0.1;localhost","--remote-debugging-pipe",`--user-data-dir=${dir}`,`--host-resolver-rules=MAP delegrove.example.test 127.0.0.1:${cfg.port}, MAP * ~NOTFOUND`,`--ignore-certificate-errors-spki-list=${cfg.pin}`,"about:blank"],{stdio:["ignore","ignore","ignore","pipe","pipe"],env:{PATH:process.env.PATH??"/usr/bin:/bin",HOME:dir,TMPDIR:dir,LANG:"C.UTF-8",NO_PROXY:"delegrove.example.test,localhost,127.0.0.1"}});
+const browser=spawn(cfg.chrome,["--no-sandbox","--disable-gpu","--disable-dev-shm-usage","--disable-background-networking","--disable-extensions","--no-proxy-server","--proxy-server=direct://","--proxy-bypass-list=delegrove.example.test;127.0.0.1;localhost","--remote-debugging-pipe",`--user-data-dir=${dir}`,`--host-resolver-rules=MAP ${fixtureHost} 127.0.0.1:${cfg.port}, MAP * ~NOTFOUND`,`--ignore-certificate-errors-spki-list=${cfg.pin}`,"about:blank"],{stdio:["ignore","ignore","ignore","pipe","pipe"],env:{PATH:process.env.PATH??"/usr/bin:/bin",HOME:dir,TMPDIR:dir,LANG:"C.UTF-8",NO_PROXY:"delegrove.example.test,localhost,127.0.0.1"}});
 let sequence=0, pending=new Map(),buffer="",closed=false;
 // Only bounded status codes for known synthetic routes; never log URLs,
 // headers, bodies, request IDs, or rendered private text.
-const network={availability:[],replay:[],controls:[],sessions:[],linked:[],failed:0,aborted:0};
+const network={availability:[],replay:[],controls:[],sessions:[],linked:[],pairPreview:[],pairApprove:[],failed:0,aborted:0};
 const tracked=new Map();
 function routeKind(raw){
  try{const u=new URL(raw);if(u.origin!==origin)return;
  if(/^\/interactive\/sessions\/[0-9a-f-]{36}\/availability$/.test(u.pathname))return "availability";
  if(/^\/interactive\/sessions\/[0-9a-f-]{36}\/executions\/[0-9a-f-]{36}\/replay$/.test(u.pathname))return "replay";
  if(/^\/interactive\/sessions\/[0-9a-f-]{36}\/executions\/[0-9a-f-]{36}\/(permissions|finish|stream)$/.test(u.pathname))return "controls";
+ if(u.pathname==="/desktop/pairing/preview")return "pairPreview";
+ if(u.pathname==="/desktop/pairing/approve")return "pairApprove";
  if(u.pathname==="/odata/Sessions")return "sessions";
  if(/^\/odata\/Sessions\([0-9a-f-]{36}\)$/.test(u.pathname))return "linked";
  }catch{}
@@ -72,6 +77,32 @@ async function pointerConversation(name,id){
  await cdp("Input.dispatchMouseEvent",{type:"mousePressed",x:p.x,y:p.y,button:"left",buttons:1,clickCount:1},sessionId);
  await cdp("Input.dispatchMouseEvent",{type:"mouseReleased",x:p.x,y:p.y,button:"left",buttons:0,clickCount:1},sessionId);
 }
+function pairingPoint(label){
+ const panel=document.querySelector('section[aria-labelledby="desktop-pair-title"]');
+ const b=Array.from(panel?.querySelectorAll('button')??[]).find(el=>el.textContent.trim()===label&&!el.disabled);
+ if(!b)return;
+ b.scrollIntoView({block:"center",inline:"center",behavior:"instant"});
+ const r=b.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2;
+ if(r.width<=0||r.height<=0||document.elementFromPoint(x,y)?.closest("button")!==b)return;
+ return {x,y};
+}
+async function pairingClick(label){
+ const p=await call(pairingPoint,label);
+ if(!p||!Number.isFinite(p.x)||!Number.isFinite(p.y))throw Error("synthetic pairing button not hit-testable");
+ await cdp("Input.dispatchMouseEvent",{type:"mousePressed",x:p.x,y:p.y,button:"left",buttons:1,clickCount:1},sessionId);
+ await cdp("Input.dispatchMouseEvent",{type:"mouseReleased",x:p.x,y:p.y,button:"left",buttons:0,clickCount:1},sessionId);
+}
+function pairingReviewed(expected){
+ const panel=document.querySelector('section[aria-labelledby="desktop-pair-title"]');
+ const values=Array.from(panel?.querySelectorAll("dd")??[]).map(el=>el.textContent);
+ const input=panel?.querySelector('input');
+ return values.length===3&&values.every((v,i)=>v===expected[i])&&input?.value===""&&Array.from(panel.querySelectorAll("button")).some(b=>b.textContent.trim()==="Approve read-only connection"&&b.disabled);
+}
+function pairingInput(){
+ const input=document.querySelector('section[aria-labelledby="desktop-pair-title"] input');
+ if(!input||input.value!=="")return false;
+ input.focus();return document.activeElement===input;
+}
 function transcriptReady(expected,id){if(document.querySelector('[data-detail-session-id]')?.dataset.detailSessionId!==id)return false;const panel=Array.from(document.querySelectorAll('section[aria-label="Interactive session"]')).find(el=>el.dataset.interactiveSessionId===id);return expected.every(text=>Array.from(panel?.querySelectorAll('article pre')??[]).some(el=>el.textContent===text));}
 function revokedOutputCleared(id){if(document.querySelector('[data-detail-session-id]')?.dataset.detailSessionId!==id)return false;const panel=Array.from(document.querySelectorAll('section[aria-label="Interactive session"]')).find(el=>el.dataset.interactiveSessionId===id);return panel?.textContent.includes('Private output was cleared')&&!panel.querySelector('article pre');}
 function transcriptClosed(id){if(document.querySelector('[data-detail-session-id]')?.dataset.detailSessionId!==id)return false;const panel=Array.from(document.querySelectorAll('section[aria-label="Interactive session"]')).find(el=>el.dataset.interactiveSessionId===id);return Array.from(panel?.querySelectorAll('button')??[]).some(b=>b.textContent.trim()==='Open conversation'&&!b.disabled)&&!panel?.querySelector('article pre');}
@@ -90,7 +121,8 @@ try {
  const set=await cdp("Network.setCookie",{name:"__Host-delegrove-session",value:cfg.cookie,url:origin+"/",path:"/",secure:true,httpOnly:true,sameSite:"Lax"},sessionId);cfg.cookie="";
  if(!set.success)throw Error("synthetic cookie rejected");
  const linked=cfg.mode==="linked-retained"||cfg.mode==="foreign-link";
- const navigation=await cdp("Page.navigate",{url:origin+"/"+(linked?"#session="+cfg.session:"")},sessionId);navigationError=navigation.errorText??"";if(navigationError){phase="navigation";throw Error("navigation failed");}
+ const pairing=cfg.mode.startsWith("desktop-pairing-");
+ const navigation=await cdp("Page.navigate",{url:origin+"/"+(linked?"#session="+cfg.session:pairing?"#desktop-pair="+cfg.session:"")},sessionId);navigationError=navigation.errorText??"";if(navigationError){phase="navigation";throw Error("navigation failed");}
  // Obtain a global object after navigation. Page.navigate resolves before
  // loading completes, so reacquire it while waiting for the target origin.
  phase="OIDC account and team";
@@ -98,7 +130,25 @@ try {
  while(Date.now()<pageDeadline){try{const r=await cdp("Runtime.evaluate",{expression:"globalThis",returnByValue:false},sessionId);pageObjectId=r.result?.objectId;if(pageObjectId&&await call(accountTeamReady,origin,cfg.team))break;}catch{}pageObjectId=undefined;await sleep(100);}
  if(!pageObjectId)throw Error("browser element or state not reached");
  await call(selectTeam,cfg.team);
- if(cfg.mode==="foreign-link"){
+ if(pairing){
+  await wait(pairingPoint,"desktop explicit review",30000,"Review requested session");
+  if(network.pairPreview.length||network.pairApprove.length)throw Error("pairing contacted before explicit review");
+  await pairingClick("Review requested session");
+  if(cfg.mode==="desktop-pairing-foreign"){
+   await wait(()=>!!document.querySelector('section[aria-labelledby="desktop-pair-title"] [role=alert]')?.textContent.includes("could not be verified"),"foreign pairing denied",30000);
+   if(network.pairPreview[0]!==403||network.pairApprove.length||await call(()=>!!document.querySelector('section[aria-labelledby="desktop-pair-title"] dd')))throw Error("foreign pairing revealed a session");
+  }else{
+   await wait(pairingReviewed,"exact desktop preview",30000,cfg.expected.slice(0,3));
+   if(network.pairPreview[0]!==200||network.pairApprove.length)throw Error("pairing preview auto-approved");
+   if(!await call(pairingInput))throw Error("comparison code prefilled or missing");
+   await cdp("Input.insertText",{text:cfg.expected[3]},sessionId);
+   await wait(pairingPoint,"comparison code enabled explicit approval",10000,"Approve read-only connection");
+   await pairingClick("Approve read-only connection");
+   await wait(()=>!!document.querySelector('section[aria-labelledby="desktop-pair-title"] [role=status]')?.textContent.includes("Connection approved"),"explicit pairing approved",30000);
+   if(network.pairApprove.length!==1||network.pairApprove[0]!==204||await call(()=>!!document.querySelector('section[aria-labelledby="desktop-pair-title"] input')))throw Error("pairing confirmation did not clear comparison input");
+  }
+  console.log("PASS synthetic desktop browser pairing");
+ }else if(cfg.mode==="foreign-link"){
   await wait(()=>!!document.querySelector(".detail")?.textContent.includes("Linked session is unavailable"),"foreign linked session denied",30000);
   if(await call(sessionSelected,cfg.session)||await call((expected)=>expected.some(s=>document.body.textContent.includes(s)),cfg.expected)||network.linked[0]!==404||network.availability.length||network.replay.length)throw Error("foreign linked session exposed private data or controls");
  }else{

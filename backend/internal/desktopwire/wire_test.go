@@ -51,8 +51,16 @@ func TestReadOnlyServerFrames(t *testing.T) {
 			t.Fatal("invalid challenge lifetime accepted")
 		}
 	}
-	if _, e := EncodeApproval(session, uuid.Nil); e == nil {
+	if _, e := EncodeApproval(session, uuid.Nil, 60); e == nil {
 		t.Fatal("approval without exact execution")
+	}
+	for _, seconds := range []int{0, -1, MaxLiveSeconds + 1} {
+		if _, e := EncodeApproval(session, execution, seconds); e == nil {
+			t.Fatal("unbounded active approval accepted")
+		}
+	}
+	if raw, e := EncodeApproval(session, execution, MaxLiveSeconds); e != nil || !strings.Contains(string(raw), `"expiresIn":900`) {
+		t.Fatal("bounded active approval denied")
 	}
 	if _, e := EncodeControl("provider secret or arbitrary error"); e == nil {
 		t.Fatal("untyped terminal frame accepted")

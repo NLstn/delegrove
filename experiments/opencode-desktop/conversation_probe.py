@@ -19,7 +19,7 @@ export default plugin.defineWindow((ctx)=>{
   if(pairingRequest(s)!==f({type:"pair",sessionId:session,after:0}))throw new Error("pairing request")
   s=receiveConversation(s,f({type:"challenge",challengeId:challenge,code:"12345678",expiresIn:300}))
   if(s.status!=="challenge"||s.code!=="12345678")throw new Error("challenge state")
-  s=receiveConversation(s,f({type:"approved",sessionId:session,executionId:execution}))
+  s=receiveConversation(s,f({type:"approved",sessionId:session,executionId:execution,expiresIn:900}))
   if(s.status!=="approved"||s.code!==undefined)throw new Error("approval state")
   const reply=(after,seq)=>f({type:"replay",sessionId:session,executionId:execution,after,page:{replayFloor:0,lastSequence:seq,gap:false,items:[{sequence:seq,kind:"assistant.completed",text:"synthetic reply",redacted:false}]}})
   s=receiveConversation(s,reply(0,1))

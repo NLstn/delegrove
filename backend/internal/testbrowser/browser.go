@@ -76,10 +76,18 @@ func Run(t testing.TB, ctx context.Context, handler http.Handler, chrome string,
 	cmd.Stdin = bytes.NewReader(raw)
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=" + os.TempDir(), "LANG=C.UTF-8"}
 	out, e := cmd.CombinedOutput()
-	if e != nil || !strings.Contains(string(out), "PASS synthetic owner browser conversation") {
+	marker := "PASS synthetic owner browser conversation"
+	if strings.HasPrefix(mode, "desktop-pairing-") {
+		marker = "PASS synthetic desktop browser pairing"
+	}
+	if e != nil || !strings.Contains(string(out), marker) {
 		t.Fatalf("synthetic browser smoke failed: %v: %.1024s; root=%d auth=%d wrongHost=%d", e, out, rootHits.Load(), authHits.Load(), wrongHost.Load())
 	}
-	if mode == "foreign-link" {
+	if mode == "desktop-pairing-owner" {
+		t.Log("Actual Chromium reviewed the exact pairing, entered the comparison code and explicitly approved it")
+	} else if mode == "desktop-pairing-foreign" {
+		t.Log("Actual Chromium denied another account’s pairing without disclosing session details")
+	} else if mode == "foreign-link" {
 		t.Log("Actual Chromium denied another account’s linked session without loading a transcript")
 	} else if mode == "linked-retained" {
 		t.Log("Actual Chromium opened an authorized linked session outside the first page")
@@ -87,5 +95,46 @@ func Run(t testing.TB, ctx context.Context, handler http.Handler, chrome string,
 		t.Log("Actual Chromium rendered live scoped output and cleared it after revocation")
 	} else {
 		t.Log("Actual Chromium rendered retained scoped output and cleared it on close")
+	}
+}
+
+// RunDesktopAt uses the exact same synthetic loopback TLS origin as the
+// native Desktop host. No test cookie is exposed to the native client.
+// The browser trusts only the disposable leaf public key for this fixture.
+func RunDesktopAt(t testing.TB, ctx context.Context, chrome string, port int, pin string, cookie *http.Cookie, team, challenge uuid.UUID, expected []string, foreign bool) {
+	t.Helper()
+	if !filepath.IsAbs(chrome) || port < 1024 || port > 65535 || cookie == nil || cookie.Name != "__Host-delegrove-session" || !cookie.Secure || !cookie.HttpOnly || cookie.Domain != "" || cookie.Path != "/" || team == uuid.Nil || challenge == uuid.Nil {
+		t.Fatal("invalid native/browser fixture input")
+	}
+	node, e := exec.LookPath("node")
+	if e != nil {
+		t.Fatal("native fixture requires Node")
+	}
+	script, e := filepath.Abs("../../../scripts/interactive-browser-smoke.mjs")
+	if e != nil {
+		t.Fatal("native fixture script path invalid")
+	}
+	mode := "desktop-pairing-owner"
+	if foreign {
+		mode = "desktop-pairing-foreign"
+	}
+	raw, e := json.Marshal(map[string]any{"chrome": chrome, "port": port, "pin": pin, "cookie": cookie.Value, "team": team, "session": challenge, "expected": expected, "mode": mode, "loopback": true})
+	if e != nil {
+		t.Fatal("native browser fixture input encode failed")
+	}
+	defer clear(raw)
+	deadline, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(deadline, node, script)
+	cmd.Stdin = bytes.NewReader(raw)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=" + os.TempDir(), "LANG=C.UTF-8"}
+	out, e := cmd.CombinedOutput()
+	if e != nil || !strings.Contains(string(out), "PASS synthetic desktop browser pairing") {
+		t.Fatalf("same-origin native/browser fixture failed: %v: %.1024s", e, out)
+	}
+	if foreign {
+		t.Log("Same-origin Chromium denied the foreign account's native challenge")
+	} else {
+		t.Log("Same-origin Chromium explicitly approved the actual Desktop socket challenge")
 	}
 }

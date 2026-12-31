@@ -25,6 +25,7 @@ import (
 
 const (
 	desktopPairLifetime = 5 * time.Minute
+	desktopLiveLifetime = time.Duration(desktopwire.MaxLiveSeconds) * time.Second
 	desktopPairLimit    = 64
 	desktopAttemptLimit = 5
 )
@@ -43,10 +44,12 @@ type desktopPending struct {
 }
 
 type desktopPairingGrant struct {
-	login   model.ManagementLogin
-	scope   mw.Scope
-	binding string
-	after   int64
+	login      model.ManagementLogin
+	scope      mw.Scope
+	binding    string
+	after      int64
+	expiresAt  time.Time
+	observedAt time.Time
 }
 
 // desktopPairingStore is deliberately dormant: nothing mounts a pairing
@@ -380,7 +383,7 @@ func desktopGrantLocked(tx *gorm.DB, p model.DesktopPairingAttempt, proof deskto
 	if e != nil || !p.ExpiresAt.After(now) || !login.ExpiresAt.After(now) {
 		return desktopPairingGrant{}, errDesktopPairing
 	}
-	return desktopPairingGrant{login: login, scope: target, binding: *p.Binding, after: p.AfterSequence}, nil
+	return desktopPairingGrant{login: login, scope: target, binding: *p.Binding, after: p.AfterSequence, expiresAt: minTime(p.ExpiresAt, login.ExpiresAt), observedAt: now}, nil
 }
 
 // claim is one-use and requires the original process-held socket proof;
@@ -409,7 +412,17 @@ func (s *desktopPairingStore) recheck(ctx context.Context, id uuid.UUID, proof d
 			return e
 		}
 		if claim {
-			result := tx.Model(&p).Where("expires_at>clock_timestamp()").UpdateColumn("claimed_at", gorm.Expr("clock_timestamp()"))
+			// Only a one-use, still-approved claim by the original socket
+			// extends pending expiry into the bounded live window. The
+			// original browser login's expiry remains an absolute upper
+			// bound; a subsequent check or reconnect never extends it.
+			out.expiresAt = minTime(out.observedAt.Add(desktopLiveLifetime), out.login.ExpiresAt)
+			if out.expiresAt.Sub(out.observedAt) < time.Second {
+				return errDesktopPairing
+			}
+			result := tx.Model(&p).Where("expires_at>clock_timestamp()").Updates(map[string]any{
+				"claimed_at": out.observedAt, "expires_at": out.expiresAt,
+			})
 			if result.Error != nil || result.RowsAffected != 1 {
 				return errDesktopPairing
 			}
@@ -423,7 +436,7 @@ func (s *desktopPairingStore) recheck(ctx context.Context, id uuid.UUID, proof d
 }
 
 // cancel is only for the socket's own ephemeral row; a lost connection has
-// no surviving proof and the challenge expires even if this deletion fails.
+// no surviving proof and its pending/live deadline expires even if deletion fails.
 func (s *desktopPairingStore) cancel(ctx context.Context, id uuid.UUID, proof desktopSocketProof) error {
 	defer clear(proof[:])
 	if id == uuid.Nil {

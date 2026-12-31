@@ -5,7 +5,8 @@ import { EffectiveQuotaView } from "./quotas";
 import { useEffect, useState, type ReactNode } from "react";
 import { api, type BrowserSession, type TeamRole } from "./api";
 import { TeamAdmin } from "./team-admin";
-import { rememberSessionLink, takeSessionLink } from "./session-link";
+import { rememberSessionLink, takeSessionLink, desktopPairingLink } from "./session-link";
+import { DesktopPairingReviewPanel } from "./desktop-pairing-review";
 
 const authMessages = new Map([
   [
@@ -32,6 +33,7 @@ export function SignInGate({
   children: (team?: string, account?: string) => ReactNode;
 }) {
   const [session, setSession] = useState<BrowserSession>();
+  const [pairing, setPairing] = useState(() => desktopPairingLink(location.hash));
   const [loadFailed, setLoadFailed] = useState(false);
   const [pickedTeam, setPickedTeam] = useState("");
   const [view, setView] = useState<
@@ -56,6 +58,9 @@ export function SignInGate({
       changed = true;
     }
     if (changed) history.replaceState(history.state, "", url);
+    setPairing(desktopPairingLink(url.hash));
+    function pairingChanged() { setPairing(desktopPairingLink(location.hash)); }
+    window.addEventListener("hashchange",pairingChanged);
 
     let active = true;
     let latest = 0;
@@ -90,11 +95,18 @@ export function SignInGate({
       active = false;
       window.clearInterval(interval);
       window.removeEventListener("focus", checkSession);
+      window.removeEventListener("hashchange", pairingChanged);
       window.removeEventListener("pageshow", onPageShow);
     };
   }, [refresh]);
 
-  if (session?.mode === "development" && !loadFailed) return children();
+  function dismissPairing() {
+    const url=new URL(location.href);
+    if(desktopPairingLink(url.hash)!==undefined) {url.hash="";history.replaceState(history.state,"",url);}
+    try {rememberSessionLink(sessionStorage,"",Date.now());} catch {}
+    setPairing(undefined);
+  }
+  if (session?.mode === "development" && !loadFailed) return pairing===undefined ? children() : <main><p>Desktop pairing requires an approved work account.</p><button onClick={dismissPairing}>Cancel</button></main>;
 
   const user = session?.user;
   if (user && !loadFailed) {
@@ -226,7 +238,9 @@ export function SignInGate({
         {selected && (
           <EffectiveQuotaView key={selected.id} team={selected.id} />
         )}
-        {adminView ? (
+        {pairing !== undefined ? (
+          selected ? <DesktopPairingReviewPanel key={user.id+":"+selected.id+":"+pairing} challenge={pairing} team={selected.id} teamName={selected.name} account={user.email} onDismiss={dismissPairing}/> : <main><p>Choose an account with an assigned team to pair Desktop.</p><button onClick={dismissPairing}>Cancel</button></main>
+        ) : adminView ? (
           <TeamAdmin
             key={
               user.id +
