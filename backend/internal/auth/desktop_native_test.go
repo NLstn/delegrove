@@ -222,7 +222,10 @@ func qualifyNativeGateway(t *testing.T, ctx context.Context, store *desktopPairi
 	if e != nil {
 		t.Fatal(e)
 	}
-	nativeCtx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	// The native 22-second scene can require more wall time under hosted
+	// software rendering. Keep the actual authentication, replay and drain
+	// deadlines unchanged; only the outer synthetic process budget grows.
+	nativeCtx, cancel := context.WithTimeout(ctx, 150*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(nativeCtx, python, script, "--desktop", binary, "--vulkan-icd", icd, "--ca", ca, "--origin", origin, "--session", session.String(), "--expected", "private synthetic desktop reply")
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=" + os.TempDir(), "LANG=C.UTF-8", "PYTHONDONTWRITEBYTECODE=1"}
