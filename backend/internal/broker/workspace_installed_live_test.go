@@ -274,12 +274,16 @@ func installedPilotDiagnostics(t *testing.T, admin *kubernetes.Clientset, namesp
 	}
 	for _, pod := range pods.Items {
 		role := pod.Labels["app.kubernetes.io/component"]
-		if role != "control" && role != "worker" {
+		if role != "control" && role != "worker" && role != "worker-secondary" {
 			continue
+		}
+		containerRole := role
+		if role == "worker-secondary" {
+			containerRole = "worker"
 		}
 		statuses := append(append([]core.ContainerStatus(nil), pod.Status.InitContainerStatuses...), pod.Status.ContainerStatuses...)
 		for _, status := range statuses {
-			if status.Name != "prepare-package" && status.Name != "check-package" && status.Name != role {
+			if status.Name != "prepare-package" && status.Name != "check-package" && status.Name != containerRole {
 				continue
 			}
 			if status.State.Waiting != nil {
@@ -305,7 +309,7 @@ func installedPilotDiagnostics(t *testing.T, admin *kubernetes.Clientset, namesp
 // disposable kind run. It never uses exec into an agent or edits lease state.
 func installedReadyPod(t *testing.T, ctx context.Context, admin *kubernetes.Clientset, ns, release, role string) *core.Pod {
 	t.Helper()
-	if !strings.HasPrefix(ns, "delegrove-trusted-installed-") || release != "installed-pilot" || (role != "worker" && role != "control") {
+	if !strings.HasPrefix(ns, "delegrove-trusted-installed-") || release != "installed-pilot" || (role != "worker" && role != "control" && role != "worker-secondary") {
 		t.Fatal("wrong installed pod scope")
 	}
 	pods, e := admin.CoreV1().Pods(ns).List(ctx, meta.ListOptions{LabelSelector: "app.kubernetes.io/instance=" + release + ",app.kubernetes.io/component=" + role})
@@ -317,9 +321,13 @@ func installedReadyPod(t *testing.T, ctx context.Context, admin *kubernetes.Clie
 	if pod.UID == "" || pod.DeletionTimestamp != nil || pod.Status.Phase != core.PodRunning {
 		t.Fatal("installed pod is not running")
 	}
+	containerRole := role
+	if role == "worker-secondary" {
+		containerRole = "worker"
+	}
 	for _, c := range pod.Status.Conditions {
 		if c.Type == core.PodReady && c.Status == core.ConditionTrue {
-			if len(pod.Status.ContainerStatuses) != 1 || pod.Status.ContainerStatuses[0].Name != role || pod.Status.ContainerStatuses[0].State.Running == nil || pod.Status.ContainerStatuses[0].RestartCount != 0 || !regexp.MustCompile(`^containerd://[a-f0-9]{64}$`).MatchString(pod.Status.ContainerStatuses[0].ContainerID) {
+			if len(pod.Status.ContainerStatuses) != 1 || pod.Status.ContainerStatuses[0].Name != containerRole || pod.Status.ContainerStatuses[0].State.Running == nil || pod.Status.ContainerStatuses[0].RestartCount != 0 || !regexp.MustCompile(`^containerd://[a-f0-9]{64}$`).MatchString(pod.Status.ContainerStatuses[0].ContainerID) {
 				t.Fatal("installed role lacks exact running container identity")
 			}
 			return pod
@@ -505,6 +513,10 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 	if actorNS != trustedNS || upstreams == nil || (text == nil) == (reserved == nil) || !strings.HasPrefix(trustedNS, "delegrove-trusted-installed-") {
 		t.Fatal("wrong installed pilot scope")
 	}
+	multi := os.Getenv("DELEGROVE_WORKSPACE_LIVE_MULTI") == "1"
+	if multi && reserved != nil {
+		t.Fatal("multi-worker fixture is one-shot only")
+	}
 	node := os.Getenv("DELEGROVE_WORKSPACE_LIVE_PROCESS_NODE")
 	expected := "delegrove-workspace-ci-" + os.Getenv("GITHUB_RUN_ID") + "-" + os.Getenv("GITHUB_RUN_ATTEMPT") + "-control-plane"
 	if node != expected || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" {
@@ -636,6 +648,42 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 		worker["InteractiveIssuerPath"] = wfiles.put(t, "interactive-issuer.pem", installedPEMCert(reserved.issuer.cert.Raw))
 		worker["InteractiveIssuerDigest"] = reserved.issuerDigest()
 	}
+	var secondaryID uuid.UUID
+	var additional []map[string]any
+	if multi {
+		secondaryID = uuid.New()
+		worker["ExpectedHolderID"] = ref.HolderID.String()
+		fresh := controllerCredentialWithLifetime(t, controllerCA, ref.Binding, secondaryID, 45*time.Minute)
+		proof, e := VerifyWorkspaceControllerIdentity(fresh, controllerCA.cert)
+		combinedMust(t, e)
+		if proof.Binding != ref.Binding || proof.HolderID != secondaryID || secondaryID == ref.HolderID {
+			t.Fatal("wrong independent secondary worker holder")
+		}
+		bundle := installedFiles{}
+		for name, content := range wfiles {
+			switch name {
+			case "config.json", "probe.yaml", "storage-token", "client-cert.pem", "client-key.pem":
+				continue
+			default:
+				bundle.put(t, name, content)
+			}
+		}
+		newConfig := make(map[string]any, len(worker))
+		for name, value := range worker {
+			newConfig[name] = value
+		}
+		newConfig["ExpectedHolderID"] = secondaryID.String()
+		newConfig["ProbeKubeconfig"] = bundle.put(t, "probe.yaml", probe())
+		newConfig["StorageTokenPath"] = bundle.put(t, "storage-token", []byte(token("provisioner")))
+		newConfig["ControllerCertPath"] = bundle.put(t, "client-cert.pem", installedPEMCert(fresh.Certificate[0]))
+		newConfig["ControllerKeyPath"] = bundle.signer(t, "client-key.pem", fresh.PrivateKey.(*ecdsa.PrivateKey))
+		encoded, e := json.Marshal(newConfig)
+		combinedMust(t, e)
+		bundle.put(t, "config.json", encoded)
+		installedFixtureSecret(t, ctx, admin, trustedNS, "secondary-bundle", bundle)
+		installedFixtureSecret(t, ctx, admin, trustedNS, "secondary-db", map[string][]byte{"database-url": []byte(processRole(t, f.f.db))})
+		additional = []map[string]any{{"name": "secondary", "holderID": secondaryID.String(), "bundleSecretRef": "secondary-bundle", "databaseSecretRef": "secondary-db"}}
+	}
 	raw, e := json.Marshal(control)
 	combinedMust(t, e)
 	cfiles.put(t, "config.json", raw)
@@ -673,6 +721,10 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 		"databaseEgress": []map[string]any{{"cidr": os.Getenv("DELEGROVE_WORKSPACE_LIVE_PG_IP") + "/32", "port": 5432, "protocol": "TCP"}}, "runnerAPIEgress": []map[string]any{{"cidr": apiIP + "/32", "port": 443, "protocol": "TCP"}, {"cidr": nodeIP + "/32", "port": 6443, "protocol": "TCP"}}, "verificationEgress": verification, "dnsEgress": dnsEgress,
 		"control": map[string]any{"serviceIP": installedControlIP, "bundleSecretRef": "control-bundle", "databaseSecretRef": "control-db", "textCatalogSecretRef": "text-catalog", "systemTrustBundleConfigMap": "synthetic-system-trust", "upstreamEgress": upstreamEgress}, "worker": map[string]any{"enabled": false, "bundleSecretRef": "worker-bundle", "databaseSecretRef": "worker-db"},
 	}
+	if multi {
+		values["worker"].(map[string]any)["holderID"] = ref.HolderID.String()
+		values["worker"].(map[string]any)["additional"] = additional
+	}
 	if reserved != nil {
 		values["ownerManagement"] = map[string]any{"enabled": true, "serviceIP": management.serviceIP, "apiNamespace": management.apiNamespace, "apiRelease": "installed-api"}
 
@@ -707,6 +759,9 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 	})
 	install := func(enabled bool, bundle string, wait bool) {
 		args := []string{"upgrade", "--install", release, chart, "-f", vfile, "--set", fmt.Sprintf("worker.enabled=%t", enabled), "--set-string", "worker.bundleSecretRef=" + bundle, "--timeout", "5m"}
+		if multi && !enabled {
+			args = append(args, "--set-json", "worker.additional=[]")
+		}
 		if wait {
 			args = append(args, "--wait")
 		}
@@ -716,6 +771,15 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 		}
 	}
 	install(false, "worker-bundle", true)
+	if multi {
+		second = queueLiveTeamCase(t, f, second, ref.Binding, secondaryID, func(c liveTeamCase, body []byte) []byte {
+			return browserAPI.admit(t, c, body)
+		})
+		// Hold only the two exact migration-owner fixture assignments until
+		// both independently provisioned worker processes pass startup.
+		// Public admission remains demo-only; no active lease is edited.
+		combinedMust(t, transitionParallelFixtureAssignments(f.f.db, first, second, true))
+	}
 	if reserved != nil {
 		x := m.inferenceFixture
 		reserved.firstModel = &interactivePilotModel{initial: interactiveLivePrompt(first), path: "/workspace/source/nested/source.txt", source: "private synthetic source " + first.Repo.binding.Owner, edit: first.Edit}
@@ -726,6 +790,33 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 	install(true, "worker-bundle", true)
 	controlPod := installedReadyPod(t, ctx, admin, trustedNS, release, "control")
 	originalWorker := installedReadyPod(t, ctx, admin, trustedNS, release, "worker")
+	if multi {
+		secondary := installedReadyPod(t, ctx, admin, trustedNS, release, "worker-secondary")
+		if secondary.UID == originalWorker.UID || secondary.Status.ContainerStatuses[0].ContainerID == originalWorker.Status.ContainerStatuses[0].ContainerID || secondary.Spec.ServiceAccountName == originalWorker.Spec.ServiceAccountName {
+			t.Fatal("independent installed workers did not have distinct process identities")
+		}
+		var leases int64
+		combinedMust(t, f.f.db.Model(&model.WorkerLease{}).Count(&leases).Error)
+		if leases != 0 {
+			t.Fatal("parked fixture tasks were claimed early")
+		}
+		ready := func() {
+			for role, expected := range map[string]*core.Pod{"control": controlPod, "worker": originalWorker, "worker-secondary": secondary} {
+				got := installedReadyPod(t, ctx, admin, trustedNS, release, role)
+				if got.UID != expected.UID || got.Status.ContainerStatuses[0].ContainerID != expected.Status.ContainerStatuses[0].ContainerID {
+					t.Fatal("installed concurrent actor replaced unexpectedly")
+				}
+			}
+		}
+		combinedMust(t, transitionParallelFixtureAssignments(f.f.db, first, second, false))
+		verifyInstalledParallelPilot(t, ctx, admin, policy, node, f, m, results, receiptsPath, first, second, browserAPI, ref.HolderID, secondaryID, ready)
+		ready()
+		install(false, "worker-bundle", true)
+		if _, e = helmRun(ctx, "uninstall", release, "--wait", "--timeout", "75s"); e != nil {
+			t.Fatal("installed multi-worker chart cleanup failed")
+		}
+		return
+	}
 	if reserved != nil {
 		verifyInstalledManagementEgress(t, ctx, kubeconfig, kubeContext, trustedNS, originalWorker.Name, management.serviceIP)
 		verifyInstalledInteractivePilot(t, ctx, admin, policy, node, f, m, results, receiptsPath, first, second, browserAPI, reserved, func() {

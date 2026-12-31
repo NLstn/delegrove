@@ -11,10 +11,10 @@ if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ||
   exit 1
 fi
 
-# The two disposable hosted jobs use distinct ephemeral runner VMs.
-# Interactive mode never changes the original one-shot qualification.
+# Each disposable hosted job uses its own ephemeral runner VM.
+# Interactive and parallel modes never replace the original one-shot qualification.
 fixture_mode="${DELEGROVE_WORKSPACE_FIXTURE_MODE:-one-shot}"
-if [[ "$fixture_mode" != one-shot && "$fixture_mode" != interactive ]]; then
+if [[ "$fixture_mode" != one-shot && "$fixture_mode" != interactive && "$fixture_mode" != multi ]]; then
   echo "Unknown disposable workspace fixture mode" >&2
   exit 1
 fi
@@ -392,7 +392,7 @@ while read -r container; do
 done < "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS"
 echo "Verified exact stage, agent, bridge and collector container IDs using actual runsc"
 
-else
+elif [[ "$fixture_mode" == interactive ]]; then
   # The exact native local process edit/approval/finish test also runs
   # in this mode before trusting the real installed worker.
   DELEGROVE_TEST_OPENCODE="$tmp/workspace-images/opencode" go test -v ./internal/broker -run '^TestPrivateInteractiveSourceAuthorization$/^native-process-loop$' -count=1 -timeout=4m
@@ -563,6 +563,10 @@ if [[ "$fixture_mode" == interactive ]]; then
   export DELEGROVE_WORKSPACE_LIVE_RESTORABLE=1
   go test -v ./internal/broker -run '^TestWorkspaceLiveInstalledInteractive$' -count=1 -timeout=29m
   expected_receipts=19
+elif [[ "$fixture_mode" == multi ]]; then
+  export DELEGROVE_WORKSPACE_LIVE_MULTI=1
+  go test -v ./internal/broker -run '^TestWorkspaceLiveMultiWorkerPilot$' -count=1 -timeout=29m
+  expected_receipts=8
 else
   go test -v ./internal/broker -run '^TestWorkspaceLiveInstalledPilot$' -count=1 -timeout=29m
   expected_receipts=14
@@ -581,6 +585,8 @@ if ! kill -0 "$usage_observer" 2>/dev/null || ! kill -0 "$usage_retainer" 2>/dev
 fi
 if [[ "$fixture_mode" == interactive ]]; then
   echo "Verified actual chart-installed interactive two-team sessions, native suspend/resume and nineteen exact runsc IDs, including active revocation"
+elif [[ "$fixture_mode" == multi ]]; then
+  echo "Verified independent chart-installed two-worker concurrent execution and eight exact runsc IDs"
 else
   echo "Verified actual chart-installed two-team sessions and fourteen exact runsc IDs including active revocation and installed worker loss"
 fi

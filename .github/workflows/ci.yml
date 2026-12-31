@@ -81,7 +81,9 @@ jobs:
       - name: Qualify synthetic multi-replica admission and independent worker contention
         env:
           DELEGROVE_TEST_POSTGRES: postgres://delegrove_test:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/delegrove_test?sslmode=disable
-        run: go test -race ./internal/leaseworker -run '^TestMultiReplicaSyntheticAdmissionAndWorkerScale$' -count=1
+        run: |
+          go test -race ./internal/leaseworker -run '^TestMultiReplicaSyntheticAdmissionAndWorkerScale$' -count=1
+          go test -race ./internal/broker -run '^(TestParallelFixtureAtomicAssignments|TestParallelFixturePositiveOverlap)$' -count=1
       - name: Test graceful pilot drain and bounded event retention on PostgreSQL
         env:
           DELEGROVE_TEST_POSTGRES: postgres://delegrove_test:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/delegrove_test?sslmode=disable

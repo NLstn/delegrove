@@ -35,6 +35,10 @@ worker:
   enabled: false
   bundleSecretRef: ""
   databaseSecretRef: ""
+  # Pin the primary certificate holder when adding independent workers.
+  holderID: ""
+  # Up to three separately provisioned identities; never clone a bundle.
+  additional: []
 resources:
   control:
     requests: {cpu: "250m", memory: "256Mi", ephemeral-storage: "256Mi"}

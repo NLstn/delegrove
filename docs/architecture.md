@@ -156,6 +156,7 @@ separate reviewed implementation and explicit sign-off.
 5. **Optional runner backends ([#45](https://github.com/NLstn/delegrove/issues/45))**:
    evaluate standalone Docker only for trusted, dedicated small deployments,
    managed container/microVM options and their measured isolation/lifecycle.
+   See the [backend evaluation and qualification plan](runner-backend-evaluation.md).
    Kubernetes remains first.
 
 ## Implementation decisions

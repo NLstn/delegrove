@@ -39,7 +39,7 @@ func main() {
 		if *path != "" || *check || *packageReady {
 			log.Fatal(errConfig)
 		}
-		if e := preparePackage(pilotpackage.Input, pilotpackage.Parent, pilotpackage.Observations, os.Getenv("DELEGROVE_CONTROLLER_ORIGIN"), os.Getenv("DELEGROVE_GATEWAY_NAMESPACE"), os.Getenv("DELEGROVE_VERIFICATION_ENDPOINTS"), os.Getenv("DELEGROVE_WORKSPACE_RUN_MODE"), os.Getenv("DELEGROVE_WORKSPACE_RESTORABLE")); e != nil {
+		if e := preparePackage(pilotpackage.Input, pilotpackage.Parent, pilotpackage.Observations, os.Getenv("DELEGROVE_CONTROLLER_ORIGIN"), os.Getenv("DELEGROVE_GATEWAY_NAMESPACE"), os.Getenv("DELEGROVE_VERIFICATION_ENDPOINTS"), os.Getenv("DELEGROVE_WORKSPACE_RUN_MODE"), os.Getenv("DELEGROVE_WORKSPACE_RESTORABLE"), os.Getenv("DELEGROVE_WORKER_HOLDER_ID")); e != nil {
 			log.Fatal(errConfig)
 		}
 		log.Print("Private disposable package files staged; live preflight still required")

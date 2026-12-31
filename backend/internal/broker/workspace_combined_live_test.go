@@ -182,6 +182,16 @@ func TestWorkspaceLiveInstalledPilot(t *testing.T) {
 	testWorkspaceLiveSession(t, true, true)
 }
 
+func TestWorkspaceLiveMultiWorkerPilot(t *testing.T) {
+	if os.Getenv("DELEGROVE_WORKSPACE_LIVE_INSTALLED") != "1" || os.Getenv("DELEGROVE_WORKSPACE_LIVE_MULTI") != "1" {
+		t.Skip("requires disposable independently provisioned multi-worker fixture")
+	}
+	if os.Getenv("DELEGROVE_WORKSPACE_LIVE_INTERACTIVE") != "" {
+		t.Fatal("multi-worker fixture uses the independent one-shot path")
+	}
+	testWorkspaceLiveSession(t, true, true)
+}
+
 func TestWorkspaceLiveInstalledInteractive(t *testing.T) {
 	if os.Getenv("DELEGROVE_WORKSPACE_LIVE_INSTALLED") != "1" || os.Getenv("DELEGROVE_WORKSPACE_LIVE_INTERACTIVE") != "1" {
 		t.Skip("requires disposable installed interactive pilot fixture")
