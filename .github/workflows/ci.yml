@@ -66,6 +66,10 @@ jobs:
         env:
           DELEGROVE_TEST_POSTGRES: postgres://delegrove_test:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/delegrove_test?sslmode=disable
         run: go test ./internal/auth ./internal/leaseworker -run '^(TestSharedTaskOwnership|TestEnvironmentSubmission|TestProfileEditor|TestAdminDirectoryAndSuspension|TestQuotaAdministration|TestFencedClaimsAndRecovery|TestDemoLifecycleAndCancellation|TestKilledWorkerReconciliation|TestWorkerRoleBoundary|TestAtomicQuotaAdmission|TestTeamAndMemberQueueAndRate|TestAtomicReservationsAcrossTeams|TestFairRotationAndAging|TestReservationRecoveryAndPolicyChange|TestIndependentResourceAndRuntimeLimits|TestExternalIntentRecovery|TestExternalActivationAndTerminalRollback|TestExternalNoCreateRecoveryAndRevocation|TestExternalCoordinatorSuccess|TestExternalCoordinatorLostReplies|TestExternalCoordinatorCancellation|TestAdapterPartition|TestInstallationPartition|TestConnectionHTTPScopes|TestUsageHTTPScopes|TestUsageLedgerLifecycle|TestExternalUsageReceiptMeasurement|TestInteractiveOwnerBrowserProxy)$' -count=1
+      - name: Test dormant native desktop pairing and signed replay on PostgreSQL
+        env:
+          DELEGROVE_TEST_POSTGRES: postgres://delegrove_test:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/delegrove_test?sslmode=disable
+        run: go test -race ./internal/auth ./internal/desktopwire -run '^(TestDesktopPairingPostgreSQL|TestPairRequestStrict|TestReadOnlyServerFrames)$' -count=1
       - name: Test operator operational snapshot and bounded audit export on PostgreSQL
         env:
           DELEGROVE_TEST_POSTGRES: postgres://delegrove_test:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/delegrove_test?sslmode=disable
@@ -184,8 +188,8 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm test
-      - name: Test OpenCode Desktop launcher URL policy
-        run: node --test ../plugins/opencode-desktop/destination.test.mjs
+      - name: Test OpenCode Desktop URL policy and dormant conversation reducer
+        run: node --test ../plugins/opencode-desktop/*.test.mjs
       - run: npm run build
       - name: Verify explicit draft approval in disposable Chromium
         run: |

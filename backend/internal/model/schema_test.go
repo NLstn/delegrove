@@ -72,6 +72,32 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	if e := RequireManagedSchema(db); e != nil {
 		t.Fatal(e)
 	}
+	// A revision-33 upgrade creates only the private, empty pairing table.
+	// No worker/control login is granted it, and older runtime binaries
+	// reject the new revision. The migration is also repeatable.
+	if e := db.Exec("DROP TABLE desktop_pairing_attempts").Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=33 WHERE id=1").Error; e != nil {
+		t.Fatal(e)
+	}
+	if RequireManagedSchema(db) == nil {
+		t.Fatal("revision 33 admitted")
+	}
+	if e := MigrateManaged(db); e != nil {
+		t.Fatal(e)
+	}
+	if e := MigrateManaged(db); e != nil {
+		t.Fatal(e)
+	}
+	var pairingCount int64
+	if e := db.Model(&DesktopPairingAttempt{}).Count(&pairingCount).Error; e != nil || pairingCount != 0 {
+		t.Fatal("invalid pairing migration", e)
+	}
+	var pairingRead bool
+	if e := db.Raw("SELECT has_any_column_privilege(?, 'desktop_pairing_attempts', 'SELECT,INSERT,UPDATE,REFERENCES') OR has_table_privilege(?, 'desktop_pairing_attempts', 'DELETE,TRUNCATE,TRIGGER')", reader, reader).Scan(&pairingRead).Error; e != nil || pairingRead {
+		t.Fatal("pairing state exposed to reader", e)
+	}
 	// Reconstruct the revision-32 operational view and missing optional
 	// timing columns. Upgrade must append fields to the view, preserve its
 	// explicit SELECT grant and leave older measurements unknown.

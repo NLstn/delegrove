@@ -123,7 +123,7 @@ func restrictedWorkspaceDB(t *testing.T, admin *gorm.DB, dsn string) *gorm.DB {
 	} {
 		denied(q)
 	}
-	for _, table := range []string{"connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "execution_artifacts", "interactive_cursors", "interactive_segment_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_native_checkpoints", "interactive_suspend_intents", "interactive_resume_intents", "interactive_resume_deliveries", "interactive_resume_delivery_sents", "interactive_resume_import_proofs", "interactive_resume_activation_proofs", "interactive_workspace_checkpoints", "interactive_finishes", "source_stage_receipts", "workspace_capability_grants", "browser_sessions", "management_login_sessions", "credentials"} {
+	for _, table := range []string{"desktop_pairing_attempts", "connections", "vault_generations", "connection_grants", "inference_tickets", "inference_attempts", "inference_usages", "mcp_budgets", "execution_artifacts", "interactive_cursors", "interactive_segment_cursors", "interactive_events", "interactive_commands", "interactive_permissions", "interactive_runtime_grants", "interactive_native_sessions", "interactive_native_checkpoints", "interactive_suspend_intents", "interactive_resume_intents", "interactive_resume_deliveries", "interactive_resume_delivery_sents", "interactive_resume_import_proofs", "interactive_resume_activation_proofs", "interactive_workspace_checkpoints", "interactive_finishes", "source_stage_receipts", "workspace_capability_grants", "browser_sessions", "management_login_sessions", "credentials"} {
 		denied("SELECT 1 FROM " + table + " LIMIT 1")
 		denied("DELETE FROM " + table + " WHERE FALSE")
 		var hasWrite bool
@@ -180,6 +180,7 @@ func TestWorkspaceRoleRejectsAccidentalBroadGrant(t *testing.T) {
 	for _, grant := range []string{
 		"SELECT (prompt) ON sessions",
 		"SELECT ON workspace_capability_grants",
+		"SELECT (socket_digest) ON desktop_pairing_attempts", "INSERT ON desktop_pairing_attempts", "DELETE ON desktop_pairing_attempts", "MAINTAIN ON desktop_pairing_attempts",
 		"SELECT (intent_json) ON publication_approvals", "INSERT ON publication_operations", "SELECT ON publication_step_intents",
 		"SELECT ON interactive_events",
 		"SELECT ON management_login_sessions", "EXECUTE ON FUNCTION prepare_interactive_resume_execution(uuid,uuid,text)", "EXECUTE ON FUNCTION admit_interactive_resume_execution(uuid,uuid,text)", "INSERT ON workspace_resume_admissions", "UPDATE (expires_millis) ON workspace_resume_admissions", "DELETE ON workspace_resume_admissions", "SELECT ON interactive_resume_intents", "SELECT ON interactive_resume_deliveries", "SELECT ON interactive_resume_delivery_sents", "SELECT ON interactive_resume_import_proofs", "SELECT ON interactive_resume_activation_proofs",

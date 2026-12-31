@@ -23,9 +23,9 @@ func CheckWorkspaceControlRole(db *gorm.DB, expectedRole string) error {
 	if e := db.Raw("SELECT has_function_privilege(current_user, 'prepare_interactive_resume_execution(uuid,uuid,text)', 'EXECUTE') AND has_function_privilege(current_user, 'admit_interactive_resume_execution(uuid,uuid,text)', 'EXECUTE')").Scan(&resumeAllowed).Error; e != nil || !resumeAllowed {
 		return denied
 	}
-	for _, table := range []string{"credentials", "browser_sessions", "login_attempts", "access_events"} {
+	for _, table := range []string{"credentials", "desktop_pairing_attempts", "browser_sessions", "login_attempts", "access_events"} {
 		var allowed bool
-		if e := db.Raw(`SELECT has_any_column_privilege(current_user, ?, 'SELECT,INSERT,UPDATE,REFERENCES') OR has_table_privilege(current_user, ?, 'DELETE,TRUNCATE,TRIGGER')`, table, table).Scan(&allowed).Error; e != nil || allowed {
+		if e := db.Raw(`SELECT has_any_column_privilege(current_user, ?, 'SELECT,INSERT,UPDATE,REFERENCES') OR has_table_privilege(current_user, ?, 'DELETE,TRUNCATE,TRIGGER,MAINTAIN')`, table, table).Scan(&allowed).Error; e != nil || allowed {
 			return denied
 		}
 	}
