@@ -201,6 +201,21 @@ the earlier schema-3 timing intervals. The experiment measured about
 further controlled API-orchestration measurements, not a CPU or cost
 estimate.
 
+### Disposable control API budget comparison
+
+The installed fixture previously uses a bounded 20 QPS / 40 burst for
+each trusted process. Compare schema-4 timing with a fixture-only
+40 QPS / 80 burst control-process budget. Each independently installed
+worker remains at 20 QPS / 40 burst, management concurrency remains four,
+and the same provider workloads, authorization, fencing, positive
+revocation, cancellation, recovery and storage-reclamation assertions
+are required. The experiment changes no deployed chart or executable
+default; it does not demonstrate a production-cluster budget or SLO.
+Evaluate cumulative grant acquisition, inter-phase elapsed time, total
+allocation and cleanup separately for one and two installed workers.
+If the evidence does not justify the increased request budget, retain
+the original fixture setting and report the observed result.
+
 ## Human review starting points
 
 Read the intended [architecture](architecture.md), then review the following
