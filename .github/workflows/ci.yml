@@ -52,6 +52,10 @@ jobs:
           fi
       - run: go test ./...
       - run: go vet ./...
+      - name: Check offline compute-budget sensitivity replay
+        run: |
+          python3 ../scripts/test-compute-budget-replay.py
+          python3 ../scripts/test-retain-pilot-usage.py
       - name: Validate compiled private publication actor without provider access
         run: |
           go build -o "$RUNNER_TEMP/delegrove-publication-check" ./cmd/workspace-publication

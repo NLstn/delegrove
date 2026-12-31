@@ -96,12 +96,13 @@ func TestWorkspaceSchedulerGuardedRecovery(t *testing.T) {
 	if _, _, e := other.claimKubernetesProbe(t.Context()); !errors.Is(e, ErrIdle) {
 		t.Fatalf("probe claimed: %v", e)
 	}
-	c, g, e := a.claimWorkspace(t.Context())
+	preclaim := int64(12345)
+	c, g, e := a.claimWorkspaceMeasured(t.Context(), &preclaim)
 	if e != nil {
 		t.Fatal(e)
 	}
 	defer g.Close()
-	if c.Execution.ID != x.ID || c.Lease.Adapter != model.WorkspaceAdapter || c.Lease.Fence != 1 {
+	if c.Execution.ID != x.ID || c.Lease.Adapter != model.WorkspaceAdapter || c.Lease.Fence != 1 || c.Lease.PreclaimCheckMicros == nil || *c.Lease.PreclaimCheckMicros != preclaim {
 		t.Fatal("wrong claim")
 	}
 	j := workspace.New(db)
@@ -138,7 +139,7 @@ func TestWorkspaceSchedulerGuardedRecovery(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer rg.Close()
-	if r.Lease.Fence != 2 || r.Lease.Phase != Cleaning || r.Lease.EndReason != model.UsageWorkerLost {
+	if r.Lease.Fence != 2 || r.Lease.Phase != Cleaning || r.Lease.EndReason != model.UsageWorkerLost || r.Lease.PreclaimCheckMicros == nil || *r.Lease.PreclaimCheckMicros != preclaim {
 		t.Fatalf("wrong recovered lease: %+v", r.Lease)
 	}
 	if e = j.RequestClaimCreate(t.Context(), workspaceRef(c)); e == nil {
@@ -157,6 +158,10 @@ func TestWorkspaceSchedulerGuardedRecovery(t *testing.T) {
 		t.Fatal("duplicate finish")
 	}
 	assertStatus(t, db, sn.ID, x.ID, model.Failed)
+	var usage model.ExecutionUsage
+	if e := db.Take(&usage, "execution_id = ?", x.ID).Error; e != nil || usage.PreclaimCheckMicros == nil || *usage.PreclaimCheckMicros != preclaim {
+		t.Fatal("preclaim observation lost during fenced recovery", e)
+	}
 	var events int64
 	if e = db.Model(&model.SessionEvent{}).Where("execution_id = ? AND kind = ? AND message LIKE ?", x.ID, "status", "Workspace execution %").Count(&events).Error; e != nil || events != 1 {
 		t.Fatalf("terminal events: %d %v", events, e)

@@ -76,7 +76,7 @@ func CheckWorkspaceWorkerRole(ctx context.Context, db *gorm.DB) error {
 		{"execution_workspaces", "finalized_at", "UPDATE"}, {"execution_workspaces", "plan_digest", "UPDATE"},
 		{"workspace_phases", "credential_digest", "UPDATE"}, {"workspace_phases", "credential_issued_at", "UPDATE"},
 		{"workspace_phases", "credential_expires_at", "UPDATE"}, {"workspace_phases", "plan_digest", "UPDATE"},
-		{"external_workloads", "binding", "UPDATE"}, {"worker_leases", "binding", "UPDATE"},
+		{"external_workloads", "binding", "UPDATE"}, {"worker_leases", "binding", "UPDATE"}, {"worker_leases", "preclaim_check_micros", "UPDATE"},
 	} {
 		var broad bool
 		if e := tx.Raw("SELECT has_column_privilege(current_user, ?, ?, ?)", p.table, p.column, p.privileges).Scan(&broad).Error; e != nil || broad {

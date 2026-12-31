@@ -213,6 +213,13 @@ func (s *Store) ClaimNext(ctx context.Context) (*Claim, *Guard, error) {
 // claimNextForAdapter is deliberately internal; the ordinary worker always
 // claims only demo attempts, while a verified synthetic coordinator uses its own partition.
 func (s *Store) claimNextForAdapter(ctx context.Context, adapter string) (*Claim, *Guard, error) {
+	return s.claimNextForAdapterMeasured(ctx, adapter, nil)
+}
+func (s *Store) claimNextForAdapterMeasured(ctx context.Context, adapter string, preclaim *int64) (*Claim, *Guard, error) {
+	if adapter != model.WorkspaceAdapter {
+		preclaim = nil
+	}
+	preclaim = model.BoundedPreclaimCheckMicros(preclaim)
 	binding, err := s.bindingFor(adapter)
 	if err != nil {
 		return nil, nil, err
@@ -254,7 +261,7 @@ func (s *Store) claimNextForAdapter(ctx context.Context, adapter string) (*Claim
 				if err != nil {
 					return err
 				}
-				result, ended, blocked, scope, err := s.claimCandidate(tx, c, now, holds, adapter, binding)
+				result, ended, blocked, scope, err := s.claimCandidate(tx, c, now, holds, adapter, binding, preclaim)
 				if err != nil {
 					g.Close()
 					return err
@@ -315,7 +322,7 @@ func setReason(tx *gorm.DB, s model.Session, reason string) error {
 	}
 	return tx.Model(&model.Session{}).Where("id = ? AND status = ?", s.ID, model.Queued).Update("queue_reason", reason).Error
 }
-func (s *Store) claimCandidate(tx *gorm.DB, c candidate, now time.Time, holds []agingHold, adapter, binding string) (*Claim, bool, []capacity.Block, model.Scope, error) {
+func (s *Store) claimCandidate(tx *gorm.DB, c candidate, now time.Time, holds []agingHold, adapter, binding string, preclaim *int64) (*Claim, bool, []capacity.Block, model.Scope, error) {
 	var session model.Session
 	empty := model.Scope{}
 	if err := sessionMetadata(tx).Clauses(clause.Locking{Strength: "UPDATE"}).Take(&session, "id = ?", c.SessionID).Error; err != nil {
@@ -425,7 +432,7 @@ func (s *Store) claimCandidate(tx *gorm.DB, c candidate, now time.Time, holds []
 	if budget := time.Duration(runtime) * time.Second; budget < s.timeout {
 		deadline = now.Add(budget)
 	}
-	lease := model.WorkerLease{ExecutionID: execution.ID, SessionID: session.ID, HolderID: s.holder, Fence: 1, Adapter: adapter, Binding: binding, Phase: Starting, ExpiresAt: now.Add(s.ttl), Deadline: deadline, OwnerID: &scope.Owner, TeamID: &scope.Team, ReservedSize: size.Name, ReservedCPUMilli: size.CPUMilli, ReservedMemoryMiB: size.MemoryMiB}
+	lease := model.WorkerLease{ExecutionID: execution.ID, SessionID: session.ID, HolderID: s.holder, Fence: 1, Adapter: adapter, Binding: binding, Phase: Starting, ExpiresAt: now.Add(s.ttl), Deadline: deadline, OwnerID: &scope.Owner, TeamID: &scope.Team, ReservedSize: size.Name, ReservedCPUMilli: size.CPUMilli, ReservedMemoryMiB: size.MemoryMiB, PreclaimCheckMicros: preclaim}
 	if err = tx.Create(&lease).Error; err != nil {
 		return nil, false, nil, scope, err
 	}

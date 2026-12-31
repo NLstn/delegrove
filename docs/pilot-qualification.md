@@ -94,6 +94,79 @@ resource telemetry under [#114](https://github.com/NLstn/delegrove/issues/114).
 Do not relax positive termination, storage reclaim or revocation requirements
 to improve the numbers.
 
+### Subsequent timing instrumentation (schema 2)
+
+The frozen numbers above remain schema 1. Later installed synthetic
+qualification logs emit schema 2 with the accepted receipt weight,
+weighted nanoseconds, observed allocation outside agent runtime, and
+optional per-phase setup/activation/stop/absence/secret-retirement
+durations. They also report the reservation-to-storage request, bind,
+stage-to-agent and agent-to-collector handoffs, reclaim request-to-reclaim,
+release, and count of known/unknown capability revocation intervals.
+Raw private IDs, provider/credential content, prompts, output and absolute
+timestamps are never emitted. Provider elapsed time uses the two timestamps
+from its positively observed immutable stop receipt; other lifecycle
+intervals use the database clock. Missing or absent phases are NULL.
+Reversed optional intervals are unknown with an anomaly count, never zero.
+The preclaim installation-verification interval is measured by the trusted
+worker using its monotonic clock around the successful fresh guard, then
+recorded as an optional bounded diagnostic on the lease and terminal receipt.
+It precedes reservation, is not added to allocated time, survives a cleanup
+takeover, and remains NULL for old, unclaimed or unmeasured attempts.
+
+These metrics help distinguish setup, collection and credential/storage
+reclamation overhead. Intervals overlap; do not sum them indiscriminately
+or describe the allocation outside agent runtime as CPU idle time.
+Compare different revisions only on identical workload and the same
+positive isolation and cleanup witnesses. The actual hosted schema-2
+measurement is pending the matching integrated CI run.
+
+### Independent host resource samples (schema 3)
+
+The installed synthetic qualification also starts the existing trusted
+host-cgroup observer in usage-sample mode. A bounded fixture-only retainer
+keeps the most recent 32 samples for at most 512 exact Pod/node identities
+in a protected atomically written journal; the workload never receives
+the file or the writer. Each emitted per-phase CPU/memory number comes
+only from a matching positively terminated Pod, its actual node and a
+sample between the exact terminal observation and absence, no earlier
+than the provider's recorded finish. The fixture shares the same disposable
+host clock; this is not yet a production cross-node clock/storage contract.
+
+CPU is cumulative Pod-level host cgroup time, including the bridge if
+present, not model CPU or provider spend. Report a workspace total only
+if every recorded phase has a matching valid sample for that metric:
+sum CPU, take maximum per-phase memory peak (not a simultaneous combined
+peak). Partial or missing observations remain NULL and carry sample
+coverage. The existing immutable usage ledger fields are not changed by
+this independent test-only evidence. The collector adds a small measurement
+load; use the **same** observer setup for any before/after performance
+comparison. Do not compare it as if earlier schema-1 fixtures ran identical
+instrumentation.
+
+### Independent installation read latency
+
+The runtime installation check still reads the namespace first, then
+freshly fetches the same service account, network-policy list, runtime
+class and priority class before the same complete static validation.
+The four independent read-only requests now overlap (maximum four
+in flight). No result is cached, skipped, or reused across guards. Any
+read failure cancels the group and rejects the launch; the namespace UID,
+runtime UID, CNI policy, service-account and priority-class checks remain
+unchanged. This is not a reduction in the number of API requests.
+
+A local Go benchmark against an actual loopback HTTP fixture with a
+fixed 20 ms delay per API object, five iterations in three runs, measured
+serial reads at 103.1–107.4 ms/op and overlapping reads at 42.0–45.5
+ms/op, exactly five requests/op for both. The race-tested fixture observes
+four concurrent reads, denies added network policies, changed admission
+labels/service-account/runtime/priority and API/cancellation failure, and
+returns the newly read namespace UID after replacement for the existing
+pinned-UID check. The test delay is artificial, not measured Kubernetes
+latency. Keep the change only after the actual hosted gVisor/Calico/CSI
+qualification is green; quantify installed workload latency separately
+using schema-2 evidence before claiming any production performance gain.
+
 ## Human review starting points
 
 Read the intended [architecture](architecture.md), then review the following

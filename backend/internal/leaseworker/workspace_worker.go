@@ -107,10 +107,12 @@ func (w *workspaceWorker) claimOne(ctx context.Context) error {
 		return ErrIdle
 	}
 	// Recheck before taking capacity, not on an idle polling cycle.
+	started := time.Now()
 	if e = w.newClaimGuard(ctx); e != nil {
 		return e
 	}
-	c, g, e := w.store.claimWorkspace(ctx)
+	elapsed := time.Since(started).Microseconds()
+	c, g, e := w.store.claimWorkspaceMeasured(ctx, &elapsed)
 	if e != nil {
 		return e
 	}

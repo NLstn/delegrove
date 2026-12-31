@@ -105,7 +105,8 @@ func TestOperationsHTTPScopeAndAggregate(t *testing.T) {
 	must(db.Model(&x3).Update("started_at", reserved).Error)
 	// Deliberately inaccurate old session-based queue value; use exact attempt timestamp.
 	legacyQueue := int64(9_900_000_000)
-	u := model.ExecutionUsage{ExecutionID: x3.ID, SessionID: s3.ID, OwnerID: bid, TeamID: team.ID, Adapter: model.WorkspaceAdapter, ReservedAt: &reserved, WorkStartedAt: &started, ReleasedAt: released, QueueWaitMicros: &legacyQueue, EndReason: model.UsageCompleted, Outcome: model.Succeeded}
+	preclaim := int64(250_000)
+	u := model.ExecutionUsage{ExecutionID: x3.ID, SessionID: s3.ID, OwnerID: bid, TeamID: team.ID, Adapter: model.WorkspaceAdapter, ReservedAt: &reserved, WorkStartedAt: &started, ReleasedAt: released, QueueWaitMicros: &legacyQueue, PreclaimCheckMicros: &preclaim, EndReason: model.UsageCompleted, Outcome: model.Succeeded}
 	must(db.Create(&u).Error)
 	reclaim, stop, absent, removed := minus(20), minus(45), minus(35), minus(30)
 	w := model.ExecutionWorkspace{ExecutionID: x3.ID, SessionID: s3.ID, OwnerID: bid, TeamID: team.ID, LaunchHolderID: model.ID(), LaunchFence: 1, NamespaceUID: uuid.NewString(), ClaimName: "private-content-canary", ReclaimedAt: &reclaim, FinalizedAt: &released, ReclaimProofDigest: strings.Repeat("a", 64)}
@@ -135,7 +136,7 @@ func TestOperationsHTTPScopeAndAggregate(t *testing.T) {
 		got.ActiveReservations != 1 || got.ReservationCapacityKnown != 1 || got.ReservedCPUMilli == nil || *got.ReservedCPUMilli != 1000 || got.ReservedMemoryMiB == nil || *got.ReservedMemoryMiB != 2048 ||
 		got.ExpiredReservations != 1 || !near(got.OldestExpiredSeconds, 25) || got.OrphanCandidates != 1 || !near(got.OldestOrphanCandidateSeconds, 60) ||
 		got.TerminalReceipts != 2 || got.WorkerLost != 1 || got.FailedStarts != 1 || got.InfrastructureFailures != 1 ||
-		got.QueueClaimKnown != 1 || !near(got.QueueClaimP95Seconds, 20) || got.StartDelayKnown != 1 || !near(got.StartDelayP95Seconds, 10) ||
+		got.PreclaimCheckKnown != 1 || got.PreclaimCheckP95Seconds == nil || *got.PreclaimCheckP95Seconds != 0.25 || got.QueueClaimKnown != 1 || !near(got.QueueClaimP95Seconds, 20) || got.StartDelayKnown != 1 || !near(got.StartDelayP95Seconds, 10) ||
 		got.WorkspaceStopReleaseKnown != 1 || !near(got.WorkspaceStopReleaseP95Sec, 35) || got.StorageReleaseKnown != 1 || !near(got.StorageReleaseP95Seconds, 10) ||
 		got.GatewayFinished != 7 || got.GatewayErrors != 2 || got.GatewayDenied != 1 || got.GatewayThrottled != 1 || got.GatewayBudgetExceeded != 1 || got.GatewayCancelled != 1 {
 		t.Fatalf("unexpected durable aggregate %+v", got)

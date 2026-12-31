@@ -53,6 +53,7 @@ export function OperationsDashboard() {
         <Stat label="Failed starts" value={v.failedStarts}/>
         <Stat label="Infrastructure failures" value={v.infrastructureFailures}/>
         <Stat label="Queue to reservation (p95)" value={measure(v.queueClaimP95Seconds, "s")} note={observed(v.queueClaimKnown)}/>
+        <Stat label="Preclaim installation verification (p95)" value={measure(v.preclaimCheckP95Seconds, "s")} note={observed(v.preclaimCheckKnown)}/>
         <Stat label="Reservation to work start (p95)" value={measure(v.startDelayP95Seconds, "s")} note={observed(v.startDelayKnown)}/>
         <Stat label="Workspace stop observed to release (p95)" value={measure(v.workspaceStopReleaseP95Seconds, "s")} note={observed(v.workspaceStopReleaseKnown)}/>
         <Stat label="Storage reclaimed to release (p95)" value={measure(v.storageReleaseP95Seconds, "s")} note={observed(v.storageReleaseKnown)}/>

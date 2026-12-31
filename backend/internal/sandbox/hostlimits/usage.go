@@ -109,7 +109,14 @@ func ScanUsage(root, node string, now time.Time) ([]UsageObservation, error) {
 // observation, cannot establish final CPU or peak memory. Ignore unfinished
 // final JSONL line; a corrupt complete record fails closed.
 func FindUsageAfter(path, uid, node string, after time.Time) (UsageObservation, error) {
-	if !validUID(uid) || !ValidNode(node) || after.IsZero() {
+	return FindUsageWithin(path, uid, node, after, time.Now().UTC().Add(time.Second))
+}
+
+// FindUsageWithin additionally requires the observation to precede an exact
+// positive absence boundary. It is useful for independent post-run analysis
+// of retained samples, never a substitute for provider stop/cleanup evidence.
+func FindUsageWithin(path, uid, node string, after, through time.Time) (UsageObservation, error) {
+	if !validUID(uid) || !ValidNode(node) || after.IsZero() || through.IsZero() || through.Before(after) {
 		return UsageObservation{}, ErrNoEvidence
 	}
 	raw, err := readFile(path)
@@ -139,7 +146,7 @@ func FindUsageAfter(path, uid, node string, after time.Time) (UsageObservation, 
 		if err = d.Decode(&trailing); err != io.EOF {
 			return UsageObservation{}, fmt.Errorf("invalid trusted usage observation")
 		}
-		if o.PodUID == uid && o.Node == node && !o.ObservedAt.Before(after) && !o.ObservedAt.After(time.Now().UTC().Add(time.Second)) &&
+		if o.PodUID == uid && o.Node == node && !o.ObservedAt.Before(after) && !o.ObservedAt.After(through) && !o.ObservedAt.After(time.Now().UTC().Add(time.Second)) &&
 			(best.ObservedAt.IsZero() || o.ObservedAt.After(best.ObservedAt)) {
 			best = o
 		}

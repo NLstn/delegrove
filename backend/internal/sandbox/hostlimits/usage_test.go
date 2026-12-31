@@ -55,6 +55,19 @@ func TestUsageSampleExactIdentityAndFreshness(t *testing.T) {
 	if err != nil || got.CPUUsec == nil || *got.CPUUsec != 2500000 {
 		t.Fatal(got, err)
 	}
+	later := o[0]
+	later.ObservedAt = now.Add(500 * time.Millisecond)
+	more := int64(9000000)
+	later.CPUUsec = &more
+	write(stale, wrong, o[0], later)
+	scoped, e := FindUsageWithin(path, uid, "fixture-node", now, now.Add(time.Millisecond))
+	if e != nil || scoped.CPUUsec == nil || *scoped.CPUUsec != 2500000 {
+		t.Fatal("out-of-window sample was selected", scoped, e)
+	}
+	if _, e = FindUsageWithin(path, uid, "fixture-node", now.Add(time.Millisecond), now.Add(2*time.Millisecond)); e == nil {
+		t.Fatal("window without exact sample accepted")
+	}
+
 	if err = os.Remove(filepath.Join(pod, "memory.peak")); err != nil {
 		t.Fatal(err)
 	}

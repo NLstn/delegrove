@@ -178,7 +178,7 @@ func makeFixture(t *testing.T, db *gorm.DB) *fixture {
 	holder := uuid.New()
 	lease := model.WorkerLease{ExecutionID: execution.ID, SessionID: session.ID, HolderID: holder, Fence: 1, Adapter: model.WorkspaceAdapter, Binding: binding,
 		Phase: Starting, ExpiresAt: now.Add(8 * time.Minute), Deadline: now.Add(6 * time.Minute), OwnerID: &scope.Owner, TeamID: &scope.Team,
-		ReservedSize: session.RunnerSize, ReservedCPUMilli: session.CPUMilli, ReservedMemoryMiB: session.MemoryMiB}
+		ReservedSize: session.RunnerSize, ReservedCPUMilli: session.CPUMilli, ReservedMemoryMiB: session.MemoryMiB, PreclaimCheckMicros: ptr(int64(54321))}
 	if e = db.Create(&lease).Error; e != nil {
 		t.Fatal(e)
 	}
@@ -779,7 +779,7 @@ func (f *fixture) assertFinished(outcome, reason string) {
 	}
 	var u model.ExecutionUsage
 	ok(t, f.db.Take(&u, "execution_id = ?", f.ref.ExecutionID).Error)
-	if u.Outcome != outcome || u.EndReason != reason || u.Adapter != model.WorkspaceAdapter || u.OwnerID != f.scope.Owner || u.TeamID != f.scope.Team || u.ReservedAt == nil || u.AllocatedMicros == nil || *u.AllocatedMicros < 0 || u.MeasuredCPUUsec != nil || u.PeakMemoryBytes != nil {
+	if u.Outcome != outcome || u.EndReason != reason || u.Adapter != model.WorkspaceAdapter || u.OwnerID != f.scope.Owner || u.TeamID != f.scope.Team || u.ReservedAt == nil || u.AllocatedMicros == nil || *u.AllocatedMicros < 0 || u.PreclaimCheckMicros == nil || *u.PreclaimCheckMicros != 54321 || u.MeasuredCPUUsec != nil || u.PeakMemoryBytes != nil {
 		t.Fatal("wrong usage receipt")
 	}
 	if x.StartedAt == nil || x.CreatedAt.IsZero() || u.QueueWaitMicros == nil || *u.QueueWaitMicros != x.StartedAt.Sub(x.CreatedAt).Microseconds() {

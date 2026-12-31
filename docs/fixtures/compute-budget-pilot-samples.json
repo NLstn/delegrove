@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "source": "https://github.com/NLstn/delegrove/actions/runs/52532191655/job/162528227537",
+  "observed_at": "2026-12-29T14:29:56.0685799Z",
+  "scope": "installed synthetic two-team pilot only",
+  "cases": [
+    {"case":"alpha-success","team":"alpha","outcome":"succeeded","queue_wait_us":105200067,"allocated_us":236395113,"agent_runtime_us":6000000,"agent_stop_observed_to_release_us":101266123,"storage_reclaimed_to_release_us":7760248,"measured_cpu_us":null,"peak_memory_bytes":null},
+    {"case":"beta-success","team":"beta","outcome":"succeeded","queue_wait_us":47575772,"allocated_us":237658737,"agent_runtime_us":6000000,"agent_stop_observed_to_release_us":101489264,"storage_reclaimed_to_release_us":7737038,"measured_cpu_us":null,"peak_memory_bytes":null},
+    {"case":"preclaim-cancel","team":"alpha","outcome":"cancelled","queue_wait_us":47828752,"allocated_us":0,"agent_runtime_us":null,"agent_stop_observed_to_release_us":null,"storage_reclaimed_to_release_us":null,"measured_cpu_us":null,"peak_memory_bytes":null},
+    {"case":"active-revoke","team":"alpha","outcome":"cancelled","queue_wait_us":274607,"allocated_us":165141941,"agent_runtime_us":9000000,"agent_stop_observed_to_release_us":29354426,"storage_reclaimed_to_release_us":7651010,"measured_cpu_us":null,"peak_memory_bytes":null},
+    {"case":"worker-lost","team":"beta","outcome":"failed","queue_wait_us":661941,"allocated_us":290404052,"agent_runtime_us":135000000,"agent_stop_observed_to_release_us":29553371,"storage_reclaimed_to_release_us":7833613,"measured_cpu_us":null,"peak_memory_bytes":null}
+  ]
+}

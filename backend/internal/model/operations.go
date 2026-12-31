@@ -41,6 +41,8 @@ type OperationsSnapshot struct {
 	GatewayThrottled             int64     `json:"gatewayThrottled"`
 	GatewayBudgetExceeded        int64     `json:"gatewayBudgetExceeded"`
 	GatewayCancelled             int64     `json:"gatewayCancelled"`
+	PreclaimCheckKnown           int64     `json:"preclaimCheckKnown"`
+	PreclaimCheckP95Seconds      *float64  `json:"preclaimCheckP95Seconds"`
 }
 
 // Only the schema owner creates this view. The optional consumer gets SELECT
@@ -101,6 +103,7 @@ WITH period AS (
     FROM orphan_rows o CROSS JOIN period t
 ), receipts AS MATERIALIZED (
     SELECT u.execution_id,u.session_id,u.owner_id,u.team_id,u.adapter,u.released_at,u.end_reason,u.failed_start,u.infrastructure_failure,
+      CASE WHEN u.adapter='kubernetes-workspace' AND u.reserved_at IS NOT NULL AND u.preclaim_check_micros BETWEEN 0 AND 3600000000 THEN (u.preclaim_check_micros/1000000.0)::double precision END AS preclaim_seconds,
       CASE WHEN u.reserved_at IS NOT NULL AND u.queue_wait_micros>=0
          AND x.created_at > TIMESTAMPTZ '0001-01-01 00:00:00+00'
          AND x.created_at <= u.reserved_at AND u.reserved_at <= u.released_at
@@ -148,7 +151,11 @@ WITH period AS (
     FROM inference_attempts a CROSS JOIN period t
     WHERE a.finished_at >= t.window_from AND a.finished_at <= t.observed_at
       AND a.state IN ('completed','denied','throttled','budget_exceeded','unavailable','cancelled','invalid_response')
+), preclaim_summary AS (
+    SELECT count(preclaim_seconds) AS preclaim_check_known,
+      percentile_cont(0.95) WITHIN GROUP (ORDER BY preclaim_seconds) AS preclaim_check_p95_seconds
+    FROM receipts
 )
-SELECT period.*,queue_summary.*,reservations.*,orphan_summary.*,usage_summary.*,cleanup_summary.*,gateway_summary.*
+SELECT period.*,queue_summary.*,reservations.*,orphan_summary.*,usage_summary.*,cleanup_summary.*,gateway_summary.*,preclaim_summary.*
 FROM period CROSS JOIN queue_summary CROSS JOIN reservations CROSS JOIN orphan_summary CROSS JOIN usage_summary
-CROSS JOIN cleanup_summary CROSS JOIN gateway_summary`
+CROSS JOIN cleanup_summary CROSS JOIN gateway_summary CROSS JOIN preclaim_summary`

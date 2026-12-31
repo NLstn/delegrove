@@ -1337,7 +1337,7 @@ func (j *Journal) finish(ctx context.Context, r Ref, verify []ResultVerifier, su
 		if res.RowsAffected != 1 {
 			return ErrStale
 		}
-		if e = model.RecordExecutionUsage(l.tx, l.session, l.execution, model.UsageEnd{Reserved: true, WorkStartedAt: l.lease.WorkStartedAt, At: l.now, Outcome: result, Reason: reason}); e != nil {
+		if e = model.RecordExecutionUsage(l.tx, l.session, l.execution, model.UsageEnd{Reserved: true, WorkStartedAt: l.lease.WorkStartedAt, At: l.now, Outcome: result, Reason: reason, PreclaimCheckMicros: l.lease.PreclaimCheckMicros}); e != nil {
 			return e
 		}
 		return model.Event(l.tx, l.session.ID, l.execution.ID, "status", "Workspace execution "+result+"; cleanup confirmed or never requested")
