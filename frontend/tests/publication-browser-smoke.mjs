@@ -49,7 +49,7 @@ const wait=async(f)=>{for(let i=0;i<400;i++){if(f())return;await new Promise(r=>
  }catch(e){document.body.dataset.result="fail";document.body.dataset.error=String(e.message)}
 })();
 `;
-let server,child;
+let server,child,childClosed;
 try{
  const output=await build({stdin:{contents:source,resolveDir:process.cwd(),loader:"tsx"},bundle:true,format:"iife",write:false,jsx:"automatic"});
  const js=output.outputFiles[0].text;
@@ -57,6 +57,7 @@ try{
  await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
  const origin="http://127.0.0.1:"+server.address().port;
  child=spawn(process.env.CHROMIUM_BIN||"/usr/bin/chromium",["--headless","--no-sandbox","--disable-gpu","--disable-dev-shm-usage","--disable-background-networking","--disable-extensions","--no-proxy-server","--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1","--remote-debugging-pipe","--user-data-dir="+dir,"about:blank"],{stdio:["ignore","ignore","ignore","pipe","pipe"]});
+ childClosed=new Promise(resolve=>child.once("close",resolve));
  // Real-time CDP polling rather than virtual time: WebCrypto digest work
  // runs asynchronously outside the virtual timer, so accelerated timers
  // can otherwise race a valid browser result.
@@ -86,4 +87,18 @@ try{
  }
  if(result!=="pass")throw Error("Chromium publication smoke timed out");
  console.log("Chromium: exact patch preview, explicit approval, single request, observed draft receipt passed.");
-}finally{child?.kill();if(server)await new Promise(resolve=>server.close(resolve));await rm(dir,{recursive:true,force:true});}
+}finally{
+ // The browser may still flush its profile after SIGTERM; wait for its
+ // process and pipes to close before removing the disposable directory.
+ const waitClosed=async()=>{
+  let timer;
+  try{return await Promise.race([childClosed.then(()=>true),new Promise(resolve=>{timer=setTimeout(()=>resolve(false),5000)})]);}
+  finally{clearTimeout(timer);}
+ };
+ try{
+  if(child){child.kill();if(!await waitClosed()){child.kill("SIGKILL");if(!await waitClosed())throw Error("Chromium did not stop");}}
+ }finally{
+  if(server)await new Promise(resolve=>server.close(resolve));
+  await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100});
+ }
+}

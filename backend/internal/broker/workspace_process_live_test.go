@@ -948,7 +948,9 @@ func TestWorkspaceProcessRoleFixture(t *testing.T) {
 	if os.Getenv("DELEGROVE_TEST_POSTGRES") == "" {
 		t.Skip("requires disposable PostgreSQL")
 	}
-	admin := brokerDB(t)
+	// The installed worker grant script requires a managed schema, including
+	// the read-only startup revision marker and operator views.
+	admin, _ := brokerDBWithOwner(t, true)
 	dsn := processRole(t, admin)
 	worker, e := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if e != nil {
@@ -962,7 +964,8 @@ func TestWorkspaceProcessRoleFixture(t *testing.T) {
 	if !strings.HasPrefix(name, "workspace_fixture_") {
 		t.Fatal("unexpected restricted role")
 	}
-	for _, q := range []string{"SELECT prompt FROM sessions", "SELECT 1 FROM workspace_capability_grants", "SELECT 1 FROM execution_artifacts", "SELECT 1 FROM credentials"} {
+	combinedMust(t, model.RequireManagedSchema(worker))
+	for _, q := range []string{"SELECT prompt FROM sessions", "SELECT 1 FROM workspace_capability_grants", "SELECT 1 FROM execution_artifacts", "SELECT 1 FROM credentials", "SELECT 1 FROM operator_operations", "SELECT 1 FROM operator_audit_events", "UPDATE schema_revisions SET revision=revision WHERE FALSE"} {
 		var pg *pgconn.PgError
 		if e = worker.Exec(q).Error; !errors.As(e, &pg) || pg.Code != "42501" {
 			t.Fatalf("worker role did not deny %s", q)
