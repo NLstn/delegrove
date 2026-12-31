@@ -610,11 +610,12 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 	keyring, e := json.Marshal(artifact.ResultKeyring{Active: "combined-fixture", Keys: map[string][]byte{"combined-fixture": key}})
 	combinedMust(t, e)
 	phaseIssuerCA, phaseIssuerKey := cfiles.phaseIssuer(t, phaseCA)
-	// Only the disposable hosted control process receives the experimental
-	// budget. The worker limits, management concurrency, provider workload,
-	// authorization checks, and grant retirement witnesses remain identical.
+	// Keep the already-qualified controller budget and single-step
+	// acquisition. Compare only the disposable worker API budget, with
+	// identical management concurrency, workload and cleanup witnesses.
 	const controlAPIQPS, controlAPIBurst = 40, 80
-	t.Logf("Installed API budget experiment: control=%d QPS/%d burst; each worker=20 QPS/40 burst; management concurrency=4", controlAPIQPS, controlAPIBurst)
+	const workerAPIQPS, workerAPIBurst = 40, 80
+	t.Logf("Installed worker API budget experiment: control=%d QPS/%d burst; each worker=%d QPS/%d burst; management concurrency=4; acquisition batch=1", controlAPIQPS, controlAPIBurst, workerAPIQPS, workerAPIBurst)
 	control := map[string]any{
 		"ExpectedBinding": ref.Binding, "Sandbox": policy, "RuntimeImages": kube.WorkspaceRuntimeImages{Transfer: transferImage, Agent: agentImage, Bridge: bridgeImage}, "StorageTemplate": template,
 		"ControlNamespace": controlNS, "ControlNamespaceUID": controlUID, "ManagementAccount": map[string]string{"Namespace": actorNS, "Name": "manager"}, "InspectionAccount": map[string]string{"Namespace": actorNS, "Name": "inspector"}, "ProbeAccount": map[string]string{"Namespace": actorNS, "Name": "probe"},
@@ -631,7 +632,7 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 		"ExpectedBinding": ref.Binding, "Sandbox": policy, "ProbeKubeconfig": wfiles.put(t, "probe.yaml", probe()), "ProbeContext": kubeContext, "HostObservations": pilotpackage.Observations, "AllowCanaries": allow, "DenyCanaries": deny, "StorageTemplate": template,
 		"RunnerAPIOrigin": runnerOrigin, "RunnerAPICAPath": wfiles.put(t, "api-ca.pem", cfg.CAData), "StorageTokenPath": wfiles.put(t, "storage-token", []byte(token("provisioner"))),
 		"TransferImage": transferImage, "TransferOrigin": phase["Origin"], "TransferCAPath": wfiles.put(t, "phase-ca.pem", cfiles["phase-ca.pem"]), "BridgeImage": bridgeImage, "InferenceOrigin": inference["Origin"], "InferenceCAPath": wfiles.put(t, "inference-ca.pem", cfiles["inference-ca.pem"]),
-		"ControllerOrigin": ctrl["Origin"], "ControllerServerCAPath": wfiles.put(t, "control-ca.pem", cfiles["control-ca.pem"]), "ControllerCertPath": wfiles.put(t, "client-cert.pem", installedPEMCert(cert.Certificate[0])), "ControllerKeyPath": wfiles.signer(t, "client-key.pem", cert.PrivateKey.(*ecdsa.PrivateKey)), "ControllerIssuerPath": wfiles.put(t, "controller-issuer.pem", installedPEMCert(controllerCA.cert.Raw)), "WorkloadIssuerPath": wfiles.put(t, "workload-issuer.pem", installedPEMCert(workloadCA.cert.Raw)), "PhaseIssuerPath": wfiles.put(t, "phase-issuer.pem", installedPEMCert(phaseCA.cert.Raw)), "ControlNamespace": controlNS, "ControlNamespaceUID": controlUID, "LeaseSeconds": 120, "RuntimeSeconds": 600, "APIQPS": 20, "APIBurst": 40,
+		"ControllerOrigin": ctrl["Origin"], "ControllerServerCAPath": wfiles.put(t, "control-ca.pem", cfiles["control-ca.pem"]), "ControllerCertPath": wfiles.put(t, "client-cert.pem", installedPEMCert(cert.Certificate[0])), "ControllerKeyPath": wfiles.signer(t, "client-key.pem", cert.PrivateKey.(*ecdsa.PrivateKey)), "ControllerIssuerPath": wfiles.put(t, "controller-issuer.pem", installedPEMCert(controllerCA.cert.Raw)), "WorkloadIssuerPath": wfiles.put(t, "workload-issuer.pem", installedPEMCert(workloadCA.cert.Raw)), "PhaseIssuerPath": wfiles.put(t, "phase-issuer.pem", installedPEMCert(phaseCA.cert.Raw)), "ControlNamespace": controlNS, "ControlNamespaceUID": controlUID, "LeaseSeconds": 120, "RuntimeSeconds": 600, "APIQPS": workerAPIQPS, "APIBurst": workerAPIBurst,
 	}
 	if reserved != nil {
 		control["OwnerManagement"] = map[string]any{"Listener": management.listener, "ClientCAFile": management.clientCAPath}
