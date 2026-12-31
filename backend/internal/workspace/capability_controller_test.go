@@ -286,3 +286,136 @@ func TestCapabilityControllerSuccessorRetiresPriorActor(t *testing.T) {
 		ok(t, f.j.Finish(ctx, next))
 	})
 }
+
+// Lose the second provider response, after the first independently
+// journaled effect has committed, in the same bounded controller call.
+type batchFaultCapabilityProvider struct {
+	*faultCapabilityProvider
+	loseSecond bool
+}
+
+func (p *batchFaultCapabilityProvider) CreateCapabilityObject(ctx context.Context, plan kube.WorkspaceCapabilityPlan, i int, g kube.PhaseGuard) (kube.WorkspaceCapabilityObjectReceipt, error) {
+	id, e := p.faultCapabilityProvider.CreateCapabilityObject(ctx, plan, i, g)
+	if e == nil && i == 1 && p.loseSecond {
+		p.loseSecond = false
+		return kube.WorkspaceCapabilityObjectReceipt{}, errors.New("lost second create response")
+	}
+	return id, e
+}
+func TestCapabilityAcquisitionBatchPreservesJournalRecovery(t *testing.T) {
+	testDatabases(t, func(t *testing.T, db *gorm.DB) {
+		f := makeFixture(t, db)
+		f.allocate()
+		p := capabilityPlan(f, kube.WorkspaceTransferActor, kube.WorkspaceLaunchCapability)
+		provider, _ := managerProvider(t, p)
+		provider.loseCreate = false
+		provider.loseDelete = false
+		provider.loseToken = true
+		fault := &batchFaultCapabilityProvider{faultCapabilityProvider: provider, loseSecond: true}
+		m := CapabilityManager{Journal: f.j, Provider: fault, Audience: "fixture-api"}
+		guard := func(context.Context) error { return nil }
+		c, e := NewCapabilityControllerWithAcquisitionBatch(m, f.ref.Binding, p.ControlNamespace, p.ControlNamespaceUID, guard, 2, 2)
+		if db.Dialector.Name() != "postgres" {
+			if e == nil {
+				t.Fatal("non-Postgres bounded controller accepted")
+			}
+			return
+		}
+		ok(t, e)
+		for _, n := range []int{0, 3, -1} {
+			if _, e = NewCapabilityControllerWithAcquisitionBatch(m, f.ref.Binding, p.ControlNamespace, p.ControlNamespaceUID, guard, 2, n); e == nil {
+				t.Fatal("unbounded batch accepted")
+			}
+		}
+		ctx, r := f.ctx, f.ref
+		if res, e := c.AcquireStep(ctx, r, p.Actor, p.Mode); e == nil || res.Ready || res.Token.BearerToken() != "" || provider.creates != 2 || provider.tokens != 0 {
+			t.Fatal("lost second create exposed progress/token")
+		}
+		d := grantDigestForTest(t, p)
+		state, e := m.state(ctx, r, d)
+		ok(t, e)
+		if state.Objects[0].ObservedAt == nil || state.Objects[1].CreateRequestedAt == nil || state.Objects[1].ObservedAt != nil || state.Objects[2].CreateRequestedAt != nil {
+			t.Fatal("batch did not retain exact partial journal")
+		}
+		res, e := c.AcquireStep(ctx, r, p.Actor, p.Mode)
+		ok(t, e)
+		if res.Ready || res.Plan != p || provider.creates != 3 || provider.tokens != 0 {
+			t.Fatal("lost create retried or batch unexpectedly issued token")
+		}
+		if res, e = c.AcquireStep(ctx, r, p.Actor, p.Mode); e == nil || res.Ready || provider.tokens != 1 {
+			t.Fatal("lost token accepted")
+		}
+		res, e = c.AcquireStep(ctx, r, p.Actor, p.Mode)
+		ok(t, e)
+		if res.RetireDigest != d || provider.tokens != 1 || res.Token.BearerToken() != "" {
+			t.Fatal("lost token was reissued")
+		}
+		for i := 0; i < 5; i++ {
+			done, e := c.RetireStep(ctx, r, p.Actor, d)
+			ok(t, e)
+			if done {
+				break
+			}
+			if i == 4 {
+				t.Fatal("exact revocation did not complete")
+			}
+		}
+		p.Generation++
+		provider.loseToken = false
+		res, e = c.AcquireStep(ctx, r, p.Actor, p.Mode)
+		ok(t, e)
+		if res.Ready || provider.creates != 5 || provider.tokens != 1 {
+			t.Fatal("first bounded creation exceeded two steps")
+		}
+		res, e = c.AcquireStep(ctx, r, p.Actor, p.Mode)
+		ok(t, e)
+		if !res.Ready || res.Plan != p || provider.creates != 6 || provider.tokens != 2 || res.Token.BearerToken() != "synthetic-private-token" {
+			t.Fatal("bounded successful token handoff incorrect")
+		}
+		d = grantDigestForTest(t, p)
+		for i := 0; i < 5; i++ {
+			done, e := c.RetireStep(ctx, r, p.Actor, d)
+			ok(t, e)
+			if done {
+				break
+			}
+			if i == 4 {
+				t.Fatal("rotated generation retirement did not complete")
+			}
+		}
+		p.Generation++
+		short, cancel := context.WithTimeout(ctx, 15*time.Second)
+		res, e = c.AcquireStep(short, r, p.Actor, p.Mode)
+		cancel()
+		ok(t, e)
+		if res.Ready || provider.creates != 7 || provider.tokens != 2 {
+			t.Fatal("second step began with insufficient deadline budget")
+		}
+		d = grantDigestForTest(t, p)
+		state, e = m.state(ctx, r, d)
+		ok(t, e)
+		if state.Objects[0].ObservedAt == nil || state.Objects[1].CreateRequestedAt != nil {
+			t.Fatal("low-budget batch left another create intent")
+		}
+		res, e = c.AcquireStep(ctx, r, p.Actor, p.Mode)
+		ok(t, e)
+		if res.Ready || provider.creates != 9 || provider.tokens != 2 {
+			t.Fatal("later full-budget batch incorrect")
+		}
+		res, e = c.AcquireStep(ctx, r, p.Actor, p.Mode)
+		ok(t, e)
+		if !res.Ready || provider.tokens != 3 {
+			t.Fatal("full-budget token handoff failed")
+		}
+		for i := 0; i < 5; i++ {
+			done, e := c.RetireStep(ctx, r, p.Actor, d)
+			ok(t, e)
+			if done {
+				break
+			}
+			if i == 4 {
+				t.Fatal("short-budget generation retirement did not complete")
+			}
+		}
+	})
+}

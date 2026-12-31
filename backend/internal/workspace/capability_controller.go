@@ -20,6 +20,9 @@ import (
 // A retry must re-read the durable journal, not repeat a provider create.
 var ErrCapabilityBusy = errors.New("workspace capability operation in progress")
 
+// Do not begin a second durable provider step near the controller deadline.
+const capabilityBatchSecondStepBudget = 20 * time.Second
+
 // CapabilityController keeps management clients, API audience, control
 // namespace and current installation pin on the trusted control plane.
 // The worker supplies only its authenticated fenced ref and actor/mode;
@@ -32,6 +35,7 @@ type CapabilityController struct {
 	namespaceUID       types.UID
 	launchGuard        kube.PhaseGuard
 	slots              chan struct{}
+	acquisitionSteps   int
 }
 
 func NewCapabilityController(manager CapabilityManager, binding, namespace string, uid types.UID, guard kube.PhaseGuard) (*CapabilityController, error) {
@@ -48,6 +52,24 @@ func NewCapabilityControllerWithConcurrency(manager CapabilityManager, binding, 
 	}
 	return newCapabilityController(manager, binding, namespace, uid, guard, maximum)
 }
+
+// NewCapabilityControllerWithAcquisitionBatch is an explicitly bounded
+// latency experiment. It may run two separately committed factory steps
+// under one existing advisory operation; default remains one. Each step
+// resolves the current journal again and preserves every provider guard,
+// token intent and positive receipt. Retirement is unchanged.
+func NewCapabilityControllerWithAcquisitionBatch(manager CapabilityManager, binding, namespace string, uid types.UID, guard kube.PhaseGuard, maximum, steps int) (*CapabilityController, error) {
+	if steps < 1 || steps > 2 {
+		return nil, ErrUncertain
+	}
+	c, e := NewCapabilityControllerWithConcurrency(manager, binding, namespace, uid, guard, maximum)
+	if e != nil {
+		return nil, e
+	}
+	c.acquisitionSteps = steps
+	return c, nil
+}
+
 func newCapabilityController(manager CapabilityManager, binding, namespace string, uid types.UID, guard kube.PhaseGuard, maximum int) (*CapabilityController, error) {
 	if manager.Journal == nil || manager.Journal.db == nil || manager.Journal.db.Dialector.Name() != "postgres" ||
 		manager.Provider == nil || manager.Audience == "" || len(manager.Audience) > 512 ||
@@ -71,7 +93,7 @@ func newCapabilityController(manager CapabilityManager, binding, namespace strin
 	if maximum < 1 || maximum > 8 || poolMaximum > 0 && maximum > poolMaximum/2 {
 		return nil, ErrUncertain
 	}
-	return &CapabilityController{manager: manager, binding: binding, namespace: namespace, namespaceUID: uid, launchGuard: guard, slots: make(chan struct{}, maximum)}, nil
+	return &CapabilityController{manager: manager, binding: binding, namespace: namespace, namespaceUID: uid, launchGuard: guard, slots: make(chan struct{}, maximum), acquisitionSteps: 1}, nil
 }
 
 // Use a different lock domain than the long-lived worker execution
@@ -212,18 +234,14 @@ func (c *CapabilityController) resolve(ctx context.Context, r Ref, actor, mode s
 	return out, nil
 }
 
-// AcquireStep performs one durable factory step. The successful token
+// AcquireStep performs one durable factory step by default, or two in the
+// explicit bounded experiment. The successful token
 // handoff is one-shot. Callers must never persist the bearer or blindly
 // retry a lost token; explicitly revoke the retired generation first.
 func (c *CapabilityController) AcquireStep(ctx context.Context, r Ref, actor, mode string) (out CapabilityControllerResult, err error) {
 	err = c.withOperation(ctx, r, func(fenced kube.PhaseGuard) error {
-		res, e := c.resolve(ctx, r, actor, mode)
-		if e != nil {
-			return e
-		}
-		if res.RetireDigest != "" {
-			out = res
-			return nil
+		if c.acquisitionSteps < 1 || c.acquisitionSteps > 2 {
+			return ErrUncertain
 		}
 		guard := fenced
 		if mode == kube.WorkspaceLaunchCapability {
@@ -237,15 +255,47 @@ func (c *CapabilityController) AcquireStep(ctx context.Context, r Ref, actor, mo
 				return fenced(ctx)
 			}
 		}
-		step, e := c.manager.ProvisionStep(ctx, r, res.Plan, guard)
-		if e != nil {
-			return e
+		for i := 0; i < c.acquisitionSteps; i++ {
+			if i > 0 {
+				if e := ctx.Err(); e != nil {
+					return e
+				}
+				if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < capabilityBatchSecondStepBudget {
+					// The first durable receipt has committed; return its
+					// normal pending response rather than leave a new
+					// create intent on an almost-expired request.
+					return nil
+				}
+				if e := fenced(ctx); e != nil {
+					return e
+				}
+			}
+			res, e := c.resolve(ctx, r, actor, mode)
+			if e != nil {
+				return e
+			}
+			if res.RetireDigest != "" {
+				out = res
+				return nil
+			}
+			if i > 0 && res.Plan != out.Plan {
+				return ErrUncertain
+			}
+			step, e := c.manager.ProvisionStep(ctx, r, res.Plan, guard)
+			if e != nil {
+				return e
+			}
+			if e = guard(ctx); e != nil {
+				return e
+			}
+			res.Ready, res.Token = step.Ready, step.Token
+			out = res
+			// A successful token is still one-shot. Never begin a second
+			// step after token intent, even if a response may be lost.
+			if step.Ready {
+				return nil
+			}
 		}
-		if e = guard(ctx); e != nil {
-			return e
-		}
-		res.Ready, res.Token = step.Ready, step.Token
-		out = res
 		return nil
 	})
 	if err != nil {

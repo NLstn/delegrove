@@ -402,3 +402,30 @@ installation:
   pause/drain/restore, and an explicit decision before enabling any real
   shared execution. No public dispatch, real provider credentials, upstream
   writes or charges are implied by green synthetic CI.
+
+### Controlled acquisition round-trip experiment
+
+The installed 40 QPS/80 burst controller-only qualification reduced grant
+acquisition time substantially, but the main short fixture still reserved
+about 196 seconds per six-second agent task. The next controlled comparison
+keeps control 40/80, each worker 20/40, management concurrency four, all
+fixture cases and all retirement/cleanup witnesses identical. Only the
+disposable control's explicitly configured `ManagementAcquisitionSteps=2`
+changes. Absent or one retains the previous single-step behavior.
+
+The bounded controller operation may advance at most two individually
+committed capability factory steps. It reconstructs the exact plan from
+the locked journal again, rechecks the fence and full installation before
+each applicable provider mutation, keeps the same advisory connection
+and existing HTTP deadline, and returns immediately after one token
+handoff. It defers the second step if less than 20 seconds remain in the
+request budget, without recording another create intent. The second step cannot issue a token if any earlier intent is
+uncertain. Lost create responses recover only the exact existing object;
+lost token responses require retirement, not reissuance. Retirement remains
+single-step with its actual negative authorization proof.
+
+Use the same installed short, interactive and two-worker measurements as
+the 40/80 baseline, including cumulative acquisition/interstep delay and
+positive retirement/reclaim evidence. The larger lock-holding interval may
+hurt fairness or timeout under contention; no production default change
+or performance claim before the actual comparison and reviewed green CI.
