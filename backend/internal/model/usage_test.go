@@ -114,3 +114,20 @@ func TestUsageQueueIntervalBelongsToAttempt(t *testing.T) {
 	}
 }
 func ptrMicros(x int64) *int64 { return &x }
+
+func TestBoundedPreclaimObservation(t *testing.T) {
+	for _, v := range []int64{-1, MaxPreclaimCheckMicros + 1} {
+		if BoundedPreclaimCheckMicros(&v) != nil {
+			t.Fatal("invalid diagnostic measurement retained")
+		}
+	}
+	if BoundedPreclaimCheckMicros(nil) != nil {
+		t.Fatal("unknown observation fabricated")
+	}
+	v := int64(0)
+	copy := BoundedPreclaimCheckMicros(&v)
+	v = 1
+	if copy == nil || *copy != 0 {
+		t.Fatal("zero or exact copy lost")
+	}
+}

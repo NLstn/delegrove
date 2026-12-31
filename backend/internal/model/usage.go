@@ -13,20 +13,21 @@ import (
 // billing charge, OData entity, or model-spend report. No prompt, output,
 // provider information, credentials or profile content is stored.
 type ExecutionUsage struct {
-	ExecutionID     uuid.UUID `gorm:"type:uuid;primaryKey"`
-	SessionID       uuid.UUID `gorm:"type:uuid;not null;index"`
-	OwnerID         uuid.UUID `gorm:"type:uuid;not null;index:idx_usage_owner_team_end,priority:1"`
-	TeamID          uuid.UUID `gorm:"type:uuid;not null;index:idx_usage_owner_team_end,priority:2;index:idx_usage_team_end,priority:1"`
-	Adapter         string    `gorm:"not null"`
-	SizeName        string
-	SizeRevision    string
-	WeightMilli     int64
-	LegacySize      bool
-	ReservedAt      *time.Time
-	WorkStartedAt   *time.Time
-	ReleasedAt      time.Time `gorm:"not null;index:idx_usage_owner_team_end,priority:3;index:idx_usage_team_end,priority:2"`
-	QueueWaitMicros *int64
-	AllocatedMicros *int64
+	ExecutionID         uuid.UUID `gorm:"type:uuid;primaryKey"`
+	SessionID           uuid.UUID `gorm:"type:uuid;not null;index"`
+	OwnerID             uuid.UUID `gorm:"type:uuid;not null;index:idx_usage_owner_team_end,priority:1"`
+	TeamID              uuid.UUID `gorm:"type:uuid;not null;index:idx_usage_owner_team_end,priority:2;index:idx_usage_team_end,priority:1"`
+	Adapter             string    `gorm:"not null"`
+	SizeName            string
+	SizeRevision        string
+	WeightMilli         int64
+	LegacySize          bool
+	ReservedAt          *time.Time
+	WorkStartedAt       *time.Time
+	ReleasedAt          time.Time `gorm:"not null;index:idx_usage_owner_team_end,priority:3;index:idx_usage_team_end,priority:2"`
+	QueueWaitMicros     *int64
+	PreclaimCheckMicros *int64
+	AllocatedMicros     *int64
 	// Weighted nanoseconds = allocated microseconds * factor in thousandths.
 	// Integer storage is exact, with no rounding at the attempt boundary.
 	WeightedNanoseconds   *int64
@@ -61,6 +62,19 @@ type UsageEnd struct {
 	At                               time.Time
 	Outcome, Reason                  string
 	MeasuredCPUUsec, PeakMemoryBytes *int64
+	PreclaimCheckMicros              *int64
+}
+
+// A diagnostic measurement never authorizes or blocks work. A lost or
+// invalid monotonic observation remains unknown; valid values are copied.
+const MaxPreclaimCheckMicros int64 = int64(time.Hour / time.Microsecond)
+
+func BoundedPreclaimCheckMicros(v *int64) *int64 {
+	if v == nil || *v < 0 || *v > MaxPreclaimCheckMicros {
+		return nil
+	}
+	n := *v
+	return &n
 }
 
 func usageMicros(start, end time.Time) *int64 {
@@ -116,6 +130,9 @@ func RecordExecutionUsage(tx *gorm.DB, s Session, e Execution, end UsageEnd) err
 		}
 	}
 	if end.Reserved {
+		if s.ExecutionAdapter == WorkspaceAdapter {
+			u.PreclaimCheckMicros = BoundedPreclaimCheckMicros(end.PreclaimCheckMicros)
+		}
 		u.ReservedAt = e.StartedAt
 		if e.StartedAt != nil {
 			// Queue time belongs to this concrete attempt; a resumed

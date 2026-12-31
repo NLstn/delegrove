@@ -72,6 +72,46 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	if e := RequireManagedSchema(db); e != nil {
 		t.Fatal(e)
 	}
+	// Reconstruct the revision-32 operational view and missing optional
+	// timing columns. Upgrade must append fields to the view, preserve its
+	// explicit SELECT grant and leave older measurements unknown.
+	oldView := strings.Replace(operationsViewSQL, "      CASE WHEN u.adapter='kubernetes-workspace' AND u.reserved_at IS NOT NULL AND u.preclaim_check_micros BETWEEN 0 AND 3600000000 THEN (u.preclaim_check_micros/1000000.0)::double precision END AS preclaim_seconds,\n", "", 1)
+	oldView = strings.Replace(oldView, "), preclaim_summary AS (\n    SELECT count(preclaim_seconds) AS preclaim_check_known,\n      percentile_cont(0.95) WITHIN GROUP (ORDER BY preclaim_seconds) AS preclaim_check_p95_seconds\n    FROM receipts\n)", ")", 1)
+	oldView = strings.Replace(oldView, ",preclaim_summary.*", "", 1)
+	oldView = strings.Replace(oldView, " CROSS JOIN preclaim_summary", "", 1)
+	if strings.Contains(oldView, "preclaim") {
+		t.Fatal("old view fixture still includes new timing")
+	}
+	for _, stmt := range []string{"DROP VIEW operator_operations", "ALTER TABLE worker_leases DROP COLUMN preclaim_check_micros", "ALTER TABLE execution_usage DROP COLUMN preclaim_check_micros", oldView, "REVOKE ALL ON operator_operations FROM PUBLIC", "GRANT SELECT ON operator_operations TO " + reader, "UPDATE schema_revisions SET revision=32 WHERE id=1"} {
+		if e := db.Exec(stmt).Error; e != nil {
+			t.Fatal(e)
+		}
+	}
+	receipt := uuid.New()
+	if e := db.Exec("INSERT INTO execution_usage (execution_id,session_id,owner_id,team_id,adapter,released_at,outcome,end_reason) VALUES (?,?,?,?,?,CURRENT_TIMESTAMP,?,?)", receipt, uuid.New(), uuid.New(), uuid.New(), WorkspaceAdapter, Succeeded, UsageCompleted).Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := MigrateManaged(db); e != nil {
+		t.Fatal(e)
+	}
+	var retained ExecutionUsage
+	if e := db.Take(&retained, "execution_id = ?", receipt).Error; e != nil || retained.PreclaimCheckMicros != nil {
+		t.Fatal("old timing invented", e)
+	}
+	var snapshot OperationsSnapshot
+	if e := db.Raw("SELECT * FROM operator_operations").Scan(&snapshot).Error; e != nil || snapshot.PreclaimCheckKnown != 0 || snapshot.PreclaimCheckP95Seconds != nil {
+		t.Fatal("old view timing invented", e)
+	}
+	var viewGrant bool
+	if e := db.Raw("SELECT has_table_privilege(?, 'operator_operations', 'SELECT')", reader).Scan(&viewGrant).Error; e != nil || !viewGrant {
+		t.Fatal("view grant lost on upgrade", e)
+	}
+	if e := db.Exec("REVOKE SELECT ON operator_operations FROM " + reader).Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Delete(&retained).Error; e != nil {
+		t.Fatal(e)
+	}
 	// Recreate the prior schema's authorization state in this disposable
 	// namespace, then upgrade it. A second migration cannot change its floor.
 	if e := db.Migrator().DropTable(&AccessEpoch{}); e != nil {

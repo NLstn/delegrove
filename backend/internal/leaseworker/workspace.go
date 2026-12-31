@@ -41,6 +41,10 @@ func (s *Store) claimWorkspace(ctx context.Context) (*Claim, *Guard, error) {
 	return s.claimNextForAdapter(ctx, model.WorkspaceAdapter)
 }
 
+func (s *Store) claimWorkspaceMeasured(ctx context.Context, preclaim *int64) (*Claim, *Guard, error) {
+	return s.claimNextForAdapterMeasured(ctx, model.WorkspaceAdapter, preclaim)
+}
+
 func workspaceRef(c *Claim) workspace.Ref {
 	return workspace.Ref{ExecutionID: c.Execution.ID, SessionID: c.Session.ID, HolderID: c.Lease.HolderID, Fence: c.Lease.Fence, Binding: c.Lease.Binding}
 }

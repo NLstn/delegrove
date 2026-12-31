@@ -7,7 +7,7 @@ const sample = () => ({
   activeReservations:2,reservationCapacityKnown:1,reservedCpuMilli:null,reservedMemoryMiB:null,
   expiredReservations:1,oldestExpiredSeconds:5,orphanCandidates:0,oldestOrphanCandidateSeconds:null,
   terminalReceipts:2,workerLost:1,failedStarts:0,infrastructureFailures:1,
-  queueClaimKnown:1,queueClaimP95Seconds:12,startDelayKnown:1,startDelayP95Seconds:3,
+  queueClaimKnown:1,queueClaimP95Seconds:12,startDelayKnown:1,startDelayP95Seconds:3,preclaimCheckKnown:1,preclaimCheckP95Seconds:0.25,
   workspaceStopReleaseKnown:0,workspaceStopReleaseP95Seconds:null,storageReleaseKnown:0,storageReleaseP95Seconds:null,
   gatewayFinished:4,gatewayErrors:1,gatewayDenied:1,gatewayThrottled:0,gatewayBudgetExceeded:0,gatewayCancelled:1
 });

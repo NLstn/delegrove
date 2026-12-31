@@ -28,7 +28,7 @@ per-replica toggle and requires no new database permission.
    requests must return 403 with `SubmissionDisabled`, or a stricter
    pre-existing policy denial. Verify the denied submissions create no
    session, execution or event rows. Existing reads and owner cancellations
-   remain available. On managed schema revision 32, the quota change does
+   remain available. On managed schema revision 33, the quota change does
    not invalidate otherwise authorized active execution credentials.
 3. Keep the matching worker and private control process running while the
    existing queue drains. If a team requests cancellation, use the normal
@@ -107,7 +107,7 @@ Database/WAL/backup copies and downloaded results have their own protected
 retention/deletion requirements. Application expiry is not a claim of
 physical secure erase of storage or backups.
 
-### Optional bounded event maintenance (schema revision 32)
+### Optional bounded event maintenance (schema revision 33)
 
 Use [pilot-expire-events.sql](../scripts/pilot-expire-events.sql) from the exact
 installed version. It processes no more than 500 old events per transaction.
@@ -154,7 +154,7 @@ skipped rows rather than modifying tables directly.
 
 ## Platform operational snapshot
 
-Managed PostgreSQL schema revision 32 includes the security-barrier
+Managed PostgreSQL schema revision 33 includes the security-barrier
 `operator_operations` view. It is intentionally not an OData entity or a raw
 metrics endpoint. The schema owner creates it, revokes PUBLIC privileges, and
 may grant only SELECT to the existing dedicated browser API runtime role on
@@ -186,8 +186,8 @@ capacity, delete a resource or revoke a grant merely because a metric is high.
 The remaining groups cover the preceding 24 hours of terminal receipts and
 recorded gateway attempt outcomes. Queue-to-reservation is computed from the
 exact attempt submission/reservation timestamps, not the age of a resumed
-session; only claimed attempts with known valid timestamps count. Start delay
-is reservation to durable work start. Workspace stop observed to release
+session; only claimed attempts with known valid timestamps count. Preclaim verification is a separate optional monotonic diagnostic before
+reservation (unknown on older receipts). Start delay is reservation to durable work start. Workspace stop observed to release
 includes collection, credential retirement and storage reclamation;
 storage-reclaimed-to-release is separate. Both require matching positive
 durable cleanup evidence. Each percentile is p95 of the observed subset, with
@@ -200,7 +200,7 @@ SLO is implied by these observations yet.
 ### Separate operator audit export
 
 The security audit projection is intentionally separate from the browser
-operations dashboard. On managed schema revision 32, provision a dedicated
+operations dashboard. On managed schema revision 33, provision a dedicated
 non-DDL PostgreSQL login with no inherited roles, no provider credentials,
 schema USAGE and SELECT only on `schema_revisions` and
 `operator_audit_events`. Never grant this view to the API, worker, broker

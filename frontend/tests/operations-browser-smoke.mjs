@@ -14,7 +14,7 @@ let calls=0, denied=false;
 const snapshot={observedAt:"2026-12-30T07:00:00Z",windowFrom:"2026-12-29T07:00:00Z",
 queued:3,queueAgeKnown:2,oldestQueuedSeconds:20,activeReservations:2,reservationCapacityKnown:1,reservedCpuMilli:null,reservedMemoryMiB:null,
 expiredReservations:1,oldestExpiredSeconds:5,orphanCandidates:0,oldestOrphanCandidateSeconds:null,
-terminalReceipts:2,workerLost:1,failedStarts:0,infrastructureFailures:1,queueClaimKnown:1,queueClaimP95Seconds:12,startDelayKnown:1,startDelayP95Seconds:3,
+terminalReceipts:2,workerLost:1,failedStarts:0,infrastructureFailures:1,queueClaimKnown:1,queueClaimP95Seconds:12,startDelayKnown:1,startDelayP95Seconds:3,preclaimCheckKnown:1,preclaimCheckP95Seconds:0.25,
 workspaceStopReleaseKnown:0,workspaceStopReleaseP95Seconds:null,storageReleaseKnown:0,storageReleaseP95Seconds:null,
 gatewayFinished:4,gatewayErrors:1,gatewayDenied:1,gatewayThrottled:0,gatewayBudgetExceeded:0,gatewayCancelled:1};
 globalThis.fetch=async(path,init)=>{
@@ -29,7 +29,7 @@ const stat=(label)=>Array.from(document.querySelectorAll(".stat")).find(x=>x.que
 const wait=async(f)=>{for(let i=0;i<400;i++){if(f())return;await new Promise(r=>setTimeout(r,25));}throw Error("expected state missing")};
 (async()=>{try{
  await wait(()=>stat("Queued attempts")==="3");
- if(stat("Reserved CPU")!=="Unknown"||stat("Workspace stop observed to release (p95)")!=="Unknown"||calls!==1)throw Error("unknown observations were fabricated");
+ if(stat("Reserved CPU")!=="Unknown"||stat("Preclaim installation verification (p95)")!=="0.25 s"||stat("Workspace stop observed to release (p95)")!=="Unknown"||calls!==1)throw Error("unknown observations were fabricated");
  button().click();await wait(()=>stat("Queued attempts")==="6");
  denied=true;button().click();await wait(()=>document.body.textContent.includes("Operations reporting is unavailable"));
  if(stat("Queued attempts")!==undefined||document.body.textContent.includes("private-canary")||calls!==3)throw Error("denied result remained visible");

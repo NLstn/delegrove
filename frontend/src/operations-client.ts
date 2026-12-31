@@ -4,12 +4,12 @@ const counts = [
   "failedStarts", "infrastructureFailures", "queueClaimKnown", "startDelayKnown",
   "workspaceStopReleaseKnown", "storageReleaseKnown", "gatewayFinished",
   "gatewayErrors", "gatewayDenied", "gatewayThrottled", "gatewayBudgetExceeded",
-  "gatewayCancelled",
+  "gatewayCancelled", "preclaimCheckKnown",
 ] as const;
 const measurements = [
   "oldestQueuedSeconds", "reservedCpuMilli", "reservedMemoryMiB",
   "oldestExpiredSeconds", "oldestOrphanCandidateSeconds", "queueClaimP95Seconds",
-  "startDelayP95Seconds", "workspaceStopReleaseP95Seconds", "storageReleaseP95Seconds",
+  "startDelayP95Seconds", "preclaimCheckP95Seconds", "workspaceStopReleaseP95Seconds", "storageReleaseP95Seconds",
 ] as const;
 export type OperationsSnapshot = Record<(typeof counts)[number], number> &
   Record<(typeof measurements)[number], number | null> & {
@@ -31,10 +31,10 @@ export function parseOperations(value: unknown): OperationsSnapshot {
       v.expiredReservations > v.activeReservations ||
       v.gatewayErrors + v.gatewayDenied + v.gatewayThrottled + v.gatewayBudgetExceeded + v.gatewayCancelled > v.gatewayFinished ||
       [v.workerLost, v.failedStarts, v.infrastructureFailures, v.queueClaimKnown,
-       v.startDelayKnown, v.workspaceStopReleaseKnown, v.storageReleaseKnown].some(k => k > v.terminalReceipts)) throw invalid();
+       v.startDelayKnown, v.preclaimCheckKnown, v.workspaceStopReleaseKnown, v.storageReleaseKnown].some(k => k > v.terminalReceipts)) throw invalid();
   const samples: Array<[number, number | null]> = [
     [v.queueAgeKnown, v.oldestQueuedSeconds], [v.queueClaimKnown, v.queueClaimP95Seconds],
-    [v.startDelayKnown, v.startDelayP95Seconds], [v.workspaceStopReleaseKnown, v.workspaceStopReleaseP95Seconds],
+    [v.startDelayKnown, v.startDelayP95Seconds], [v.preclaimCheckKnown, v.preclaimCheckP95Seconds], [v.workspaceStopReleaseKnown, v.workspaceStopReleaseP95Seconds],
     [v.storageReleaseKnown, v.storageReleaseP95Seconds],
   ];
   if (samples.some(([c, m]) => (c === 0) !== (m === null))) throw invalid();

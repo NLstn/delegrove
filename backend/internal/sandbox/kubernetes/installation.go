@@ -3,6 +3,7 @@ package kubernetes
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	core "k8s.io/api/core/v1"
 	netv1 "k8s.io/api/networking/v1"
@@ -140,20 +141,49 @@ func (c *Controller) RecheckInstallation(ctx context.Context, r InstallationRead
 	if err != nil {
 		return "", err
 	}
-	sa, err := r.ServiceAccounts.Get(ctx, ServiceAccount, meta.GetOptions{})
-	if err != nil {
-		return "", err
+	// Preserve the namespace-first read. These four independent, read-only
+	// API requests do not depend on one another. Overlap their network waits,
+	// but require every fresh response before the exact same static checks.
+	// No observation is cached, skipped, or reused between launch guards.
+	readCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var sa *core.ServiceAccount
+	var ps *netv1.NetworkPolicyList
+	var rc *nodev1.RuntimeClass
+	var pc *scheduling.PriorityClass
+	var group sync.WaitGroup
+	var first sync.Once
+	var readErr error
+	read := func(fn func() error) {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			if e := fn(); e != nil {
+				first.Do(func() { readErr = e; cancel() })
+			}
+		}()
 	}
-	ps, err := r.NetworkPolicies.List(ctx, meta.ListOptions{})
-	if err != nil {
-		return "", err
+	read(func() error {
+		var e error
+		sa, e = r.ServiceAccounts.Get(readCtx, ServiceAccount, meta.GetOptions{})
+		return e
+	})
+	read(func() error { var e error; ps, e = r.NetworkPolicies.List(readCtx, meta.ListOptions{}); return e })
+	read(func() error {
+		var e error
+		rc, e = r.RuntimeClasses.Get(readCtx, p.RuntimeClass, meta.GetOptions{})
+		return e
+	})
+	read(func() error {
+		var e error
+		pc, e = r.PriorityClasses.Get(readCtx, p.PriorityClass().Name, meta.GetOptions{})
+		return e
+	})
+	group.Wait()
+	if readErr != nil {
+		return "", readErr
 	}
-	rc, err := r.RuntimeClasses.Get(ctx, p.RuntimeClass, meta.GetOptions{})
-	if err != nil {
-		return "", err
-	}
-	pc, err := r.PriorityClasses.Get(ctx, p.PriorityClass().Name, meta.GetOptions{})
-	if err != nil {
+	if err = ctx.Err(); err != nil {
 		return "", err
 	}
 	if ps == nil {

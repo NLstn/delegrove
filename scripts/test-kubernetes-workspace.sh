@@ -42,6 +42,8 @@ cleanup() {
   local result=$?
   trap - EXIT
   if [[ -n ${observer:-} ]]; then kill "$observer" 2>/dev/null || true; wait "$observer" 2>/dev/null || true; fi
+  if [[ -n ${usage_observer:-} ]]; then kill "$usage_observer" 2>/dev/null || true; wait "$usage_observer" 2>/dev/null || true; fi
+  if [[ -n ${usage_retainer:-} ]]; then kill "$usage_retainer" 2>/dev/null || true; wait "$usage_retainer" 2>/dev/null || true; fi
   if [[ -n ${pid_observer:-} ]]; then kill "$pid_observer" 2>/dev/null || true; wait "$pid_observer" 2>/dev/null || true; fi
   if [[ -n ${connected_pg:-} ]]; then docker network disconnect kind "$connected_pg" >/dev/null 2>&1 || true; fi
   if [[ $created == true && -f "$KUBECONFIG" ]]; then
@@ -530,6 +532,15 @@ chmod 0700 "$tmp/bao"
 export DELEGROVE_WORKSPACE_LIVE_BAO="$tmp/bao"
 export DELEGROVE_WORKSPACE_LIVE_INSTALLED=1
 export DELEGROVE_WORKSPACE_LIVE_RECEIPTS="$tmp/installed-receipts"
+# Independent, optional host resource observations for the installed
+# synthetic case only. The runner never receives the file or its writer.
+export DELEGROVE_WORKSPACE_LIVE_USAGE_OBSERVATIONS="$tmp/host-evidence/usage.jsonl"
+mkfifo -m 0600 "$tmp/usage-observation-pipe"
+python3 "$root/scripts/retain-pilot-usage.py" "$DELEGROVE_WORKSPACE_LIVE_USAGE_OBSERVATIONS" < "$tmp/usage-observation-pipe" &
+usage_retainer=$!
+docker exec "$control" /usr/local/bin/delegrove-fixture-host-observer --node "$control" --usage-samples > "$tmp/usage-observation-pipe" 2>"$tmp/usage-observer.stderr" &
+usage_observer=$!
+
 : > "$tmp/installed-runtime-observed"
 (
   while true; do
@@ -565,6 +576,9 @@ while read -r container; do
   grep -Fxq "$container" "$tmp/installed-runtime-observed"
 done < "$DELEGROVE_WORKSPACE_LIVE_RECEIPTS"
 kill -0 "$pid_observer"
+if ! kill -0 "$usage_observer" 2>/dev/null || ! kill -0 "$usage_retainer" 2>/dev/null; then
+  echo "Optional host usage sampling ended; missing exact samples remain unknown"
+fi
 if [[ "$fixture_mode" == interactive ]]; then
   echo "Verified actual chart-installed interactive two-team sessions, native suspend/resume and nineteen exact runsc IDs, including active revocation"
 else
