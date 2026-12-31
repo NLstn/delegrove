@@ -50,6 +50,9 @@ type pilotCaseMeasurement struct {
 	Stage                                 *pilotPhaseMeasurement `json:"stage"`
 	Agent                                 *pilotPhaseMeasurement `json:"agent"`
 	Collector                             *pilotPhaseMeasurement `json:"collector"`
+	GrantAcquisitionKnown                 int                    `json:"grant_acquisition_known"`
+	GrantAcquisitionMicros                *int64                 `json:"grant_acquisition_us"`
+	GrantAcquisitionInterstepMicros       *int64                 `json:"grant_acquisition_interstep_us"`
 	GrantRetirementCount                  int                    `json:"grant_retirement_count"`
 	GrantRetirementKnown                  int                    `json:"grant_retirement_known"`
 	MaxGrantRetirementMicros              *int64                 `json:"max_grant_retirement_us"`
@@ -189,6 +192,44 @@ func pilotPhaseTimings(m *pilotCaseMeasurement, p *model.WorkspacePhase) *pilotP
 	}
 	return result
 }
+
+// Use only durable journal timestamps from the same DB clock. CreatedAt
+// is an ORM timestamp; it is deliberately not the start of this interval.
+// Interstep time is from each observed object to the next requested object
+// (or token request), not the duration of a provider call or idle CPU.
+func pilotGrantAcquisition(m *pilotCaseMeasurement, g model.WorkspaceCapabilityGrant) (elapsed, interstep *int64) {
+	if g.TokenIssuedAt == nil || g.TokenRequestedAt == nil {
+		return nil, nil
+	}
+	var rows []workspace.CapabilityObjectState
+	if len(g.ProgressJSON) > 8192 || json.Unmarshal([]byte(g.ProgressJSON), &rows) != nil || len(rows) == 0 || len(rows) > 16 {
+		return nil, nil
+	}
+	var gaps int64
+	for i, row := range rows {
+		if pilotOptionalInterval(m, row.CreateRequestedAt, row.ObservedAt) == nil {
+			return nil, nil
+		}
+		next := g.TokenRequestedAt
+		if i+1 < len(rows) {
+			next = rows[i+1].CreateRequestedAt
+		}
+		gap := pilotOptionalInterval(m, row.ObservedAt, next)
+		if gap == nil || *gap > math.MaxInt64-gaps {
+			return nil, nil
+		}
+		gaps += *gap
+	}
+	if pilotOptionalInterval(m, g.TokenRequestedAt, g.TokenIssuedAt) == nil {
+		return nil, nil
+	}
+	elapsed = pilotOptionalInterval(m, rows[0].CreateRequestedAt, g.TokenIssuedAt)
+	if elapsed == nil || gaps > *elapsed {
+		return nil, nil
+	}
+	return elapsed, &gaps
+}
+
 func augmentPilotMeasurement(m *pilotCaseMeasurement, u model.ExecutionUsage, w *model.ExecutionWorkspace, stage, agent, collector *model.WorkspacePhase, grants []model.WorkspaceCapabilityGrant) error {
 	if u.ReservedAt == nil {
 		if w != nil || stage != nil || agent != nil || collector != nil || len(grants) != 0 {
@@ -225,9 +266,15 @@ func augmentPilotMeasurement(m *pilotCaseMeasurement, u model.ExecutionUsage, w 
 	m.Stage = pilotPhaseTimings(m, stage)
 	m.Agent = pilotPhaseTimings(m, agent)
 	m.Collector = pilotPhaseTimings(m, collector)
+	var acquisition, gaps int64
 	for _, g := range grants {
 		if g.ExecutionID != u.ExecutionID {
 			return errors.New("pilot grant retirement evidence mismatch")
+		}
+		if elapsed, interstep := pilotGrantAcquisition(m, g); elapsed != nil && interstep != nil && *elapsed <= math.MaxInt64-acquisition && *interstep <= math.MaxInt64-gaps {
+			m.GrantAcquisitionKnown++
+			acquisition += *elapsed
+			gaps += *interstep
 		}
 		m.GrantRetirementCount++
 		if g.RevocationDigest == "" {
@@ -239,6 +286,10 @@ func augmentPilotMeasurement(m *pilotCaseMeasurement, u model.ExecutionUsage, w 
 				m.MaxGrantRetirementMicros = elapsed
 			}
 		}
+	}
+	if len(grants) > 0 && m.GrantAcquisitionKnown == len(grants) {
+		m.GrantAcquisitionMicros = &acquisition
+		m.GrantAcquisitionInterstepMicros = &gaps
 	}
 	return nil
 }
@@ -346,7 +397,7 @@ func logLivePilotMeasurements(t *testing.T, db *gorm.DB, cases []struct {
 	data, e := json.Marshal(struct {
 		Schema int                    `json:"schema"`
 		Cases  []pilotCaseMeasurement `json:"cases"`
-	}{3, result})
+	}{4, result})
 	combinedMust(t, e)
 	t.Logf("Synthetic workspace qualification measurements: %s", data)
 }
@@ -367,7 +418,7 @@ func TestPilotQualificationMeasurementsDoNotInventValues(t *testing.T) {
 	if e = json.Unmarshal(raw, &decoded); e != nil {
 		t.Fatal(e)
 	}
-	for _, k := range []string{"queue_wait_us", "agent_runtime_us", "agent_stop_observed_to_release_us", "storage_reclaimed_to_release_us", "measured_cpu_us", "peak_memory_bytes", "preflight_us", "storage_request_to_bound_us", "stage", "agent", "collector", "max_grant_retirement_us"} {
+	for _, k := range []string{"queue_wait_us", "agent_runtime_us", "agent_stop_observed_to_release_us", "storage_reclaimed_to_release_us", "measured_cpu_us", "peak_memory_bytes", "preflight_us", "storage_request_to_bound_us", "stage", "agent", "collector", "max_grant_retirement_us", "grant_acquisition_us", "grant_acquisition_interstep_us"} {
 		if decoded[k] != nil {
 			t.Fatal("invented missing metric", k)
 		}
@@ -529,5 +580,46 @@ func TestPilotQualificationPhaseEvidenceAndPrivacy(t *testing.T) {
 	match("complete host peak", complete.HostWorkspacePeakBytes, 2000)
 	if complete.MeasuredCPUUsec != nil || complete.PeakMemoryBytes != nil {
 		t.Fatal("fixture sample changed ledger measurement")
+	}
+}
+
+func TestPilotQualificationGrantAcquisitionIntervals(t *testing.T) {
+	start := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	at := func(seconds int) *time.Time { v := start.Add(time.Duration(seconds) * time.Second); return &v }
+	rows := []workspace.CapabilityObjectState{
+		{CreateRequestedAt: at(1), ObservedAt: at(3)},
+		{CreateRequestedAt: at(5), ObservedAt: at(9)},
+	}
+	encode := func() string {
+		raw, e := json.Marshal(rows)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return string(raw)
+	}
+	g := model.WorkspaceCapabilityGrant{CreatedAt: *at(1000), ProgressJSON: encode(), TokenRequestedAt: at(10), TokenIssuedAt: at(12)}
+	m := pilotCaseMeasurement{}
+	elapsed, gaps := pilotGrantAcquisition(&m, g)
+	if elapsed == nil || *elapsed != 11_000_000 || gaps == nil || *gaps != 3_000_000 || m.TimingOrderAnomalies != 0 {
+		t.Fatal("grant interval improperly used ORM time or provider processing as wait")
+	}
+	id := uuid.New()
+	g.ExecutionID = id
+	u := model.ExecutionUsage{ExecutionID: id, ReservedAt: at(0)}
+	w := &model.ExecutionWorkspace{ExecutionID: id}
+	if e := augmentPilotMeasurement(&m, u, w, nil, nil, nil, []model.WorkspaceCapabilityGrant{g, g}); e != nil || m.GrantAcquisitionKnown != 2 || m.GrantAcquisitionMicros == nil || *m.GrantAcquisitionMicros != 22_000_000 || m.GrantAcquisitionInterstepMicros == nil || *m.GrantAcquisitionInterstepMicros != 6_000_000 {
+		t.Fatal("complete acquisition totals not exact", e)
+	}
+	m = pilotCaseMeasurement{}
+	missing := g
+	missing.TokenIssuedAt = nil
+	if e := augmentPilotMeasurement(&m, u, w, nil, nil, nil, []model.WorkspaceCapabilityGrant{g, missing}); e != nil || m.GrantAcquisitionKnown != 1 || m.GrantAcquisitionMicros != nil || m.GrantAcquisitionInterstepMicros != nil {
+		t.Fatal("partial grant acquisition invented a complete total", e)
+	}
+	rows[1].CreateRequestedAt = at(2)
+	g.ProgressJSON = encode()
+	elapsed, gaps = pilotGrantAcquisition(&m, g)
+	if elapsed != nil || gaps != nil || m.TimingOrderAnomalies != 1 {
+		t.Fatal("out-of-order evidence was accepted")
 	}
 }

@@ -167,6 +167,39 @@ latency. Keep the change only after the actual hosted gVisor/Calico/CSI
 qualification is green; quantify installed workload latency separately
 using schema-2 evidence before claiming any production performance gain.
 
+### Bounded reconciliation after confirmed grant progress (schema 4)
+
+The installed synthetic pilot at PR #150 allocated approximately 232.5 s
+for a short 4–5 s agent task, of which about 95.5 s was spent between the
+stage, agent and collector requests. Storage binding was below 50 ms.
+The two independently installed workers in PR #152 ran simultaneously
+but each allocated about 327–329 s for a 6–7 s agent task; the inter-phase
+intervals were about 177–183 s. The parallel fixture is not a production
+throughput benchmark. No complete CPU totals were measured.
+
+A grant acquisition step returning the exact current plan without a token
+has observed a durable object; a successful token handoff or completed
+retirement also demonstrates progress. The worker now schedules its next
+normal reconciliation immediately after these acknowledgements, with at
+most four consecutive fast steps before a full normal poll interval.
+Pending provider observations, retirement in progress, uncertain replies,
+errors and cancellation retain the original behavior. Every step
+independently checks the current lease, installation, grant and journal;
+the optimization neither batches mutations nor reuses an authorization
+decision. The usual API rate limiters remain in place.
+
+Schema 4 adds cumulative grant acquisition durations and inter-step time
+from the first durable object-create request to the durable token receipt.
+Inter-step time is the time between one observed object's receipt and the
+next object/token request; it includes journal and controller overhead
+and is not necessarily idle wait. These use only the same DB clock, not
+ORM CreatedAt or provider-node times. Totals remain unknown unless all
+grant acquisitions have complete ordered evidence. Compare the same
+short, interactive, cancellation, recovery and parallel fixture against
+the earlier schema-3 timing intervals. Keep the scheduling optimization
+only if the matching hosted tests retain the positive isolation and
+cleanup witnesses and performance is measurably improved.
+
 ## Human review starting points
 
 Read the intended [architecture](architecture.md), then review the following
