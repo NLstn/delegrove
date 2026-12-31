@@ -610,10 +610,15 @@ func runInstalledWorkspacePilot(t *testing.T, ctx context.Context, admin *kubern
 	keyring, e := json.Marshal(artifact.ResultKeyring{Active: "combined-fixture", Keys: map[string][]byte{"combined-fixture": key}})
 	combinedMust(t, e)
 	phaseIssuerCA, phaseIssuerKey := cfiles.phaseIssuer(t, phaseCA)
+	// Only the disposable hosted control process receives the experimental
+	// budget. The worker limits, management concurrency, provider workload,
+	// authorization checks, and grant retirement witnesses remain identical.
+	const controlAPIQPS, controlAPIBurst = 40, 80
+	t.Logf("Installed API budget experiment: control=%d QPS/%d burst; each worker=20 QPS/40 burst; management concurrency=4", controlAPIQPS, controlAPIBurst)
 	control := map[string]any{
 		"ExpectedBinding": ref.Binding, "Sandbox": policy, "RuntimeImages": kube.WorkspaceRuntimeImages{Transfer: transferImage, Agent: agentImage, Bridge: bridgeImage}, "StorageTemplate": template,
 		"ControlNamespace": controlNS, "ControlNamespaceUID": controlUID, "ManagementAccount": map[string]string{"Namespace": actorNS, "Name": "manager"}, "InspectionAccount": map[string]string{"Namespace": actorNS, "Name": "inspector"}, "ProbeAccount": map[string]string{"Namespace": actorNS, "Name": "probe"},
-		"RunnerAPIOrigin": runnerOrigin, "RunnerAPICAFile": cfiles.put(t, "api-ca.pem", cfg.CAData), "ManagementTokenFile": cfiles.put(t, "manager-token", []byte(token("manager"))), "InspectionTokenFile": cfiles.put(t, "inspector-token", []byte(token("inspector"))), "ProbeKubeconfig": cfiles.put(t, "probe.yaml", probe()), "ProbeContext": kubeContext, "HostObservations": pilotpackage.Observations, "AllowCanaries": allow, "DenyCanaries": deny, "APIAudience": audience, "APIQPS": 20, "APIBurst": 40, "ManagementConcurrency": 4, "DatabaseRole": controlRole,
+		"RunnerAPIOrigin": runnerOrigin, "RunnerAPICAFile": cfiles.put(t, "api-ca.pem", cfg.CAData), "ManagementTokenFile": cfiles.put(t, "manager-token", []byte(token("manager"))), "InspectionTokenFile": cfiles.put(t, "inspector-token", []byte(token("inspector"))), "ProbeKubeconfig": cfiles.put(t, "probe.yaml", probe()), "ProbeContext": kubeContext, "HostObservations": pilotpackage.Observations, "AllowCanaries": allow, "DenyCanaries": deny, "APIAudience": audience, "APIQPS": controlAPIQPS, "APIBurst": controlAPIBurst, "ManagementConcurrency": 4, "DatabaseRole": controlRole,
 		"ControllerCAFile": cfiles.put(t, "controller-issuer.pem", installedPEMCert(controllerCA.cert.Raw)), "WorkloadCAFile": cfiles.put(t, "workload-issuer.pem", installedPEMCert(workloadCA.cert.Raw)), "WorkloadKeyFile": cfiles.signer(t, "workload-key.pem", workloadCA.key), "PhaseCAFile": phaseIssuerCA, "PhaseKeyFile": phaseIssuerKey,
 		"Controller": ctrl, "Transfer": phase, "Inference": inference, "BrokerPolicyFile": cfiles.put(t, "policy.json", policyBytes), "VaultOrigin": upstreams.vaultEndpoint.URL, "VaultMount": "secret", "VaultTokenFile": cfiles.put(t, "vault-token", vaultToken), "TrustedCAFile": cfiles.put(t, "upstream-ca.pem", installedPEMCert(upstreams.root.cert.Raw)), "InferenceConnection": "litellm-personal", "ResultKeyringFile": cfiles.put(t, "result-keyring.json", keyring), "TransferParent": pilotpackage.TransferParent, "WorkspaceTextCatalogDir": pilotpackage.Catalog,
 	}
