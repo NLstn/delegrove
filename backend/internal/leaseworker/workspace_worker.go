@@ -18,7 +18,6 @@ var errWorkspaceDeferred = errors.New("workspace attempt deferred for fenced rec
 
 const (
 	workspaceWorkerPoll    = time.Second
-	workspaceMaxFastSteps  = 4
 	workspaceCleanupWindow = 3 * time.Minute
 	workspaceMaxErrors     = 6
 	workspaceMaxRuntime    = 24 * time.Hour
@@ -155,9 +154,9 @@ func (w *workspaceWorker) runAttempt(ctx context.Context, c *Claim, g *Guard, re
 	// without reauthorizing an old launch.
 	attempt, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	consecutive, fastSteps := 0, 0
+	consecutive := 0
 	for attempt.Err() == nil {
-		done, advanced, e := driver.step(attempt, c, g)
+		done, e := driver.step(attempt, c, g)
 		if done {
 			if e != nil {
 				return workspace.ErrUncertain
@@ -166,7 +165,6 @@ func (w *workspaceWorker) runAttempt(ctx context.Context, c *Claim, g *Guard, re
 		}
 		delay := w.poll
 		if e != nil {
-			fastSteps = 0
 			if errors.Is(e, ErrStale) || errors.Is(e, workspace.ErrStale) || errors.Is(e, broker.ErrDenied) {
 				return errWorkspaceDeferred
 			}
@@ -184,7 +182,6 @@ func (w *workspaceWorker) runAttempt(ctx context.Context, c *Claim, g *Guard, re
 			delay = min(5*time.Second, w.poll*time.Duration(1<<min(consecutive, 4)))
 		} else {
 			consecutive = 0
-			delay = workspaceReconcileDelay(w.poll, advanced, &fastSteps)
 		}
 		timer := time.NewTimer(delay)
 		select {
@@ -195,18 +192,6 @@ func (w *workspaceWorker) runAttempt(ctx context.Context, c *Claim, g *Guard, re
 		}
 	}
 	return errWorkspaceDeferred
-}
-
-// Skip only bounded idle waits following a positively acknowledged grant
-// step. This never bypasses the next step's fresh authorization or fence.
-// Pending provider state and errors always retain the normal delay.
-func workspaceReconcileDelay(poll time.Duration, advanced bool, fastSteps *int) time.Duration {
-	if advanced && *fastSteps < workspaceMaxFastSteps {
-		*fastSteps += 1
-		return 0
-	}
-	*fastSteps = 0
-	return poll
 }
 
 func (w *workspaceWorker) Run(ctx context.Context) {

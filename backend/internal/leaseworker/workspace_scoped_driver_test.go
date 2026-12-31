@@ -240,7 +240,7 @@ func TestScopedWorkspaceDriverLostTokenAndSuccessorCleanup(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer d.Close()
-	if done, _, e := d.step(ctx, c, g); done || e != nil {
+	if done, e := d.step(ctx, c, g); done || e != nil {
 		t.Fatal("allocation failed", e)
 	}
 	// Simulate lost token acknowledgement, fully retire generation 1,
@@ -248,10 +248,7 @@ func TestScopedWorkspaceDriverLostTokenAndSuccessorCleanup(t *testing.T) {
 	// after the one-shot phase certificate, preventing activation.
 	var lost bool
 	for i := 0; i < 30 && pods.creates == 0; i++ {
-		done, advanced, e := d.step(ctx, c, g)
-		if e != nil && advanced {
-			t.Fatal("uncertain acquisition was reported as progress")
-		}
+		done, e := d.step(ctx, c, g)
 		if done {
 			t.Fatal("premature finish")
 		}
@@ -268,7 +265,7 @@ func TestScopedWorkspaceDriverLostTokenAndSuccessorCleanup(t *testing.T) {
 	if !lost || !drift || pods.creates != 1 || pods.patches != 0 || secrets.creates != 0 || len(provider.issued) != 2 || provider.issued[1].Generation != 2 {
 		t.Fatal("launch after lost grant or drift unsafe")
 	}
-	if done, _, e := d.step(ctx, c, g); done || e != nil {
+	if done, e := d.step(ctx, c, g); done || e != nil {
 		t.Fatal("abort on drift", e)
 	}
 	w, _, _, e := store.workspaceRecord(ctx, c, g)
@@ -287,8 +284,8 @@ func TestScopedWorkspaceDriverLostTokenAndSuccessorCleanup(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer g2.Close()
-	if done, advanced, e := d.step(ctx, c, g); done || advanced || e == nil {
-		t.Fatal("stale worker authorized or accelerated")
+	if done, e := d.step(ctx, c, g); done || e == nil {
+		t.Fatal("stale worker authorized")
 	}
 	base.store = successor
 	next, e := newScopedWorkspaceDriverWithSource(base, source)
@@ -298,7 +295,7 @@ func TestScopedWorkspaceDriverLostTokenAndSuccessorCleanup(t *testing.T) {
 	defer next.Close()
 	var lostDelete bool
 	for i := 0; i < 50; i++ {
-		done, _, e := next.step(ctx, c2, g2)
+		done, e := next.step(ctx, c2, g2)
 		if done || result.finishes != 0 {
 			t.Fatal("terminal before exact storage reclaim")
 		}
@@ -324,7 +321,7 @@ func TestScopedWorkspaceDriverLostTokenAndSuccessorCleanup(t *testing.T) {
 	claims.obj = nil
 	*pv = nil
 	for i := 0; i < 20; i++ {
-		done, _, e := next.step(ctx, c2, g2)
+		done, e := next.step(ctx, c2, g2)
 		if e != nil {
 			t.Fatal("terminal cleanup", i, e)
 		}
@@ -398,7 +395,7 @@ func TestScopedWorkspaceDriverNormalPhaseRotationAndCancel(t *testing.T) {
 	advance := func(label string, until func() bool, expectedError func(error) bool) {
 		t.Helper()
 		for i := 0; i < 35; i++ {
-			done, _, e := d.step(ctx, c, g)
+			done, e := d.step(ctx, c, g)
 			if done {
 				t.Fatalf("%s finalized early", label)
 			}
@@ -454,7 +451,7 @@ func TestScopedWorkspaceDriverNormalPhaseRotationAndCancel(t *testing.T) {
 	}
 	// Recovery uses same cached launch grant and original Secret UID;
 	// it cannot acquire a second token or credential.
-	if done, _, e := d.step(ctx, c, g); done || e != nil {
+	if done, e := d.step(ctx, c, g); done || e != nil {
 		t.Fatal("agent read-only recovery", e)
 	}
 	if provisioner.calls != 1 || input.calls != 1 || secrets.creates != 2 || len(provider.issued) != 3 {
@@ -465,8 +462,8 @@ func TestScopedWorkspaceDriverNormalPhaseRotationAndCancel(t *testing.T) {
 	pods.pod.Status.ContainerStatuses = []core.ContainerStatus{terminated("opencode")}
 	// A native bridge still running (no positive receipt) cannot release.
 	advance("agent cleanup capability", func() bool { return len(provider.issued) == 4 }, nil)
-	if done, advanced, e := d.step(ctx, c, g); done || advanced || e != nil || pods.pod == nil {
-		t.Fatal("missing bridge receipt released Pod or accelerated polling", e)
+	if done, e := d.step(ctx, c, g); done || e != nil || pods.pod == nil {
+		t.Fatal("missing bridge receipt released Pod", e)
 	}
 	pods.pod.Status.InitContainerStatuses = []core.ContainerStatus{terminated("inference-bridge")}
 	advance("agent cleanup", func() bool { return pods.pod == nil }, nil)
@@ -495,7 +492,7 @@ func TestScopedWorkspaceDriverNormalPhaseRotationAndCancel(t *testing.T) {
 	claims.obj = nil
 	*pv = nil
 	for i := 0; i < 20; i++ {
-		done, _, e := d.step(ctx, c, g)
+		done, e := d.step(ctx, c, g)
 		must(e)
 		if done {
 			break
@@ -558,20 +555,12 @@ func TestScopedWorkspaceDriverExpiredClientRequiresRotation(t *testing.T) {
 	defer d.Close()
 	acquire := func() {
 		for i := 0; i < 20; i++ {
-			ready, advanced, e := d.reconcileGrant(ctx, r, plan, bound, kube.WorkspaceTransferActor, kube.WorkspaceLaunchCapability)
+			ready, e := d.reconcileGrant(ctx, r, plan, bound, kube.WorkspaceTransferActor, kube.WorkspaceLaunchCapability)
 			if e != nil {
 				t.Fatal(e)
 			}
 			if ready {
-				if advanced {
-					t.Fatal("cached client falsely reported a new grant step")
-				}
 				return
-			}
-			// Each successful plan-only response or fresh token is a
-			// durable acquisition step, never an authorization shortcut.
-			if !advanced && i == 0 && len(provider.issued) == 0 {
-				t.Fatal("initial committed grant object did not report progress")
 			}
 		}
 		t.Fatal("no scoped client")
@@ -579,7 +568,7 @@ func TestScopedWorkspaceDriverExpiredClientRequiresRotation(t *testing.T) {
 	acquire()
 	before := d.cached
 	before.expiry = time.Now().Add(-time.Second)
-	ready, _, e := d.reconcileGrant(ctx, r, plan, bound, kube.WorkspaceTransferActor, kube.WorkspaceLaunchCapability)
+	ready, e := d.reconcileGrant(ctx, r, plan, bound, kube.WorkspaceTransferActor, kube.WorkspaceLaunchCapability)
 	if ready || e != nil || !before.client.(*scopedAPIClientFixture).closed || d.cached != nil {
 		t.Fatal("expired credential reused", e)
 	}
@@ -589,27 +578,16 @@ func TestScopedWorkspaceDriverExpiredClientRequiresRotation(t *testing.T) {
 	}
 	// Explicit cleanup of the newly acquired generation; no workload
 	// was ever launched in this fixture.
-	retired := false
 	for i := 0; i < 10; i++ {
-		ready, advanced, e := d.reconcileGrant(ctx, r, plan, bound, "", "")
+		ready, e := d.reconcileGrant(ctx, r, plan, bound, "", "")
 		if e != nil {
 			t.Fatal(e)
 		}
 		if ready {
-			if d.cached != nil || !retired || advanced {
-				t.Fatal("retirement progress or local client state incorrect")
+			if d.cached != nil {
+				t.Fatal("local client retained")
 			}
 			return
-		}
-		if advanced {
-			if retired {
-				t.Fatal("pending retirement reported extra completed steps")
-			}
-			active, e := source.Active(ctx, r)
-			if e != nil || len(active) != 0 {
-				t.Fatal("advanced without positive complete retirement", e)
-			}
-			retired = true
 		}
 	}
 	t.Fatal("retirement incomplete")

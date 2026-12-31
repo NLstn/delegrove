@@ -144,17 +144,15 @@ func matchesActiveCapability(g workspace.ActiveCapability, c *cachedWorkspaceCap
 
 // reconcileGrant returns ready only with an exact current journal pointer
 // and a usable locally held transient client (or no required capability).
-// The second result is a scheduling hint only: positively observed object
-// creation/recovery, a received token, or confirmed complete retirement.
 // Acquires and retirements each consume a step, never a provider mutation
 // in the same step. A lost token is explicitly retired before rotation.
-func (d *scopedWorkspaceDriver) reconcileGrant(ctx context.Context, r workspace.Ref, p kube.WorkspacePlan, b kube.BoundWorkspace, actor, mode string) (bool, bool, error) {
+func (d *scopedWorkspaceDriver) reconcileGrant(ctx context.Context, r workspace.Ref, p kube.WorkspacePlan, b kube.BoundWorkspace, actor, mode string) (bool, error) {
 	active, e := d.source.Active(ctx, r)
 	if e != nil {
-		return false, false, e
+		return false, e
 	}
 	if active == nil || len(active) > 3 {
-		return false, false, workspace.ErrUncertain
+		return false, workspace.ErrUncertain
 	}
 	seen := map[string]bool{}
 	var wanted *workspace.ActiveCapability
@@ -163,7 +161,7 @@ func (d *scopedWorkspaceDriver) reconcileGrant(ctx context.Context, r workspace.
 		validActor := g.Actor == kube.WorkspaceTransferActor || g.Actor == kube.WorkspaceAgentActor || g.Actor == kube.WorkspaceReclaimActor
 		validMode := g.Mode == kube.WorkspaceCleanupCapability || g.Mode == kube.WorkspaceLaunchCapability && g.Actor != kube.WorkspaceReclaimActor
 		if !validActor || !validMode || !workspaceCapabilityDigest(g.Digest) || seen[g.Actor] || g.HolderID == uuid.Nil || g.Fence < 1 || g.Fence > r.Fence || g.Fence == r.Fence && g.HolderID != r.HolderID || g.Generation < 1 || g.Generation > 1024 {
-			return false, false, workspace.ErrUncertain
+			return false, workspace.ErrUncertain
 		}
 		seen[g.Actor] = true
 		if g.Actor == actor && g.Mode == mode && g.HolderID == r.HolderID && g.Fence == r.Fence {
@@ -181,31 +179,31 @@ func (d *scopedWorkspaceDriver) reconcileGrant(ctx context.Context, r workspace.
 		if wanted != nil && g.Digest == wanted.Digest {
 			continue
 		}
-		retired, e := d.source.Retire(ctx, r, g.Actor, g.Digest)
-		return false, retired && e == nil, e
+		_, e = d.source.Retire(ctx, r, g.Actor, g.Digest)
+		return false, e
 	}
 	if actor == "" {
 		d.Close()
-		return true, false, nil
+		return true, nil
 	}
 	if wanted != nil && matchesActiveCapability(*wanted, d.cached, r) && d.cached.expiry.After(time.Now().Add(scopedWorkspaceTokenMargin)) && d.cached.plan.Workspace == p && d.cached.plan.Bound == b {
-		return true, false, nil
+		return true, nil
 	}
 	d.Close()
 	acquired, e := d.source.Acquire(ctx, r, p, b, actor, mode)
 	if e != nil {
-		return false, false, e
+		return false, e
 	}
 	if acquired.retire != "" {
 		if acquired.client != nil {
 			acquired.client.Close()
-			return false, false, workspace.ErrUncertain
+			return false, workspace.ErrUncertain
 		}
 		if wanted == nil || acquired.retire != wanted.Digest {
-			return false, false, workspace.ErrUncertain
+			return false, workspace.ErrUncertain
 		}
-		retired, e := d.source.Retire(ctx, r, actor, acquired.retire)
-		return false, retired && e == nil, e
+		_, e = d.source.Retire(ctx, r, actor, acquired.retire)
+		return false, e
 	}
 	plan := acquired.plan
 	digest, e := plan.Digest()
@@ -213,44 +211,41 @@ func (d *scopedWorkspaceDriver) reconcileGrant(ctx context.Context, r workspace.
 		if acquired.client != nil {
 			acquired.client.Close()
 		}
-		return false, false, workspace.ErrUncertain
+		return false, workspace.ErrUncertain
 	}
-	// A successful plan-only AcquireStep has durably observed one exact
-	// capability object. The next step still re-reads current journal,
-	// access and installation; advanced is only a bounded scheduling hint.
 	if acquired.client == nil {
 		if !acquired.expiry.IsZero() {
-			return false, false, workspace.ErrUncertain
+			return false, workspace.ErrUncertain
 		}
-		return false, true, nil
+		return false, nil
 	}
 	if !acquired.expiry.After(time.Now().Add(scopedWorkspaceTokenMargin)) {
 		acquired.client.Close()
-		return false, false, workspace.ErrUncertain
+		return false, workspace.ErrUncertain
 	}
 	d.cached = &cachedWorkspaceCapability{ref: r, plan: plan, digest: digest, client: acquired.client, expiry: acquired.expiry}
-	return false, true, nil
+	return false, nil
 }
 
-func (d *scopedWorkspaceDriver) step(ctx context.Context, c *Claim, g *Guard) (bool, bool, error) {
+func (d *scopedWorkspaceDriver) step(ctx context.Context, c *Claim, g *Guard) (bool, error) {
 	if d == nil || d.base.store == nil || d.source == nil {
-		return false, false, workspace.ErrUncertain
+		return false, workspace.ErrUncertain
 	}
 	s := d.base.store
 	if done, e := s.workspaceFinished(ctx, c, g); done || e != nil {
 		d.Close()
-		return done, false, e
+		return done, e
 	}
 	if _, e := s.heartbeatWorkspace(ctx, c, g); e != nil {
 		d.Close()
-		return false, false, e
+		return false, e
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.ttl-5*time.Second)
 	defer cancel()
 	w, rows, p, e := s.workspaceRecord(ctx, c, g)
 	if e != nil {
 		d.Close()
-		return false, false, e
+		return false, e
 	}
 	ref := workspaceRef(c)
 	if d.cached != nil && d.cached.ref != ref {
@@ -258,66 +253,63 @@ func (d *scopedWorkspaceDriver) step(ctx context.Context, c *Claim, g *Guard) (b
 	}
 	next, e := chooseWorkspaceStep(w, rows, ref)
 	if e != nil {
-		return false, false, e
+		return false, e
 	}
 	if aborted, e := d.base.checkLaunchStep(ctx, c, g, w, next); aborted || e != nil {
 		d.Close()
-		return false, false, e
+		return false, e
 	}
 	if next.action == workspaceProvision || next.action == workspaceAbort {
 		d.Close()
-		done, e := d.base.perform(ctx, c, g, next)
-		return done, false, e
+		return d.base.perform(ctx, c, g, next)
 	}
 	actor, mode, e := desiredWorkspaceCapability(w, next)
 	if e != nil {
-		return false, false, e
+		return false, e
 	}
 	if w.BoundAt == nil {
 		// No capability can exist before a bound workspace. Only a
 		// cancelled never-created allocation may reach completion.
 		if actor != "" || next.action != workspaceComplete || w.ClaimCreateRequestedAt != nil {
-			return false, false, workspace.ErrUncertain
+			return false, workspace.ErrUncertain
 		}
 		d.Close()
-		done, e := s.completeWorkspace(ctx, c, g, d.base.result, kube.WorkspaceReclaimAPI{})
-		return done, false, e
+		return s.completeWorkspace(ctx, c, g, d.base.result, kube.WorkspaceReclaimAPI{})
 	}
 	b, e := boundRecord(w, p)
 	if e != nil {
-		return false, false, e
+		return false, e
 	}
-	ready, advanced, e := d.reconcileGrant(ctx, ref, p, b, actor, mode)
+	ready, e := d.reconcileGrant(ctx, ref, p, b, actor, mode)
 	if e != nil || !ready {
-		return false, advanced && e == nil, e
+		return false, e
 	}
 	if e = s.workspaceGuard(ctx, c, g); e != nil {
 		d.Close()
-		return false, false, e
+		return false, e
 	}
 	if next.action == workspaceComplete {
 		if w.AbortedAt == nil && w.ArtifactID == nil && w.SuspendVerifiedAt == nil {
-			return false, false, s.observeWorkspaceCandidate(ctx, c, g, d.base.result, w, rows)
+			return false, s.observeWorkspaceCandidate(ctx, c, g, d.base.result, w, rows)
 		}
 		if actor == kube.WorkspaceReclaimActor {
 			reclaimer, e := d.cached.client.Reclaimer(d.cached.plan)
 			if e != nil {
-				return false, false, e
+				return false, e
 			}
 			_, e = s.reclaimWorkspace(ctx, c, g, reclaimer)
-			return false, false, e
+			return false, e
 		}
 		// All active grants are gone. The result controller independently
 		// verifies exact revocation, provider stop and reclaim receipts.
-		done, e := s.completeWorkspace(ctx, c, g, d.base.result, kube.WorkspaceReclaimAPI{})
-		return done, false, e
+		return s.completeWorkspace(ctx, c, g, d.base.result, kube.WorkspaceReclaimAPI{})
 	}
 	if d.cached == nil {
-		return false, false, workspace.ErrUncertain
+		return false, workspace.ErrUncertain
 	}
 	pods, secrets, e := d.cached.client.Phase(d.cached.plan)
 	if e != nil {
-		return false, false, e
+		return false, e
 	}
 	base := d.base // inject only the currently scoped actor clients
 	switch next.phase {
@@ -328,8 +320,7 @@ func (d *scopedWorkspaceDriver) step(ctx context.Context, c *Claim, g *Guard) (b
 	case workspace.Collector:
 		base.collector.Pods, base.collector.Secrets, base.collector.Storage = pods, secrets, base.storage
 	default:
-		return false, false, workspace.ErrUncertain
+		return false, workspace.ErrUncertain
 	}
-	done, e := base.perform(ctx, c, g, next)
-	return done, false, e
+	return base.perform(ctx, c, g, next)
 }
