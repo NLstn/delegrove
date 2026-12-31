@@ -1,0 +1,7 @@
+id = "delegrove"
+name = "Delegrove"
+version = "0.0.1"
+contract = "1.22"
+entry = "init.ts"
+description = "Open your Delegrove sessions in your system browser"
+capabilities = []

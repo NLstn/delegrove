@@ -12,13 +12,13 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 let phase = "input", raw="", navigationError="";
 for await (const chunk of process.stdin) {raw+=chunk;if(raw.length>16000) throw Error("fixture input limit");}
 const cfg=JSON.parse(raw);raw="";
-if(!isAbsolute(cfg.chrome)||!Number.isInteger(cfg.port)||cfg.port<1024||cfg.port>65535||!(/^[A-Za-z0-9+/]{43}=$/).test(cfg.pin)||!uuid.test(cfg.team)||!uuid.test(cfg.session)||typeof cfg.cookie!=="string"||cfg.cookie.length<1||cfg.cookie.length>4096||!Array.isArray(cfg.expected)||cfg.expected.length<1||cfg.expected.length>4||!cfg.expected.every(x=>typeof x==="string"&&x.length>0&&x.length<200)||!['retained','live-revocation'].includes(cfg.mode))throw Error("invalid synthetic browser fixture");
+if(!isAbsolute(cfg.chrome)||!Number.isInteger(cfg.port)||cfg.port<1024||cfg.port>65535||!(/^[A-Za-z0-9+/]{43}=$/).test(cfg.pin)||!uuid.test(cfg.team)||!uuid.test(cfg.session)||typeof cfg.cookie!=="string"||cfg.cookie.length<1||cfg.cookie.length>4096||!Array.isArray(cfg.expected)||cfg.expected.length<1||cfg.expected.length>4||!cfg.expected.every(x=>typeof x==="string"&&x.length>0&&x.length<200)||!['retained','live-revocation','linked-retained','foreign-link'].includes(cfg.mode))throw Error("invalid synthetic browser fixture");
 const dir=await mkdtemp(join(tmpdir(),"delegrove-browser-fixture-"));
 const browser=spawn(cfg.chrome,["--no-sandbox","--disable-gpu","--disable-dev-shm-usage","--disable-background-networking","--disable-extensions","--no-proxy-server","--proxy-server=direct://","--proxy-bypass-list=delegrove.example.test;127.0.0.1;localhost","--remote-debugging-pipe",`--user-data-dir=${dir}`,`--host-resolver-rules=MAP delegrove.example.test 127.0.0.1:${cfg.port}, MAP * ~NOTFOUND`,`--ignore-certificate-errors-spki-list=${cfg.pin}`,"about:blank"],{stdio:["ignore","ignore","ignore","pipe","pipe"],env:{PATH:process.env.PATH??"/usr/bin:/bin",HOME:dir,TMPDIR:dir,LANG:"C.UTF-8",NO_PROXY:"delegrove.example.test,localhost,127.0.0.1"}});
 let sequence=0, pending=new Map(),buffer="",closed=false;
 // Only bounded status codes for known synthetic routes; never log URLs,
 // headers, bodies, request IDs, or rendered private text.
-const network={availability:[],replay:[],controls:[],sessions:[],failed:0,aborted:0};
+const network={availability:[],replay:[],controls:[],sessions:[],linked:[],failed:0,aborted:0};
 const tracked=new Map();
 function routeKind(raw){
  try{const u=new URL(raw);if(u.origin!==origin)return;
@@ -26,6 +26,7 @@ function routeKind(raw){
  if(/^\/interactive\/sessions\/[0-9a-f-]{36}\/executions\/[0-9a-f-]{36}\/replay$/.test(u.pathname))return "replay";
  if(/^\/interactive\/sessions\/[0-9a-f-]{36}\/executions\/[0-9a-f-]{36}\/(permissions|finish|stream)$/.test(u.pathname))return "controls";
  if(u.pathname==="/odata/Sessions")return "sessions";
+ if(/^\/odata\/Sessions\([0-9a-f-]{36}\)$/.test(u.pathname))return "linked";
  }catch{}
 }
 function observe(message){
@@ -51,12 +52,12 @@ function sessionButton(id,click){const b=Array.from(document.querySelectorAll('b
 // Session list selection is a React update; the previously selected
 // session panel can still be present immediately after a click. Require both
 // selected list item and actual bound conversation panel before interacting.
-function sessionSelected(id){return document.querySelector('button.selected[data-session-id]')?.dataset.sessionId===id;}
-function conversationButton(name,click,id){if(document.querySelector('button.selected[data-session-id]')?.dataset.sessionId!==id)return false;const panel=Array.from(document.querySelectorAll('section[aria-label="Interactive session"]')).find(el=>el.dataset.interactiveSessionId===id);const b=Array.from(panel?.querySelectorAll('button')??[]).find(el=>el.textContent.trim()===name&&!el.disabled);if(click&&b)b.click();return !!b;}
+function sessionSelected(id){return document.querySelector('[data-detail-session-id]')?.dataset.detailSessionId===id && (location.hash==='#session='+id||document.querySelector('button.selected[data-session-id]')?.dataset.sessionId===id);}
+function conversationButton(name,click,id){if(document.querySelector('[data-detail-session-id]')?.dataset.detailSessionId!==id)return false;const panel=Array.from(document.querySelectorAll('section[aria-label="Interactive session"]')).find(el=>el.dataset.interactiveSessionId===id);const b=Array.from(panel?.querySelectorAll('button')??[]).find(el=>el.textContent.trim()===name&&!el.disabled);if(click&&b)b.click();return !!b;}
 // Use a real pointer press/release on the currently hit-tested button,
 // not HTMLElement.click() on a node that can be replaced during React work.
 function conversationPoint(name,id){
- if(document.querySelector('button.selected[data-session-id]')?.dataset.sessionId!==id)return;
+ if(document.querySelector('[data-detail-session-id]')?.dataset.detailSessionId!==id)return;
  const panel=Array.from(document.querySelectorAll('section[aria-label="Interactive session"]')).find(el=>el.dataset.interactiveSessionId===id);
  const b=Array.from(panel?.querySelectorAll('button')??[]).find(el=>el.textContent.trim()===name&&!el.disabled);
  if(!b)return;
@@ -71,15 +72,15 @@ async function pointerConversation(name,id){
  await cdp("Input.dispatchMouseEvent",{type:"mousePressed",x:p.x,y:p.y,button:"left",buttons:1,clickCount:1},sessionId);
  await cdp("Input.dispatchMouseEvent",{type:"mouseReleased",x:p.x,y:p.y,button:"left",buttons:0,clickCount:1},sessionId);
 }
-function transcriptReady(expected,id){if(document.querySelector('button.selected[data-session-id]')?.dataset.sessionId!==id)return false;const panel=Array.from(document.querySelectorAll('section[aria-label="Interactive session"]')).find(el=>el.dataset.interactiveSessionId===id);return expected.every(text=>Array.from(panel?.querySelectorAll('article pre')??[]).some(el=>el.textContent===text));}
-function revokedOutputCleared(id){if(document.querySelector('button.selected[data-session-id]')?.dataset.sessionId!==id)return false;const panel=Array.from(document.querySelectorAll('section[aria-label="Interactive session"]')).find(el=>el.dataset.interactiveSessionId===id);return panel?.textContent.includes('Private output was cleared')&&!panel.querySelector('article pre');}
-function transcriptClosed(id){if(document.querySelector('button.selected[data-session-id]')?.dataset.sessionId!==id)return false;const panel=Array.from(document.querySelectorAll('section[aria-label="Interactive session"]')).find(el=>el.dataset.interactiveSessionId===id);return Array.from(panel?.querySelectorAll('button')??[]).some(b=>b.textContent.trim()==='Open conversation'&&!b.disabled)&&!panel?.querySelector('article pre');}
+function transcriptReady(expected,id){if(document.querySelector('[data-detail-session-id]')?.dataset.detailSessionId!==id)return false;const panel=Array.from(document.querySelectorAll('section[aria-label="Interactive session"]')).find(el=>el.dataset.interactiveSessionId===id);return expected.every(text=>Array.from(panel?.querySelectorAll('article pre')??[]).some(el=>el.textContent===text));}
+function revokedOutputCleared(id){if(document.querySelector('[data-detail-session-id]')?.dataset.detailSessionId!==id)return false;const panel=Array.from(document.querySelectorAll('section[aria-label="Interactive session"]')).find(el=>el.dataset.interactiveSessionId===id);return panel?.textContent.includes('Private output was cleared')&&!panel.querySelector('article pre');}
+function transcriptClosed(id){if(document.querySelector('[data-detail-session-id]')?.dataset.detailSessionId!==id)return false;const panel=Array.from(document.querySelectorAll('section[aria-label="Interactive session"]')).find(el=>el.dataset.interactiveSessionId===id);return Array.from(panel?.querySelectorAll('button')??[]).some(b=>b.textContent.trim()==='Open conversation'&&!b.disabled)&&!panel?.querySelector('article pre');}
 function browserState(expectedOrigin,expected,id){
  const panel=Array.from(document.querySelectorAll('section[aria-label="Interactive session"]')).find(el=>el.dataset.interactiveSessionId===id);
  const articles=Array.from(panel?.querySelectorAll('article pre')??[]);
  const buttons=Array.from(panel?.querySelectorAll('button')??[]);
  const hasButton=label=>buttons.some(b=>b.textContent.trim()===label);
- return {sameOrigin:location.origin===expectedOrigin,account:!!document.querySelector('.account-controls'),team:!!document.querySelector('.account-controls select'),signin:document.body?.textContent.includes('Sign in'),failed:document.body?.textContent.includes('Could not'),options:document.querySelector('.account-controls select')?.options.length??0,visible:document.visibilityState==="visible",selected:document.querySelector('button.selected[data-session-id]')?.dataset.sessionId===id,panel:!!panel,otherPanel:Array.from(document.querySelectorAll('section[aria-label="Interactive session"]')).some(el=>el.dataset.interactiveSessionId!==id),open:hasButton("Open conversation"),close:hasButton("Close conversation"),checking:hasButton("Checking…"),alert:!!panel?.querySelector('[role="alert"]'),responses:Math.min(articles.length,512),matches:expected.filter(text=>articles.some(el=>el.textContent===text)).length,historyNotice:panel?.textContent.includes("Earlier responses are no longer retained")??false};
+ return {sameOrigin:location.origin===expectedOrigin,account:!!document.querySelector('.account-controls'),team:!!document.querySelector('.account-controls select'),signin:document.body?.textContent.includes('Sign in'),failed:document.body?.textContent.includes('Could not'),options:document.querySelector('.account-controls select')?.options.length??0,visible:document.visibilityState==="visible",selected:document.querySelector('[data-detail-session-id]')?.dataset.detailSessionId===id,panel:!!panel,otherPanel:Array.from(document.querySelectorAll('section[aria-label="Interactive session"]')).some(el=>el.dataset.interactiveSessionId!==id),open:hasButton("Open conversation"),close:hasButton("Close conversation"),checking:hasButton("Checking…"),alert:!!panel?.querySelector('[role="alert"]'),responses:Math.min(articles.length,512),matches:expected.filter(text=>articles.some(el=>el.textContent===text)).length,historyNotice:panel?.textContent.includes("Earlier responses are no longer retained")??false};
 }
 try {
  phase="browser-start";
@@ -88,7 +89,8 @@ try {
  await cdp("Page.enable",{},sessionId);await cdp("Network.enable",{},sessionId);await cdp("Page.bringToFront",{},sessionId);
  const set=await cdp("Network.setCookie",{name:"__Host-delegrove-session",value:cfg.cookie,url:origin+"/",path:"/",secure:true,httpOnly:true,sameSite:"Lax"},sessionId);cfg.cookie="";
  if(!set.success)throw Error("synthetic cookie rejected");
- const navigation=await cdp("Page.navigate",{url:origin+"/"},sessionId);navigationError=navigation.errorText??"";if(navigationError){phase="navigation";throw Error("navigation failed");}
+ const linked=cfg.mode==="linked-retained"||cfg.mode==="foreign-link";
+ const navigation=await cdp("Page.navigate",{url:origin+"/"+(linked?"#session="+cfg.session:"")},sessionId);navigationError=navigation.errorText??"";if(navigationError){phase="navigation";throw Error("navigation failed");}
  // Obtain a global object after navigation. Page.navigate resolves before
  // loading completes, so reacquire it while waiting for the target origin.
  phase="OIDC account and team";
@@ -96,9 +98,19 @@ try {
  while(Date.now()<pageDeadline){try{const r=await cdp("Runtime.evaluate",{expression:"globalThis",returnByValue:false},sessionId);pageObjectId=r.result?.objectId;if(pageObjectId&&await call(accountTeamReady,origin,cfg.team))break;}catch{}pageObjectId=undefined;await sleep(100);}
  if(!pageObjectId)throw Error("browser element or state not reached");
  await call(selectTeam,cfg.team);
- await wait(sessionButton,"scoped session list",30000,cfg.session,false);
- if(!await call(sessionButton,cfg.session,true))throw Error("synthetic session disappeared");
+ if(cfg.mode==="foreign-link"){
+  await wait(()=>!!document.querySelector(".detail")?.textContent.includes("Linked session is unavailable"),"foreign linked session denied",30000);
+  if(await call(sessionSelected,cfg.session)||await call((expected)=>expected.some(s=>document.body.textContent.includes(s)),cfg.expected)||network.linked[0]!==404||network.availability.length||network.replay.length)throw Error("foreign linked session exposed private data or controls");
+ }else{
+ if(!linked){
+  await wait(sessionButton,"scoped session list",30000,cfg.session,false);
+  if(!await call(sessionButton,cfg.session,true))throw Error("synthetic session disappeared");
+ }
  await wait(sessionSelected,"exact scoped session selection",30000,cfg.session);
+ if(linked){
+  await wait(()=>document.querySelectorAll('button[data-session-id]').length===100,"full first session page",30000);
+  if(await call(sessionButton,cfg.session,false)||network.linked[0]!==200)throw Error("linked session must be loaded outside the first page by exact authorized read");
+ }
  await wait(conversationButton,"owner conversation availability",30000,"Open conversation",false,cfg.session);
  await pointerConversation("Open conversation",cfg.session);
  await wait(conversationButton,"owner conversation opened",10000,"Close conversation",false,cfg.session);
@@ -111,6 +123,7 @@ try {
  await wait(conversationButton,"close control",30000,"Close conversation",false,cfg.session);
  await pointerConversation("Close conversation",cfg.session);
  await wait(transcriptClosed,"closed transcript cleared",30000,cfg.session);
+ }
  console.log("PASS synthetic owner browser conversation");
 }catch{let state="";try{if(pageObjectId)state=JSON.stringify(await call(browserState,origin,cfg.expected,cfg.session));}catch{}console.error(`FAIL synthetic browser fixture: ${phase} ${navigationError} ${state} network=${JSON.stringify(network)}`);process.exitCode=1;}
 finally{try{await cdp("Browser.close");}catch{}if(!closed)browser.kill("SIGTERM");try{await Promise.race([once(browser,"exit"),sleep(1500)]);}catch{}if(!closed)browser.kill("SIGKILL");await rm(dir,{recursive:true,force:true,maxRetries:3,retryDelay:100});}

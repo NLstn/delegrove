@@ -5,6 +5,7 @@ import { EffectiveQuotaView } from "./quotas";
 import { useEffect, useState, type ReactNode } from "react";
 import { api, type BrowserSession, type TeamRole } from "./api";
 import { TeamAdmin } from "./team-admin";
+import { rememberSessionLink, takeSessionLink } from "./session-link";
 
 const authMessages = new Map([
   [
@@ -45,10 +46,16 @@ export function SignInGate({
 
   useEffect(() => {
     const url = new URL(location.href);
+    let changed = false;
+    try {
+      const pending = takeSessionLink(sessionStorage, Date.now());
+      if (!url.hash && pending) { url.hash = pending; changed = true; }
+    } catch { /* Sign-in still works without browser storage. */ }
     if (url.searchParams.has("auth")) {
       url.searchParams.delete("auth");
-      history.replaceState(history.state, "", url);
+      changed = true;
     }
+    if (changed) history.replaceState(history.state, "", url);
 
     let active = true;
     let latest = 0;
@@ -174,7 +181,10 @@ export function SignInGate({
               <form
                 action="/auth/login"
                 method="post"
-                onSubmit={() => setSubmitting("login")}
+                onSubmit={() => {
+                  try { rememberSessionLink(sessionStorage, location.hash, Date.now()); } catch {}
+                  setSubmitting("login");
+                }}
               >
                 <button className="outline" disabled={!!submitting}>
                   {user.access.refreshGroups
@@ -186,7 +196,10 @@ export function SignInGate({
             <form
               action="/auth/logout"
               method="post"
-              onSubmit={() => setSubmitting("logout")}
+              onSubmit={() => {
+                try { rememberSessionLink(sessionStorage, "", Date.now()); } catch {}
+                setSubmitting("logout");
+              }}
             >
               <button className="outline" disabled={!!submitting}>
                 {submitting === "logout" ? "Signing out…" : "Sign out"}
@@ -299,7 +312,10 @@ export function SignInGate({
             <form
               action="/auth/login"
               method="post"
-              onSubmit={() => setSubmitting("login")}
+              onSubmit={() => {
+                  try { rememberSessionLink(sessionStorage, location.hash, Date.now()); } catch {}
+                  setSubmitting("login");
+                }}
             >
               <button className="primary" disabled={!!submitting}>
                 {submitting === "login"

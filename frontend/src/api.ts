@@ -151,6 +151,8 @@ export const api = {
       team,
     );
   },
+  session: (id: string, team?: string, signal?: AbortSignal) =>
+    request<Session>(`/odata/Sessions(${id})`, { signal, redirect: "error", credentials: "same-origin" }, team),
   events: (id: string, team?: string) =>
     request<Collection<SessionEvent>>(
       `/odata/Sessions(${id})/Events?` +

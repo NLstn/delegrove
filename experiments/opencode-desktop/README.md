@@ -1,0 +1,122 @@
+# OpenCode Desktop integration qualification (#143)
+
+This is a disposable compatibility experiment, not an installed Delegrove
+plugin, release artifact or authentication implementation. It does not
+connect to a real user, repository, model or OpenCode server.
+
+## Run the probe
+
+Use the Linux amd64 executable from OpenCode Desktop 2.7.0 (desktop
+GUI contract 1.22). Extract the official
+[release package](https://github.com/anomalyco/opencode/releases/tag/v2.7.0)
+to a private test directory, without installing it into the system.
+Package SHA-256:
+`91dabb70d54d4887b5c7f693d7dcdf5ecae32eb41dcb1ee5bc9e5fbbcd4bfc77`.
+The probe verifies the extracted executable's SHA-256. It requires Python
+3.11+ and a working graphics adapter; use a local software Vulkan ICD on
+a headless Linux machine if necessary.
+
+```sh
+python3 experiments/opencode-desktop/probe.py \
+  --desktop /absolute/path/to/extracted/usr/bin/opencode \
+  --vulkan-icd /absolute/path/to/test-lavapipe-icd.json
+```
+
+The optional ICD is provided by the operator. On machines with an existing
+working Vulkan adapter omit that argument. This probe uses a temporary
+HOME and XDG directories, no inherited credentials or real user profile,
+and a short-lived HTTP server bound only to 127.0.0.1. The developer-only
+`--plugin-dir` option is for these disposable probes; it is not the
+normal installed-plugin approval path or a privilege-separation test.
+
+## Actual result
+
+On December 31, 2026, the real pinned Desktop executable was run on Linux
+using Mesa's software Vulkan adapter. The manifest, panel and command
+registered, and the native element tree included the title bar control.
+The independent loopback server emitted two SSE frames two seconds apart,
+then held the connection open for another two seconds. The native
+`Http.FetchAsync` Promise delivered both frames only once the server
+closed the response. Two reproducible runs observed 4.006–4.008 seconds from
+the first frame to receipt, and 0.003–0.005 seconds from close to receipt.
+These are transport observations, not a Delegrove performance benchmark.
+
+See the pinned
+[Desktop API reference](https://github.com/anomalyco/opencode/blob/v2.7.0/packages/desktop/crates/opencode-plugin-spec/docs/api.md)
+and [GUI plugin guide](https://opencode.ai/docs/build/plugins/gui/).
+The HTTP service returns a completed response rather than an incremental
+SSE interface; WebSocket is a separate host capability.
+
+## Integration decision
+
+1. First use a user-initiated browser launcher for the existing Delegrove
+   dashboard and authorized conversation. Conventional OIDC login stays
+   in the system browser; do not copy browser cookies or embed a provider's
+   login form. A specific session deep link must resolve only after the
+   browser authorizes the user and team, and must not auto-select a foreign
+   session or place credentials or prompts in the URL.
+2. A native panel can request bounded replay pages starting at the last
+   sequence, with the same current owner/scope checks and explicit gap
+   handling. Pause polling when hidden, bound concurrency, back off on
+   failure, and clear all private state on expiry, logout or revocation.
+   Do not treat the buffered HTTP request as a live SSE consumer. A new
+   WebSocket endpoint should be considered only if the product needs
+   lower latency than bounded replay.
+3. Before native API access, design and qualify an explicit desktop
+   public-client flow through the organization's OIDC setup (e.g. PKCE
+   and a safe system-browser redirect, or a supported device flow).
+   Do not transfer a browser session cookie, raw runner credential, OAuth
+   client secret, or provider PAT into the plugin. Native credentials
+   must be narrowly scoped, short-lived, and checked for current
+   authorization and revocation. Test two distinct synthetic owners and
+   replay/clear-on-revocation before enabling the native view.
+4. Submissions, follow-ups, approvals, cancellation and resume must call
+   the same existing Delegrove control-plane owner APIs. Do not mount
+   a runner's server as an OpenCode Desktop server or expose its private
+   API directly. Package the plugin independently from the pinned runner
+   CLI and do not claim token-level chat support absent an explicit
+   end-to-end implementation.
+
+The experiment proves the GUI extension mechanism and transport behavior,
+not actual desktop sign-in, user chat, packaging/normal trust approval, or
+an embedded browser. Those remain the product acceptance gates.
+
+## Incremental WebSocket and redirect qualification
+
+The same pinned Desktop executable also supports real incremental WebSocket
+messages. Run the independent, dummy-marker-only loopback probes:
+
+```sh
+python3 experiments/opencode-desktop/redirect_probe.py --desktop /path/to/opencode --vulkan-icd /path/to/lvp.json
+python3 experiments/opencode-desktop/websocket_probe.py --desktop /path/to/opencode --vulkan-icd /path/to/lvp.json
+```
+
+Two actual headless runs observed:
+
+| Test | Result |
+| --- | --- |
+| HTTP GET 302: same origin, another port, or another loopback hostname | Followed, final 204; dummy Authorization header absent at target |
+| HTTP POST 307/308: another port | Failed with status 0; target not contacted |
+| WebSocket frames sent two seconds apart | Each received before the next frame/close; observed receipt lag 0.498/0.618 s and 0.358/0.283 s |
+| WebSocket upgrade 302 to another port | Error event, no destination contact, no forwarded dummy header |
+
+Two additional native runs also used a temporary, untrusted self-signed certificate
+with an exact loopback IP SAN. Desktop rejected the WSS handshake before
+any application request or dummy Authorization header reached the TLS server.
+The same runs retained incremental WebSocket delivery (0.420/0.677 s and
+0.323/0.035 s witnessed receipt lag) and rejected the upgrade redirect.
+The probe requires OpenSSL to make that disposable certificate; it does not
+change any trust store.
+
+These are pinned-host, synthetic loopback observations, not a production TLS
+or platform-wide guarantee. HTTP FetchAsync does not expose a documented
+redirect policy or final response URL, so do not treat a buffered HTTP
+response as origin-attested solely because it returned 200. Native WebSocket
+is the preferred eventual incremental read-only transport: requalify each
+host version and test TLS/reverse-proxy behavior before any real credentials
+or enterprise deployment. The existing browser SSE endpoint remains
+unchanged. No real user credentials, account state, provider or private
+repository were involved.
+
+The native client must use the authorized Delegrove API; never proxy the
+OpenCode runner or expose its server token.
