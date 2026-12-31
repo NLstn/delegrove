@@ -32,11 +32,30 @@ developer testing can open the package directory with Desktop's documented
 or signed plugin installation; ordinary package trust and permissions still
 apply.
 
+For the pinned Linux Desktop host, build a deterministic GUI-only archive:
+
+```sh
+python3 plugins/opencode-desktop/package.py --output /path/to/empty/output
+```
+
+The archive contains only `delegrove/plugin.toml` and the three runtime
+TypeScript files. In a disposable Linux profile, extract that folder under
+`$XDG_DATA_HOME/rune-opencode/plugins` (the default data base on Linux is
+`~/.local/share`). Do not overwrite an existing plugin without checking
+its version and provenance. On launch, the host displays the plugin and its
+single network capability; select Enable only after reviewing the source.
+Not now leaves it inactive. No `--plugin-dir` flag, trust override, package
+publish, login credentials, or installation script are required to test that
+path. This is a local development archive, not a released package; ordinary
+installation on macOS and Windows remains unqualified.
+
 ```sh
 node --test plugins/opencode-desktop/*.test.mjs
 python3 plugins/opencode-desktop/smoke.py \
   --desktop /path/to/pinned/opencode --vulkan-icd /path/to/lavapipe.json
 python3 experiments/opencode-desktop/panel_probe.py \
+  --desktop /path/to/pinned/opencode --vulkan-icd /path/to/lavapipe.json
+python3 experiments/opencode-desktop/installed_probe.py \
   --desktop /path/to/pinned/opencode --vulkan-icd /path/to/lavapipe.json
 ```
 
@@ -47,5 +66,13 @@ authorized synthetic reply, explicit disconnect, changed scope, revocation,
 retention gap and rejection of an untrusted certificate. It never uses real
 credentials or modifies a trust store. The real browser approval UI and exact native executable have also passed
 a combined same-origin TLS gateway fixture with disposable PostgreSQL,
-two fixture OIDC logins, signed replay and cleanup. An installed Helm
-deployment, packaging and production ingress are not yet qualified.
+two fixture OIDC logins, signed replay and cleanup. The disposable Helm
+deployment separately passed the same native wire protocol with a Go
+WebSocket client, including signed replay, foreign-owner denial, shared
+browser stream capacity and revocation cleanup. Production ingress and a
+native Desktop application connected to a deployed cluster remain
+unqualified. The installed package probe verifies ordinary Linux host
+discovery, actual consent and
+synthetic WSS rendering without developer trust bypass. The headless scene
+does not persist the app trust/store database; durable settings across a real
+GUI restart and ordinary OS-browser launch remain unqualified.

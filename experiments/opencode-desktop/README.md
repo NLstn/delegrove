@@ -1,8 +1,9 @@
 # OpenCode Desktop integration qualification (#143)
 
-This is a disposable compatibility experiment, not an installed Delegrove
-plugin, release artifact or authentication implementation. It does not
-connect to a real user, repository, model or OpenCode server.
+These disposable compatibility and owner-pairing experiments qualify the
+experimental Delegrove plugin; they are not a production deployment or
+release artifact. They do not connect to a real user, repository, model or
+OpenCode server.
 
 ## Run the probe
 
@@ -79,8 +80,8 @@ SSE interface; WebSocket is a separate host capability.
 
 The initial probe proves the GUI extension mechanism and transport behavior.
 The later native panel and same-origin browser qualification below exercise
-synthetic owner chat; ordinary package trust approval and installed ingress
-remain product acceptance gates.
+synthetic owner chat; ordinary desktop packaging and installed ingress remain separate product
+acceptance gates; see the Linux ordinary-consent probe below.
 
 ## Incremental WebSocket and redirect qualification
 
@@ -156,3 +157,20 @@ The actual native source and TLS gateway are unmodified; a test-only first
 frame witness provides the synthetic challenge to the browser driver in
 memory. Foreign review is denied; owner review and comparison entry permit
 the actual native reply, and exit retires the pairing and returns capacity.
+
+## Ordinary local package discovery and consent
+
+`installed_probe.py` builds the same byte-identical GUI-only zip twice,
+checks the four runtime members against the reviewed sources, and extracts
+it only inside a fresh Linux XDG profile's `data/rune-opencode/plugins`
+directory. It runs the pinned native executable **without** `--plugin-dir`
+and confirms the actual host's installed-plugin consent screen lists only
+the network capability. Not now leaves the plugin inactive; explicit Enable
+allows the native panel, and its explicit Connect sends precisely one pairing
+frame over the synthetic TLS connection and displays a completed reply.
+The fixture then starts a new headless process and explicitly approves again:
+no private session id, comparison code, replay content, or automatic reconnect
+is restored. The pinned headless scene does not persist the app store or
+trust database; durable settings in an ordinary real-window restart and
+macOS/Windows installation are not claimed. No real profile, credential,
+server, marketplace or registry was used.
