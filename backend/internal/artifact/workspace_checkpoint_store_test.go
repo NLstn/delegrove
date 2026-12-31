@@ -71,6 +71,32 @@ func TestWorkspaceCheckpointCandidatePersistence(t *testing.T) {
 	if e != nil || retry.KeyID != first.KeyID || retry.CreatedMillis != first.CreatedMillis || retry.ExpiresMillis != first.ExpiresMillis || !bytes.Equal(retry.Ciphertext, first.Ciphertext) {
 		t.Fatal("retry renewed or replaced", e)
 	}
+	// Reopen with the new active root while both generations are
+	// retained, then create an independent checkpoint under the new key.
+	nextSource, nextStopped, nextExpectation, _, nextCanaries := workspaceCheckpointFixture(t)
+	next, e := rotated.PersistWorkspaceCheckpointCandidate(ctx, db, nextSource, nextStopped, nextExpectation, now, now.Add(time.Hour), DefaultLimits(), nextCanaries)
+	if e != nil || next.KeyID != "rotated" {
+		t.Fatal("fresh checkpoint did not use active key", e)
+	}
+	retired, e := NewWorkspaceCheckpointCipher(ResultKeyring{Active: "rotated", Keys: map[string][]byte{"rotated": root.Keys["rotated"]}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if got, e := retired.OpenStoredWorkspaceCheckpointCandidate(ctx, db, source, x, now, DefaultLimits(), canaries); e == nil || len(got) != 0 {
+		clear(got)
+		t.Fatal("historical persisted workspace opened without old key")
+	}
+	got, e := retired.OpenStoredWorkspaceCheckpointCandidate(ctx, db, nextSource, nextExpectation, now, DefaultLimits(), nextCanaries)
+	if e != nil || len(got) == 0 {
+		t.Fatal("new persisted workspace lost on removal of old key", e)
+	}
+	clear(got)
+	if got, e := rotated.OpenStoredWorkspaceCheckpointCandidate(ctx, db, source, x, now, DefaultLimits(), canaries); e != nil || !bytes.Equal(got, opened) {
+		clear(got)
+		t.Fatal("historical workspace not recoverable with retained key", e)
+	} else {
+		clear(got)
+	}
 	wrong := x
 	wrong.Scope.CheckpointID = uuid.New()
 	if _, e = rotated.PersistWorkspaceCheckpointCandidate(ctx, db, source, stopped, wrong, now, now.Add(time.Hour), DefaultLimits(), canaries); !errors.Is(e, ErrArtifactConflict) {
@@ -106,7 +132,7 @@ func TestWorkspaceCheckpointCandidatePersistence(t *testing.T) {
 	if _, e = rotated.PersistWorkspaceCheckpointCandidate(ctx, db, source, stopped, x, now, now.Add(time.Hour), DefaultLimits(), canaries); !errors.Is(e, ErrArtifactConflict) {
 		t.Fatal("tampered candidate replaced", e)
 	}
-	if e = db.Model(&model.InteractiveWorkspaceCheckpoint{}).Count(&count).Error; e != nil || count != 1 {
+	if e = db.Model(&model.InteractiveWorkspaceCheckpoint{}).Count(&count).Error; e != nil || count != 2 {
 		t.Fatal("candidate count changed")
 	}
 }

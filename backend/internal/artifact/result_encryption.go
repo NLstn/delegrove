@@ -52,8 +52,10 @@ var keyIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
 
 // A result keyring is supplied by the trusted operator, never by the runner
 // or API request. Keys are independent 32-byte AES keys, not provider tokens.
-// Retain old keys only for the lifetime of retained artifacts. Removing an
-// old key fails closed for ciphertext encrypted with that key.
+// Retain old keys until all dependent retained artifacts, interactive
+// history, checkpoints, authenticated lineage and backup references are
+// safely retired under the operator policy. Removing an old key fails
+// closed for ciphertext encrypted with that key.
 type ResultKeyring struct {
 	Active string
 	Keys   map[string][]byte

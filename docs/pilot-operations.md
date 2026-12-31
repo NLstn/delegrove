@@ -152,6 +152,65 @@ The script serializes against the access policy lock and skips locked
 events. Run after draining, and investigate unexpected residual or
 skipped rows rather than modifying tables directly.
 
+## Key rotation and retained-data inventory
+
+The result-keyring also protects interactive history, owner commands,
+permission records, native checkpoints, workspace checkpoints and authenticated
+resume lineage. The separate runtime-capability keyring has independent roots.
+Do not rotate either by replacing material under an existing key ID. Mount
+new, independent key material under a fresh ID via the trusted operator
+secrets facility, keep the old IDs readable, and make the new ID active.
+Restart the intended trusted actors in a drained preview; do not hot-reload
+or restart a still-active control actor with unknown workload evidence.
+Recheck the sealed result, native-history replay and suspended-workspace
+restore using disposable synthetic tasks before reopening normal admission.
+Publication in progress, uncertain cleanup and retained resume evidence must
+be reconciled before changing keys. Never retry an external write from a
+restored backup.
+
+The [count-only key inventory](../scripts/pilot-key-inventory.sql) identifies
+remaining explicit references by a **key ID** (not key material) in the exact
+schema revision 33. Run as an authorized trusted operator in a drained preview
+using a read-only PostgreSQL transaction:
+
+```sh
+PGSERVICE=delegrove-maintenance PGOPTIONS='-c search_path=delegrove,pg_catalog -c statement_timeout=20s' \
+  psql -X -v ON_ERROR_STOP=1 --single-transaction \
+    -c 'SET TRANSACTION READ ONLY' \
+    -c "SET LOCAL delegrove.retention_database='delegrove'; SET LOCAL delegrove.retention_schema='delegrove'; SET LOCAL delegrove.retention_key_id='old-key-id';" \
+    -f scripts/pilot-key-inventory.sql
+```
+
+Replace the example target and identifier with the reviewed values. Expect
+`correct_target=true` and 16 fixed data-class rows with counts. A mismatched
+schema, revision, invalid key ID or unclassified key-ID table returns a
+negative target result without counts (a missing referenced table may instead
+raise an SQL error). Investigate rather than bypass the gate. The query
+returns neither keys, user identifiers, ciphertext, nor content. Counts are
+conservative across identical key IDs in both keyrings. For payload-bearing
+rows, `past_payload_retention` measures expiration of the stored deadline,
+**not** permission to delete or retire a key. Other proof/grant references
+have no such count. The inventory intentionally counts expired evidence too.
+
+A zero count is not destruction authorization. It excludes backups/WAL,
+cached worker or control configurations, implicit tag dependencies and
+external secret stores, and is only a point-in-time database observation.
+Track each encrypted backup's key versions, retention and legal holds
+separately. The disposable backup/restore test deliberately removes
+three opaque fixture rows (result, native checkpoint and workspace checkpoint)
+from its generated source after taking a backup. Restoring that pre-deletion
+backup recovers all three expired rows, including after quarantine. This
+demonstrates the backup boundary only; it is not an authenticated checkpoint
+or a production deletion procedure. Restore only into an isolated clone and
+quarantine it; test deletion and failed historical key access with synthetic
+keys there. Do not
+discard a key necessary to read retained data or verify recovery evidence.
+There is currently no automated encrypted interactive-checkpoint sweep or
+whole-account erasure workflow; the earlier bounded UI-event maintenance and
+result sweep must not be extended to these private tables by ad hoc DELETE.
+An organization-approved retention policy and a tested lineage-aware deletion
+procedure are still prerequisites for real-user operation.
+
 ## Platform operational snapshot
 
 Managed PostgreSQL schema revision 33 includes the security-barrier

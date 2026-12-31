@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
@@ -88,6 +89,28 @@ func TestDisposableBackupRestoreQuarantine(t *testing.T) {
 	must(src2.Create(&model.InferenceTicket{Digest: strings.Repeat("a", 64), OwnerID: u, TeamID: team, ExecutionID: execution, SessionID: session, ExpiresAt: now.Add(time.Hour)}).Error)
 	must(src2.Create(&model.WorkerLease{ExecutionID: execution, SessionID: session, HolderID: uuid.New(), Fence: 1, Phase: "executing", ExpiresAt: now.Add(time.Hour), Deadline: now.Add(time.Hour)}).Error)
 	must(src2.Create(&model.PublicationApproval{RequestID: uuid.New(), ExecutionID: execution, SessionID: session, OwnerID: u, TeamID: team, IntentDigest: strings.Repeat("b", 64), IntentJSON: []byte("synthetic intent"), CreatedMillis: now.UnixMilli(), ExpiresMillis: now.Add(time.Minute).UnixMilli()}).Error)
+	// Disposable opaque payloads simulate a historical database copy. These
+	// are not authenticated envelopes and never enter a result/restore API.
+	// This fixture verifies the storage/backup boundary, not a production
+	// deletion predicate.
+	retainedKey := "synthetic-retired-key"
+	expiredAt := now.Add(-time.Hour).UnixMilli()
+	payload := []byte{1, 2, 3, 4}
+	must(src2.Create(&model.ExecutionArtifact{ExecutionID: execution, SessionID: session, OwnerID: u, TeamID: team, KeyID: retainedKey, CreatedMillis: expiredAt - 1000, ExpiresMillis: expiredAt, Ciphertext: payload}).Error)
+	native := model.InteractiveNativeCheckpoint{ExecutionID: execution, SessionID: session, OwnerID: u, TeamID: team, Fence: 1, GrantGeneration: uuid.New(), CheckpointID: uuid.New(), KeyID: retainedKey, ContentTag: strings.Repeat("c", 64), CreatedMillis: expiredAt - 1000, ExpiresMillis: expiredAt, CipherBytes: int64(len(payload)), Ciphertext: payload}
+	must(src2.Create(&native).Error)
+	must(src2.Create(&model.InteractiveWorkspaceCheckpoint{ExecutionID: execution, SessionID: session, OwnerID: u, TeamID: team, Fence: 1, GrantGeneration: native.GrantGeneration, CheckpointID: native.CheckpointID, KeyID: retainedKey, CreatedMillis: native.CreatedMillis, ExpiresMillis: native.ExpiresMillis, CipherBytes: int64(len(payload)), Ciphertext: payload}).Error)
+	assertPayloadCopies := func(db *gorm.DB, want int64) {
+		t.Helper()
+		for _, v := range []any{&model.ExecutionArtifact{}, &model.InteractiveNativeCheckpoint{}, &model.InteractiveWorkspaceCheckpoint{}} {
+			var n int64
+			must(db.Model(v).Where("execution_id=? AND key_id=?", execution, retainedKey).Count(&n).Error)
+			if n != want {
+				t.Fatal("unexpected retained payload copies", n, want)
+			}
+		}
+	}
+	assertPayloadCopies(src2, 1)
 	scope := model.Scope{Owner: u, Team: team}
 	oldEpoch, e := scope.AccessEpoch(src2)
 	must(e)
@@ -105,12 +128,33 @@ func TestDisposableBackupRestoreQuarantine(t *testing.T) {
 	start := time.Now()
 	cmd(dump, sourceURL, "--format=custom", "--schema=restored", "--no-owner", "--no-acl", "--file="+archive)
 	dumpTime := time.Since(start)
+	// Delete only the three exact opaque fixture rows in the generated
+	// disposable source database. This is intentionally NOT an operator
+	// workflow or a claim that active/unknown lineage may be purged.
+	must(src2.Transaction(func(tx *gorm.DB) error {
+		for _, v := range []any{&model.ExecutionArtifact{}, &model.InteractiveNativeCheckpoint{}, &model.InteractiveWorkspaceCheckpoint{}} {
+			r := tx.Where("execution_id=? AND key_id=?", execution, retainedKey).Delete(v)
+			if r.Error != nil {
+				return r.Error
+			}
+			if r.RowsAffected != 1 {
+				return fmt.Errorf("unexpected disposable payload deletion count")
+			}
+		}
+		return nil
+	}))
+	assertPayloadCopies(src2, 0)
+
 	start = time.Now()
 	cmd(restore, cloneURL, "--dbname="+clone, "--no-owner", "--no-acl", archive)
 	t.Logf("synthetic backup took %s; restore took %s", dumpTime, time.Since(start))
 	// The restore still contains live-looking evidence. Do not start it.
 	restored, closeRestored := open(cloneURL)
 	must(model.RequireManagedSchema(restored))
+	// A pre-deletion backup restores the expired bytes even though the
+	// live synthetic source no longer has them. Quarantine must not claim
+	// that these historical payloads were physically erased.
+	assertPayloadCopies(restored, 1)
 	old, e := scope.AccessEpoch(restored)
 	must(e)
 	if old != oldEpoch {
@@ -183,6 +227,8 @@ func TestDisposableBackupRestoreQuarantine(t *testing.T) {
 	if l.Phase != "executing" {
 		t.Fatal("quarantine invented workload stop")
 	}
+	assertPayloadCopies(restored, 1)
+	assertPayloadCopies(src2, 0)
 	must(model.RequireManagedSchema(src2))
 	var sourceUser model.User
 	must(src2.Take(&sourceUser, "id=?", u).Error)
