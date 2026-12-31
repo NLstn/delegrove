@@ -448,3 +448,18 @@ fixture configuration. Do not retain the experimental setting or change
 authorization/cleanup requirements. Future latency work should measure
 the critical path's full phase gaps and API round trips, not use the
 inter-step metric alone as evidence of improvement.
+
+
+### Controlled worker API budget comparison
+
+The previous controller-only increase left each disposable worker at
+20 QPS/40 burst. The next comparison changes only that worker budget to
+40 QPS/80 burst in the installed qualification; the controller remains
+40/80 with management concurrency four and single-step acquisition.
+The worker configuration already validates these bounds. No production
+default or guard is changed. Compare end-to-end reservation, phase
+activation/teardown, grant acquisition, active revocation, worker loss,
+parallel overlap and all exact cleanup witnesses; a local phase speed-up
+alone is insufficient. Raising the per-worker budget can increase cluster
+API contention as workers scale, so representative cluster load and
+operator policy remain necessary before recommending any deployment value.
