@@ -64,6 +64,15 @@ capabilities:
 {{- end -}}
 {{- else if or $management.restorable $management.binding $management.serviceIP $management.clientSecretRef $management.controlNamespace $management.controlRelease }}{{ fail "disabled owner management must not name an installation, Secret or control identity" }}
 {{- end -}}
+{{- $desktop := .Values.desktopQualification -}}
+{{- if $desktop.enabled -}}
+{{- if or (not .Values.api.enabled) (not $management.enabled) .Values.worker.enabled .Values.ingress.enabled .Values.ingress.controllerNamespace .Values.ingress.className .Values.ingress.tlsSecretRef (not (hasPrefix "delegrove-api-installed-" .Release.Namespace)) (not (regexMatch "^https://(localhost|([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+test)(:[1-9][0-9]{0,4})?$" .Values.publicOrigin)) }}{{ fail "Desktop direct TLS requires an installed synthetic API namespace, reserved fixture origin, owner management and no worker or ingress" }}{{ end -}}
+{{- $port := regexFind ":[0-9]+$" .Values.publicOrigin -}}
+{{- if and $port (or (eq $port ":443") (gt (int (trimPrefix ":" $port)) 65535)) }}{{ fail "Desktop direct TLS requires a canonical fixture origin port" }}{{ end -}}
+{{- $tls := required "separate disposable Desktop TLS Secret required" $desktop.tlsSecretRef -}}
+{{- if or (eq $tls $migration) (eq $tls $api) (eq $tls $oidc) (eq $tls .Values.database.workerSecretRef) (eq $tls .Values.broker.vaultTokenSecretRef) (eq $tls .Values.results.keyringSecretRef) (eq $tls $management.clientSecretRef) (eq $tls .Values.ownerPublication.clientSecretRef) }}{{ fail "Desktop TLS must use a separate API-only server identity Secret" }}{{ end -}}
+{{- else if $desktop.tlsSecretRef }}{{ fail "disabled Desktop qualification must not name a TLS Secret" }}
+{{- end -}}
 {{- $publication := .Values.ownerPublication -}}
 {{- if $publication.enabled -}}
 {{- if or (not .Values.api.enabled) (not .Values.results.enabled) (not (regexMatch "^sha256:[a-f0-9]{64}$" $publication.binding)) (not $publication.approverServiceIP) (not $publication.statusServiceIP) (eq $publication.approverServiceIP $publication.statusServiceIP) (not $publication.clientSecretRef) (not $publication.publicationNamespace) (not $publication.publicationRelease) (not (hasPrefix "delegrove-trusted-" $publication.publicationNamespace)) (eq $publication.publicationNamespace .Release.Namespace) (not (regexMatch "^(10\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|192\\.168\\.)" $publication.approverServiceIP)) (not (regexMatch "^(10\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|192\\.168\\.)" $publication.statusServiceIP)) }}{{ fail "publication requires retained results, exact separate private actors and independent API client Secret" }}{{ end -}}

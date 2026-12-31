@@ -48,6 +48,11 @@ ownerManagement:
   clientSecretRef: ""
   controlNamespace: ""
   controlRelease: ""
+# Direct-TLS native Desktop qualification only. Requires the independently
+# installed owner control and reserved fixture origin; no ingress or worker.
+desktopQualification:
+  enabled: false
+  tlsSecretRef: ""
 # Explicit disposable reviewed draft publication, separate private actors.
 ownerPublication:
   enabled: false
