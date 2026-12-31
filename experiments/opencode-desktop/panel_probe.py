@@ -24,6 +24,9 @@ EXECUTION = "80000000-0000-4000-8000-000000000002"
 CHALLENGE = "80000000-0000-4000-8000-000000000003"
 CODE = "12345678"
 REPLY = "Synthetic native owner reply"
+# Hosted software rendering may progress the UI script much slower than wall
+# time. Preserve its exact timestamps, but bound the whole subprocess.
+NATIVE_CAPTURE_TIMEOUT = 75
 
 def certificate(root):
     ca, ca_key = root/"ca.pem", root/"ca.key"
@@ -97,7 +100,7 @@ def probe(binary, icd):
                     self.end_headers(); self.close_connection=True
                     # The initial pairing remains tightly bounded. After a valid pair,
                     # keep the fixture alive through the entire native subprocess
-                    # (30-second limit), not eight wall-clock seconds: hosted software
+                    # (bounded capture), not eight wall-clock seconds: hosted software
                     # rendering can advance the scripted UI clock more slowly.
                     self.connection.settimeout(8)
                     try:
@@ -105,7 +108,7 @@ def probe(binary, icd):
                         if op!=1 or json.loads(raw)!={"version":1,"type":"pair","sessionId":SESSION,"after":0}:
                             events.append("bad-pair"); return
                         events.append("pair")
-                        self.connection.settimeout(35)
+                        self.connection.settimeout(NATIVE_CAPTURE_TIMEOUT + 5)
                         frame(self.wfile,{"type":"challenge","challengeId":CHALLENGE,"code":CODE,"expiresIn":300})
                         events.append("challenge")
                         # Synthetic server-only approval; actual browser authorization is
@@ -143,7 +146,8 @@ def probe(binary, icd):
                     if trusted: env["SSL_CERT_FILE"]=str(ca)
                     script=root/(mode+".json"); tree=root/(mode+"-tree.json")
                     script.write_text(json.dumps(scripted_steps(origin,disconnect=disconnect,change_scope=mode=="scope-change")))
-                    result=launch(binary,env,PLUGIN,tree,"--realtime","--script",script,"--at",str(at))
+                    started=time.monotonic()
+                    result=launch(binary,env,PLUGIN,tree,"--realtime","--script",script,"--at",str(at),timeout=NATIVE_CAPTURE_TIMEOUT)
                     if "plugin delegrove: Error" in result.stderr+result.stdout:
                         raise RuntimeError("native panel rendering error: "+(result.stderr+result.stdout)[-1500:])
                     els=json.loads(tree.read_text())["elements"]
@@ -167,7 +171,7 @@ def probe(binary, icd):
                         raise RuntimeError("untrusted CA reached application handler")
                     if "unexpected-second-frame" in events:
                         raise RuntimeError("native panel sent a second application frame")
-                    print(f"PASS native panel {mode}: {events}")
+                    print(f"PASS native panel {mode}: {events}; capture wall time {time.monotonic()-started:.1f}s",flush=True)
                 finally:
                     server.shutdown(); worker.join(timeout=3)
 
