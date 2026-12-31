@@ -29,7 +29,14 @@ func CheckWorkspaceWorkerRole(ctx context.Context, db *gorm.DB) error {
       FROM pg_roles WHERE rolname = current_user`).Scan(&acceptable).Error; e != nil || !acceptable {
 		return denied
 	}
-	if model.CheckPublicationTablesDenied(tx) != nil {
+	if model.RequireNotQuarantined(tx) != nil || model.CheckPublicationTablesDenied(tx) != nil || model.CheckAuditViewDenied(tx) != nil {
+		return denied
+	}
+	var markerMutation bool
+	if e := tx.Raw(`SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname=current_schema() AND c.relname='schema_revisions' AND
+      (has_any_column_privilege(current_user,c.oid,'INSERT,UPDATE,REFERENCES') OR
+       has_table_privilege(current_user,c.oid,'DELETE,TRUNCATE,TRIGGER,MAINTAIN')))`).Scan(&markerMutation).Error; e != nil || markerMutation {
 		return denied
 	}
 	var resumeAllowed bool

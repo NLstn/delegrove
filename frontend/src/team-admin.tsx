@@ -1,4 +1,5 @@
 import { QuotaAdmin } from "./quotas";
+import { OperationsDashboard } from "./operations";
 import { useEffect, useRef, useState } from "react";
 import {
   api,
@@ -431,6 +432,7 @@ export function TeamAdmin({
           />
         </section>
       )}
+      {platform && <OperationsDashboard />}
       <QuotaAdmin
         platform={platform}
         team={team}

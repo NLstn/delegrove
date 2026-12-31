@@ -28,7 +28,7 @@ per-replica toggle and requires no new database permission.
    requests must return 403 with `SubmissionDisabled`, or a stricter
    pre-existing policy denial. Verify the denied submissions create no
    session, execution or event rows. Existing reads and owner cancellations
-   remain available. On managed schema revision 30, the quota change does
+   remain available. On managed schema revision 32, the quota change does
    not invalidate otherwise authorized active execution credentials.
 3. Keep the matching worker and private control process running while the
    existing queue drains. If a team requests cancellation, use the normal
@@ -107,7 +107,7 @@ Database/WAL/backup copies and downloaded results have their own protected
 retention/deletion requirements. Application expiry is not a claim of
 physical secure erase of storage or backups.
 
-### Optional bounded event maintenance (schema revision 30)
+### Optional bounded event maintenance (schema revision 32)
 
 Use [pilot-expire-events.sql](../scripts/pilot-expire-events.sql) from the exact
 installed version. It processes no more than 500 old events per transaction.
@@ -151,6 +151,136 @@ Re-run the dry-run then apply in batches until no eligible rows remain.
 The script serializes against the access policy lock and skips locked
 events. Run after draining, and investigate unexpected residual or
 skipped rows rather than modifying tables directly.
+
+## Platform operational snapshot
+
+Managed PostgreSQL schema revision 32 includes the security-barrier
+`operator_operations` view. It is intentionally not an OData entity or a raw
+metrics endpoint. The schema owner creates it, revokes PUBLIC privileges, and
+may grant only SELECT to the existing dedicated browser API runtime role on
+the intended managed schema:
+
+```sql
+-- Run as the intended schema owner, replace the example role/schema names.
+GRANT SELECT ON delegrove.operator_operations TO delegrove_api;
+```
+
+This does not require new underlying private table permissions. A separate
+read-only reporting login can be granted schema USAGE and SELECT on just the
+same view. Do not assign the schema owner or worker role. Without the view or
+grant, the UI shows reporting unavailable; it does not fall back to raw
+queries. The authenticated `GET /access/operations` route permits only current
+platform administrators (not team administrators), accepts no parameters,
+and returns one no-store snapshot. Refresh it explicitly from the Admin page.
+The view contains no user, team, execution, repository, credential, policy or
+model identifiers, no prompt or artifact content, and no arbitrary labels.
+
+The first group reflects database observations at snapshot time: queued
+attempts and oldest queue age; active reservations, including expired leases;
+known capacity; and possible orphan records (requested resources not positively
+reclaimed/cleaned with no nonterminal lease). An expired lease is still reserved.
+A possible orphan is not proof of a running workload. Investigate with the
+trusted coordinator and exact provider stop/reclamation evidence: never free
+capacity, delete a resource or revoke a grant merely because a metric is high.
+
+The remaining groups cover the preceding 24 hours of terminal receipts and
+recorded gateway attempt outcomes. Queue-to-reservation is computed from the
+exact attempt submission/reservation timestamps, not the age of a resumed
+session; only claimed attempts with known valid timestamps count. Start delay
+is reservation to durable work start. Workspace stop observed to release
+includes collection, credential retirement and storage reclamation;
+storage-reclaimed-to-release is separate. Both require matching positive
+durable cleanup evidence. Each percentile is p95 of the observed subset, with
+sample count. Unknown timing/capacity is NULL and partial reservation capacity
+is not reported as a complete sum. Gateway errors cover recorded unavailable
+or invalid-response attempts; denial, throttling, budget stop and cancellation
+are separate, not estimates of all HTTP failures. No latency or availability
+SLO is implied by these observations yet.
+
+### Separate operator audit export
+
+The security audit projection is intentionally separate from the browser
+operations dashboard. On managed schema revision 32, provision a dedicated
+non-DDL PostgreSQL login with no inherited roles, no provider credentials,
+schema USAGE and SELECT only on `schema_revisions` and
+`operator_audit_events`. Never grant this view to the API, worker, broker
+or publication actors. Their startup checks deny broad audit-view access.
+
+The view contains internal UUIDs for incident correlation, timestamps,
+allowlisted role changes, quota before/after digests (not policy payloads),
+recorded grant issue/revoke evidence, permission decisions and separately
+recorded publication approval, claim, mutable-write intent and positive
+observations. Operator and IdP labels are typed but not copied verbatim.
+It excludes names, emails, prompts, output, encrypted payloads, reusable
+credentials, capability digests and raw provider data. An intended draft is
+not an observed draft. Missing events do not prove an action did not occur.
+
+Use the trusted standalone `delegrove-operator-audit` command, with the
+dedicated reader DSN injected through `OPERATOR_AUDIT_DATABASE_URL`.
+Explicitly select the exact database, schema, reader login and a UTC time
+interval within the previous 30 days. It refuses broad roles, mismatching
+targets, out-of-window intervals and more than 5,000 rows; it does not
+emit a truncated export. Run on a trusted host with an owner-only output
+directory, for example (replace all example timestamps and names):
+
+```sh
+umask 077
+delegrove-operator-audit --confirm-export \
+  --database delegrove --schema delegrove --login delegrove_audit \
+  --from 2026-12-29T10:00:00Z --through 2026-12-29T11:00:00Z \
+  > audit-interval.json
+```
+
+The 30-day projection horizon bounds this export, not the underlying
+retention policy. The export does not purge evidence or assign access to
+any person. Treat even internal UUIDs as personal data, restrict the
+destination and preserve legal holds. Agree on the actual export schedule,
+retention duration, deletion obligations, backup handling and incident
+access with the operator before a real-user pilot.
+
+### Offline backup/restore quarantine drill
+
+Do not start a restored database as if it were the original installation.
+A database backup cannot prove that a later provider write, credential
+revocation, or workload cleanup occurred. Stop and isolate the intended
+restore target: no API, worker, controller, publisher, provider or runner
+connection, no restored runtime keys. Restore into a newly created database
+whose name starts with `delegrove_restore_clone_`, never the original database.
+While offline, migrate to the matching managed schema if necessary.
+
+The trusted `delegrove-operator-quarantine` command imposes a **one-way**
+startup fence on that exact clone. It requires its managed schema owner,
+the exact database/schema, no other connected client, an explicit flag and
+a separate DSN injected through `RESTORE_QUARANTINE_DATABASE_URL`:
+
+```sh
+delegrove-operator-quarantine --confirm-quarantine \
+  --database delegrove_restore_clone_example --schema delegrove
+```
+
+It retires saved browser sessions and login attempts, advances account and
+global authorization epochs, records a quarantine audit event, and writes
+the fail-closed managed revision marker in one transaction. Normal managed
+startup, legacy PostgreSQL migration, worker startup and schema migration
+reject the quarantined marker; the command never fabricates positive
+workload cleanup, frees capacity, replays a draft write, removes durable
+grant/publication/usage evidence, or offers a command to reopen the clone.
+Never start an older image on the quarantined database.
+
+A disposable matching PostgreSQL 17 backup/restore drill copies only a
+synthetic schema into such a clone, verifies the restored live-looking
+authorization/lease/publication records, rejects the other-connected-client
+case, applies the fence and checks old login generations are unusable,
+startup/migration denied and recovery evidence preserved, with the original
+source unchanged. The test records backup, restore and quarantine durations
+for its small fixture; those are not production recovery-time objectives.
+
+Keep the clone isolated for recovery analysis. The old database can be
+behind the actual provider state, so the fence is not a substitute for
+revocation, independently verified cleanup, credential/key rotation, a new
+installation identity and operator sign-off. Reopening or reassigning
+restored sessions remains unsupported and must not be done by editing the
+schema marker.
 
 ## Go/no-go and human security review
 

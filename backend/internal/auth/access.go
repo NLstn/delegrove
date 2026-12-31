@@ -17,6 +17,7 @@ func (s *Service) AccessHandler() http.Handler {
 	mux := http.NewServeMux()
 	s.registerQuotas(mux)
 	mux.HandleFunc("GET /access/usage", s.accessRead(s.usage))
+	mux.HandleFunc("GET /access/operations", s.accessRead(s.operations))
 	mux.HandleFunc("GET /access/model-usage", s.accessRead(s.modelUsage))
 	mux.HandleFunc("GET /access/teams", s.accessRead(s.listTeams))
 	mux.HandleFunc("GET /access/users", s.accessRead(s.listUsers))
@@ -250,4 +251,27 @@ func (s *Service) modelUsage(w http.ResponseWriter, r *http.Request, actor uuid.
 	}
 	v, e := s.access.ModelUsage(r.Context(), actor, team, session)
 	directoryResponse(w, v, e)
+}
+
+func (s *Service) operations(w http.ResponseWriter, r *http.Request, actor uuid.UUID) {
+	// No filters, lookup IDs, ranges or dimensions: only the fixed aggregate.
+	if r.URL.RawQuery != "" {
+		writeAccessError(w, access.ErrInvalid)
+		return
+	}
+	snapshot, err := s.access.Operations(r.Context(), actor)
+	if errors.Is(err, access.ErrOperationsUnavailable) {
+		accessError(w, http.StatusServiceUnavailable, "Operations reporting is unavailable in this deployment.")
+		return
+	}
+	if err == nil {
+		// The authorization was checked before and after the aggregate;
+		// also ensure the original browser login was not retired meanwhile.
+		user, loginErr := s.currentUser(r)
+		if loginErr != nil || user.ID != actor {
+			accessError(w, http.StatusUnauthorized, "Sign in to manage access.")
+			return
+		}
+	}
+	directoryResponse(w, snapshot, err)
 }

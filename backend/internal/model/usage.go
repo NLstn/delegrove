@@ -118,13 +118,15 @@ func RecordExecutionUsage(tx *gorm.DB, s Session, e Execution, end UsageEnd) err
 	if end.Reserved {
 		u.ReservedAt = e.StartedAt
 		if e.StartedAt != nil {
-			u.QueueWaitMicros = usageMicros(s.CreatedAt, *e.StartedAt)
+			// Queue time belongs to this concrete attempt; a resumed
+			// session may have been suspended for days before it was requeued.
+			u.QueueWaitMicros = usageMicros(e.CreatedAt, *e.StartedAt)
 			u.AllocatedMicros = usageMicros(*e.StartedAt, end.At)
 		}
 	} else {
 		zero := int64(0)
 		u.AllocatedMicros = &zero
-		u.QueueWaitMicros = usageMicros(s.CreatedAt, end.At)
+		u.QueueWaitMicros = usageMicros(e.CreatedAt, end.At)
 		if e.StartedAt != nil {
 			return errors.New("unreserved execution has a start timestamp")
 		}
