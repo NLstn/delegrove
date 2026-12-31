@@ -402,3 +402,49 @@ installation:
   pause/drain/restore, and an explicit decision before enabling any real
   shared execution. No public dispatch, real provider credentials, upstream
   writes or charges are implied by green synthetic CI.
+
+### Controlled acquisition round-trip experiment (not retained)
+
+[Experiment #162](https://github.com/NLstn/delegrove/pull/162) compared
+one versus at most two independently committed acquisition steps per
+controller operation in the actual disposable installed pilot. Both used
+controller 40 QPS/80 burst, each worker 20 QPS/40 burst, management
+concurrency four, the same provider fixtures and all retirement/cleanup
+witnesses. The experiment re-resolved the fenced journal between steps,
+kept full installation checks, deferred a second intent near the deadline
+and never repeated token issuance. No production setting was changed.
+
+The baseline is the green main run after
+[#160](https://github.com/NLstn/delegrove/pull/160), and the comparison is
+the initial #162 head `bf6077ad08d867cb03a473fd96c0800e069acf4f`.
+Values below are means of the two successful synthetic cases per topology,
+in seconds, rounded to one decimal. Allocated time excludes queue wait;
+agent runtime is reported separately. These are not production benchmarks.
+
+| Topology | Allocated before → after | Agent before → after | Acquisition before → after | Inter-step before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Installed short | 191.3 → 192.3 | 5.5 → 7.0 | 51.8 → 42.9 | 28.3 → 17.3 |
+| Installed interactive | 245.3 → 231.1 | 55.0 → 45.5 | 52.5 → 42.2 | 28.8 → 17.0 |
+| Two installed workers | 231.2 → 239.5 | 5.0 → 9.0 | 88.8 → 82.0 | 42.0 → 29.1 |
+
+The shorter interval between durable acquisition steps did not translate
+into a practically useful or consistent reduction in end-to-end reserved
+capacity. The apparent interactive improvement partly reflects shorter
+agent work. Short-case time outside agent work stayed about 185 seconds;
+parallel time outside agent work increased. Short-case storage-to-stage,
+stage-to-agent and agent-to-collector intervals were essentially unchanged.
+Observed stop-to-release improved by roughly three seconds in the short
+cases, not enough to justify the extra controller complexity.
+
+All 14 experiment PR checks passed, including the actual installed short
+and interactive suites, concurrent workers, active revocation, worker loss,
+all seven grant-retirement witnesses in each successful case, and the
+installed Desktop pairing regression. There were no reported timing-order
+anomalies or host observation errors in these cases. No real user data,
+provider credentials or production dispatch were used.
+
+**Decision:** retain the simpler single-step implementation and existing
+fixture configuration. Do not retain the experimental setting or change
+authorization/cleanup requirements. Future latency work should measure
+the critical path's full phase gaps and API round trips, not use the
+inter-step metric alone as evidence of improvement.
