@@ -64,6 +64,17 @@ capabilities:
 {{- end -}}
 {{- else if or $management.restorable $management.binding $management.serviceIP $management.clientSecretRef $management.controlNamespace $management.controlRelease }}{{ fail "disabled owner management must not name an installation, Secret or control identity" }}
 {{- end -}}
+{{- $publication := .Values.ownerPublication -}}
+{{- if $publication.enabled -}}
+{{- if or (not .Values.api.enabled) (not .Values.results.enabled) (not (regexMatch "^sha256:[a-f0-9]{64}$" $publication.binding)) (not $publication.approverServiceIP) (not $publication.statusServiceIP) (eq $publication.approverServiceIP $publication.statusServiceIP) (not $publication.clientSecretRef) (not $publication.publicationNamespace) (not $publication.publicationRelease) (not (hasPrefix "delegrove-trusted-" $publication.publicationNamespace)) (eq $publication.publicationNamespace .Release.Namespace) (not (regexMatch "^(10\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|192\\.168\\.)" $publication.approverServiceIP)) (not (regexMatch "^(10\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|192\\.168\\.)" $publication.statusServiceIP)) }}{{ fail "publication requires retained results, exact separate private actors and independent API client Secret" }}{{ end -}}
+{{- $client := $publication.clientSecretRef -}}
+{{- if or (eq $client $migration) (eq $client $api) (eq $client $oidc) (eq $client .Values.database.workerSecretRef) (eq $client .Values.broker.vaultTokenSecretRef) (eq $client .Values.results.keyringSecretRef) (eq $client .Values.ingress.tlsSecretRef) (eq $client $management.clientSecretRef) }}{{ fail "publication client Secret must be independent" }}{{ end -}}
+{{- if and $management.enabled (or (eq $publication.approverServiceIP $management.serviceIP) (eq $publication.statusServiceIP $management.serviceIP)) }}{{ fail "publication private listeners must differ from owner management" }}{{ end -}}
+{{- range concat .Values.database.egress .Values.apiEgress -}}
+{{- if eq (int .port) 9444 }}{{ fail "publication egress must use only exact private actor pod selectors" }}{{ end -}}
+{{- end -}}
+{{- else if or $publication.binding $publication.approverServiceIP $publication.statusServiceIP $publication.clientSecretRef $publication.publicationNamespace $publication.publicationRelease }}{{ fail "disabled owner publication must not name actor identities" }}
+{{- end -}}
 {{- end -}}
 {{- define "delegrove.dbEnv" -}}
 - name: DATABASE_URL

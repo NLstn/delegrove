@@ -25,7 +25,7 @@ spec:
       nodeSelector:
         {{- toYaml .Values.nodeSelector | nindent 8 }}
       terminationGracePeriodSeconds: 30
-      {{- if or .Values.broker.enabled .Values.ownerManagement.enabled }}
+      {{- if or .Values.broker.enabled .Values.ownerManagement.enabled .Values.ownerPublication.enabled }}
       initContainers:
         {{- if .Values.broker.enabled }}
         - name: prepare-vault-token
@@ -68,6 +68,20 @@ spec:
           volumeMounts:
             - {name: management-bootstrap, mountPath: /bootstrap, readOnly: true}
             - {name: management-runtime, mountPath: /runtime}
+        {{- end }}
+        {{- if .Values.ownerPublication.enabled }}
+        - name: prepare-owner-publication
+          image: {{ .Values.image | quote }}
+          command: [/bin/sh, -ec]
+          args: ['umask 077; for file in approver-client.pem approver-client.key approver-server-ca.pem status-client.pem status-client.key status-server-ca.pem; do test -s "/bootstrap/$file"; test "$(wc -c <"/bootstrap/$file")" -le 65536; cp "/bootstrap/$file" "/runtime/$file"; chmod 600 "/runtime/$file"; done']
+          securityContext:
+            {{- include "delegrove.containerSecurity" . | nindent 12 }}
+          resources:
+            requests: {cpu: "10m", memory: "16Mi"}
+            limits: {cpu: "100m", memory: "32Mi"}
+          volumeMounts:
+            - {name: publication-bootstrap, mountPath: /bootstrap, readOnly: true}
+            - {name: publication-runtime, mountPath: /runtime}
         {{- end }}
       {{- end }}
       containers:
@@ -119,6 +133,18 @@ spec:
             - {name: OWNER_MANAGEMENT_CLIENT_KEY_FILE, value: /run/owner-management/client.key}
             - {name: OWNER_MANAGEMENT_SERVER_CA_FILE, value: /run/owner-management/server-ca.pem}
             {{- end }}
+            {{- if .Values.ownerPublication.enabled }}
+            - {name: OWNER_PUBLICATION_CONFIRM_DISPOSABLE, value: "1"}
+            - {name: OWNER_PUBLICATION_BINDING, value: {{ .Values.ownerPublication.binding | quote }}}
+            - {name: OWNER_PUBLICATION_APPROVER_ORIGIN, value: {{ printf "https://%s:9444" .Values.ownerPublication.approverServiceIP | quote }}}
+            - {name: OWNER_PUBLICATION_APPROVER_CLIENT_CERT_FILE, value: /run/owner-publication/approver-client.pem}
+            - {name: OWNER_PUBLICATION_APPROVER_CLIENT_KEY_FILE, value: /run/owner-publication/approver-client.key}
+            - {name: OWNER_PUBLICATION_APPROVER_SERVER_CA_FILE, value: /run/owner-publication/approver-server-ca.pem}
+            - {name: OWNER_PUBLICATION_STATUS_ORIGIN, value: {{ printf "https://%s:9444" .Values.ownerPublication.statusServiceIP | quote }}}
+            - {name: OWNER_PUBLICATION_STATUS_CLIENT_CERT_FILE, value: /run/owner-publication/status-client.pem}
+            - {name: OWNER_PUBLICATION_STATUS_CLIENT_KEY_FILE, value: /run/owner-publication/status-client.key}
+            - {name: OWNER_PUBLICATION_STATUS_SERVER_CA_FILE, value: /run/owner-publication/status-server-ca.pem}
+            {{- end }}
           startupProbe:
             httpGet: {path: /readyz, port: http}
             failureThreshold: 60
@@ -145,6 +171,9 @@ spec:
             {{- end }}
             {{- if .Values.ownerManagement.enabled }}
             - {name: management-runtime, mountPath: /run/owner-management, readOnly: true}
+            {{- end }}
+            {{- if .Values.ownerPublication.enabled }}
+            - {name: publication-runtime, mountPath: /run/owner-publication, readOnly: true}
             {{- end }}
       volumes:
         - name: tmp
@@ -187,6 +216,21 @@ spec:
               - {key: client.key, path: client.key}
               - {key: server-ca.pem, path: server-ca.pem}
         - name: management-runtime
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        {{- end }}
+        {{- if .Values.ownerPublication.enabled }}
+        - name: publication-bootstrap
+          secret:
+            secretName: {{ .Values.ownerPublication.clientSecretRef | quote }}
+            defaultMode: 0440
+            items:
+              - {key: approver-client.pem, path: approver-client.pem}
+              - {key: approver-client.key, path: approver-client.key}
+              - {key: approver-server-ca.pem, path: approver-server-ca.pem}
+              - {key: status-client.pem, path: status-client.pem}
+              - {key: status-client.key, path: status-client.key}
+              - {key: status-server-ca.pem, path: status-server-ca.pem}
+        - name: publication-runtime
           emptyDir: {medium: Memory, sizeLimit: 1Mi}
         {{- end }}
 ---

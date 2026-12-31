@@ -78,6 +78,7 @@ func TestPublicationManagedRoleSeparation(t *testing.T) {
 	}
 	var stores []*PublicationStore
 	var dbs []*gorm.DB
+	var dsns []string
 	for n, role := range names {
 		u, e := url.Parse(rawDSN)
 		if e != nil {
@@ -87,6 +88,7 @@ func TestPublicationManagedRoleSeparation(t *testing.T) {
 		q.Set("search_path", schema)
 		u.RawQuery = q.Encode()
 		u.User = url.UserPassword(role, passwords[n])
+		dsns = append(dsns, u.String())
 		db, e := gorm.Open(postgres.Open(u.String()), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 		if e != nil {
 			t.Fatal("fixture login failed", e)
@@ -272,4 +274,8 @@ func TestPublicationManagedRoleSeparation(t *testing.T) {
 	if p.writes.Load() != 0 || p.foreign.Load() != 0 || f.gateway.writes.Load() != 0 {
 		t.Fatal("unexpected provider write")
 	}
+	if binary := os.Getenv("DELEGROVE_TEST_PUBLICATION_FIXTURE_BINARY"); binary != "" {
+		qualifyCompiledPublication(t, p, names, dsns, binary)
+	}
+
 }

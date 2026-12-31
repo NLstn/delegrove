@@ -1,0 +1,149 @@
+{{- include "publication.validate" . -}}
+{{- $root := . -}}
+{{- range $role := list "approver" "publisher" -}}
+{{- $values := index $root.Values $role -}}
+{{- $files := list "config.json" "server-cert.pem" "server-key.pem" "server-ca.pem" "client-ca.pem" "opposite-publication-ca.pem" "management-ca.pem" "controller-ca.pem" "one-shot-ca.pem" "transfer-ca.pem" "interactive-ca.pem" "vault-ca.pem" "vault-token" "policy.json" "result-keyring.json" -}}
+{{- if eq $role "publisher" }}{{- $files = concat $files $values.appKeyNames -}}{{- end }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "publication.name" $root }}-{{ $role }}
+  labels: {{- include "publication.labels" $root | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "publication.name" $root }}-{{ $role }}
+  labels: {{- include "publication.labels" $root | nindent 4 }}
+spec:
+  type: ClusterIP
+  clusterIP: {{ $values.serviceIP | quote }}
+  selector:
+    {{- include "publication.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: {{ $role }}
+  ports:
+  - {name: publication, port: 9444, targetPort: publication}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "publication.name" $root }}-{{ $role }}
+  labels: {{- include "publication.labels" $root | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels:
+      {{- include "publication.labels" $root | nindent 6 }}
+      app.kubernetes.io/component: {{ $role }}
+  template:
+    metadata:
+      labels:
+        {{- include "publication.labels" $root | nindent 8 }}
+        app.kubernetes.io/component: {{ $role }}
+    spec:
+      serviceAccountName: {{ include "publication.name" $root }}-{{ $role }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      nodeSelector:
+        delegrove.io/trusted-pool: {{ $root.Values.trustedNodePool | quote }}
+        kubernetes.io/os: linux
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+      - name: prepare-bundle
+        image: {{ $root.Values.image | quote }}
+        command: ["/bin/sh","-eu","-c"]
+        args:
+        - |
+          umask 077
+          {{- range $file := $files }}
+          test -s /publication-input/{{ $file }}
+          test "$(wc -c </publication-input/{{ $file }})" -le 262144
+          install -m 0400 /publication-input/{{ $file }} /publication-config/{{ $file }}
+          {{- end }}
+        securityContext: {{- include "publication.security" $root | nindent 10 }}
+        volumeMounts:
+        - {name: input, mountPath: /publication-input, readOnly: true}
+        - {name: config, mountPath: /publication-config}
+        resources: {{- toYaml $root.Values.resources | nindent 10 }}
+      - name: check-config
+        image: {{ $root.Values.image | quote }}
+        command: [/usr/local/bin/delegrove-workspace-publication]
+        args: [--confirm-disposable, --check-config, --config, /publication-config/config.json, --listen-pod-ip, "$(POD_IP)", --expected-role, {{ $role | quote }}, --expected-origin, {{ printf "https://%s:9444" $values.serviceIP | quote }}]
+        env:
+        - name: POD_IP
+          valueFrom: {fieldRef: {fieldPath: status.podIP}}
+        securityContext: {{- include "publication.security" $root | nindent 10 }}
+        volumeMounts:
+        - {name: config, mountPath: /publication-config, readOnly: true}
+        - {name: scratch, mountPath: /tmp}
+        resources: {{- toYaml $root.Values.resources | nindent 10 }}
+      containers:
+      - name: {{ $role }}
+        image: {{ $root.Values.image | quote }}
+        command: [/usr/local/bin/delegrove-workspace-publication]
+        args: [--confirm-disposable, --config, /publication-config/config.json, --listen-pod-ip, "$(POD_IP)", --expected-role, {{ $role | quote }}, --expected-origin, {{ printf "https://%s:9444" $values.serviceIP | quote }}]
+        env:
+        - name: POD_IP
+          valueFrom: {fieldRef: {fieldPath: status.podIP}}
+        - name: WORKSPACE_PUBLICATION_DATABASE_URL
+          valueFrom: {secretKeyRef: {name: {{ $values.databaseSecretRef | quote }}, key: database-url}}
+        ports:
+        - {name: publication, containerPort: 9444}
+        startupProbe: {tcpSocket: {port: publication}, periodSeconds: 5, failureThreshold: 24}
+        readinessProbe: {tcpSocket: {port: publication}, periodSeconds: 5}
+        securityContext: {{- include "publication.security" $root | nindent 10 }}
+        volumeMounts:
+        - {name: config, mountPath: /publication-config, readOnly: true}
+        - {name: scratch, mountPath: /tmp}
+        resources: {{- toYaml $root.Values.resources | nindent 10 }}
+      volumes:
+      - name: input
+        secret:
+          secretName: {{ $values.bundleSecretRef | quote }}
+          defaultMode: 0440
+          items:
+          {{- range $file := $files }}
+          - {key: {{ $file | quote }}, path: {{ $file | quote }}}
+          {{- end }}
+      - name: config
+        emptyDir: {medium: Memory, sizeLimit: 16Mi}
+      - name: scratch
+        emptyDir: {sizeLimit: 2Gi}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "publication.name" $root }}-{{ $role }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "publication.labels" $root | nindent 6 }}
+      app.kubernetes.io/component: {{ $role }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels: {kubernetes.io/metadata.name: {{ $root.Values.apiNamespace | quote }}}
+      podSelector:
+        matchLabels: {app.kubernetes.io/instance: {{ $root.Values.apiRelease | quote }}, app.kubernetes.io/component: api}
+    ports:
+    - {protocol: TCP, port: 9444}
+  egress:
+  {{- range $entry := concat $root.Values.databaseEgress $root.Values.vaultEgress $root.Values.providerEgress }}
+  - to: [{ipBlock: {cidr: {{ $entry.cidr | quote }}}}]
+    ports: [{protocol: TCP, port: {{ int $entry.port }}}]
+  {{- end }}
+  {{- range $entry := $root.Values.dnsEgress }}
+  - to: [{ipBlock: {cidr: {{ $entry.cidr | quote }}}}]
+    ports: [{protocol: UDP, port: {{ int $entry.port }}}, {protocol: TCP, port: {{ int $entry.port }}}]
+  {{- end }}
+{{- end }}

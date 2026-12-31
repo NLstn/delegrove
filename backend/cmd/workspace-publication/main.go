@@ -27,12 +27,15 @@ func main() {
 	path := flag.String("config", "", "absolute path to reviewed private publication configuration")
 	confirm := flag.Bool("confirm-disposable", false, "confirm isolated disposable publication actor")
 	check := flag.Bool("check-config", false, "validate configuration and local runtime without network I/O")
+	podIP := flag.String("listen-pod-ip", "", "trusted private Pod IP for an explicit Service-origin configuration")
+	expectedRole := flag.String("expected-role", "", "require the exact independently provisioned actor role")
+	expectedOrigin := flag.String("expected-origin", "", "require the reviewed private Service origin")
 	flag.Parse()
 	if !*confirm || flag.NArg() != 0 || os.Getenv("ALLOW_LOCAL_DEV") == "1" {
 		log.Fatal("explicit --config and --confirm-disposable required")
 	}
-	c, e := readConfig(*path)
-	if e != nil {
+	c, e := readPodConfig(*path, *podIP)
+	if e != nil || (*expectedRole != "" && string(c.Role) != *expectedRole) || (*expectedOrigin != "" && c.Origin != *expectedOrigin) {
 		log.Fatal(invalid)
 	}
 	s, e := c.load()
@@ -80,7 +83,10 @@ func run(ctx context.Context, db *gorm.DB, c config, s startup) error {
 	if e != nil {
 		return invalid
 	}
-	github := artifact.NewGitHubMaterializer()
+	github, makeProcessor, e := providerFactories(c)
+	if e != nil {
+		return invalid
+	}
 	defer github.Close()
 	result, e := artifact.NewResultStore(db, s.keys, github, b.GitHubCredentials(), artifact.DefaultResultConfig())
 	if e != nil {
@@ -122,7 +128,7 @@ func run(ctx context.Context, db *gorm.DB, c config, s startup) error {
 	var processor *artifact.PublicationProcessor
 	var worker *artifact.PublicationWorker
 	if c.Role == model.PublicationPublisher {
-		processor, e = artifact.NewPublicationProcessor(store, s.appKeys)
+		processor, e = makeProcessor(store, s.appKeys)
 		if e != nil {
 			return invalid
 		}

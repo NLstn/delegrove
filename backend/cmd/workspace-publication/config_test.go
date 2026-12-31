@@ -58,7 +58,7 @@ func makeFixtureCA(t *testing.T, dir, name string) fixtureCA {
 	}
 	return fixtureCA{c, key, putFixtureFile(t, dir, name+".pem", pemBytes("CERTIFICATE", raw), 0644)}
 }
-func makePublicationConfig(t *testing.T) config {
+func makePublicationConfig(t *testing.T, serviceIPs ...net.IP) config {
 	t.Helper()
 	dir := t.TempDir()
 	cas := make([]fixtureCA, 9)
@@ -69,7 +69,7 @@ func makePublicationConfig(t *testing.T) config {
 	if e != nil {
 		t.Fatal(e)
 	}
-	leaf := &x509.Certificate{SerialNumber: big.NewInt(2), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(3 * time.Hour), IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(2), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(3 * time.Hour), IPAddresses: append([]net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("10.23.0.9")}, serviceIPs...), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	raw, e := x509.CreateCertificate(rand.Reader, leaf, cas[7].cert, &key.PublicKey, cas[7].key)
 	if e != nil {
 		t.Fatal(e)
@@ -168,5 +168,97 @@ func TestDedicatedPublicationConfigRejectsMixedRolesAndTrust(t *testing.T) {
 		if e == nil || !strings.Contains(string(output), "confirm-disposable") {
 			t.Fatal("unconfirmed binary ran", e, string(output))
 		}
+	}
+}
+
+func TestPublicationPodBindUsesSeparateServiceCertificate(t *testing.T) {
+	c := makePublicationConfig(t)
+	c.Address = ""
+	c.Origin = "https://10.23.0.9:9444"
+	raw, _ := json.Marshal(c)
+	p := putFixtureFile(t, filepath.Dir(c.PolicyFile), "pod.json", raw, 0600)
+	pod, e := readPodConfig(p, "10.23.1.7")
+	if e != nil || pod.Address != "10.23.1.7:9444" {
+		t.Fatal("private Pod address not injected", e)
+	}
+	out, e := pod.load()
+	if e != nil {
+		t.Fatal("certificate must match Service origin, not ephemeral Pod IP", e)
+	}
+	out.clearKeys()
+	for _, bad := range []string{"127.0.0.1", "0.0.0.0", "8.8.8.8", "10.23.1.7:9444", ""} {
+		if _, e := readPodConfig(p, bad); e == nil {
+			t.Fatal("invalid Pod address accepted", bad)
+		}
+	}
+	c.Origin = "https://10.23.0.8:9444"
+	c.Address = "10.23.1.7:9444"
+	if _, e = c.load(); e == nil {
+		t.Fatal("wrong Service SAN accepted")
+	}
+	c.Origin = "https://10.23.0.9:9445"
+	if _, e = c.load(); e == nil {
+		t.Fatal("different Service port accepted")
+	}
+}
+
+// Export only disposable, freshly generated local test material. No provider
+// credential or authorization endpoint is contacted by this fixture.
+func TestExportPublicationPackageFixtures(t *testing.T) {
+	root := os.Getenv("DELEGROVE_PUBLICATION_PACKAGE_FIXTURES_DIR")
+	if root == "" {
+		t.Skip("explicit disposable fixture destination required")
+	}
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root {
+		t.Fatal("absolute fixture root required")
+	}
+	for _, role := range []model.PublicationRole{model.PublicationApprover, model.PublicationPublisher} {
+		ip := "10.96.1.42"
+		if role == model.PublicationPublisher {
+			ip = "10.96.1.43"
+		}
+		c := makePublicationConfig(t, net.ParseIP(ip))
+		c.Role = role
+		if role == model.PublicationApprover {
+			c.DatabaseRole = "delegrove_publication_approver"
+			c.ClientCAFile, c.OppositePublicationCAFile = c.OppositePublicationCAFile, c.ClientCAFile
+			c.AppKeys = nil
+		}
+		dir := filepath.Join(root, string(role))
+		if e := os.Mkdir(dir, 0700); e != nil {
+			t.Fatal(e)
+		}
+		files := map[string]*string{
+			"server-cert.pem": &c.ServerCertificateFile, "server-key.pem": &c.ServerKeyFile,
+			"server-ca.pem": &c.ServerCAFile, "client-ca.pem": &c.ClientCAFile,
+			"opposite-publication-ca.pem": &c.OppositePublicationCAFile, "management-ca.pem": &c.ManagementCAFile,
+			"controller-ca.pem": &c.ControllerCAFile, "one-shot-ca.pem": &c.OneShotCAFile,
+			"transfer-ca.pem": &c.TransferCAFile, "interactive-ca.pem": &c.InteractiveCAFile,
+			"vault-ca.pem": &c.VaultCAFile, "vault-token": &c.VaultTokenFile,
+			"policy.json": &c.PolicyFile, "result-keyring.json": &c.ResultKeyringFile,
+		}
+		for name, path := range files {
+			raw, e := os.ReadFile(*path)
+			if e != nil {
+				t.Fatal(e)
+			}
+			putFixtureFile(t, dir, name, raw, 0600)
+			*path = filepath.Join("/publication-config", name)
+		}
+		if role == model.PublicationPublisher {
+			raw, e := os.ReadFile(c.AppKeys["20"])
+			if e != nil {
+				t.Fatal(e)
+			}
+			putFixtureFile(t, dir, "app-20.pem", raw, 0600)
+			c.AppKeys = map[string]string{"20": "/publication-config/app-20.pem"}
+		}
+		c.Address = ""
+		c.Origin = "https://" + ip + ":9444"
+		raw, e := json.Marshal(c)
+		if e != nil {
+			t.Fatal(e)
+		}
+		putFixtureFile(t, dir, "config.json", raw, 0600)
 	}
 }

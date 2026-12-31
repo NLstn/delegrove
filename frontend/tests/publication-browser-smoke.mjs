@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 const dir=await mkdtemp(join(tmpdir(),"delegrove-publication-browser-"));
 const execution="a0000000-0000-4000-8000-000000000001",team="a0000000-0000-4000-8000-000000000002";
 const patch="diff --git a/test.txt b/test.txt\n-old\n+synthetic reviewed edit\n";
@@ -31,7 +32,7 @@ globalThis.fetch=async(path,init)=>{
 const root=createRoot(document.getElementById("root"));
 root.render(<SessionPublication result={{executionId:execution,baseCommit:review.baseCommit,resultTree:review.resultTree}} team={team}/>);
 const button=(text)=>Array.from(document.querySelectorAll("button")).find(x=>x.textContent.trim()===text);
-const wait=async(f)=>{for(let i=0;i<100;i++){if(f())return;await new Promise(r=>setTimeout(r,25));}throw Error("expected state missing")};
+const wait=async(f)=>{for(let i=0;i<400;i++){if(f())return;await new Promise(r=>setTimeout(r,25));}throw Error("expected state missing")};
 (async()=>{
  try{
  await wait(()=>button("Review draft PR"));button("Review draft PR").click();
@@ -55,9 +56,34 @@ try{
  server=createServer((req,res)=>{if(req.url==="/fixture.js"){res.setHeader("Content-Type","application/javascript");res.end(js)}else{res.setHeader("Content-Type","text/html");res.end('<!doctype html><div id="root"></div><script src="/fixture.js"></script>')}});
  await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
  const origin="http://127.0.0.1:"+server.address().port;
- child=spawn(process.env.CHROMIUM_BIN||"/usr/bin/chromium",["--headless","--no-sandbox","--disable-gpu","--disable-dev-shm-usage","--disable-background-networking","--disable-extensions","--no-proxy-server","--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1","--virtual-time-budget=12000","--dump-dom","--user-data-dir="+dir,origin],{stdio:["ignore","pipe","pipe"]});
- let html="",stderr="";child.stderr.on("data",c=>{stderr+=c;if(stderr.length>4000)stderr=stderr.slice(-4000)});child.stdout.on("data",chunk=>{html+=chunk;if(html.length>1024*1024)child.kill()});
- const code=await new Promise((resolve,reject)=>{child.on("error",reject);child.on("exit",resolve);});
- if(code!==0||!html.includes('data-result="pass"'))throw Error("Chromium publication smoke failed: "+(html.match(/data-error="([^"]*)"/)?.[1]??("state missing; code="+code+"; html="+html.slice(0,200)+"; stderr="+stderr.slice(-600))));
+ child=spawn(process.env.CHROMIUM_BIN||"/usr/bin/chromium",["--headless","--no-sandbox","--disable-gpu","--disable-dev-shm-usage","--disable-background-networking","--disable-extensions","--no-proxy-server","--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1","--remote-debugging-pipe","--user-data-dir="+dir,"about:blank"],{stdio:["ignore","ignore","ignore","pipe","pipe"]});
+ // Real-time CDP polling rather than virtual time: WebCrypto digest work
+ // runs asynchronously outside the virtual timer, so accelerated timers
+ // can otherwise race a valid browser result.
+ const pending=new Map(),decoder=new StringDecoder("utf8");let sequence=0,buffer="",closed=false;
+ const stopped=()=>{closed=true;for(const p of pending.values()){clearTimeout(p.timer);p.reject(Error("Chromium stopped"))}pending.clear()};
+ child.on("error",stopped);child.on("exit",stopped);
+ child.stdio[4].on("data",chunk=>{
+   buffer+=decoder.write(chunk);
+   if(buffer.length>2*1024*1024){stopped();return}
+   for(;;){const i=buffer.indexOf("\0");if(i<0)break;const message=JSON.parse(buffer.slice(0,i));buffer=buffer.slice(i+1);const p=pending.get(message.id);if(!p)continue;pending.delete(message.id);clearTimeout(p.timer);if(message.error)p.reject(Error("Chromium protocol rejected operation"));else p.resolve(message.result)}
+ });
+ function cdp(method,params={},sessionId){
+   if(closed)return Promise.reject(Error("Chromium stopped"));
+   const id=++sequence;
+   return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{pending.delete(id);reject(Error("Chromium protocol timeout"))},10000);pending.set(id,{resolve,reject,timer});child.stdio[3].write(JSON.stringify({id,method,params,...(sessionId?{sessionId}:{})})+"\0")});
+ }
+ const target=await cdp("Target.createTarget",{url:"about:blank"});
+ const {sessionId}=await cdp("Target.attachToTarget",{targetId:target.targetId,flatten:true});
+ await cdp("Page.enable",{},sessionId);
+ const nav=await cdp("Page.navigate",{url:origin},sessionId);
+ if(nav.errorText)throw Error("Chromium fixture navigation failed");
+ const deadline=Date.now()+15000;let result="";
+ while(Date.now()<deadline){
+   const value=await cdp("Runtime.evaluate",{expression:"JSON.stringify({result:document.body?.dataset.result,error:document.body?.dataset.error})",returnByValue:true},sessionId);
+   if(value.result?.value){const state=JSON.parse(value.result.value);if(state.result==="fail")throw Error("Chromium publication smoke failed: "+state.error);if(state.result==="pass"){result="pass";break}}
+   await new Promise(resolve=>setTimeout(resolve,100));
+ }
+ if(result!=="pass")throw Error("Chromium publication smoke timed out");
  console.log("Chromium: exact patch preview, explicit approval, single request, observed draft receipt passed.");
 }finally{child?.kill();if(server)await new Promise(resolve=>server.close(resolve));await rm(dir,{recursive:true,force:true});}

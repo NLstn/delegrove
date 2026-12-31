@@ -43,6 +43,7 @@ sed -i -e 's|quay.io/calico/calico:v3.33.1|quay.io/calico/calico:v3.33.1@sha256:
 if ! /usr/bin/python3 -c 'import yaml'; then sudo apt-get -q update; sudo apt-get -q install -y python3-yaml; fi
 HELM="$tmp/helm" /usr/bin/python3 "$root/scripts/test-helm-preview.py"
 HELM="$tmp/helm" /usr/bin/python3 "$root/scripts/test-helm-private.py"
+HELM="$tmp/helm" /usr/bin/python3 "$root/scripts/test-helm-publication.py"
 if kind get clusters | grep -Fxq "$cluster"; then echo 'Refusing to reuse a cluster' >&2; exit 1; fi
 cat > "$tmp/kind.yaml" <<'YAML'
 kind: Cluster
@@ -190,3 +191,4 @@ echo 'Actual clean kind/Calico preview installed: migration, separate DB roles, 
 
 # Separate, synthetic private process package mount qualification.
 bash "$root/scripts/test-kubernetes-private-package.sh" "$root" "$tmp" "$cluster" "$image"
+bash "$root/scripts/test-kubernetes-publication-package.sh" "$root" "$tmp" "$cluster" "$image"
