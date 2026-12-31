@@ -2,6 +2,7 @@
 import argparse
 import base64
 import hashlib
+import http.client
 import json
 import ssl
 import subprocess
@@ -61,6 +62,14 @@ def probe(binary, icd):
         def log_message(self, *_):
             pass
 
+        def do_HEAD(self):
+            if self.path != "/tls-probe" or self.headers.get("Authorization"):
+                return self.send_error(404)
+            self.send_response(204)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+
         def do_GET(self):
             path = urlsplit(self.path)
             if path.path == "/observed":
@@ -109,6 +118,7 @@ def probe(binary, icd):
                         "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
                         "-keyout", key, "-out", cert], check=True, capture_output=True, timeout=15)
         tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
         tls_context.load_cert_chain(cert, key)
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as main, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as second, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as tls:
             tls.socket = tls_context.wrap_socket(tls.socket, server_side=True)
@@ -117,6 +127,23 @@ def probe(binary, icd):
             for thread in threads:
                 thread.start()
             try:
+                # Prove the fixture can negotiate modern TLS when this exact
+                # disposable certificate is trusted. The native process still
+                # receives no trust override. A separate HEAD path carries no
+                # application data or authorization marker.
+                trusted = ssl.create_default_context(cafile=str(cert))
+                trusted.minimum_version = ssl.TLSVersion.TLSv1_2
+                connection = http.client.HTTPSConnection("127.0.0.1", tls.server_port, context=trusted, timeout=3)
+                try:
+                    connection.connect()
+                    if connection.sock.version() not in ("TLSv1.2", "TLSv1.3"):
+                        raise RuntimeError("fixture did not negotiate modern TLS")
+                    connection.request("HEAD", "/tls-probe")
+                    response = connection.getresponse()
+                    if response.status != 204 or response.read():
+                        raise RuntimeError("trusted TLS fixture probe failed")
+                finally:
+                    connection.close()
                 directory = plugin(root, "websocket",
                                    MANIFEST.replace("capabilities = []", 'capabilities = ["network"]'),
                                    SOURCE.replace("TLSPORT", str(tls.server_port)).replace("PORT", str(main.server_port)))

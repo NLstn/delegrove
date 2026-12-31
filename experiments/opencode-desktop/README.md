@@ -105,8 +105,10 @@ with an exact loopback IP SAN. Desktop rejected the WSS handshake before
 any application request or dummy Authorization header reached the TLS server.
 The same runs retained incremental WebSocket delivery (0.420/0.677 s and
 0.323/0.035 s witnessed receipt lag) and rejected the upgrade redirect.
-The probe requires OpenSSL to make that disposable certificate; it does not
-change any trust store.
+The probe requires OpenSSL to make that disposable certificate, pins TLS
+1.2 as the fixture minimum, and checks a positive modern-TLS HEAD request
+with the certificate trusted only in a separate Python client. Native Desktop
+still receives no trust override. The probe does not change any trust store.
 
 These are pinned-host, synthetic loopback observations, not a production TLS
 or platform-wide guarantee. HTTP FetchAsync does not expose a documented
