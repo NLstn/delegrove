@@ -403,29 +403,48 @@ installation:
   shared execution. No public dispatch, real provider credentials, upstream
   writes or charges are implied by green synthetic CI.
 
-### Controlled acquisition round-trip experiment
+### Controlled acquisition round-trip experiment (not retained)
 
-The installed 40 QPS/80 burst controller-only qualification reduced grant
-acquisition time substantially, but the main short fixture still reserved
-about 196 seconds per six-second agent task. The next controlled comparison
-keeps control 40/80, each worker 20/40, management concurrency four, all
-fixture cases and all retirement/cleanup witnesses identical. Only the
-disposable control's explicitly configured `ManagementAcquisitionSteps=2`
-changes. Absent or one retains the previous single-step behavior.
+[Experiment #162](https://github.com/NLstn/delegrove/pull/162) compared
+one versus at most two independently committed acquisition steps per
+controller operation in the actual disposable installed pilot. Both used
+controller 40 QPS/80 burst, each worker 20 QPS/40 burst, management
+concurrency four, the same provider fixtures and all retirement/cleanup
+witnesses. The experiment re-resolved the fenced journal between steps,
+kept full installation checks, deferred a second intent near the deadline
+and never repeated token issuance. No production setting was changed.
 
-The bounded controller operation may advance at most two individually
-committed capability factory steps. It reconstructs the exact plan from
-the locked journal again, rechecks the fence and full installation before
-each applicable provider mutation, keeps the same advisory connection
-and existing HTTP deadline, and returns immediately after one token
-handoff. It defers the second step if less than 20 seconds remain in the
-request budget, without recording another create intent. The second step cannot issue a token if any earlier intent is
-uncertain. Lost create responses recover only the exact existing object;
-lost token responses require retirement, not reissuance. Retirement remains
-single-step with its actual negative authorization proof.
+The baseline is the green main run after
+[#160](https://github.com/NLstn/delegrove/pull/160), and the comparison is
+the initial #162 head `bf6077ad08d867cb03a473fd96c0800e069acf4f`.
+Values below are means of the two successful synthetic cases per topology,
+in seconds, rounded to one decimal. Allocated time excludes queue wait;
+agent runtime is reported separately. These are not production benchmarks.
 
-Use the same installed short, interactive and two-worker measurements as
-the 40/80 baseline, including cumulative acquisition/interstep delay and
-positive retirement/reclaim evidence. The larger lock-holding interval may
-hurt fairness or timeout under contention; no production default change
-or performance claim before the actual comparison and reviewed green CI.
+| Topology | Allocated before → after | Agent before → after | Acquisition before → after | Inter-step before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Installed short | 191.3 → 192.3 | 5.5 → 7.0 | 51.8 → 42.9 | 28.3 → 17.3 |
+| Installed interactive | 245.3 → 231.1 | 55.0 → 45.5 | 52.5 → 42.2 | 28.8 → 17.0 |
+| Two installed workers | 231.2 → 239.5 | 5.0 → 9.0 | 88.8 → 82.0 | 42.0 → 29.1 |
+
+The shorter interval between durable acquisition steps did not translate
+into a practically useful or consistent reduction in end-to-end reserved
+capacity. The apparent interactive improvement partly reflects shorter
+agent work. Short-case time outside agent work stayed about 185 seconds;
+parallel time outside agent work increased. Short-case storage-to-stage,
+stage-to-agent and agent-to-collector intervals were essentially unchanged.
+Observed stop-to-release improved by roughly three seconds in the short
+cases, not enough to justify the extra controller complexity.
+
+All 14 experiment PR checks passed, including the actual installed short
+and interactive suites, concurrent workers, active revocation, worker loss,
+all seven grant-retirement witnesses in each successful case, and the
+installed Desktop pairing regression. There were no reported timing-order
+anomalies or host observation errors in these cases. No real user data,
+provider credentials or production dispatch were used.
+
+**Decision:** retain the simpler single-step implementation and existing
+fixture configuration. Do not retain the experimental setting or change
+authorization/cleanup requirements. Future latency work should measure
+the critical path's full phase gaps and API round trips, not use the
+inter-step metric alone as evidence of improvement.

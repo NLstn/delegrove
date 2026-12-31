@@ -121,18 +121,13 @@ func TestControlExplicitPrivateConfigAndCommand(t *testing.T) {
 		t.Fatal("public text catalog accepted")
 	}
 	must(t, os.Chmod(c.WorkspaceTextCatalogDir, 0700))
-	experiment := c
-	experiment.ManagementAcquisitionSteps = 2
-	prepared, e := experiment.load()
-	must(t, e)
-	prepared.clearKeys()
 	for _, mutate := range []func(*config){
 		func(x *config) { x.WorkspaceTextCatalogDir = "relative-catalog" },
 		func(x *config) { x.WorkspaceTextCatalogDir = x.TransferParent },
 		func(x *config) { x.RuntimeImages.Agent = "" },
 		func(x *config) { x.RuntimeImages.Bridge = x.RuntimeImages.Agent },
 		func(x *config) { x.RuntimeImages.Transfer = x.Sandbox.ProbeImage },
-		func(x *config) { x.Controller.Address = "0.0.0.0:19444" }, func(x *config) { x.Transfer.Origin = "https://203.0.113.1:9443" }, func(x *config) { x.Transfer.Origin = "https://10.0.0.2:8443" }, func(x *config) { x.Inference.Origin = "https://10.0.0.9:8443" }, func(x *config) { x.ManagementAccount.Namespace = x.ControlNamespace }, func(x *config) { x.InspectionAccount = x.ManagementAccount }, func(x *config) { x.ManagementTokenFile = x.InspectionTokenFile }, func(x *config) { x.ManagementConcurrency = 8 }, func(x *config) { x.ManagementAcquisitionSteps = 3 }, func(x *config) { x.ManagementAcquisitionSteps = -1 }, func(x *config) { x.ControlNamespaceUID = x.StorageTemplate.NamespaceUID }, func(x *config) { x.RunnerAPIOrigin = "https://127.0.0.1:6444" }, func(x *config) { x.PhaseCAFile = x.WorkloadCAFile }, func(x *config) { x.PhaseKeyFile = "relative-key" },
+		func(x *config) { x.Controller.Address = "0.0.0.0:19444" }, func(x *config) { x.Transfer.Origin = "https://203.0.113.1:9443" }, func(x *config) { x.Transfer.Origin = "https://10.0.0.2:8443" }, func(x *config) { x.Inference.Origin = "https://10.0.0.9:8443" }, func(x *config) { x.ManagementAccount.Namespace = x.ControlNamespace }, func(x *config) { x.InspectionAccount = x.ManagementAccount }, func(x *config) { x.ManagementTokenFile = x.InspectionTokenFile }, func(x *config) { x.ManagementConcurrency = 8 }, func(x *config) { x.ControlNamespaceUID = x.StorageTemplate.NamespaceUID }, func(x *config) { x.RunnerAPIOrigin = "https://127.0.0.1:6444" }, func(x *config) { x.PhaseCAFile = x.WorkloadCAFile }, func(x *config) { x.PhaseKeyFile = "relative-key" },
 	} {
 		bad := c
 		mutate(&bad)

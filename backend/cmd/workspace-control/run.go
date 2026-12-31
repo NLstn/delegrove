@@ -107,11 +107,7 @@ func runControl(ctx context.Context, db *gorm.DB, c config, s startup) error {
 	}
 	j := workspace.New(db)
 	manager := workspace.CapabilityManager{Journal: j, Provider: kube.WorkspaceCapabilityProvider{Core: mgr.CoreV1(), RBAC: mgr.RbacV1(), Authorization: mgr.AuthorizationV1()}, Audience: c.APIAudience}
-	steps := c.ManagementAcquisitionSteps
-	if steps == 0 {
-		steps = 1
-	}
-	authority, e := workspace.NewCapabilityControllerWithAcquisitionBatch(manager, c.ExpectedBinding, c.ControlNamespace, c.ControlNamespaceUID, guard, c.ManagementConcurrency, steps)
+	authority, e := workspace.NewCapabilityControllerWithConcurrency(manager, c.ExpectedBinding, c.ControlNamespace, c.ControlNamespaceUID, guard, c.ManagementConcurrency)
 	if e != nil {
 		return e
 	}

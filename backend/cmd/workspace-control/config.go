@@ -71,7 +71,6 @@ type config struct {
 	APIAudience                                                                  string
 	APIQPS                                                                       float32
 	APIBurst, ManagementConcurrency                                              int
-	ManagementAcquisitionSteps                                                   int
 	DatabaseRole                                                                 string
 	ControllerCAFile, WorkloadCAFile, WorkloadKeyFile, PhaseCAFile, PhaseKeyFile string
 	Controller, Transfer, Inference                                              listenerConfig
@@ -159,7 +158,7 @@ func (c config) validate() error {
 	if c.ProbeContext == "" || len(c.AllowCanaries) < len(c.Sandbox.Routes) || len(c.DenyCanaries) == 0 || len(c.APIAudience) == 0 || len(c.APIAudience) > 512 || strings.TrimSpace(c.APIAudience) != c.APIAudience || !roleName.MatchString(c.DatabaseRole) || !connectionName.MatchString(c.InferenceConnection) {
 		return invalid
 	}
-	if _, e := kube.NewWorkspaceAPIBudget(c.APIQPS, c.APIBurst); e != nil || c.ManagementConcurrency < 1 || c.ManagementConcurrency > 4 || c.ManagementAcquisitionSteps < 0 || c.ManagementAcquisitionSteps > 2 {
+	if _, e := kube.NewWorkspaceAPIBudget(c.APIQPS, c.APIBurst); e != nil || c.ManagementConcurrency < 1 || c.ManagementConcurrency > 4 {
 		return invalid
 	}
 	if !privateAddress(c.Controller.Address) || !privateAddress(c.Transfer.Address) || !privateAddress(c.Inference.Address) || c.Controller.Address == c.Transfer.Address || c.Controller.Address == c.Inference.Address || c.Transfer.Address == c.Inference.Address {
