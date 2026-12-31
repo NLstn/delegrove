@@ -268,8 +268,13 @@ func TestDesktopPairingPostgreSQL(t *testing.T) {
 			t.Fatal("expected exactly one committed transition")
 		}
 	}
+	pendingDeadline := stored.ExpiresAt
 	reviewed := review(p, as, al)
 	race(func(s *desktopPairingStore) error { return s.approve(ctx, p.id, p.code, reviewed, as, al, binding) })
+	must(db.Take(&stored, "id=?", p.id).Error)
+	if !stored.ExpiresAt.Equal(pendingDeadline) || stored.ClaimedAt != nil {
+		t.Fatal("unclaimed approval extended the challenge lifetime")
+	}
 	otherSocket := pending(session)
 	_, e = b.claim(ctx, p.id, otherSocket.proof)
 	denied(e)
@@ -282,10 +287,42 @@ func TestDesktopPairingPostgreSQL(t *testing.T) {
 		grant.scope.ExecutionID != execution || grant.scope.Fence != 3 || grant.login.ID != al.ID || grant.after != 42 || grant.binding != binding {
 		t.Fatal("grant differs from exact original bound target")
 	}
+	must(db.Take(&stored, "id=?", p.id).Error)
+	if stored.ClaimedAt == nil || !stored.ExpiresAt.Equal(grant.expiresAt) ||
+		stored.ExpiresAt.Sub(*stored.ClaimedAt) > desktopLiveLifetime ||
+		!stored.ExpiresAt.After(pendingDeadline) || stored.ExpiresAt.After(al.ExpiresAt) {
+		t.Fatal("one-use claim did not establish the bounded active deadline")
+	}
+	secondCheck, e := b.check(ctx, p.id, p.proof)
+	must(e)
+	if !secondCheck.expiresAt.Equal(grant.expiresAt) {
+		t.Fatal("a replay check refreshed the deadline")
+	}
 	// Remove then regrant before the next check: the access-epoch tombstone
 	// prevents a disconnected/stale native stream from silently reauthorizing.
 	must(service.access.SetManualRole(ctx, aid, team.ID, aid, ""))
 	must(service.access.SetManualRole(ctx, aid, team.ID, aid, model.TeamMember))
+	_, e = b.check(ctx, p.id, p.proof)
+	denied(e)
+	must(a.cancel(ctx, p.id, p.proof))
+
+	// The longer native window never outlives the original browser login.
+	// Only this disposable fixture shortens/restores the login timestamp.
+	must(db.Exec("UPDATE browser_sessions SET expires_at=clock_timestamp()+interval '60 seconds' WHERE management_id=?", al.ID).Error)
+	p = pending(session)
+	approve(p)
+	shortGrant := claim(p)
+	if shortGrant.expiresAt.After(shortGrant.login.ExpiresAt) ||
+		shortGrant.expiresAt.Sub(shortGrant.observedAt) > time.Minute {
+		t.Fatal("native lifetime exceeded original login")
+	}
+	must(db.Exec("UPDATE browser_sessions SET expires_at=? WHERE management_id=?", al.ExpiresAt, al.ID).Error)
+	unchanged, e := a.check(ctx, p.id, p.proof)
+	must(e)
+	if !unchanged.expiresAt.Equal(shortGrant.expiresAt) {
+		t.Fatal("browser login extension refreshed native lifetime")
+	}
+	must(db.Model(&model.DesktopPairingAttempt{}).Where("id=?", p.id).UpdateColumn("expires_at", gorm.Expr("clock_timestamp()-interval '1 second'")).Error)
 	_, e = b.check(ctx, p.id, p.proof)
 	denied(e)
 	must(a.cancel(ctx, p.id, p.proof))
@@ -418,7 +455,7 @@ func TestDesktopPairingPostgreSQL(t *testing.T) {
 		t.Fatal("browser approval did not bind exact login/target")
 	}
 	must(a.cancel(ctx, p.id, p.proof))
-	testDesktopSocketGateway(t, db, a, b, service, as, freshLogin, fresh, binding, session, newExecution)
+	testDesktopSocketGateway(t, db, a, b, service, as, freshLogin, fresh, bob, binding, session, newExecution)
 
 	p = pending(session)
 	freshReview := review(p, as, freshLogin)

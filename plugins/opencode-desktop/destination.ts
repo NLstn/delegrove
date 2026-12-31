@@ -28,3 +28,20 @@ export function browserDestination(originInput: string, sessionInput: string): s
   if (!match || match[0] !== id || id === "00000000-0000-0000-0000-000000000000") return;
   return prefix + id.toLowerCase();
 }
+
+// Both destinations are derived from the same user-selected canonical HTTPS
+// origin. The socket never uses a pasted arbitrary URL or browser credentials.
+export function conversationDestination(originInput: string, sessionInput: string) {
+  const origin = exactOrigin(originInput);
+  const target = browserDestination(originInput, sessionInput);
+  if (!origin || !target || !sessionInput) return;
+  return { origin, sessionId: target.slice((origin + "/#session=").length),
+    socket: "wss://" + origin.slice("https://".length) + "/desktop/conversation" };
+}
+
+export function pairingBrowserDestination(origin: string, challenge: string): string | undefined {
+  if (exactOrigin(origin) !== origin || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(challenge) ||
+      challenge.length !== 36 || challenge === "00000000-0000-0000-0000-000000000000") return;
+  // No comparison code, session data, cookie or credential in the URL.
+  return origin + "/#desktop-pair=" + challenge;
+}

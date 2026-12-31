@@ -20,6 +20,7 @@ const (
 	desktopHeaderLimit  = 8 * 1024
 	desktopFirstFrame   = 5 * time.Second
 	desktopApprovalPoll = time.Second
+	desktopLiveMaxPages = 120
 )
 
 // desktopSocketGateway is the dormant trusted native read-only adapter.
@@ -108,7 +109,7 @@ func (g *desktopSocketGateway) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	conn.SetReadLimit(desktopwire.MaxPairFrame)
-	ctx, stop := context.WithTimeout(g.lifecycle, desktopPairLifetime)
+	ctx, stop := context.WithCancel(g.lifecycle)
 	defer stop()
 	first, cancel := context.WithTimeout(ctx, desktopFirstFrame)
 	kind, raw, e := conn.Read(first)
@@ -137,7 +138,9 @@ func (g *desktopSocketGateway) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	}()
 	defer func() { stopReading(); _ = conn.CloseNow(); <-readDone }()
 	ctx = readCtx
-	p, e := g.store.start(ctx, pair.SessionID, pair.After)
+	pending, stopPending := context.WithTimeout(ctx, desktopPairLifetime)
+	defer stopPending()
+	p, e := g.store.start(pending, pair.SessionID, pair.After)
 	if e != nil {
 		return
 	}
@@ -149,38 +152,47 @@ func (g *desktopSocketGateway) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	}()
 	challenge, e := desktopwire.EncodeChallenge(p.id, p.code, int(desktopPairLifetime/time.Second))
 	p.code = ""
-	if e != nil || desktopWrite(ctx, conn, challenge) != nil {
+	if e != nil || desktopWrite(pending, conn, challenge) != nil {
 		return
 	}
 	for {
-		approved, e := g.store.awaitingApproval(ctx, p.id, p.proof)
+		approved, e := g.store.awaitingApproval(pending, p.id, p.proof)
 		if e != nil {
 			return
 		}
 		if approved {
 			break
 		}
-		if !desktopWait(ctx, desktopApprovalPoll) {
+		if !desktopWait(pending, desktopApprovalPoll) {
 			return
 		}
 	}
-	grant, e := g.store.claim(ctx, p.id, p.proof)
+	grant, e := g.store.claim(pending, p.id, p.proof)
+	stopPending()
 	if e != nil || grant.binding != g.binding || !g.ownerGate.acquire(grant.scope.OwnerID) {
 		return
 	}
 	defer g.ownerGate.release(grant.scope.OwnerID)
-	live, stopLive := context.WithTimeout(ctx, g.ownerGate.lifetime)
+	// Native uses the same scarce owner slot, but no longer the SSE
+	// adapter's short cookie-based reconnect window. A separate bounded
+	// active lifetime uses the DB clock and exact original login expiry.
+	remaining := grant.expiresAt.Sub(grant.observedAt)
+	if remaining < time.Second || remaining > desktopLiveLifetime {
+		return
+	}
+	live, stopLive := context.WithTimeout(ctx, remaining)
 	defer stopLive()
 	current, e := g.store.check(live, p.id, p.proof)
 	if e != nil || !sameDesktopGrant(current, grant) {
 		return
 	}
-	approval, e := desktopwire.EncodeApproval(grant.scope.SessionID, grant.scope.ExecutionID)
+	seconds := int(current.expiresAt.Sub(current.observedAt) / time.Second)
+	approval, e := desktopwire.EncodeApproval(grant.scope.SessionID, grant.scope.ExecutionID, seconds)
 	if e != nil || desktopWrite(live, conn, approval) != nil {
 		return
 	}
 	after := grant.after
-	for i := 0; i < ownerStreamMaxPages; i++ {
+	for i := 0; i < desktopLiveMaxPages; i++ {
 		current, e = g.store.check(live, p.id, p.proof)
 		if e != nil || !sameDesktopGrant(current, grant) {
 			return
@@ -217,7 +229,7 @@ func (g *desktopSocketGateway) ServeHTTP(w http.ResponseWriter, r *http.Request)
 }
 
 func sameDesktopGrant(a, b desktopPairingGrant) bool {
-	return a.login.ID == b.login.ID && a.login.UserID == b.login.UserID && a.login.SessionVersion == b.login.SessionVersion && a.scope == b.scope && a.binding == b.binding && a.after == b.after
+	return a.login.ID == b.login.ID && a.login.UserID == b.login.UserID && a.login.SessionVersion == b.login.SessionVersion && a.scope == b.scope && a.binding == b.binding && a.after == b.after && a.expiresAt.Equal(b.expiresAt)
 }
 
 func desktopWrite(ctx context.Context, conn *websocket.Conn, raw []byte) error {

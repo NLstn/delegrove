@@ -77,9 +77,10 @@ SSE interface; WebSocket is a separate host capability.
    CLI and do not claim token-level chat support absent an explicit
    end-to-end implementation.
 
-The experiment proves the GUI extension mechanism and transport behavior,
-not actual desktop sign-in, user chat, packaging/normal trust approval, or
-an embedded browser. Those remain the product acceptance gates.
+The initial probe proves the GUI extension mechanism and transport behavior.
+The later native panel and same-origin browser qualification below exercise
+synthetic owner chat; ordinary package trust approval and installed ingress
+remain product acceptance gates.
 
 ## Incremental WebSocket and redirect qualification
 
@@ -122,3 +123,36 @@ repository were involved.
 
 The native client must use the authorized Delegrove API; never proxy the
 OpenCode runner or expose its server token.
+
+## Native panel over trusted disposable TLS
+
+`panel_probe.py` drives the actual panel and a short-lived synthetic WSS
+server. The pinned Desktop host's rustls-native-certs loader accepts a CA PEM
+through the isolated child process's `SSL_CERT_FILE` environment; a negative
+run omits it. The fixture uses localhost with an exact DNS SAN, no global
+trust changes, and checks the raw wire request contains no cookie or
+Authorization header. It proves actual rendering before/after synthetic
+approval, comparison code clearing, explicit disconnect, changed target,
+revocation, retention gap and certificate rejection. Separately, the actual
+Chromium/managed PostgreSQL qualification uses the real browser approval
+adapter and signed private replay. Neither enables the route in a production
+deployment.
+
+The optional combined Go race fixture additionally drives this exact native
+panel against the real test gateway and opens the generated challenge in
+same-origin disposable Chromium. Use the managed PostgreSQL fixture and
+build the frontend first:
+
+```sh
+DELEGROVE_TEST_DESKTOP=/path/to/pinned/opencode \
+DELEGROVE_TEST_DESKTOP_ICD=/path/to/lavapipe.json \
+DELEGROVE_TEST_CHROME=/path/to/pinned/chrome-headless-shell \
+DELEGROVE_TEST_POSTGRES=postgres://disposable-test-database \
+go test -race -v ./internal/auth -run '^TestDesktopPairingPostgreSQL$' -count=1
+```
+
+Run from `backend`. Only a disposable database and fixture logins are valid.
+The actual native source and TLS gateway are unmodified; a test-only first
+frame witness provides the synthetic challenge to the browser driver in
+memory. Foreign review is denied; owner review and comparison entry permit
+the actual native reply, and exit retires the pairing and returns capacity.

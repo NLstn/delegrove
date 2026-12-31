@@ -155,11 +155,11 @@ pinned Desktop 2.7.0 (ordered projected replies, strict scope and cursor,
 malformed/duplicate frame denial, explicit retention gap and clearing on
 revocation/close). Bounded local display trims with an explicit marker;
 a new connection starts at cursor zero after fresh consent. The
-capability-free launcher does not yet invoke the WSS gateway. Before
-mounting, qualify the actual native panel and trusted TLS
-reverse-proxy hop (no arbitrary forwarded-header assertion), ingress
-per-source upgrade rate/HTTP header limits, and bounded reconnect UX. The
-first read-only experiment requires fresh approval after reconnect.
+initial capability-free launcher was qualified before connecting the native
+panel; the current local panel and same-origin qualification are described
+below. Before mounting, qualify the installed trusted TLS path (no arbitrary
+forwarded-header assertion), ingress rate/HTTP header limits and usable
+bounded reconnect. Reconnect still requires intentional fresh approval.
 
 ## Qualification gates before enabling any native transcript
 
@@ -188,3 +188,98 @@ first read-only experiment requires fresh approval after reconnect.
 
 Production dispatch, private repository access and real provider usage
 remain disabled for all of this qualification.
+
+## Native panel and browser approval proof
+
+The experimental panel now connects only on explicit user action, using the
+normalized selected origin plus the fixed WSS path and subprotocol. It sends
+one pairing frame, renders the comparison code and opens a browser URL with
+only the opaque challenge fragment. The code is entered manually in the
+signed-in browser. The browser previews only after explicit review, requires
+the selected team, shows exact session/execution/title and accepts only the
+typed eight-digit code and stale-review digest in its same-origin POST. A
+short-lived one-time same-tab challenge navigation intent can survive OIDC
+redirect; it never stores the code or digest. No route is enabled normally.
+
+Actual pinned Desktop 2.7.0 native UI qualified a synthetic trusted WSS
+connection: challenge visible before approval; completed projected response
+visible after approval; code removed; disconnect, changed session, revoked
+connection and explicit gap clear content; an untrusted certificate never
+reaches the handler. Trust uses a disposable, process-specific
+`SSL_CERT_FILE`, supported by the host's pinned
+[net-trust implementation](https://github.com/anomalyco/opencode/blob/v2.7.0/packages/desktop/crates/net-trust/src/lib.rs)
+and [rustls-native-certs 0.8.5](https://docs.rs/rustls-native-certs/0.8.5/rustls_native_certs/fn.load_native_certs.html).
+No OS trust store was modified. The test server's approval is synthetic;
+it is not a browser-authorization proof.
+
+Separately, actual Chromium used the compiled dashboard, real scoped
+browser approval handler and two fixture OIDC login cookies in the real
+PostgreSQL race test. The foreign account received a generic denial and
+no session details; the owner explicitly reviewed the exact target and typed
+the code, after which the real TLS socket received signed projected output.
+Revoking membership during a held private response still prevented delivery.
+No automatic approval or provider credentials. This uses a Go socket client,
+not the native executable; one combined native/browser product qualification
+and trusted ingress remain necessary. Fresh approval after every short
+connection is not acceptable as a normal chat experience: qualify a longer
+bounded, revocation-checked active connection before a pilot, and separately
+consider a narrowly scoped reconnect design without copying browser cookies.
+
+## Bounded active window
+
+Pending challenge remains five minutes and its deadline is not extended by
+browser approval. Only the exact original socket's successful atomic one-use
+claim may establish an active deadline up to 15 minutes, capped by the
+original browser login expiry. The server sends the DB-clock remaining
+seconds in the exact approval frame; the native panel does not renew or
+persist a credential. Replay checks do not extend the active deadline, even
+if the browser login is later extended. Each read still checks the exact
+login, team access epoch, session/execution/fence, stored proof and deadline
+before and after the signed result. The active context and maximum of 120
+pages bound the socket; no mutation or second application frame is accepted.
+
+Actual managed PostgreSQL tests check pending versus claimed expiry,
+one-use contention, shorter original login expiry, no implicit extension,
+and denial after DB-clock expiry. A real TLS socket with an accelerated
+*test-only* poll receives nine heartbeats after the first reply (past the
+original eight-page SSE limit), then revocation while the next response is
+held still denies output. The same per-process owner stream capacity remains
+conservative; longer sessions do not yet qualify multi-replica ingress or
+seamless reconnect. If the socket is lost, the user must explicitly pair
+again. A short-lived cryptographic reconnect grant would require its own
+review; neither raw runner credentials nor browser cookies are transferred.
+
+## Combined native and browser qualification
+
+The optional actual native product fixture runs with `DELEGROVE_TEST_DESKTOP`,
+`DELEGROVE_TEST_DESKTOP_ICD`, the pinned Chromium fixture and disposable
+managed PostgreSQL. The actual unmodified Desktop panel connects to the
+real gateway on the same HTTPS localhost origin used by Chromium. A
+test-only bounded first-frame tap relays the synthetic comparison challenge
+in memory to the Chromium driver; it never changes the frame, prints the
+code, or becomes an application endpoint. Another fixture OIDC account
+cannot preview the challenge. The owner explicitly reviews and approves
+the exact session/execution, then the native panel visibly renders signed
+owner-projected output. The original socket's row disappears on native
+exit, and its owner slot becomes available. The fixture uses the normal
+eight-second private replay cadence; its accelerated separate race case
+would intentionally exhaust the 120-page bound before the native snapshot.
+The headless test does not launch an external OS browser; it opens the
+same fragment using disposable Chromium and the genuine fixture login.
+
+Before mounting normally, bring this test to an installed **synthetic**
+Helm qualification. The existing chart terminates public TLS at an ingress
+and forwards HTTP to port 8080. That is intentionally not accepted by the
+native gateway today. Do not trust a client-supplied forwarded-proto header
+or a namespace policy alone. First qualify a direct TLS API listener with
+operator-provisioned disposable certificate, explicit opt-in, exact host,
+shared SSE/native owner gate, real signal-driven shutdown and bounded
+header/upgrade rate. A deployed ingress can then use TLS passthrough or
+re-encrypt to an explicitly authenticated API hop (certificate and peer
+identity checked by the API); choose and test a specific ingress rather
+than claiming arbitrary proxy settings are secure. Prove the public TLS
+origin, WebSocket upgrade, origin/header rejection, source upgrade-rate
+limits, account/scope revocation and graceful drain without exposing
+a runner or enabling real provider dispatch. Normal production routes
+stay disabled pending those gates, ordinary plugin installation approval,
+and a reviewed reconnect/multi-replica capacity design.

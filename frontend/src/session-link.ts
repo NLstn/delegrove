@@ -17,6 +17,8 @@ export function rememberSessionLink(storage: LinkStorage, hash: string, now: num
     storage.removeItem(key);
     const id = sessionLink(hash);
     if (id) storage.setItem(key, JSON.stringify({ id, until: now + lifetime }));
+    const challenge = desktopPairingLink(hash);
+    if (challenge) storage.setItem(key, JSON.stringify({ challenge, until: now + 5 * 60 * 1000 }));
   } catch { /* Optional navigation convenience only. */ }
 }
 
@@ -26,9 +28,21 @@ export function takeSessionLink(storage: LinkStorage, now: number): string | und
     storage.removeItem(key);
     if (!raw || raw.length > 256) return;
     const value = JSON.parse(raw);
-    if (typeof value.id !== "string" || !Number.isSafeInteger(value.until) ||
-        value.until <= now || value.until > now + lifetime) return;
+    if (!value || typeof value !== "object" || !Number.isSafeInteger(value.until) || value.until <= now) return;
+    if (typeof value.challenge === "string" && Object.keys(value).length === 2 && value.until <= now + 5 * 60 * 1000) {
+      const challenge = desktopPairingLink("#desktop-pair=" + value.challenge);
+      if (challenge) return "#desktop-pair=" + challenge;
+    }
+    if (typeof value.id !== "string" || Object.keys(value).length !== 2 || value.until > now + lifetime) return;
     const id = sessionLink("#session=" + value.id);
     if (id) return "#session=" + id;
   } catch { /* No usable navigation intent. */ }
+}
+
+// A desktop comparison challenge is an opaque navigation intent, never a
+// credential. It uses a shorter lifetime than normal session links.
+export function desktopPairingLink(hash: string): string | null | undefined {
+  if (!hash.startsWith("#desktop-pair=")) return undefined;
+  const match = /^#desktop-pair=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.exec(hash);
+  return match && match[0] === hash && match[1] !== "00000000-0000-0000-0000-000000000000" ? match[1] : null;
 }

@@ -78,9 +78,10 @@ export function receiveConversation(state: Conversation, raw: string): Conversat
     cursor(frame.expiresIn)&&frame.expiresIn>=1&&frame.expiresIn<=300) {
     return {...state,status:"challenge",challengeId:frame.challengeId,code:frame.code,expiresIn:frame.expiresIn};
   }
-  if(exact(frame,["version","type","sessionId","executionId"])&&frame.version===1&&frame.type==="approved"&&
-    state.status==="challenge"&&frame.sessionId===state.sessionId&&validId(frame.executionId)){
-    return {...newConversation(state.sessionId),status:"approved",executionId:frame.executionId};
+  if(exact(frame,["version","type","sessionId","executionId","expiresIn"])&&frame.version===1&&frame.type==="approved"&&
+    state.status==="challenge"&&frame.sessionId===state.sessionId&&validId(frame.executionId)&&
+    cursor(frame.expiresIn)&&frame.expiresIn>=1&&frame.expiresIn<=900){
+    return {...newConversation(state.sessionId),status:"approved",executionId:frame.executionId,expiresIn:frame.expiresIn};
   }
   if(exact(frame,["version","type"])&&frame.version===1) {
     if(frame.type==="heartbeat"&&state.status==="approved")return state;

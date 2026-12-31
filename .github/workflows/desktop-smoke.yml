@@ -1,0 +1,104 @@
+name: Native Desktop qualification
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'backend/**'
+      - 'frontend/**'
+      - 'plugins/opencode-desktop/**'
+      - 'experiments/opencode-desktop/**'
+      - 'scripts/interactive-browser-smoke.mjs'
+      - '.github/workflows/desktop-smoke.yml'
+  pull_request:
+    paths:
+      - 'backend/**'
+      - 'frontend/**'
+      - 'plugins/opencode-desktop/**'
+      - 'experiments/opencode-desktop/**'
+      - 'scripts/interactive-browser-smoke.mjs'
+      - '.github/workflows/desktop-smoke.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-qualification-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-desktop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: delegrove_test
+          POSTGRES_PASSWORD: ephemeral-ci-only
+          POSTGRES_DB: delegrove_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U delegrove_test -d delegrove_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build compiled browser dashboard
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+      - name: Fetch and verify pinned disposable native test programs
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 2 --max-time 120 https://github.com/anomalyco/opencode/releases/download/v2.7.0/opencode-desktop-linux-amd64.deb -o "$RUNNER_TEMP/opencode-desktop.deb"
+          echo "91dabb70d54d4887b5c7f693d7dcdf5ecae32eb41dcb1ee5bc9e5fbbcd4bfc77  $RUNNER_TEMP/opencode-desktop.deb" | sha256sum -c -
+          dpkg-deb -x "$RUNNER_TEMP/opencode-desktop.deb" "$RUNNER_TEMP/opencode-desktop"
+          desktop="$RUNNER_TEMP/opencode-desktop/usr/bin/opencode"
+          echo "b65f7d7955088f59b692ed68e43d03950f8f92321a6fab8f6b143b7a77c40c35  $desktop" | sha256sum -c -
+          curl -fsSL --retry 2 --max-time 120 https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/linux64/chrome-headless-shell-linux64.zip -o "$RUNNER_TEMP/desktop-chrome.zip"
+          echo "698e182d4e1144476a76e1453057a7cd8b4a5532270ff8813942df620b02a802  $RUNNER_TEMP/desktop-chrome.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/desktop-chrome.zip" -d "$RUNNER_TEMP/desktop-chrome"
+          {
+            echo "DELEGROVE_TEST_DESKTOP=$desktop"
+            echo "DELEGROVE_TEST_CHROME=$RUNNER_TEMP/desktop-chrome/chrome-headless-shell-linux64/chrome-headless-shell"
+          } >> "$GITHUB_ENV"
+      - name: Provision software Vulkan on the disposable hosted runner
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+          dpkg-query -W libvulkan1 mesa-vulkan-drivers
+          shopt -s nullglob
+          candidates=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          if [ "${#candidates[@]}" -ne 1 ]; then
+            echo "Expected exactly one installed lavapipe ICD manifest"
+            exit 1
+          fi
+          echo "DELEGROVE_TEST_DESKTOP_ICD=${candidates[0]}" >> "$GITHUB_ENV"
+      - name: Verify native panel, trusted and untrusted WSS, and clearing
+        run: |
+          node --test plugins/opencode-desktop/*.test.mjs
+          python3 experiments/opencode-desktop/panel_probe.py --desktop "$DELEGROVE_TEST_DESKTOP" --vulkan-icd "$DELEGROVE_TEST_DESKTOP_ICD"
+      - name: Verify actual native and browser on one owner-authorized TLS gateway
+        working-directory: backend
+        env:
+          DELEGROVE_TEST_POSTGRES: postgres://delegrove_test:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/delegrove_test?sslmode=disable
+        run: |
+          set -euo pipefail
+          go test -race -v ./internal/auth -run '^TestDesktopPairingPostgreSQL$' -count=1 | tee "$RUNNER_TEMP/native-gateway.log"
+          grep -F 'Actual pinned Desktop and Chromium used the same scoped TLS gateway; the native panel rendered the signed owner reply and cleanup returned the owner slot' "$RUNNER_TEMP/native-gateway.log"

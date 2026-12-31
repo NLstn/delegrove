@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -17,15 +19,24 @@ import (
 	"github.com/nlstn/delegrove/backend/internal/desktopwire"
 	mw "github.com/nlstn/delegrove/backend/internal/managementwire"
 	"github.com/nlstn/delegrove/backend/internal/model"
+	"github.com/nlstn/delegrove/backend/internal/testbrowser"
 	"gorm.io/gorm"
 )
 
 // The dormant native gateway is exercised over real loopback TLS, using the
 // existing signed private control client/verifier and exact fixture OIDC
 // browser account. The private journal contents are synthetic.
-func testDesktopSocketGateway(t *testing.T, db *gorm.DB, store, browser *desktopPairingStore, service *Service, scope model.Scope, login model.ManagementLogin, cookie *http.Cookie, binding string, session, execution uuid.UUID) {
+func testDesktopSocketGateway(t *testing.T, db *gorm.DB, store, browser *desktopPairingStore, service *Service, scope model.Scope, login model.ManagementLogin, cookie, foreignCookie *http.Cookie, binding string, session, execution uuid.UUID) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	chrome := os.Getenv("DELEGROVE_TEST_CHROME")
+	budget := 20 * time.Second
+	if chrome != "" {
+		budget = 90 * time.Second
+		if os.Getenv("DELEGROVE_TEST_DESKTOP") != "" {
+			budget = 120 * time.Second
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), budget)
 	defer cancel()
 	management, controller, oneShot, transfer, runtime := managementProxyRoot(t), managementProxyRoot(t), managementProxyRoot(t), managementProxyRoot(t), managementProxyRoot(t)
 	verifier, e := mw.NewVerifier(binding, management.cert, controller.cert, oneShot.cert, transfer.cert, runtime.cert)
@@ -35,7 +46,7 @@ func testDesktopSocketGateway(t *testing.T, db *gorm.DB, store, browser *desktop
 	wanted := mw.Scope{OwnerID: scope.Owner, TeamID: scope.Team, SessionID: session, ExecutionID: execution, Fence: 4}
 	entered, release := make(chan struct{}, 1), make(chan struct{})
 	var calls atomic.Int64
-	var released atomic.Bool
+	var released, fullNative atomic.Bool
 	releaseHeld := func() {
 		if released.CompareAndSwap(false, true) {
 			close(release)
@@ -57,13 +68,18 @@ func testDesktopSocketGateway(t *testing.T, db *gorm.DB, store, browser *desktop
 			w.WriteHeader(403)
 			return
 		}
-		calls.Add(1)
+		callNumber := calls.Add(1)
 		after := value.(mw.ReplayRequest).After
 		page := mw.ReplayResponse{ReplayFloor: 0, LastSequence: 1, Items: []mw.ReplayItem{}}
 		switch after {
 		case 0:
 			page.Items = append(page.Items, mw.ReplayItem{Sequence: 1, Kind: "assistant.completed", Text: "private synthetic desktop reply"})
 		case 1:
+			// More than the old eight-page SSE budget, without waiting
+			// minutes: only the disposable gate poll is accelerated.
+			if callNumber <= 10 || fullNative.Load() {
+				break
+			}
 			select {
 			case entered <- struct{}{}:
 			default:
@@ -194,16 +210,42 @@ func testDesktopSocketGateway(t *testing.T, db *gorm.DB, store, browser *desktop
 	if calls.Load() != 0 {
 		t.Fatal("preapproval private replay")
 	}
-	approve(ch)
+	if chrome != "" {
+		frontend, err := filepath.Abs("../../../frontend/dist")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = os.Stat(filepath.Join(frontend, "index.html")); err != nil {
+			t.Fatal("build frontend before synthetic browser smoke")
+		}
+		mux := http.NewServeMux()
+		mux.Handle("/auth/", service.Handler())
+		mux.Handle("/access/", service.AccessHandler())
+		mux.Handle("/desktop/pairing/", handoff)
+		mux.Handle("/", http.FileServer(http.Dir(frontend)))
+		testbrowser.Run(t, ctx, mux, chrome, foreignCookie, scope.Team, ch.ChallengeID, []string{"fixture", session.String(), execution.String(), ch.Code}, "desktop-pairing-foreign")
+		if calls.Load() != 0 {
+			t.Fatal("foreign browser reached the private replay")
+		}
+		testbrowser.Run(t, ctx, mux, chrome, cookie, scope.Team, ch.ChallengeID, []string{"fixture", session.String(), execution.String(), ch.Code}, "desktop-pairing-owner")
+	} else {
+		approve(ch)
+	}
 	_, raw, e := c.Read(ctx)
 	var approval desktopwire.Approval
-	if e != nil || json.Unmarshal(raw, &approval) != nil || approval.Type != "approved" || approval.SessionID != session || approval.ExecutionID != execution {
+	if e != nil || json.Unmarshal(raw, &approval) != nil || approval.Type != "approved" || approval.SessionID != session || approval.ExecutionID != execution || approval.ExpiresIn < 60 || approval.ExpiresIn > desktopwire.MaxLiveSeconds {
 		t.Fatal("native approval not exact")
 	}
 	_, raw, e = c.Read(ctx)
 	var frame desktopwire.Replay
 	if e != nil || json.Unmarshal(raw, &frame) != nil || frame.Type != "replay" || frame.After != 0 || len(frame.Page.Items) != 1 || frame.Page.Items[0].Text != "private synthetic desktop reply" {
 		t.Fatal("native authorized replay missing")
+	}
+	for range 9 {
+		_, raw, e = c.Read(ctx)
+		if e != nil || string(raw) != `{"version":1,"type":"heartbeat"}` {
+			t.Fatal("same native connection ended at the old SSE page budget")
+		}
 	}
 	select {
 	case <-entered:
@@ -224,7 +266,7 @@ func testDesktopSocketGateway(t *testing.T, db *gorm.DB, store, browser *desktop
 	if e = service.access.SetManualRole(ctx, scope.Owner, scope.Team, scope.Owner, model.TeamMember); e != nil {
 		t.Fatal(e)
 	}
-	if calls.Load() != 2 {
+	if calls.Load() != 11 {
 		t.Fatal("unexpected signed replay count", calls.Load())
 	}
 	// Native client is read-only. Another application frame immediately
@@ -235,7 +277,7 @@ func testDesktopSocketGateway(t *testing.T, db *gorm.DB, store, browser *desktop
 		t.Fatal("native mutation frame accepted")
 	}
 	_ = c.CloseNow()
-	if calls.Load() != 2 {
+	if calls.Load() != 11 {
 		t.Fatal("unapproved native operation reached private control")
 	}
 	// Wait for the scoped cancellation defers before the larger test
@@ -264,4 +306,9 @@ func testDesktopSocketGateway(t *testing.T, db *gorm.DB, store, browser *desktop
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Log("Native loopback TLS: browser approval, shared SSE capacity, signed owner replay, held response revocation and cleanup verified")
+	fullNative.Store(true)
+	// The full UI proof runs with normal poll cadence: the accelerated
+	// 50ms fixture poll would consume 120 pages before the headless
+	// snapshot and correctly end the conversation.
+	qualifyNativeGateway(t, ctx, store, browser, service, scope, cookie, foreignCookie, binding, session, execution, client, newOwnerStreamGate(ownerStreamPoll, ownerStreamLifetime))
 }

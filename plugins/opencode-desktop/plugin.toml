@@ -1,7 +1,7 @@
 id = "delegrove"
 name = "Delegrove"
-version = "0.0.1"
+version = "0.0.2"
 contract = "1.22"
 entry = "init.ts"
-description = "Open your Delegrove sessions in your system browser"
-capabilities = []
+description = "Experimental read-only Delegrove chat with explicit browser pairing"
+capabilities = ["network"]
