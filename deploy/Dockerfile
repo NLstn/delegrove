@@ -15,7 +15,9 @@ RUN CGO_ENABLED=1 go build -trimpath -o /out/server ./cmd/server && \
     CGO_ENABLED=1 go build -trimpath -o /out/worker ./cmd/worker && \
     CGO_ENABLED=1 go build -trimpath -o /out/workspace-control ./cmd/workspace-control && \
     CGO_ENABLED=1 go build -trimpath -o /out/workspace-worker ./cmd/workspace-worker && \
-    CGO_ENABLED=1 go build -trimpath -o /out/workspace-publication ./cmd/workspace-publication
+    CGO_ENABLED=1 go build -trimpath -o /out/workspace-publication ./cmd/workspace-publication && \
+    CGO_ENABLED=1 go build -trimpath -o /out/operator-audit ./cmd/operator-audit && \
+    CGO_ENABLED=1 go build -trimpath -o /out/operator-quarantine ./cmd/operator-quarantine
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 # The trusted artifact collector constructs isolated Git trees and patches.
@@ -30,6 +32,8 @@ COPY --from=go-build /out/worker /usr/local/bin/delegrove-worker
 COPY --from=go-build /out/workspace-control /usr/local/bin/delegrove-workspace-control
 COPY --from=go-build /out/workspace-worker /usr/local/bin/delegrove-workspace-worker
 COPY --from=go-build /out/workspace-publication /usr/local/bin/delegrove-workspace-publication
+COPY --from=go-build /out/operator-audit /usr/local/bin/delegrove-operator-audit
+COPY --from=go-build /out/operator-quarantine /usr/local/bin/delegrove-operator-quarantine
 COPY --from=web /src/frontend/dist /app/frontend
 ENV FRONTEND_DIR=/app/frontend
 WORKDIR /app

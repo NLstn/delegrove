@@ -404,6 +404,13 @@ func TestWorkspaceJournalSuccessfulSequence(t *testing.T) {
 	testDatabases(t, func(t *testing.T, db *gorm.DB) {
 		f := makeFixture(t, db)
 		j, r, ctx := f.j, f.ref, f.ctx
+		// Model the age of a resumed logical session independently of the
+		// new attempt. The terminal ledger must read the persisted attempt
+		// timestamp even through the restricted journal column projection.
+		var attempt model.Execution
+		ok(t, db.Take(&attempt, "id = ?", r.ExecutionID).Error)
+		ok(t, db.Model(&model.Session{}).Where("id = ?", r.SessionID).Update("created_at", attempt.CreatedAt.Add(-72*time.Hour)).Error)
+		ok(t, db.Model(&model.Execution{}).Where("id = ?", r.ExecutionID).Update("created_at", attempt.StartedAt.Add(-time.Minute)).Error)
 		denied(t, j.RequestClaimCreate(ctx, r))
 		wrongRef := r
 		wrongRef.HolderID = uuid.New()
@@ -774,6 +781,9 @@ func (f *fixture) assertFinished(outcome, reason string) {
 	ok(t, f.db.Take(&u, "execution_id = ?", f.ref.ExecutionID).Error)
 	if u.Outcome != outcome || u.EndReason != reason || u.Adapter != model.WorkspaceAdapter || u.OwnerID != f.scope.Owner || u.TeamID != f.scope.Team || u.ReservedAt == nil || u.AllocatedMicros == nil || *u.AllocatedMicros < 0 || u.MeasuredCPUUsec != nil || u.PeakMemoryBytes != nil {
 		t.Fatal("wrong usage receipt")
+	}
+	if x.StartedAt == nil || x.CreatedAt.IsZero() || u.QueueWaitMicros == nil || *u.QueueWaitMicros != x.StartedAt.Sub(x.CreatedAt).Microseconds() {
+		t.Fatal("workspace terminal usage lost the exact attempt queue interval")
 	}
 	var count int64
 	ok(t, f.db.Model(&model.SessionEvent{}).Where("execution_id = ? AND kind = ? AND message LIKE ?", f.ref.ExecutionID, "status", "Workspace execution %").Count(&count).Error)

@@ -199,6 +199,7 @@ func TestWorkspaceRoleRejectsAccidentalBroadGrant(t *testing.T) {
 		"SELECT (message) ON session_events",
 		"UPDATE (manual_role) ON memberships",
 		"UPDATE (revision) ON access_epochs",
+		"UPDATE (revision) ON schema_revisions", "SELECT ON operator_audit_events",
 		"DELETE ON access_epochs",
 		"SELECT (email) ON users",
 	} {

@@ -10,7 +10,7 @@ import (
 // ManagedSchemaRevision is the deployment schema contract. Bump it with every
 // incompatible or additive PostgreSQL model change after the pilot baseline.
 // A migration job owns DDL; the API only reads the committed revision.
-const ManagedSchemaRevision = 30
+const ManagedSchemaRevision = 32
 
 type schemaRevision struct {
 	ID       int `gorm:"primaryKey;autoIncrement:false"`
@@ -44,7 +44,7 @@ func MigrateManaged(db *gorm.DB) error {
 				previousRevision = current.Revision
 			}
 		}
-		if err := Migrate(tx); err != nil {
+		if err := migrate(tx); err != nil {
 			return ErrManagedSchema
 		}
 		// The private checkpoint tables remain unavailable to PUBLIC. The control
@@ -71,6 +71,12 @@ func MigrateManaged(db *gorm.DB) error {
 			return ErrManagedSchema
 		}
 		if err := migrateManagementLoginView(tx); err != nil {
+			return ErrManagedSchema
+		}
+		if err := migrateOperationsView(tx); err != nil {
+			return ErrManagedSchema
+		}
+		if err := migrateOperatorAuditView(tx); err != nil {
 			return ErrManagedSchema
 		}
 		if err := tx.AutoMigrate(&schemaRevision{}); err != nil {
@@ -101,7 +107,10 @@ func CheckManagedRuntimeRole(db *gorm.DB) error {
 	if err := checkManagedNonDDLRole(db); err != nil {
 		return err
 	}
-	return CheckPublicationTablesDenied(db)
+	if err := CheckPublicationTablesDenied(db); err != nil {
+		return err
+	}
+	return CheckAuditViewDenied(db)
 }
 
 // The distinct publication roles use this same non-DDL identity check,

@@ -52,7 +52,7 @@ func TestUsageHTTPScopes(t *testing.T) {
 	s := model.Session{OwnerID: &eid, TeamID: &a.ID, RunnerMode: "shared", RunnerSize: "medium", RunnerSizeRevision: size.RevisionDigest(), RunnerWeightMilli: 2000}
 	s.ID = uuid.New()
 	s.CreatedAt = start.Add(-5 * time.Minute)
-	e := model.Execution{OwnerID: &eid, TeamID: &a.ID, SessionID: s.ID, StartedAt: &start}
+	e := model.Execution{OwnerID: &eid, TeamID: &a.ID, SessionID: s.ID, StartedAt: &start, CreatedAt: s.CreatedAt}
 	e.ID = uuid.New()
 	if err = model.RecordExecutionUsage(db, s, e, model.UsageEnd{Reserved: true, At: now, WorkStartedAt: &start, Outcome: model.Succeeded, Reason: model.UsageCompleted}); err != nil {
 		t.Fatal(err)

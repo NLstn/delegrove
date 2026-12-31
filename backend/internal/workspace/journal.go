@@ -144,7 +144,7 @@ func (j *Journal) transaction(ctx context.Context, r Ref, requireRow bool, fn fu
 			return ErrStale
 		}
 		var x model.Execution
-		if e = scope.Rows(tx).Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "session_id", "owner_id", "team_id", "status", "started_at", "finished_at").Take(&x, "id = ? AND session_id = ?", r.ExecutionID, r.SessionID).Error; e != nil || x.Status != model.Running || x.StartedAt == nil || x.FinishedAt != nil {
+		if e = scope.Rows(tx).Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "session_id", "owner_id", "team_id", "status", "created_at", "started_at", "finished_at").Take(&x, "id = ? AND session_id = ?", r.ExecutionID, r.SessionID).Error; e != nil || x.Status != model.Running || x.StartedAt == nil || x.FinishedAt != nil {
 			return ErrStale
 		}
 		epoch, e := scope.AccessEpoch(tx)

@@ -47,6 +47,9 @@ func main() {
 	defer pool.Close()
 	pool.SetMaxOpenConns(4)
 	pool.SetMaxIdleConns(2)
+	if err := model.RequireNotQuarantined(db); err != nil {
+		log.Fatal(err)
+	}
 	if managed := os.Getenv("WORKER_MANAGED_DEPLOYMENT"); managed != "" && managed != "0" {
 		if managed != "1" || mode != model.DemoAdapter || leaseworker.CheckPreviewWorkerRole(db) != nil {
 			log.Fatal("managed preview requires a dedicated restricted synthetic PostgreSQL role")

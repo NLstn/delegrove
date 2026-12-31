@@ -46,7 +46,7 @@ func TestUsageLedgerLifecycle(t *testing.T) {
 	if err := db.Model(&model.Execution{}).Where("id = ?", e.ID).Update("started_at", gorm.Expr("clock_timestamp() - interval '600 seconds'")).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Model(&model.Session{}).Where("id = ?", session.ID).Update("created_at", gorm.Expr("clock_timestamp() - interval '900 seconds'")).Error; err != nil {
+	if err := db.Model(&model.Execution{}).Where("id = ?", e.ID).Update("created_at", gorm.Expr("clock_timestamp() - interval '900 seconds'")).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := store.BeginCleanup(t.Context(), c, model.Succeeded); err != nil {
