@@ -43,8 +43,8 @@ import (
 // grant persistence, real native GitHub fixture and encrypted journal. Its
 // synthetic reserved agent receipt is NOT an installed runtime attestation.
 type privateInteractiveFixtureOptions struct {
-	binary                                                                                                                                                      string
-	lostCreate, finishCase, processCase, suspendCase, interruptTransfer, typedRestore, denyDelivery, admissionCase, managementCase, abandonCase, cancelToolCase bool
+	binary                                                                                                                                                                      string
+	lostCreate, finishCase, processCase, suspendCase, interruptTransfer, typedRestore, denyDelivery, admissionCase, managementCase, abandonCase, cancelToolCase, disconnectCase bool
 }
 
 func TestPrivateInteractiveSourceAuthorization(t *testing.T) {
@@ -81,6 +81,12 @@ func TestPrivateInteractiveResumeAdmission(t *testing.T) {
 }
 func TestPrivateInteractiveOwnerLifecycle(t *testing.T) {
 	testPrivateInteractiveSourceAuthorization(t, privateInteractiveFixtureOptions{suspendCase: true, managementCase: true})
+}
+func TestPrivateInteractiveOwnerDisconnectSuspended(t *testing.T) {
+	if os.Getenv("DELEGROVE_TEST_POSTGRES") == "" {
+		t.Skip("requires disposable PostgreSQL")
+	}
+	testPrivateInteractiveSourceAuthorization(t, privateInteractiveFixtureOptions{suspendCase: true, managementCase: true, disconnectCase: true})
 }
 func TestPrivateInteractiveOwnerAbandonSuspended(t *testing.T) {
 	if os.Getenv("DELEGROVE_TEST_POSTGRES") == "" {
