@@ -8,11 +8,20 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
@@ -20,6 +29,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,6 +52,7 @@ type installedAPI struct {
 	base       string
 	client     *http.Client
 	alice, bob *http.Cookie
+	directTLS  bool
 }
 
 func installedAPIRole(t *testing.T, admin *gorm.DB, migrationDSN string) string {
@@ -278,7 +289,7 @@ func TestInstalledAPIChartValues(t *testing.T) {
 	t.Log("Exact installed API values render in migration-only and API modes with unchanged TCP host egress.")
 }
 
-const installedManagementDisabled = "api.enabled=false,results.enabled=false,ownerManagement.enabled=false,ownerManagement.restorable=false,ownerManagement.binding=,ownerManagement.serviceIP=,ownerManagement.clientSecretRef=,ownerManagement.controlNamespace=,ownerManagement.controlRelease="
+const installedManagementDisabled = "api.enabled=false,results.enabled=false,ownerManagement.enabled=false,ownerManagement.restorable=false,ownerManagement.binding=,ownerManagement.serviceIP=,ownerManagement.clientSecretRef=,ownerManagement.controlNamespace=,ownerManagement.controlRelease=,desktopQualification.enabled=false,desktopQualification.tlsSecretRef="
 
 func installedManagementAPIValues(binding, serviceIP, trustedNS string) map[string]any {
 	return map[string]any{"enabled": true, "binding": binding, "serviceIP": serviceIP, "clientSecretRef": "management-client", "controlNamespace": trustedNS, "controlRelease": "installed-pilot"}
@@ -311,6 +322,127 @@ func TestInstalledManagementAPIChartValues(t *testing.T) {
 		if bytes.Contains(raw, []byte("OWNER_MANAGEMENT_ORIGIN")) != mode || bytes.Contains(raw, []byte("OWNER_MANAGEMENT_RESTORABLE")) != mode || bytes.Contains(raw, []byte("port: 9445")) != mode {
 			t.Fatal("management unexpectedly enabled/disabled in exact fixture values")
 		}
+	}
+	v["desktopQualification"] = map[string]any{"enabled": true, "tlsSecretRef": "desktop-fixture-tls"}
+	raw, e = json.Marshal(v)
+	combinedMust(t, e)
+	combinedMust(t, os.WriteFile(p, raw, 0600))
+	for _, enabled := range []bool{false, true} {
+		args := []string{"template", "installed-api", chart, "-n", "delegrove-api-installed-fixture", "-f", p}
+		if !enabled {
+			args = append(args, "--set", installedManagementDisabled)
+		}
+		raw, e := exec.CommandContext(t.Context(), helm, args...).CombinedOutput()
+		if e != nil {
+			t.Fatalf("installed direct TLS chart render failed: %v: %s", e, raw)
+		}
+		if bytes.Contains(raw, []byte("DESKTOP_QUALIFICATION_CONFIRM_DISPOSABLE")) != enabled ||
+			bytes.Contains(raw, []byte("scheme: HTTPS")) != enabled ||
+			bytes.Contains(raw, []byte("name: https, port: 8080, targetPort: https")) != enabled ||
+			bytes.Contains(raw, []byte("secretName: \"desktop-fixture-tls\"")) != enabled ||
+			bytes.Contains(raw, []byte("kind: Ingress")) {
+			t.Fatal("direct TLS fixture unexpectedly enabled/disabled or exposed")
+		}
+	}
+	for _, bad := range []string{"worker.enabled=true", "ingress.controllerNamespace=untrusted", "desktopQualification.tlsSecretRef=management-client", "publicOrigin=https://example.com"} {
+		args := []string{"template", "installed-api", chart, "-n", "delegrove-api-installed-fixture", "-f", p, "--set", bad}
+		if e := exec.CommandContext(t.Context(), helm, args...).Run(); e == nil {
+			t.Fatal("unsafe direct TLS fixture values accepted", bad)
+		}
+	}
+}
+
+// The synthetic Desktop public listener has its own disposable TLS CA and
+// server key, never the private controller or provider CA. The client
+// maps only the exact reserved fixture origin to its private port-forward.
+func installedDesktopTLS(t *testing.T) (map[string][]byte, *x509.CertPool) {
+	t.Helper()
+	ca := makeWorkloadCAWithLifetime(t, 4*time.Hour)
+	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	combinedMust(t, e)
+	u, e := url.Parse(installedPublicOrigin)
+	combinedMust(t, e)
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(2), DNSNames: []string{u.Hostname()}, NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(3 * time.Hour), BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	raw, e := x509.CreateCertificate(rand.Reader, leaf, ca.cert, &key.PublicKey, ca.key)
+	combinedMust(t, e)
+	keyRaw, e := x509.MarshalPKCS8PrivateKey(key)
+	combinedMust(t, e)
+	defer clear(keyRaw)
+	bundle := map[string][]byte{"tls.crt": append(installedPEMCert(raw), installedPEMCert(ca.cert.Raw)...), "tls.key": pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyRaw})}
+	return bundle, ca.pool
+}
+func installedDesktopTransport(t *testing.T, forward string, roots *x509.CertPool) *http.Transport {
+	t.Helper()
+	u, e := url.Parse(forward)
+	combinedMust(t, e)
+	if roots == nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" || u.Path != "" || u.User != nil || u.RawQuery != "" {
+		t.Fatal("not exact private fixture port-forward")
+	}
+	origin, e := url.Parse(installedPublicOrigin)
+	combinedMust(t, e)
+	expected := net.JoinHostPort(origin.Hostname(), "443")
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	return &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}, MaxResponseHeaderBytes: 1 << 20, DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if network != "tcp" || addr != expected {
+			return nil, fmt.Errorf("non-fixture API destination")
+		}
+		return dialer.DialContext(ctx, network, u.Host)
+	}}
+}
+
+// A local regression of the installed fixture's exact dial mapping and
+// browser proxy transport; no DNS lookup or skipped certificate check.
+func TestInstalledDesktopTransport(t *testing.T) {
+	bundle, roots := installedDesktopTLS(t)
+	pair, e := tls.X509KeyPair(bundle["tls.crt"], bundle["tls.key"])
+	combinedMust(t, e)
+	clear(bundle["tls.key"])
+	var calls atomic.Int32
+	up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Host != strings.TrimPrefix(installedPublicOrigin, "https://") || r.TLS == nil || r.TLS.Version < tls.VersionTLS12 {
+			w.WriteHeader(403)
+			return
+		}
+		w.WriteHeader(204)
+	}))
+	up.TLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair}}
+	up.StartTLS()
+	defer up.Close()
+	transport := installedDesktopTransport(t, "http://"+strings.TrimPrefix(up.URL, "https://"), roots)
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 3 * time.Second}
+	response, e := client.Get(installedPublicOrigin + "/healthz")
+	combinedMust(t, e)
+	response.Body.Close()
+	if response.StatusCode != 204 || calls.Load() != 1 {
+		t.Fatal("exact fixture TLS mapping failed")
+	}
+	if response, e = client.Get("https://elsewhere.test/healthz"); e == nil {
+		response.Body.Close()
+		t.Fatal("non-fixture DNS destination accepted")
+	}
+	if calls.Load() != 1 {
+		t.Fatal("non-fixture request reached local endpoint")
+	}
+	untrusted := installedDesktopTransport(t, "http://"+strings.TrimPrefix(up.URL, "https://"), x509.NewCertPool())
+	defer untrusted.CloseIdleConnections()
+	if res, e := (&http.Client{Transport: untrusted, Timeout: 3 * time.Second}).Get(installedPublicOrigin + "/healthz"); e == nil {
+		res.Body.Close()
+		t.Fatal("untrusted fixture certificate accepted")
+	}
+	if calls.Load() != 1 {
+		t.Fatal("untrusted TLS reached application")
+	}
+	u, e := url.Parse(installedPublicOrigin)
+	combinedMust(t, e)
+	proxy := httputil.NewSingleHostReverseProxy(u)
+	proxy.Transport = transport
+	req := httptest.NewRequest("GET", installedPublicOrigin+"/healthz", nil)
+	w := httptest.NewRecorder()
+	proxy.ServeHTTP(w, req)
+	if w.Code != 204 || calls.Load() != 2 {
+		t.Fatal("browser fixture reverse proxy did not preserve exact pinned TLS origin")
 	}
 }
 
@@ -347,12 +479,18 @@ func startInstalledAPI(t *testing.T, ctx context.Context, admin *kubernetes.Clie
 	combinedMust(t, e)
 	values, e := installedAPIChartValues(image, providers.oidc.server.URL, providers.vaultEndpoint.URL, os.Getenv("DELEGROVE_WORKSPACE_LIVE_PG_IP"), upstreamEgress)
 	combinedMust(t, e)
+	var desktopRoots *x509.CertPool
 	if management != nil {
 		if management.apiNamespace != ns {
 			t.Fatal("wrong management API namespace")
 		}
 		installedFixtureSecret(t, ctx, admin, ns, "management-client", management.clientFiles)
 		values["ownerManagement"] = installedManagementAPIValues(management.binding, management.serviceIP, trustedNS)
+		bundle, roots := installedDesktopTLS(t)
+		installedFixtureSecret(t, ctx, admin, ns, "desktop-fixture-tls", bundle)
+		clear(bundle["tls.key"])
+		desktopRoots = roots
+		values["desktopQualification"] = map[string]any{"enabled": true, "tlsSecretRef": "desktop-fixture-tls"}
 		if management.restorable {
 			values["ownerManagement"].(map[string]any)["restorable"] = true
 		}
@@ -469,6 +607,11 @@ func startInstalledAPI(t *testing.T, ctx context.Context, admin *kubernetes.Clie
 	case <-ctx.Done():
 		t.Fatal("installed API port-forward timed out")
 	}
+	if desktopRoots != nil {
+		api.client.Transport = installedDesktopTransport(t, api.base, desktopRoots)
+		api.base = installedPublicOrigin
+		api.directTLS = true
+	}
 	t.Cleanup(api.client.CloseIdleConnections)
 	api.request(t, "GET", "/readyz", nil, uuid.Nil, 204)
 	page, _ := api.request(t, "GET", "/", nil, uuid.Nil, 200)
@@ -478,7 +621,11 @@ func startInstalledAPI(t *testing.T, ctx context.Context, admin *kubernetes.Clie
 	api.request(t, "GET", "/odata/Sessions", nil, uuid.Nil, 401)
 	api.alice = api.login(t, providers.oidc, "alice", f.f.alice)
 	api.bob = api.login(t, providers.oidc, "bob", f.f.bob)
-	t.Log("Actual installed preview API served frontend and two independent OIDC browser sessions")
+	if api.directTLS {
+		t.Log("Actual installed preview API served direct fixture TLS, frontend and two independent OIDC browser sessions")
+	} else {
+		t.Log("Actual installed preview API served frontend and two independent OIDC browser sessions")
+	}
 	return api
 }
 

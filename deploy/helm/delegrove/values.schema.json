@@ -426,6 +426,19 @@
         "controlRelease"
       ]
     },
+    "desktopQualification": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "tlsSecretRef": {
+          "type": "string",
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
+          "maxLength": 63
+        }
+      },
+      "required": ["enabled", "tlsSecretRef"]
+    },
     "ownerPublication": {
       "type": "object",
       "additionalProperties": false,
@@ -488,6 +501,7 @@
     "resources",
     "api",
     "ownerManagement",
+    "desktopQualification",
     "ownerPublication"
   ],
   "$schema": "https://json-schema.org/draft-07/schema#"

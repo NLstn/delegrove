@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -199,10 +198,13 @@ func verifyInstalledInteractivePilot(t *testing.T, ctx context.Context, admin *k
 		t.Fatal("missing pinned synthetic Chromium binary")
 	}
 	upstream, e := url.Parse(browserAPI.base)
-	if e != nil || upstream.Scheme != "http" || net.ParseIP(upstream.Hostname()) == nil || !net.ParseIP(upstream.Hostname()).IsLoopback() || upstream.User != nil || upstream.Path != "" || upstream.RawQuery != "" {
-		t.Fatal("browser fixture upstream must be exact installed loopback gateway")
+	if e != nil || !browserAPI.directTLS || upstream.String() != installedPublicOrigin || upstream.Scheme != "https" || browserAPI.client.Transport == nil {
+		t.Fatal("browser fixture upstream must be exact installed direct TLS origin")
 	}
 	proxy := httputil.NewSingleHostReverseProxy(upstream)
+	// No network DNS lookup or TLS bypass: this transport pins the
+	// disposable API's CA and maps only its exact origin to port-forward.
+	proxy.Transport = browserAPI.client.Transport
 	// Qualify the exact current discovery and replay endpoints immediately
 	// before Chromium. This distinguishes a server regression/expiry from
 	// a browser state or transport problem without printing private content.
@@ -235,6 +237,7 @@ func verifyInstalledInteractivePilot(t *testing.T, ctx context.Context, admin *k
 	if paused != nil {
 		browserReplay(resumedCase, []string{interactivePilotEdited, interactivePilotResumed})
 	}
+	browserAPI.verifyInstalledDesktop(t, ctx, db, f, first, second)
 	// Current upstream repository entitlement is checked for retained
 	// plaintext, not just for active model requests. Revoke synthetic
 	// source access, restore it, then prove a freshly authorized replay.

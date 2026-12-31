@@ -174,3 +174,57 @@ restore_api=template(render(*owner,'--set','ownerManagement.restorable=true'),'a
 restore_env={e['name']:e.get('value') for e in restore_api['containers'][0]['env']}
 assert restore_env['OWNER_MANAGEMENT_RESTORABLE']=='1' and restore_env['RUNNER_MODE']=='demo' and 'SHARED_EXECUTION_ADAPTER' not in restore_env
 assert 'OWNER_MANAGEMENT_RESTORABLE' not in menv
+
+# Direct TLS qualification is intentionally a disposable installed API only.
+# No generic public ingress: port-forward from a controlled fixture and
+# independently prove the real TLS socket with its own server identity.
+desktop = owner + (
+    '--set', 'worker.enabled=false,ingress.enabled=false,ingress.controllerNamespace=,ingress.className=,ingress.tlsSecretRef=',
+    '--set', 'desktopQualification.enabled=true,desktopQualification.tlsSecretRef=desktop-fixture-tls',
+)
+desktop_ns = ('-n','delegrove-api-installed-fixture')
+dt = render(*desktop_ns,*desktop)
+assert not any(d['kind']=='Ingress' for d in dt)
+assert not any(d['kind']=='Deployment' and d['spec']['template']['metadata']['labels']['app.kubernetes.io/component']=='worker' for d in dt)
+dtapi,dtmig=template(dt,'api'),template(dt,'migration')
+dmain=dtapi['containers'][0]
+denv={e['name']:e.get('value') for e in dmain['env']}
+assert denv['DESKTOP_QUALIFICATION_CONFIRM_DISPOSABLE']=='1'
+assert denv['DESKTOP_QUALIFICATION_TLS_CERT_FILE']=='/run/desktop-qualification/tls.crt'
+assert denv['DESKTOP_QUALIFICATION_TLS_KEY_FILE']=='/run/desktop-qualification/tls.key'
+assert denv['RUNNER_MODE']=='demo' and 'SHARED_EXECUTION_ADAPTER' not in denv
+assert dmain['ports']==[{'name':'https','containerPort':8080,'protocol':'TCP'}]
+for name in ('startupProbe','readinessProbe','livenessProbe'):
+    assert dmain[name]['httpGet']['port']=='https' and dmain[name]['httpGet']['scheme']=='HTTPS'
+svc=next(d for d in dt if d['kind']=='Service')
+assert svc['spec']['type']=='ClusterIP'
+assert svc['spec']['ports']==[{'name':'https','port':8080,'targetPort':'https','protocol':'TCP'}]
+dvol={v['name']:v for v in dtapi['volumes']}
+assert dvol['desktop-bootstrap']['secret']['secretName']=='desktop-fixture-tls'
+assert dvol['desktop-bootstrap']['secret']['defaultMode']==0o440
+assert dvol['desktop-bootstrap']['secret']['items']==[{'key':'tls.crt','path':'tls.crt'},{'key':'tls.key','path':'tls.key'}]
+assert dvol['desktop-runtime']['emptyDir']=={'medium':'Memory','sizeLimit':'1Mi'}
+dmount={v['name']:v for v in dmain['volumeMounts']}
+assert 'desktop-bootstrap' not in dmount
+assert dmount['desktop-runtime']=={'name':'desktop-runtime','mountPath':'/run/desktop-qualification','readOnly':True}
+for init in dtapi['initContainers']:
+    names={m['name'] for m in init['volumeMounts']}
+    if init['name']=='prepare-desktop-qualification':
+        assert names=={'desktop-bootstrap','desktop-runtime'} and 'chmod 600' in init['args'][0]
+    else:
+        assert not any(n.startswith('desktop-') for n in names)
+assert not any(v['name'].startswith('desktop-') for v in dtmig['volumes'])
+assert not any(e['name'].startswith('DESKTOP_QUALIFICATION') for e in dtmig['containers'][0]['env'])
+apipolicy=next(d for d in dt if d['kind']=='NetworkPolicy' and d['spec']['podSelector']['matchLabels']['app.kubernetes.io/component']=='api')
+assert apipolicy['spec']['ingress']==[]
+render(*desktop,success=False)
+for bad in ('ownerManagement.enabled=false','worker.enabled=true','ingress.enabled=true',
+            'ingress.controllerNamespace=anything','desktopQualification.tlsSecretRef=',
+            'desktopQualification.tlsSecretRef=management-client','desktopQualification.tlsSecretRef=test-api',
+            'desktopQualification.tlsSecretRef=test-oidc','desktopQualification.enabled=false',
+            'publicOrigin=https://example.com','publicOrigin=https://127.0.0.1',
+            'publicOrigin=https://a..test','publicOrigin=https://localhost:443','publicOrigin=https://localhost:65536'):
+    render(*desktop_ns,*desktop,'--set',bad,success=False)
+assert not any(e['name'].startswith('DESKTOP_QUALIFICATION') for e in api['containers'][0]['env'])
+assert not any(v['name'].startswith('desktop-') for v in api['volumes'])
+print('Desktop qualification exact TLS-only chart, dedicated identity, denied ingress and disabled default passed')

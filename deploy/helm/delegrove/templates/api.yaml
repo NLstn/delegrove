@@ -25,7 +25,7 @@ spec:
       nodeSelector:
         {{- toYaml .Values.nodeSelector | nindent 8 }}
       terminationGracePeriodSeconds: 30
-      {{- if or .Values.broker.enabled .Values.ownerManagement.enabled .Values.ownerPublication.enabled }}
+      {{- if or .Values.broker.enabled .Values.ownerManagement.enabled .Values.ownerPublication.enabled .Values.desktopQualification.enabled }}
       initContainers:
         {{- if .Values.broker.enabled }}
         - name: prepare-vault-token
@@ -69,6 +69,20 @@ spec:
             - {name: management-bootstrap, mountPath: /bootstrap, readOnly: true}
             - {name: management-runtime, mountPath: /runtime}
         {{- end }}
+        {{- if .Values.desktopQualification.enabled }}
+        - name: prepare-desktop-qualification
+          image: {{ .Values.image | quote }}
+          command: [/bin/sh, -ec]
+          args: ['umask 077; for file in tls.crt tls.key; do test -s "/bootstrap/$file"; test "$(wc -c <"/bootstrap/$file")" -le 65536; cp "/bootstrap/$file" "/runtime/$file"; chmod 600 "/runtime/$file"; done']
+          securityContext:
+            {{- include "delegrove.containerSecurity" . | nindent 12 }}
+          resources:
+            requests: {cpu: "10m", memory: "16Mi"}
+            limits: {cpu: "100m", memory: "32Mi"}
+          volumeMounts:
+            - {name: desktop-bootstrap, mountPath: /bootstrap, readOnly: true}
+            - {name: desktop-runtime, mountPath: /runtime}
+        {{- end }}
         {{- if .Values.ownerPublication.enabled }}
         - name: prepare-owner-publication
           image: {{ .Values.image | quote }}
@@ -88,7 +102,7 @@ spec:
         - name: api
           image: {{ .Values.image | quote }}
           ports:
-            - {name: http, containerPort: 8080, protocol: TCP}
+            - {name: {{ ternary "https" "http" .Values.desktopQualification.enabled }}, containerPort: 8080, protocol: TCP}
           securityContext:
             {{- include "delegrove.containerSecurity" . | nindent 12 }}
           env:
@@ -133,6 +147,11 @@ spec:
             - {name: OWNER_MANAGEMENT_CLIENT_KEY_FILE, value: /run/owner-management/client.key}
             - {name: OWNER_MANAGEMENT_SERVER_CA_FILE, value: /run/owner-management/server-ca.pem}
             {{- end }}
+            {{- if .Values.desktopQualification.enabled }}
+            - {name: DESKTOP_QUALIFICATION_CONFIRM_DISPOSABLE, value: "1"}
+            - {name: DESKTOP_QUALIFICATION_TLS_CERT_FILE, value: /run/desktop-qualification/tls.crt}
+            - {name: DESKTOP_QUALIFICATION_TLS_KEY_FILE, value: /run/desktop-qualification/tls.key}
+            {{- end }}
             {{- if .Values.ownerPublication.enabled }}
             - {name: OWNER_PUBLICATION_CONFIRM_DISPOSABLE, value: "1"}
             - {name: OWNER_PUBLICATION_BINDING, value: {{ .Values.ownerPublication.binding | quote }}}
@@ -146,15 +165,15 @@ spec:
             - {name: OWNER_PUBLICATION_STATUS_SERVER_CA_FILE, value: /run/owner-publication/status-server-ca.pem}
             {{- end }}
           startupProbe:
-            httpGet: {path: /readyz, port: http}
+            httpGet: {path: /readyz, port: {{ ternary "https" "http" .Values.desktopQualification.enabled }}{{ if .Values.desktopQualification.enabled }}, scheme: HTTPS{{ end }}}
             failureThreshold: 60
             periodSeconds: 5
             timeoutSeconds: 3
           readinessProbe:
-            httpGet: {path: /readyz, port: http}
+            httpGet: {path: /readyz, port: {{ ternary "https" "http" .Values.desktopQualification.enabled }}{{ if .Values.desktopQualification.enabled }}, scheme: HTTPS{{ end }}}
             timeoutSeconds: 3
           livenessProbe:
-            httpGet: {path: /healthz, port: http}
+            httpGet: {path: /healthz, port: {{ ternary "https" "http" .Values.desktopQualification.enabled }}{{ if .Values.desktopQualification.enabled }}, scheme: HTTPS{{ end }}}
           resources:
             {{- toYaml .Values.resources.api | nindent 12 }}
           volumeMounts:
@@ -171,6 +190,9 @@ spec:
             {{- end }}
             {{- if .Values.ownerManagement.enabled }}
             - {name: management-runtime, mountPath: /run/owner-management, readOnly: true}
+            {{- end }}
+            {{- if .Values.desktopQualification.enabled }}
+            - {name: desktop-runtime, mountPath: /run/desktop-qualification, readOnly: true}
             {{- end }}
             {{- if .Values.ownerPublication.enabled }}
             - {name: publication-runtime, mountPath: /run/owner-publication, readOnly: true}
@@ -218,6 +240,17 @@ spec:
         - name: management-runtime
           emptyDir: {medium: Memory, sizeLimit: 1Mi}
         {{- end }}
+        {{- if .Values.desktopQualification.enabled }}
+        - name: desktop-bootstrap
+          secret:
+            secretName: {{ .Values.desktopQualification.tlsSecretRef | quote }}
+            defaultMode: 0440
+            items:
+              - {key: tls.crt, path: tls.crt}
+              - {key: tls.key, path: tls.key}
+        - name: desktop-runtime
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        {{- end }}
         {{- if .Values.ownerPublication.enabled }}
         - name: publication-bootstrap
           secret:
@@ -246,5 +279,5 @@ spec:
     {{- include "delegrove.labels" . | nindent 4 }}
     app.kubernetes.io/component: api
   ports:
-    - {name: http, port: 8080, targetPort: http, protocol: TCP}
+    - {name: {{ ternary "https" "http" .Values.desktopQualification.enabled }}, port: 8080, targetPort: {{ ternary "https" "http" .Values.desktopQualification.enabled }}, protocol: TCP}
 {{- end }}

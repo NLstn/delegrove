@@ -283,3 +283,32 @@ limits, account/scope revocation and graceful drain without exposing
 a runner or enabling real provider dispatch. Normal production routes
 stay disabled pending those gates, ordinary plugin installation approval,
 and a reviewed reconnect/multi-replica capacity design.
+
+## Disposable direct TLS assembly
+
+A restricted server startup mode now requires explicit
+`DESKTOP_QUALIFICATION_CONFIRM_DISPOSABLE=1` with managed shared PostgreSQL,
+OIDC, the existing explicit private owner-management client, demo-only
+public admission, reserved `*.test` or `localhost` origin and independent
+protected TLS certificate/key files. It cannot be combined with a local
+runner, a probe/real workspace assignment or implicit TLS forwarding.
+The Helm fixture value is disabled by default; enabling it requires a
+reserved installed API namespace, owner management, no worker or ingress,
+and an independent fixture TLS Secret. Startup checks exact certificate
+hostname, validity, server-auth usage and separation from management keys
+and roots. The process owns the direct TLS listener and does not infer
+transport from forwarding headers.
+
+The assembled browser and native handlers share one process owner-stream
+gate. Pending and idle hijacked sockets are explicitly tracked and drained
+on lifecycle cancellation before closing the private control client. The
+actual compiled server process test used disposable managed PostgreSQL
+and synthetic TLS discovery: ordinary preview kept `/desktop` absent,
+the qualified listener rejected wrong Host, unapproved browser requests,
+cookie/Authorization/Origin upgrade headers and plaintext forwarding,
+and SIGINT closed both a pending challenge socket and an idle socket while
+retiring the exact private row. No real task or credential appeared.
+The installed Kubernetes interactive fixture is extended to use this
+same direct TLS assembly through loopback port-forward with a separate
+fixture CA, exact origin and signed owner replay; hosted actual
+qualification must be green before claiming that installed result.

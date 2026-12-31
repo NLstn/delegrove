@@ -23,3 +23,31 @@ separately authenticated owner-management service of a restore-capable
 private installation. Default remains false. Shared root task admission is
 still synthetic/demo-only; a qualified retained successor is the only new
 private queue admission this flag permits.
+
+### Disposable native Desktop direct-TLS qualification
+
+The normal preview API does not expose native Desktop routes. The isolated
+installed interactive fixture can explicitly set
+`desktopQualification.enabled=true` and an independent
+`desktopQualification.tlsSecretRef` containing a temporary DNS-SAN server
+certificate chain (`tls.crt`) and private key (`tls.key`). It is permitted
+only in a `delegrove-api-installed-*` namespace, with enabled private owner
+management, a reserved `*.test` or `localhost` HTTPS origin, a disposable private/loopback or reserved DNS OIDC issuer, and no demo
+worker, ingress or ingress-controller namespace permission. The API still
+admits only synthetic demo tasks.
+
+The init container stages the separate public listener identity into a
+private memory volume, mode 0600. The API itself terminates TLS 1.2+ on
+port 8080; readiness/liveness/startup probes use HTTPS, and the Service
+remains ClusterIP with no inbound NetworkPolicy allowance. The test maps
+the exact reserved hostname to its loopback-only kubectl port-forward,
+trusts only the fixture CA, and never accepts an asserted forwarded TLS
+header. Desktop WSS and browser SSE share the existing private owner
+stream capacity and signed replay client. A SIGTERM cancels hijacked
+native sockets and allows their pairing cleanup to drain.
+
+This is not a production ingress configuration. An ordinary deployed
+ingress that terminates TLS and forwards plain HTTP cannot activate the
+native route. A future enterprise route requires qualified TLS passthrough
+or authenticated re-encryption, controlled origin, per-source upgrade
+limits, multi-replica capacity and normal plugin trust qualification.
