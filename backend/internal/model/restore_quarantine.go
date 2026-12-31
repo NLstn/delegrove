@@ -42,6 +42,7 @@ func RequireNotQuarantined(db *gorm.DB) error {
 type RestoreQuarantineResult struct {
 	BrowserSessionsRetired  int64 `json:"browserSessionsRetired"`
 	LoginAttemptsRetired    int64 `json:"loginAttemptsRetired"`
+	DesktopPairingsRetired  int64 `json:"desktopPairingsRetired"`
 	AccountVersionsAdvanced int64 `json:"accountVersionsAdvanced"`
 }
 
@@ -86,6 +87,13 @@ func QuarantineRestoredClone(db *gorm.DB, database, schema string) (RestoreQuara
 			return denied
 		}
 		out.LoginAttemptsRetired = attempts.RowsAffected
+		// Ephemeral connection-only state is not provider/worker evidence.
+		// A restored clone must not retain old native pairing authorization.
+		pairings := tx.Exec("DELETE FROM desktop_pairing_attempts")
+		if pairings.Error != nil {
+			return denied
+		}
+		out.DesktopPairingsRetired = pairings.RowsAffected
 		if e := tx.Create(&AccessEvent{Actor: "operator:restore-quarantine", Kind: "restore_quarantined", Revocation: true}).Error; e != nil {
 			return denied
 		}
