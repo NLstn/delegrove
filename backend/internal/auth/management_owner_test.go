@@ -593,6 +593,19 @@ func TestInteractiveOwnerBrowserProxy(t *testing.T) {
 			t.Fatal(err)
 		}
 		testbrowser.Run(t, t.Context(), httputil.NewSingleHostReverseProxy(target), chrome, alice, team.ID, session, []string{"private synthetic reply", "private synthetic reply 2"}, "retained")
+		// A browser link is a navigation hint, not an authorization grant.
+		// Force the requested older session off the first page, then use
+		// identical UUID links from the owner and another actual OIDC login.
+		older := make([]model.Session, 100)
+		for index := range older {
+			older[index] = model.Session{ID: uuid.New(), ProfileID: profile.ID, ProfileVersion: 1, OwnerID: &aid, TeamID: &team.ID, RunnerMode: "shared", Title: "newer synthetic list fixture", Status: model.Succeeded, CreatedAt: time.Now().Add(time.Hour)}
+		}
+		if err = rows.Create(&older).Error; err != nil {
+			t.Fatal(err)
+		}
+		testbrowser.Run(t, t.Context(), httputil.NewSingleHostReverseProxy(target), chrome, alice, team.ID, session, []string{"private synthetic reply", "private synthetic reply 2"}, "linked-retained")
+		testbrowser.Run(t, t.Context(), httputil.NewSingleHostReverseProxy(target), chrome, bob, team.ID, session, []string{"private synthetic reply", "private synthetic reply 2"}, "foreign-link")
+
 		if err = db.Model(&model.Session{}).Where("id = ?", session).Update("status", model.Running).Error; err != nil {
 			t.Fatal(err)
 		}

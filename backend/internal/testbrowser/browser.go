@@ -79,7 +79,11 @@ func Run(t testing.TB, ctx context.Context, handler http.Handler, chrome string,
 	if e != nil || !strings.Contains(string(out), "PASS synthetic owner browser conversation") {
 		t.Fatalf("synthetic browser smoke failed: %v: %.1024s; root=%d auth=%d wrongHost=%d", e, out, rootHits.Load(), authHits.Load(), wrongHost.Load())
 	}
-	if mode == "live-revocation" {
+	if mode == "foreign-link" {
+		t.Log("Actual Chromium denied another account’s linked session without loading a transcript")
+	} else if mode == "linked-retained" {
+		t.Log("Actual Chromium opened an authorized linked session outside the first page")
+	} else if mode == "live-revocation" {
 		t.Log("Actual Chromium rendered live scoped output and cleared it after revocation")
 	} else {
 		t.Log("Actual Chromium rendered retained scoped output and cleared it on close")

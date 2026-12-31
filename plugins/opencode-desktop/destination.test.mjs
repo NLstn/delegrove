@@ -1,0 +1,17 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { exactOrigin, browserDestination } from "./destination.ts";
+
+const origin="https://delegrove.example.com";
+const id="a0000000-0000-4000-8000-000000000001";
+test("strict HTTPS root and exact session link",()=>{
+  assert.equal(exactOrigin("https://DELEGROVE.example.com:443/"),origin);
+  assert.equal(exactOrigin("https://delegrove:8443"),"https://delegrove:8443");
+  assert.equal(browserDestination(origin,""),origin+"/");
+  assert.equal(browserDestination(origin,id.toUpperCase()),origin+"/#session="+id);
+  assert.equal(browserDestination(origin,origin+"/#session="+id),origin+"/#session="+id);
+});
+test("no credentials, arbitrary targets, redirects or internal schemes",()=>{
+  for(const s of ["http://delegrove.example.com","https://user@delegrove.example.com","https://delegrove.example.com.evil/path","https://delegrove.example.com/?q=x","https://delegrove.example.com/#fragment","https://delegrove.example.com\\@elsewhere.test","https://delegrove.example.com\n","https://a..example.com","https://host:0","https://host:65536","https://127.1","https://0x7f000001","https://example.123","https://host:00000","file:///tmp/test","javascript:alert(1)"])assert.equal(exactOrigin(s),undefined,s);
+  for(const s of ["00000000-0000-0000-0000-000000000000",origin+"/#session="+id+"?extra",origin+"/#session="+id+"\n","https://elsewhere.test/#session="+id,"#session="+id,id+"%00","../"+id])assert.equal(browserDestination(origin,s),undefined,s);
+});

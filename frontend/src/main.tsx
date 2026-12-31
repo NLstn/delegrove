@@ -13,6 +13,7 @@ import { PreviewDetails } from "./profile-editor";
 import { SignInGate } from "./sign-in";
 import { SessionResult } from "./session-result";
 import { SessionInteractive } from "./session-interactive";
+import { sessionLink } from "./session-link";
 import "./style.css";
 
 const label = (s: string) => s.replaceAll("_", " ");
@@ -113,7 +114,50 @@ function App({ team }: { team?: string }) {
   const [editTitle, setEditTitle] = useState<string | null>(null);
   const [total, setTotal] = useState(0),
     [offset, setOffset] = useState(0);
-  const current = sessions.find((s) => s.ID === selected);
+  const [linked, setLinked] = useState(() => sessionLink(location.hash));
+  const [linkedSession, setLinkedSession] = useState<Session>();
+  const [linkFailed, setLinkFailed] = useState(false);
+  const current = linked !== undefined
+    ? linkedSession?.ID === linked ? linkedSession : undefined
+    : sessions.find((s) => s.ID === selected);
+  const currentId = current?.ID ?? "";
+  useEffect(() => {
+    function changed() { setLinked(sessionLink(location.hash)); }
+    window.addEventListener("hashchange", changed);
+    return () => window.removeEventListener("hashchange", changed);
+  }, []);
+  function clearLink() {
+    if (sessionLink(location.hash) !== undefined) {
+      const url = new URL(location.href);
+      url.hash = "";
+      history.replaceState(history.state, "", url);
+    }
+    setLinked(undefined);
+  }
+  useEffect(() => {
+    setLinkedSession(undefined);
+    setLinkFailed(false);
+    if (!linked) return;
+    let alive = true;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function read() {
+      try {
+        const session = await api.session(linked!, team, controller.signal);
+        if (!alive) return;
+        if (session.ID !== linked) throw new Error("Unexpected session");
+        setLinkedSession(session);
+        setLinkFailed(false);
+      } catch {
+        if (!alive) return;
+        setLinkedSession(undefined);
+        setLinkFailed(true);
+      }
+      if (alive) timer = setTimeout(read, 1500);
+    }
+    void read();
+    return () => { alive = false; controller.abort(); clearTimeout(timer); };
+  }, [linked, team]);
   useEffect(() => {
     let alive = true;
     const load = async () => {
@@ -156,14 +200,14 @@ function App({ team }: { team?: string }) {
   }, [team, filter, offset]);
   useEffect(() => {
     setEditTitle(null);
-  }, [selected]);
+  }, [currentId]);
   useEffect(() => {
     setEvents([]);
-    if (!selected) return;
+    if (!currentId) return;
     let alive = true;
     const load = async () => {
       try {
-        const e = await api.events(selected, team);
+        const e = await api.events(currentId, team);
         if (alive) setEvents(e.value.slice().reverse());
       } catch (e) {
         if (alive) {
@@ -178,7 +222,7 @@ function App({ team }: { team?: string }) {
       alive = false;
       clearInterval(timer);
     };
-  }, [selected, team]);
+  }, [currentId, team]);
   async function start(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
@@ -201,6 +245,7 @@ function App({ team }: { team?: string }) {
       );
       setSessions((old) => [s, ...old.filter((x) => x.ID !== s.ID)]);
       setTotal((old) => old + 1);
+      clearLink();
       setSelected(s.ID);
       setTitle("");
       setPrompt("");
@@ -348,6 +393,7 @@ function App({ team }: { team?: string }) {
                 aria-label="Filter sessions"
                 value={filter}
                 onChange={(e) => {
+                  clearLink();
                   setFilter(e.target.value);
                   setOffset(0);
                   setSessions([]);
@@ -371,8 +417,8 @@ function App({ team }: { team?: string }) {
                 <button
                   key={s.ID}
                   data-session-id={s.ID}
-                  className={"session " + (selected === s.ID ? "selected" : "")}
-                  onClick={() => setSelected(s.ID)}
+                  className={"session " + (currentId === s.ID ? "selected" : "")}
+                  onClick={() => { clearLink(); setSelected(s.ID); }}
                 >
                   <div className="session-top">
                     <strong>{s.Title}</strong>
@@ -394,6 +440,7 @@ function App({ team }: { team?: string }) {
                 className="outline"
                 disabled={!offset}
                 onClick={() => {
+                  clearLink();
                   setOffset(Math.max(0, offset - 100));
                   setSessions([]);
                   setSelected("");
@@ -405,6 +452,7 @@ function App({ team }: { team?: string }) {
                 className="outline"
                 disabled={offset + sessions.length >= total}
                 onClick={() => {
+                  clearLink();
                   setOffset(offset + 100);
                   setSessions([]);
                   setSelected("");
@@ -414,9 +462,12 @@ function App({ team }: { team?: string }) {
               </button>
             </div>
           </section>
-          <section className="panel detail">
+          <section className="panel detail" data-detail-session-id={currentId || undefined}>
             <div className="panel-head">
               <h2>Execution details</h2>
+              {linked !== undefined && (
+                <button className="outline" onClick={clearLink}>Back to session list</button>
+              )}
               {current && (active(current.Status)||current.Status==="suspended") && (
                 <button
                   disabled={busy || current.Status === "cancel_requested"}
@@ -433,6 +484,7 @@ function App({ team }: { team?: string }) {
                   {editTitle === null ? (
                     <>
                       <h3>{current.Title}</h3>
+                      <a className="outline" href={`/#session=${current.ID}`}>Session link</a>{" "}
                       <button
                         className="outline"
                         disabled={busy}
@@ -519,9 +571,9 @@ function App({ team }: { team?: string }) {
                 )}
                 <h4>Execution log</h4>
                 <div className="terminal" role="log" aria-live="polite">
-                  {events.length === 0
+                  {!events.some((e) => e.SessionID === current.ID)
                     ? "Waiting for events…"
-                    : events.map((e) => (
+                    : events.filter((e) => e.SessionID === current.ID).map((e) => (
                         <div key={e.ID}>
                           <span>{time(e.CreatedAt)}</span> {e.Message}
                         </div>
@@ -530,7 +582,9 @@ function App({ team }: { team?: string }) {
               </>
             ) : (
               <div className="empty">
-                Select a session to see its execution log.
+                {linked === null || (linked && linkFailed)
+                  ? "Linked session is unavailable in this account and team. Select the appropriate team or return to the session list."
+                  : linked ? "Opening linked session…" : "Select a session to see its execution log."}
               </div>
             )}
           </section>

@@ -184,6 +184,8 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm test
+      - name: Test OpenCode Desktop launcher URL policy
+        run: node --test ../plugins/opencode-desktop/destination.test.mjs
       - run: npm run build
       - name: Verify explicit draft approval in disposable Chromium
         run: |
