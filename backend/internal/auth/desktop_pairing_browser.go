@@ -7,9 +7,9 @@ import (
 	"github.com/nlstn/delegrove/backend/internal/model"
 )
 
-// desktopPairingBrowserHandler is intentionally not registered by the API.
-// It will be mounted only alongside a qualified private native socket
-// gateway; tests exercise the real browser auth/CSRF path in isolation.
+// desktopPairingBrowserHandler is not registered by the normal API.
+// The explicit disposable TLS assembly mounts it alongside the same
+// native socket gateway; tests exercise the real browser auth/CSRF path.
 // The opaque challenge is posted in a bounded body, never a URL parameter.
 func (s *Service) desktopPairingBrowserHandler(binding string, store *desktopPairingStore) (http.Handler, error) {
 	if s == nil || store == nil || !model.ValidExecutionBinding(binding) {

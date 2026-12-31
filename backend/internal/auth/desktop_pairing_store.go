@@ -52,8 +52,8 @@ type desktopPairingGrant struct {
 	observedAt time.Time
 }
 
-// desktopPairingStore is deliberately dormant: nothing mounts a pairing
-// endpoint. The future handler must enforce the existing OIDC session, CSRF,
+// desktopPairingStore is private: normal deployments mount no pairing
+// endpoint. The explicit disposable assembly enforces OIDC session, CSRF,
 // explicit human approval, pre-upgrade rate limits, socket lifetime/limits
 // and shared owner-stream capacity. The store is only the private, durable
 // atomic handoff, not a credential issuer or transcript access path.

@@ -45,8 +45,11 @@ func main() {
 	if err := validateMode(local, addr); err != nil {
 		log.Fatal(err)
 	}
+	desktop, err := configuredDesktopQualification(os.Getenv)
+	if err != nil {
+		log.Fatal(err)
+	}
 	var db *gorm.DB
-	var err error
 	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
 		db, err = gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	} else {
@@ -82,13 +85,24 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if !local {
-		handler, closeFrontend, err := sharedHandler(ctx, db)
+		handler, closeFrontend, err := sharedHandler(ctx, db, desktop)
 		if err != nil {
 			log.Fatal(err)
 		}
-		defer closeFrontend()
-		if err := serve(ctx, addr, handler); err != nil {
+		if desktop != nil {
+			err = serveDesktopQualification(ctx, addr, handler, desktop)
+		} else {
+			err = serve(ctx, addr, handler)
+		}
+		// Cancel the native lifecycle on any server exit; wait for its
+		// hijacked sockets before closing the signed management client.
+		stop()
+		closeErr := closeFrontend()
+		if err != nil {
 			log.Fatal(err)
+		}
+		if closeErr != nil {
+			log.Fatal(closeErr)
 		}
 		return
 	}

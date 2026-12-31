@@ -249,4 +249,7 @@ func TestManagedPreviewServerProcess(t *testing.T) {
 	if r.StatusCode != 303 || !strings.HasPrefix(r.Header.Get("Location"), issuer.URL+"/authorize?") {
 		t.Fatal("login did not use configured issuer")
 	}
+	// Ordinary plaintext preview remains entirely dormant for Desktop.
+	check("/desktop/conversation", 404)
+	qualifyDesktopPreviewProcess(t, admin, schema, command, params)
 }

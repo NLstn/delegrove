@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -31,6 +32,11 @@ const (
 // owner replay client is the only production dependency.
 type desktopSocketGateway struct {
 	lifecycle context.Context
+	stop      context.CancelFunc
+	mu        sync.Mutex
+	closing   bool
+	active    int
+	drained   chan struct{}
 	host      string
 	binding   string
 	store     *desktopPairingStore
@@ -46,8 +52,47 @@ func newDesktopSocketGateway(lifecycle context.Context, origin, binding string, 
 		!model.ValidExecutionBinding(binding) || store == nil || client == nil || ownerGate == nil {
 		return nil, errDesktopPairing
 	}
-	return &desktopSocketGateway{lifecycle: lifecycle, host: u.Host, binding: binding, store: store, ownerGate: ownerGate,
+	live, stop := context.WithCancel(lifecycle)
+	return &desktopSocketGateway{lifecycle: live, stop: stop, drained: make(chan struct{}), host: u.Host, binding: binding, store: store, ownerGate: ownerGate,
 		slots: make(chan struct{}, desktopSocketLimit), limiter: rate.NewLimiter(2, desktopSocketLimit), replay: client.Replay}, nil
+}
+
+// A shutdown waits for the hijacked handlers rather than relying on
+// http.Server.Shutdown, which explicitly does not close hijacked sockets.
+// Admission and draining share one lock; no new socket can enter after close.
+func (g *desktopSocketGateway) begin() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closing || g.lifecycle.Err() != nil {
+		return false
+	}
+	g.active++
+	return true
+}
+func (g *desktopSocketGateway) finish() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.active--
+	if g.closing && g.active == 0 {
+		close(g.drained)
+	}
+}
+func (g *desktopSocketGateway) close(ctx context.Context) error {
+	g.mu.Lock()
+	if !g.closing {
+		g.closing = true
+		g.stop()
+		if g.active == 0 {
+			close(g.drained)
+		}
+	}
+	g.mu.Unlock()
+	select {
+	case <-g.drained:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Refuse proxy header assertions rather than inferring TLS/origin from them.
@@ -100,6 +145,11 @@ func (g *desktopSocketGateway) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "desktop connection unavailable", http.StatusTooManyRequests)
 		return
 	}
+	if !g.begin() {
+		http.Error(w, "desktop connection unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	defer g.finish()
 	conn, e := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{desktopSubprotocol}, CompressionMode: websocket.CompressionDisabled})
 	if e != nil {
 		return

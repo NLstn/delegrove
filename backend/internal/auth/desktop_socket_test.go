@@ -259,7 +259,7 @@ func testDesktopSocketGateway(t *testing.T, db *gorm.DB, store, browser *desktop
 	}
 	releaseHeld()
 	_, raw, e = c.Read(ctx)
-	if e == nil || len(raw) != 0 {
+	if e == nil || ctx.Err() != nil || len(raw) != 0 {
 		t.Fatal("held response crossed revocation")
 	}
 	_ = c.CloseNow()
@@ -310,5 +310,5 @@ func testDesktopSocketGateway(t *testing.T, db *gorm.DB, store, browser *desktop
 	// The full UI proof runs with normal poll cadence: the accelerated
 	// 50ms fixture poll would consume 120 pages before the headless
 	// snapshot and correctly end the conversation.
-	qualifyNativeGateway(t, ctx, store, browser, service, scope, cookie, foreignCookie, binding, session, execution, client, newOwnerStreamGate(ownerStreamPoll, ownerStreamLifetime))
+	qualifyNativeGateway(t, ctx, store, service, scope, cookie, foreignCookie, binding, session, execution, client, calls.Load)
 }
