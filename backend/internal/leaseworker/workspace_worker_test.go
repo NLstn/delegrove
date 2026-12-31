@@ -287,3 +287,21 @@ func assertWorkspaceNonterminal(t *testing.T, db *gorm.DB, session, execution uu
 		t.Fatalf("expected nonterminal %s: session=%s execution=%s", want, s.Status, e.Status)
 	}
 }
+
+func TestWorkspaceReconcileDelayBoundsSuccessfulProgress(t *testing.T) {
+	fast := 0
+	for i := 0; i < workspaceMaxFastSteps; i++ {
+		if got := workspaceReconcileDelay(time.Second, true, &fast); got != 0 || fast != i+1 {
+			t.Fatalf("confirmed progress %d did not accelerate: %v %d", i, got, fast)
+		}
+	}
+	if got := workspaceReconcileDelay(time.Second, true, &fast); got != time.Second || fast != 0 {
+		t.Fatal("bounded burst did not restore normal poll")
+	}
+	if got := workspaceReconcileDelay(time.Second, true, &fast); got != 0 || fast != 1 {
+		t.Fatal("fresh verified progress did not start new burst")
+	}
+	if got := workspaceReconcileDelay(time.Second, false, &fast); got != time.Second || fast != 0 {
+		t.Fatal("pending/no-progress bypassed normal poll")
+	}
+}
