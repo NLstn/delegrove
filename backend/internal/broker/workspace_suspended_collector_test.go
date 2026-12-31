@@ -417,6 +417,36 @@ func testSuspendedFullTreeCollector(t *testing.T, b *Broker, admin *gorm.DB, wor
 		if count != 0 {
 			t.Fatal("failed atomic resume retained an intent")
 		}
+		if opts.disconnectCase {
+			// Revoke the actual synthetic model connection through the owner
+			// broker, not by tampering with checkpoint ciphertext or forging
+			// the retained grant. A disconnected model cannot be silently
+			// replaced when resuming the exact immutable environment.
+			view, err := f.f.b.Disconnect(ctx, f.f.alice, "litellm-personal", pin.ConnectionRevision)
+			must(err)
+			if view.State != "disconnected" || view.Revision != pin.ConnectionRevision+1 {
+				t.Fatal("synthetic model connection did not disconnect")
+			}
+			if _, err = m.client.Resume(ctx, m.login, m.scope, req); !errors.Is(err, interactive.ErrDenied) {
+				t.Fatal("disconnected model connection admitted resume", err)
+			}
+			for _, table := range []any{&model.Execution{}, &model.WorkerLease{}, &model.InteractiveRuntimeGrant{}, &model.ExecutionUsage{}} {
+				must(admin.Model(table).Where("session_id=?", ref.SessionID).Count(&count).Error)
+				if count != 1 {
+					t.Fatalf("disconnected resume changed historical rows for %T", table)
+				}
+			}
+			must(admin.Model(&model.InteractiveResumeIntent{}).Where("session_id=?", ref.SessionID).Count(&count).Error)
+			if count != 0 {
+				t.Fatal("disconnected resume created an intent")
+			}
+			var logical model.Session
+			must(admin.Take(&logical, "id=?", ref.SessionID).Error)
+			if logical.Status != model.Suspended {
+				t.Fatal("denied resume changed suspended lifecycle")
+			}
+			return
+		}
 		type reply struct {
 			v mw.ResumeAccepted
 			e error
