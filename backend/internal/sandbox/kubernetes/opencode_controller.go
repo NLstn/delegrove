@@ -114,12 +114,23 @@ func (c *OpenCodeFixtureController) validateActivated(ctx context.Context, h Han
 		return nil, ErrUncertain
 	}
 	expected.Spec.SchedulingGates = nil
-	// Scheduler-assigned NodeName is the only mutable scheduling field permitted
-	// here. All other admitted fields are still checked before credential writes.
+	// Scheduler assignment and the exact profiled Calico informational
+	// annotations can arrive between activation and credential rotation.
+	// Use precisely the same assigned-Pod normalization as the workspace
+	// controller. Unknown annotations, IP mismatch and spec/identity drift
+	// still fail closed before any credential write.
 	checked := actual.DeepCopy()
+	if e = normalizeWorkspaceCNI(checked); e != nil {
+		return nil, fmt.Errorf("%w: fixture assigned CNI metadata", ErrUncertain)
+	}
+	// A Pod created without annotations can return an empty map after
+	// removing the exact CNI entries. Empty and absent are identical here.
+	if expected.Annotations == nil && len(checked.Annotations) == 0 {
+		checked.Annotations = nil
+	}
 	checked.Spec.NodeName = ""
 	if e = ValidateAdmission(expected, checked, c.base.runtime); e != nil {
-		return nil, ErrUncertain
+		return nil, fmt.Errorf("%w: fixture active admission: %s", ErrUncertain, e.Error())
 	}
 	return actual, nil
 }

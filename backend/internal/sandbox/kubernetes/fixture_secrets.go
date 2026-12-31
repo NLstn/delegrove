@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"fmt"
 	"reflect"
 	"time"
 
@@ -92,18 +93,18 @@ func (c *OpenCodeFixtureController) RenewTicket(ctx context.Context, h Handle, a
 	localName := localSecretName(h.Name)
 	local, e := c.secrets.Get(ctx, localName, meta.GetOptions{})
 	if e != nil || !matchSecretIdentity(local, pod, localName, true) || len(local.Data) != 1 || !capability(string(local.Data["local-capability"])) || string(local.Data["local-capability"]) == ticket {
-		return ErrUncertain
+		return fmt.Errorf("%w: fixture local credential identity", ErrUncertain)
 	}
 	name := bridgeSecretName(h.Name)
 	old, e := c.secrets.Get(ctx, name, meta.GetOptions{})
 	if e != nil || !matchSecretIdentity(old, pod, name, false) || len(old.Data) != 4 || !capability(string(old.Data["broker-ticket"])) || len(old.Data["broker-ca.pem"]) == 0 || len(old.Data["workload-cert.pem"]) == 0 || len(old.Data["workload-key.pem"]) == 0 {
-		return ErrUncertain
+		return fmt.Errorf("%w: fixture bridge credential identity", ErrUncertain)
 	}
 	next := old.DeepCopy()
 	next.Data["broker-ticket"] = []byte(ticket)
 	out, e := c.secrets.Update(ctx, next, meta.UpdateOptions{})
 	if e != nil || !matchSecretIdentity(out, pod, name, false) || out.UID != old.UID || !reflect.DeepEqual(out.Data, next.Data) {
-		return ErrUncertain
+		return fmt.Errorf("%w: fixture bridge credential update", ErrUncertain)
 	}
 	return nil
 }

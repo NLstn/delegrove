@@ -182,7 +182,34 @@ func TestOpenCodeFixtureLifecycle(t *testing.T) {
 	if e = c.RenewTicket(ctx, h, a, creds.LocalCapability); !errors.Is(e, ErrUncertain) {
 		t.Fatal("runner-visible local capability accepted as broker ticket")
 	}
+	// Calico ADD may race credential installation/renewal after assignment.
+	// Only the same exact, non-authorizing metadata allowed by the workspace
+	// controller may be ignored; no unexpected annotation or IP drift.
+	if pods.p.Annotations == nil {
+		pods.p.Annotations = map[string]string{}
+	}
+	pods.p.Status.PodIP = "192.168.10.2"
+	pods.p.Status.PodIPs = []core.PodIP{{IP: "192.168.10.2"}}
+	pods.p.Annotations["cni.projectcalico.org/containerID"] = strings.Repeat("a", 64)
+	pods.p.Annotations["cni.projectcalico.org/podIP"] = "192.168.10.2/32"
+	pods.p.Annotations["cni.projectcalico.org/podIPs"] = "192.168.10.2/32"
 	rotated := base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("b", 32)))
+	for _, mutate := range []func(*core.Pod){
+		func(p *core.Pod) { p.Annotations["cni.projectcalico.org/podIP"] = "192.168.10.3/32" },
+		func(p *core.Pod) { p.Annotations["cni.projectcalico.org/ipAddrs"] = "unexpected" },
+		func(p *core.Pod) { p.Annotations["unrelated.example.test/metadata"] = "unexpected" },
+		func(p *core.Pod) { p.Spec.NodeName = "" },
+		func(p *core.Pod) {
+			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, core.VolumeMount{Name: "bridge-credentials", MountPath: "/bad"})
+		},
+	} {
+		saved := pods.p.DeepCopy()
+		mutate(pods.p)
+		if e := c.RenewTicket(ctx, h, a, rotated); !errors.Is(e, ErrUncertain) || string(secrets.items[bridgeSecretName(h.Name)].Data["broker-ticket"]) != creds.Ticket {
+			t.Fatal("invalid active Pod metadata/spec caused a credential write", e)
+		}
+		pods.p = saved
+	}
 	if e = c.RenewTicket(ctx, h, a, rotated); e != nil || string(secrets.items[bridgeSecretName(h.Name)].Data["broker-ticket"]) != rotated || string(secrets.items[localSecretName(h.Name)].Data["local-capability"]) != creds.LocalCapability {
 		t.Fatal("rotation failed", e)
 	}
