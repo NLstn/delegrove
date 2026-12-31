@@ -95,12 +95,17 @@ def probe(binary, icd):
                     self.send_response(101); self.send_header("Connection","Upgrade"); self.send_header("Upgrade","websocket")
                     self.send_header("Sec-WebSocket-Accept",accept); self.send_header("Sec-WebSocket-Protocol","delegrove.desktop.v1")
                     self.end_headers(); self.close_connection=True
+                    # The initial pairing remains tightly bounded. After a valid pair,
+                    # keep the fixture alive through the entire native subprocess
+                    # (30-second limit), not eight wall-clock seconds: hosted software
+                    # rendering can advance the scripted UI clock more slowly.
                     self.connection.settimeout(8)
                     try:
                         op,raw=read_frame(self.rfile)
                         if op!=1 or json.loads(raw)!={"version":1,"type":"pair","sessionId":SESSION,"after":0}:
                             events.append("bad-pair"); return
                         events.append("pair")
+                        self.connection.settimeout(35)
                         frame(self.wfile,{"type":"challenge","challengeId":CHALLENGE,"code":CODE,"expiresIn":300})
                         events.append("challenge")
                         # Synthetic server-only approval; actual browser authorization is
@@ -126,8 +131,8 @@ def probe(binary, icd):
                         events.append("closed" if op in (None,8) else "unexpected-second-frame")
                         if op==8:
                             self.wfile.write(b"\x88\x02\x03\xe8"); self.wfile.flush()
-                    except (OSError,ValueError,TypeError):
-                        events.append("connection-ended")
+                    except (OSError,ValueError,TypeError) as error:
+                        events.append(f"connection-ended:{type(error).__name__}")
             with ThreadingHTTPServer(("127.0.0.1",0),Handler) as server:
                 server.socket=tls.wrap_socket(server.socket,server_side=True)
                 worker=threading.Thread(target=server.serve_forever,daemon=True); worker.start()
@@ -148,6 +153,10 @@ def probe(binary, icd):
                         raise RuntimeError(f"trusted native pairing did not occur: {mode} {events}")
                     if mode=="challenge" and (not contains(CODE) or contains(REPLY)):
                         raise RuntimeError(f"challenge not rendered before approval: {events} {els[-25:]}")
+                    if mode in ("reply","disconnect","scope-change","revoked","gap","expired") and "reply" not in events:
+                        raise RuntimeError(f"synthetic authorized frame was never sent: {mode} {events}")
+                    if mode in ("revoked","gap") and mode not in events:
+                        raise RuntimeError(f"synthetic revocation or gap was never sent: {mode} {events}")
                     if mode=="reply" and (not contains(REPLY) or contains(CODE)):
                         raise RuntimeError(f"authorized reply not rendered or code retained: {events} {labels[-20:]}")
                     if mode in ("disconnect","scope-change","revoked","expired","untrusted") and (contains(REPLY) or contains(CODE) or not contains("Disconnected")):
