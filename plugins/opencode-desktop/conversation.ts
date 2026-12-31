@@ -1,7 +1,7 @@
 /**
- * Dormant native conversation reducer for the read-only v1 wire.
- * The launcher does not request network capability or connect this reducer
- * yet. An installed plugin must clear it on close/hide/revocation.
+ * Native conversation reducer for the read-only v1 wire.
+ * The experimental launcher uses it only on an explicitly paired WSS
+ * connection and clears the display on close/hide/revocation.
  */
 const MAX_FRAME = 512 * 1024;
 const MAX_ITEM = 64 * 1024;
