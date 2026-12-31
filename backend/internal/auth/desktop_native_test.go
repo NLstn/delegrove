@@ -24,9 +24,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/google/uuid"
 	"github.com/nlstn/delegrove/backend/internal/desktopwire"
 	mw "github.com/nlstn/delegrove/backend/internal/managementwire"
@@ -143,7 +145,7 @@ func nativeFixtureTLS(t *testing.T) (tls.Certificate, string, string) {
 	return tls.Certificate{Certificate: [][]byte{raw, root.cert.Raw}, PrivateKey: k}, path, base64.StdEncoding.EncodeToString(digest[:])
 }
 
-func qualifyNativeGateway(t *testing.T, ctx context.Context, store, browser *desktopPairingStore, service *Service, scope model.Scope, cookie, foreignCookie *http.Cookie, binding string, session, execution uuid.UUID, client *mw.Client, gate *ownerStreamGate) {
+func qualifyNativeGateway(t *testing.T, ctx context.Context, store *desktopPairingStore, service *Service, scope model.Scope, cookie, foreignCookie *http.Cookie, binding string, session, execution uuid.UUID, client *mw.Client, replayCalls func() int64) {
 	t.Helper()
 	binary, icd, chrome := os.Getenv("DELEGROVE_TEST_DESKTOP"), os.Getenv("DELEGROVE_TEST_DESKTOP_ICD"), os.Getenv("DELEGROVE_TEST_CHROME")
 	if binary == "" {
@@ -165,17 +167,20 @@ func qualifyNativeGateway(t *testing.T, ctx context.Context, store, browser *des
 	origin := "https://localhost:" + p
 	// This service, cookies and database have been created exclusively for
 	// this test. Use the same exact loopback origin on both native and Chromium.
-	previous := service.origin
-	service.origin = origin
-	defer func() { service.origin = previous }()
-	gateway, e := newDesktopSocketGateway(ctx, origin, binding, store, client, gate)
+	qualified := *service
+	qualified.origin = origin
+	qualified.db = store.db
+	ownerHandler, nativeHandler, drain, e := qualified.DesktopQualificationHandlers(ctx, binding, client, false)
 	if e != nil {
-		t.Fatal(e)
+		t.Fatal("actual native assembly rejected the restricted API fixture", e)
 	}
-	browserHandler, e := service.desktopPairingBrowserHandler(binding, browser)
-	if e != nil {
-		t.Fatal(e)
-	}
+	defer func() {
+		d, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		if e := drain(d); e != nil {
+			t.Error("assembled native fixture failed to drain")
+		}
+	}()
 	frontend, e := filepath.Abs("../../../frontend/dist")
 	if e != nil {
 		t.Fatal(e)
@@ -185,10 +190,18 @@ func qualifyNativeGateway(t *testing.T, ctx context.Context, store, browser *des
 	}
 	challenges := make(chan desktopwire.Challenge, 1)
 	mux := http.NewServeMux()
-	mux.Handle("/auth/", service.Handler())
-	mux.Handle("/access/", service.AccessHandler())
-	mux.Handle("/desktop/pairing/", browserHandler)
-	mux.HandleFunc("/desktop/conversation", func(w http.ResponseWriter, r *http.Request) { gateway.ServeHTTP(nativeTapWriter{w, challenges}, r) })
+	mux.Handle("/auth/", qualified.Handler())
+	mux.Handle("/access/", qualified.AccessHandler())
+	mux.Handle("/interactive/", ownerHandler)
+	mux.Handle("/desktop/pairing/", nativeHandler)
+	var tapped atomic.Bool
+	mux.HandleFunc("/desktop/conversation", func(w http.ResponseWriter, r *http.Request) {
+		if tapped.CompareAndSwap(false, true) {
+			nativeHandler.ServeHTTP(nativeTapWriter{w, challenges}, r)
+			return
+		}
+		nativeHandler.ServeHTTP(w, r)
+	})
 	mux.Handle("/", http.FileServer(http.Dir(frontend)))
 	outer.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != "localhost:"+p {
@@ -229,11 +242,49 @@ func qualifyNativeGateway(t *testing.T, ctx context.Context, store, browser *des
 	case <-nativeCtx.Done():
 		t.Fatal("native fixture did not connect")
 	}
+	before := replayCalls()
 	expected := []string{"fixture", session.String(), execution.String(), ch.Code}
 	testbrowser.RunDesktopAt(t, nativeCtx, chrome, port, pin, foreignCookie, scope.Team, ch.ChallengeID, expected, true)
 	testbrowser.RunDesktopAt(t, nativeCtx, chrome, port, pin, cookie, scope.Team, ch.ChallengeID, expected, false)
 	expected[3] = ""
 	ch.Code = ""
+	// Observe a real signed private replay already started; the same
+	// assembly's browser SSE must then deny a second stream for this owner.
+	until := time.Now().Add(8 * time.Second)
+	for replayCalls() == before {
+		if time.Now().After(until) {
+			t.Fatal("native assembly has no signed replay witness")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	root := x509.NewCertPool()
+	caPEM, e := os.ReadFile(ca)
+	if e != nil || !root.AppendCertsFromPEM(caPEM) {
+		t.Fatal("fixture TLS trust missing")
+	}
+	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: root}}
+	defer transport.CloseIdleConnections()
+	streamClient := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	stream := func() *http.Response {
+		t.Helper()
+		req, e := http.NewRequestWithContext(nativeCtx, "GET", origin+"/interactive/sessions/"+session.String()+"/executions/"+execution.String()+"/stream", nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		req.AddCookie(cookie)
+		req.Header.Set("X-Delegrove-Team", scope.Team.String())
+		req.Header.Set("Accept", "text/event-stream")
+		response, e := streamClient.Do(req)
+		if e != nil {
+			t.Fatal("assembled browser SSE failed", e)
+		}
+		return response
+	}
+	blocked := stream()
+	blocked.Body.Close()
+	if blocked.StatusCode != 429 {
+		t.Fatal("actual assembled native and SSE do not share capacity", blocked.StatusCode)
+	}
 	select {
 	case e = <-done:
 		if e != nil || !strings.Contains(output.String(), "PASS actual Desktop UI rendered signed owner replay") {
@@ -256,9 +307,97 @@ func qualifyNativeGateway(t *testing.T, ctx context.Context, store, browser *des
 			t.Fatal("native pairing cleanup deadline")
 		}
 	}
-	if !gate.acquire(scope.Owner) {
-		t.Fatal("native owner stream slot not released")
+	returned := stream()
+	defer returned.Body.Close()
+	if returned.StatusCode != 200 {
+		t.Fatal("owner SSE slot not returned after actual native exit", returned.StatusCode)
 	}
-	gate.release(scope.Owner)
+	reader := bufio.NewReader(returned.Body)
+	frame, e := reader.ReadString('\n')
+	if e != nil || !strings.HasPrefix(frame, "id: 1") {
+		t.Fatal("actual assembled owner SSE did not reopen")
+	}
+	returned.Body.Close()
+	// Exercise active authorized drain as well, using a fresh synthetic
+	// same-origin socket with the assembled production handlers. The GUI
+	// exit above proved normal reclamation; lifecycle close must interrupt
+	// an already approved connection and prevent subsequent pairings.
+	socket, _, e := websocket.Dial(nativeCtx, "wss://"+strings.TrimPrefix(origin, "https://")+"/desktop/conversation", &websocket.DialOptions{HTTPClient: streamClient, Subprotocols: []string{desktopSubprotocol}, CompressionMode: websocket.CompressionDisabled})
+	if e != nil {
+		t.Fatal("assembled drain socket denied", e)
+	}
+	defer socket.CloseNow()
+	pair, e := json.Marshal(desktopwire.PairRequest{Version: 1, Type: "pair", SessionID: session, After: 0})
+	if e != nil || socket.Write(nativeCtx, websocket.MessageText, pair) != nil {
+		t.Fatal("assembled drain pair failed")
+	}
+	_, raw, e := socket.Read(nativeCtx)
+	var active desktopwire.Challenge
+	if e != nil || json.Unmarshal(raw, &active) != nil || active.ChallengeID == uuid.Nil {
+		t.Fatal("assembled drain challenge missing")
+	}
+	clear(raw)
+	post := func(path string, data map[string]string, want int) []byte {
+		t.Helper()
+		payload, _ := json.Marshal(data)
+		defer clear(payload)
+		req, e := http.NewRequestWithContext(nativeCtx, "POST", origin+path, bytes.NewReader(payload))
+		if e != nil {
+			t.Fatal(e)
+		}
+		req.AddCookie(cookie)
+		req.Header.Set("X-Delegrove-Team", scope.Team.String())
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Content-Type", "application/json")
+		res, e := streamClient.Do(req)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer res.Body.Close()
+		body, e := io.ReadAll(io.LimitReader(res.Body, 4096))
+		if e != nil || res.StatusCode != want {
+			t.Fatal("assembled drain browser request denied", res.StatusCode)
+		}
+		return body
+	}
+	raw = post("/desktop/pairing/preview", map[string]string{"challengeId": active.ChallengeID.String()}, 200)
+	var reviewed desktopPairingPreview
+	if json.Unmarshal(raw, &reviewed) != nil || reviewed.SessionID != session || reviewed.ExecutionID != execution {
+		t.Fatal("assembled drain target not exact")
+	}
+	clear(raw)
+	post("/desktop/pairing/approve", map[string]string{"challengeId": active.ChallengeID.String(), "comparisonCode": active.Code, "reviewDigest": reviewed.ReviewDigest}, 204)
+	active.Code = ""
+	_, raw, e = socket.Read(nativeCtx)
+	var approval desktopwire.Approval
+	if e != nil || json.Unmarshal(raw, &approval) != nil || approval.Type != "approved" {
+		t.Fatal("assembled drain was not authorized")
+	}
+	clear(raw)
+	_, raw, e = socket.Read(nativeCtx)
+	var replay desktopwire.Replay
+	if e != nil || json.Unmarshal(raw, &replay) != nil || replay.Type != "replay" {
+		t.Fatal("assembled drain signed replay missing")
+	}
+	clear(raw)
+	drainCtx, stopDrain := context.WithTimeout(nativeCtx, 8*time.Second)
+	defer stopDrain()
+	if e = drain(drainCtx); e != nil {
+		t.Fatal("active assembled socket failed drain", e)
+	}
+	if _, _, e = socket.Read(nativeCtx); e == nil || nativeCtx.Err() != nil {
+		t.Fatal("active assembled socket survived lifecycle close")
+	}
+	var remaining int64
+	if e = store.db.WithContext(drainCtx).Model(&model.DesktopPairingAttempt{}).Where("id=?", active.ChallengeID).Count(&remaining).Error; e != nil || remaining != 0 {
+		t.Fatal("active native pairing not retired on drain")
+	}
+	if again, res, e := websocket.Dial(nativeCtx, "wss://"+strings.TrimPrefix(origin, "https://")+"/desktop/conversation", &websocket.DialOptions{HTTPClient: streamClient, Subprotocols: []string{desktopSubprotocol}}); e == nil || res == nil || res.StatusCode != 403 {
+		if again != nil {
+			_ = again.CloseNow()
+		}
+		t.Fatal("closed assembly accepted a new native socket")
+	}
+	t.Log("Actual assembled direct TLS active socket drained; new pairing refused")
 	t.Log("Actual pinned Desktop and Chromium used the same scoped TLS gateway; the native panel rendered the signed owner reply and cleanup returned the owner slot")
 }

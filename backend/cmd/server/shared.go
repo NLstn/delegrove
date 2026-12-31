@@ -56,7 +56,7 @@ func validateMode(local bool, addr string) error {
 	return err
 }
 
-func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error, error) {
+func sharedHandler(ctx context.Context, db *gorm.DB, desktop *desktopQualification) (http.Handler, func() error, error) {
 	service, err := auth.New(ctx, db, auth.Config{
 		Issuer:        os.Getenv("OIDC_ISSUER_URL"),
 		ClientID:      os.Getenv("OIDC_CLIENT_ID"),
@@ -103,9 +103,15 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 		}
 		return nil, nil, publicationInvalid
 	}
+	var drainDesktop func(context.Context) error
 	initialized := false
 	defer func() {
 		if !initialized {
+			if drainDesktop != nil {
+				drain, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+				_ = drainDesktop(drain)
+				cancel()
+			}
 			ownerPublication.Close()
 			closeManagement()
 			closeResult()
@@ -145,7 +151,20 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 		mux.Handle("GET /artifacts/{execution}/publication/status", publicationHandler)
 		mux.Handle("GET /artifacts/{execution}/publication/inspect", publicationHandler)
 	}
-	if ownerManagement != nil {
+	if desktop != nil {
+		if ownerManagement == nil {
+			_ = frontend.Close()
+			return nil, nil, desktopQualificationInvalid
+		}
+		managementHandler, nativeHandler, drain, e := service.DesktopQualificationHandlers(ctx, managementBinding, ownerManagement, os.Getenv(managementRestorableEnv) == "1")
+		if e != nil {
+			_ = frontend.Close()
+			return nil, nil, e
+		}
+		drainDesktop = drain
+		mux.Handle("/interactive/", managementHandler)
+		mux.Handle("/desktop/", nativeHandler)
+	} else if ownerManagement != nil {
 		factory := service.InteractiveOwnerHandler
 		if os.Getenv(managementRestorableEnv) == "1" {
 			factory = service.RestorableInteractiveOwnerHandler
@@ -190,7 +209,18 @@ func sharedHandler(ctx context.Context, db *gorm.DB) (http.Handler, func() error
 	}
 	log.Printf("OIDC mode enabled. Shared execution adapter: %s (synthetic only).", adapter)
 	initialized = true
-	return mux, func() error { ownerPublication.Close(); closeManagement(); closeResult(); return frontend.Close() }, nil
+	return mux, func() error {
+		var drainErr error
+		if drainDesktop != nil {
+			drain, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			drainErr = drainDesktop(drain)
+			cancel()
+		}
+		ownerPublication.Close()
+		closeManagement()
+		closeResult()
+		return errors.Join(drainErr, frontend.Close())
+	}, nil
 }
 
 func updateUser(db *gorm.DB, args []string) error {
