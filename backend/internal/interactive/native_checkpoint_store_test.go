@@ -136,6 +136,37 @@ func TestNativeCheckpointCandidateStore(t *testing.T) {
 			if e != nil || retry.KeyID != first.KeyID || retry.ExpiresMillis != first.ExpiresMillis || retry.CreatedMillis != first.CreatedMillis || !bytes.Equal(retry.Ciphertext, first.Ciphertext) {
 				t.Fatal("retry replaced immutable candidate or extended expiry", e)
 			}
+			// Fresh native history uses the new active root; removing the
+			// historical root must deny only the old checkpoint. This is a
+			// disposable rehearsal, not authorization to destroy old keys.
+			nextX, nextV, nextCanaries := checkpointFixture()
+			nextRaw := cpJSON(t, nextV)
+			next, e := rotated.PersistNativeCheckpointCandidate(db, nextRaw, nextX, now, now.Add(time.Hour), nextCanaries)
+			if e != nil || next.KeyID != "rotated" {
+				t.Fatal("new checkpoint did not use active key", e)
+			}
+			oldKey := root.Keys[first.KeyID]
+			delete(root.Keys, first.KeyID)
+			retired, e := NewKeyring(root)
+			root.Keys[first.KeyID] = oldKey
+			if e != nil {
+				t.Fatal(e)
+			}
+			if got, e := retired.OpenStoredNativeCheckpointCandidate(db, x, now, canaries); e == nil || len(got) != 0 {
+				clear(got)
+				t.Fatal("historical native checkpoint opened without key")
+			}
+			got, e := retired.OpenStoredNativeCheckpointCandidate(db, nextX, now, nextCanaries)
+			if e != nil || len(got) == 0 {
+				t.Fatal("new native checkpoint lost on removal of old key", e)
+			}
+			clear(got)
+			if got, e := rotated.OpenStoredNativeCheckpointCandidate(db, x, now, canaries); e != nil || !bytes.Equal(got, opened) {
+				clear(got)
+				t.Fatal("historical native checkpoint not recoverable with retained key", e)
+			} else {
+				clear(got)
+			}
 			other := x
 			other.CheckpointID = uuid.New()
 			if _, e = rotated.PersistNativeCheckpointCandidate(db, raw, other, now, now.Add(time.Hour), canaries); !errors.Is(e, ErrUnavailable) {
@@ -187,7 +218,7 @@ func TestNativeCheckpointCandidateStore(t *testing.T) {
 			if _, e = rotated.PersistNativeCheckpointCandidate(db, raw, x, now, now.Add(time.Hour), canaries); !errors.Is(e, ErrUnavailable) {
 				t.Fatal("tampered stored checkpoint replaced")
 			}
-			if e = db.Model(&model.InteractiveNativeCheckpoint{}).Count(&n).Error; e != nil || n != 1 {
+			if e = db.Model(&model.InteractiveNativeCheckpoint{}).Count(&n).Error; e != nil || n != 2 {
 				t.Fatal("unexpected candidate count", e)
 			}
 		})
