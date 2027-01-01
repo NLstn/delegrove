@@ -463,3 +463,27 @@ parallel overlap and all exact cleanup witnesses; a local phase speed-up
 alone is insufficient. Raising the per-worker budget can increase cluster
 API contention as workers scale, so representative cluster load and
 operator policy remain necessary before recommending any deployment value.
+
+
+The actual [#164](https://github.com/NLstn/delegrove/pull/164) comparison
+passed all 13 PR checks. Mean allocated time moved from 191.3 to 177.6 s
+(short), 245.3 to 233.6 s (interactive), and 231.2 to 222.2 s (two workers).
+Mean short-case observed stop-to-release moved from 86.5 to 76.5 s.
+Observed stop-to-positive-absence consistently fell from about 8.1 to
+3.0 s per phase while bound-to-activation stayed about 10.8–11.2 s; the
+existing authorization and cleanup witnesses continued to pass. Retain
+only the qualified disposable fixture setting, not a production default.
+
+### Phase startup diagnostics (schema 5)
+
+To isolate the remaining critical path, the synthetic report now splits
+bound-to-activation into time to durable activation intent and time to
+confirmed activation. Separately report credential issue, Secret request
+and observation, and cleanup subintervals using only existing durable
+DB-clock evidence. Transfer credentials precede activation; agent
+credential requests follow it. The intervals overlap, so they must not
+be added together. Missing or reversed observations are unknown, with
+timing anomalies reported rather than silently clamped. Provider runtime
+remains a separate provider-clock duration; no credentials, identifiers,
+raw timestamps or user content are emitted. This changes neither the
+admission/authorization logic nor any provider API calls or deadlines.
