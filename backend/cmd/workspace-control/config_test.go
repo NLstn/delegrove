@@ -26,6 +26,7 @@ import (
 	env "github.com/nlstn/delegrove/backend/internal/environment"
 	kube "github.com/nlstn/delegrove/backend/internal/sandbox/kubernetes"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	clientapi "k8s.io/client-go/tools/clientcmd/api"
 )
@@ -113,8 +114,13 @@ func TestControlExplicitPrivateConfigAndCommand(t *testing.T) {
 	defer s.clearKeys()
 	must(t, broker.ValidatePolicy(s.policy))
 	must(t, artifact.ValidateResultKeyring(s.keyring))
-	if !supportedPolicy(s.policy, c.InferenceConnection) || s.verifier.ExpectedBinding != c.ExpectedBinding {
+	if !supportedPolicy(s.policy, c.InferenceConnection) || s.verifier.ExpectedBinding != c.ExpectedBinding || s.verifier.APIBudget == nil {
 		t.Fatal("unexpected prepared config")
+	}
+	verificationREST, e := s.verifier.APIBudget.Apply(&rest.Config{})
+	must(t, e)
+	if verificationREST.RateLimiter == nil || verificationREST.RateLimiter != s.management.RateLimiter || verificationREST.RateLimiter != s.inspection.RateLimiter || verificationREST.RateLimiter != s.probe.RateLimiter {
+		t.Fatal("verification not sharing the process API budget")
 	}
 	must(t, os.Chmod(c.WorkspaceTextCatalogDir, 0755))
 	if _, e = c.load(); e == nil {

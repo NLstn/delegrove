@@ -10,6 +10,7 @@ import (
 	core "k8s.io/api/core/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -87,5 +88,31 @@ func TestVerificationCannotBeImpliedByConfiguration(t *testing.T) {
 	}
 	if _, err := ReadPolicy(path); err == nil {
 		t.Fatal("ambiguous operator policy accepted")
+	}
+}
+
+func TestVerificationUsesExistingBoundedBudget(t *testing.T) {
+	base := &rest.Config{Host: "https://127.0.0.1:6443", BearerToken: "synthetic-verifier-token", TLSClientConfig: rest.TLSClientConfig{CAData: []byte("synthetic-ca")}}
+	plain, err := verificationAPIConfig(base, nil)
+	if err != nil || plain != base || plain.RateLimiter != nil {
+		t.Fatal("standalone verification changed")
+	}
+	budget, err := sb.NewWorkspaceAPIBudget(40, 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := budget.Apply(&rest.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	configured, err := verificationAPIConfig(base, budget)
+	if err != nil || configured == base || configured.RateLimiter == nil || configured.RateLimiter != shared.RateLimiter || configured.QPS != 40 || configured.Burst != 80 || configured.Host != base.Host || configured.BearerToken != base.BearerToken || !bytes.Equal(configured.CAData, base.CAData) || base.RateLimiter != nil {
+		t.Fatal("verification did not preserve the exact trusted configuration and shared limit")
+	}
+	if _, err = verificationAPIConfig(configured, budget); err == nil {
+		t.Fatal("verification replaced an existing limiter")
+	}
+	if _, err = verificationAPIConfig(base, &sb.WorkspaceAPIBudget{}); err == nil {
+		t.Fatal("unconfigured budget accepted")
 	}
 }

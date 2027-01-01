@@ -487,3 +487,25 @@ timing anomalies reported rather than silently clamped. Provider runtime
 remains a separate provider-clock duration; no credentials, identifiers,
 raw timestamps or user content are emitted. This changes neither the
 admission/authorization logic nor any provider API calls or deadlines.
+
+### Shared verification API budget experiment
+
+The schema 5 parallel qualification locates about 10.4 s per phase after
+activation intent and before confirmation (only 0.4–0.8 s from binding to
+intent); Secret request to observation is another 4.8 s. The repeated
+full launch guard uses the verified installation reader. That reader was
+created separately from the already configured worker/controller budget,
+so its typed core client used client-go's default five QPS. Each fresh
+installation recheck issues two core reads. The stable increments are
+consistent with this throttle, but the installed experiment must establish
+the actual improvement.
+
+Pass the existing single process budget into that verified reader as well
+as the other trusted clients. Do not create a second budget, raise the
+configured limits, cache any response, remove any fresh check, or change
+credentials, deadlines or authorization. The standalone sandbox checker
+retains client-go defaults. Compare the same installed 40/80 worker and
+controller fixture with the schema 5 report, including both parallel and
+interactive cases and all existing retirement/revocation proof. Retain the
+change only if the evidence supports it without regressing isolation,
+cleanup or progress under competing requests.
