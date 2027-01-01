@@ -98,6 +98,29 @@ overhead. Derive a defensible workload-independent metric only after
 these measurements. A CPU metric says nothing about model spend and
 reserved-but-unused capacity still costs a slot.
 
+### Distinguish sampled consumption from final receipts
+
+The schema-6 synthetic qualification report adds per-phase and
+per-attempt `host_sampled_cpu_lower_bound_us` and
+`host_sampled_peak_lower_bound_bytes`, with explicit counts of sampled
+CPU and peak-memory phases. These use the latest retained cumulative
+cgroup sample for the exact positively stopped Pod UID and node, bounded
+by its recorded bound/absence observations. The sum (CPU) and maximum
+(peak memory) cover only the sampled phases, so even complete
+phase coverage does **not** make them final consumption or a cost
+estimate. No sample is zero-filled; a duplicate Pod identity or invalid
+journal cannot supply evidence.
+
+The existing `host_workspace_cpu_us` and `host_workspace_peak_bytes`
+remain null unless every applicable phase has a qualifying
+post-terminal sample. The runtime ledger's `measured_cpu_us` and
+`peak_memory_bytes` are unchanged. This distinction matters because a
+short-lived cgroup may disappear before the controller observes the
+terminal Pod status. Use the independent sampled bounds to investigate
+that coverage gap, not to settle usage or enforce a budget. A hosted
+qualification is needed to establish that these bounds are observable on
+the actual isolated nodes.
+
 First reduce the measured startup/cleanup overhead under [#114](https://github.com/NLstn/delegrove/issues/114)
 without weakening any stop, revocation or reclamation witness. Evaluate
 whether existing instantaneous limits are sufficient for a representative
