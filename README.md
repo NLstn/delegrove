@@ -35,6 +35,23 @@ npm run dev
 
 Open http://127.0.0.1:5173. The UI proxies requests to the backend at http://127.0.0.1:8080. The backend defaults to SQLite, a persisted database in its working directory, and the simulated runner. The unauthenticated development dashboard is for loopback use with disposable data.
 
+If another local service already uses port 8080, choose a free port and
+set it in both terminals. For example, in the backend terminal:
+
+```sh
+ALLOW_LOCAL_DEV=1 LISTEN_ADDR=127.0.0.1:8082 go run ./cmd/server
+```
+
+In the frontend terminal:
+
+```sh
+DELEGROVE_DEV_API_PORT=8082 npm run dev
+```
+
+The Vite development proxy stays on loopback and uses the selected port
+for all API, health and authentication requests. This does not change the
+production server configuration.
+
 ### PostgreSQL
 
 ```sh
