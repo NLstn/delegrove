@@ -49,10 +49,12 @@ import (
 )
 
 type installedAPI struct {
-	base       string
-	client     *http.Client
-	alice, bob *http.Cookie
-	directTLS  bool
+	base            string
+	client          *http.Client
+	alice, bob      *http.Cookie
+	directTLS       bool
+	desktopPair     func(context.Context) (*installedAPI, *installedAPI)
+	desktopIdentity func(context.Context)
 }
 
 func installedAPIRole(t *testing.T, admin *gorm.DB, migrationDSN string) string {
@@ -452,7 +454,7 @@ func startInstalledAPI(t *testing.T, ctx context.Context, admin *kubernetes.Clie
 		t.Fatal("not an installed API qualification")
 	}
 	ns := "delegrove-api-installed-" + strings.TrimPrefix(trustedNS, "delegrove-trusted-installed-")
-	_, e := admin.CoreV1().Namespaces().Create(ctx, &core.Namespace{ObjectMeta: meta.ObjectMeta{Name: ns, Labels: map[string]string{"pod-security.kubernetes.io/enforce": "restricted"}}}, meta.CreateOptions{})
+	apiNS, e := admin.CoreV1().Namespaces().Create(ctx, &core.Namespace{ObjectMeta: meta.ObjectMeta{Name: ns, Labels: map[string]string{"pod-security.kubernetes.io/enforce": "restricted"}}}, meta.CreateOptions{})
 	combinedMust(t, e)
 	t.Cleanup(func() {
 		c, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -573,11 +575,49 @@ func startInstalledAPI(t *testing.T, ctx context.Context, admin *kubernetes.Clie
 	if !filepath.IsAbs(kubectl) {
 		t.Fatal("missing verified fixture kubectl")
 	}
+	timeout := 25 * time.Second
+	if management != nil {
+		timeout = 100 * time.Second
+	}
+	api := &installedAPI{client: &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	api.base = installedAPILoopbackForward(t, ctx, kubectl, kubeconfig, kubeContext, ns, "service/installed-api-delegrove-api")
+	if desktopRoots != nil {
+		api.client.Transport = installedDesktopTransport(t, api.base, desktopRoots)
+		api.base = installedPublicOrigin
+		api.directTLS = true
+		initialDeployment, e := admin.AppsV1().Deployments(ns).Get(ctx, installedDesktopAPIDeployment, meta.GetOptions{})
+		combinedMust(t, e)
+		api.desktopPair = func(pairCtx context.Context) (*installedAPI, *installedAPI) {
+			return installedDesktopAPIPair(t, pairCtx, admin, ns, apiNS.UID, initialDeployment.UID, kubeconfig, kubeContext, kubectl, image, desktopRoots, api)
+		}
+	}
+	t.Cleanup(api.client.CloseIdleConnections)
+	api.request(t, "GET", "/readyz", nil, uuid.Nil, 204)
+	page, _ := api.request(t, "GET", "/", nil, uuid.Nil, 200)
+	if !bytes.Contains(page, []byte("<script")) {
+		t.Fatal("installed API embedded frontend missing")
+	}
+	api.request(t, "GET", "/odata/Sessions", nil, uuid.Nil, 401)
+	api.alice = api.login(t, providers.oidc, "alice", f.f.alice)
+	api.bob = api.login(t, providers.oidc, "bob", f.f.bob)
+	if api.directTLS {
+		t.Log("Actual installed preview API served direct fixture TLS, frontend and two independent OIDC browser sessions")
+	} else {
+		t.Log("Actual installed preview API served frontend and two independent OIDC browser sessions")
+	}
+	return api
+}
+
+func installedAPILoopbackForward(t *testing.T, ctx context.Context, kubectl, kubeconfig, kubeContext, ns, target string) string {
+	t.Helper()
+	if !filepath.IsAbs(kubectl) || !strings.HasPrefix(ns, "delegrove-api-installed-") || (target != "service/installed-api-delegrove-api" && !regexp.MustCompile(`^pod/installed-api-delegrove-api-[a-z0-9-]+$`).MatchString(target)) {
+		t.Fatal("wrong installed API port-forward target")
+	}
 	// Local port-forward represents the private gateway transport. No local
 	// listening address outside loopback and no production browser data.
 	forwardCtx, stop := context.WithCancel(ctx)
 	t.Cleanup(stop)
-	cmd := exec.CommandContext(forwardCtx, kubectl, "--kubeconfig", kubeconfig, "--context", kubeContext, "-n", ns, "port-forward", "--address=127.0.0.1", "service/installed-api-delegrove-api", ":8080")
+	cmd := exec.CommandContext(forwardCtx, kubectl, "--kubeconfig", kubeconfig, "--context", kubeContext, "-n", ns, "port-forward", "--address=127.0.0.1", target, ":8080")
 	out, e := cmd.StdoutPipe()
 	combinedMust(t, e)
 	combinedMust(t, cmd.Start())
@@ -595,38 +635,15 @@ func startInstalledAPI(t *testing.T, ctx context.Context, admin *kubernetes.Clie
 			}
 		}
 	}()
-	timeout := 25 * time.Second
-	if management != nil {
-		timeout = 100 * time.Second
-	}
-	api := &installedAPI{client: &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	select {
-	case api.base = <-address:
+	case local := <-address:
+		return local
 	case <-time.After(30 * time.Second):
 		t.Fatal("installed API port-forward not ready")
 	case <-ctx.Done():
 		t.Fatal("installed API port-forward timed out")
 	}
-	if desktopRoots != nil {
-		api.client.Transport = installedDesktopTransport(t, api.base, desktopRoots)
-		api.base = installedPublicOrigin
-		api.directTLS = true
-	}
-	t.Cleanup(api.client.CloseIdleConnections)
-	api.request(t, "GET", "/readyz", nil, uuid.Nil, 204)
-	page, _ := api.request(t, "GET", "/", nil, uuid.Nil, 200)
-	if !bytes.Contains(page, []byte("<script")) {
-		t.Fatal("installed API embedded frontend missing")
-	}
-	api.request(t, "GET", "/odata/Sessions", nil, uuid.Nil, 401)
-	api.alice = api.login(t, providers.oidc, "alice", f.f.alice)
-	api.bob = api.login(t, providers.oidc, "bob", f.f.bob)
-	if api.directTLS {
-		t.Log("Actual installed preview API served direct fixture TLS, frontend and two independent OIDC browser sessions")
-	} else {
-		t.Log("Actual installed preview API served frontend and two independent OIDC browser sessions")
-	}
-	return api
+	return ""
 }
 
 func (a *installedAPI) request(t *testing.T, method, path string, cookie *http.Cookie, team uuid.UUID, want int) ([]byte, *http.Response) {

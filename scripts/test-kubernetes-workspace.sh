@@ -77,7 +77,7 @@ tar -xzf "$tmp/helm.tgz" -C "$tmp" linux-amd64/helm
 mv "$tmp/linux-amd64/helm" "$tmp/helm"
 chmod +x "$tmp/helm"
 # Run the exact chart value generator before spending time on the cluster.
-(cd "$root/backend" && DELEGROVE_WORKSPACE_LIVE_HELM="$tmp/helm" go test -v ./internal/broker -run '^(TestInstalledAPIChartValues|TestInstalledManagementAPIChartValues|TestInstalledDesktopTransport)$' -count=1 -timeout=2m)
+(cd "$root/backend" && DELEGROVE_WORKSPACE_LIVE_HELM="$tmp/helm" go test -v ./internal/broker -run '^(TestInstalledAPIChartValues|TestInstalledManagementAPIChartValues|TestInstalledDesktopTransport|TestInstalledDesktopReplicaIdentity)$' -count=1 -timeout=2m)
 download https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 \
   aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d "$kind"
 download https://dl.k8s.io/release/v1.35.8/bin/linux/amd64/kubectl \
