@@ -44,3 +44,40 @@ func TestOwnerStreamGateLimitsAndCursor(t *testing.T) {
 		t.Fatal("duplicate reconnect cursor accepted")
 	}
 }
+
+func TestOwnerStreamReservationLeaseDeadline(t *testing.T) {
+	until := time.Now().Add(time.Second)
+	r := &ownerStreamReservation{lease: &ownerStreamLease{until: until}}
+	ctx, cancel := r.readContext(t.Context())
+	defer cancel()
+	deadline, ok := ctx.Deadline()
+	if !ok || !deadline.Equal(until) || !r.writeDeadline().Equal(until) {
+		t.Fatal("lease did not bound read and write")
+	}
+	r.lease.until = time.Now().Add(-time.Second)
+	stale, stop := r.readContext(t.Context())
+	defer stop()
+	if stale.Err() == nil || time.Now().Before(r.writeDeadline()) {
+		t.Fatal("expired holder can start another network operation")
+	}
+}
+
+func TestOwnerStreamReservationReleaseOnce(t *testing.T) {
+	gate := newOwnerStreamGate(time.Millisecond, time.Second)
+	owner := uuid.New()
+	a, e := gate.reserve(t.Context(), owner)
+	if e != nil {
+		t.Fatal(e)
+	}
+	a.release()
+	b, e := gate.reserve(t.Context(), owner)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer b.release()
+	a.release()
+	if c, e := gate.reserve(t.Context(), owner); e == nil {
+		c.release()
+		t.Fatal("stale local release freed replacement")
+	}
+}

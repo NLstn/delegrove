@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -46,7 +47,8 @@ func testDesktopSocketGateway(t *testing.T, db *gorm.DB, store, browser *desktop
 	wanted := mw.Scope{OwnerID: scope.Owner, TeamID: scope.Team, SessionID: session, ExecutionID: execution, Fence: 4}
 	entered, release := make(chan struct{}, 1), make(chan struct{})
 	var calls atomic.Int64
-	var released, fullNative atomic.Bool
+	var released, fullNative, holdLease atomic.Bool
+	leaseEntered, leaseRelease := make(chan struct{}, 1), make(chan struct{})
 	releaseHeld := func() {
 		if released.CompareAndSwap(false, true) {
 			close(release)
@@ -75,6 +77,20 @@ func testDesktopSocketGateway(t *testing.T, db *gorm.DB, store, browser *desktop
 		case 0:
 			page.Items = append(page.Items, mw.ReplayItem{Sequence: 1, Kind: "assistant.completed", Text: "private synthetic desktop reply"})
 		case 1:
+			if holdLease.Load() {
+				select {
+				case leaseEntered <- struct{}{}:
+				default:
+				}
+				select {
+				case <-leaseRelease:
+				case <-r.Context().Done():
+					return
+				}
+				page.LastSequence = 2
+				page.Items = append(page.Items, mw.ReplayItem{Sequence: 2, Kind: "assistant.completed", Text: "held reply must not cross lease loss"})
+				break
+			}
 			// More than the old eight-page SSE budget, without waiting
 			// minutes: only the disposable gate poll is accelerated.
 			if callNumber <= 10 || fullNative.Load() {
@@ -118,6 +134,39 @@ func testDesktopSocketGateway(t *testing.T, db *gorm.DB, store, browser *desktop
 	// The same owner-stream gate would be passed to the existing SSE
 	// adapter; this fixture holds an owner slot to exercise shared capacity.
 	gate := newOwnerStreamGate(50*time.Millisecond, 10*time.Second)
+	gate.store, e = newOwnerStreamStore(store.db)
+	if e != nil {
+		t.Fatal(e)
+	}
+	// Independent API replica, distinct narrow login/pool and local gate.
+	otherGate := newOwnerStreamGate(ownerStreamPoll, ownerStreamLifetime)
+	otherGate.store, e = newOwnerStreamStore(browser.db)
+	if e != nil {
+		t.Fatal(e)
+	}
+	otherService := *service
+	otherService.db = browser.db
+	otherHandler, e := otherService.interactiveOwnerHandler(binding, client, otherGate)
+	if e != nil {
+		t.Fatal(e)
+	}
+	otherAPI := httptest.NewTLSServer(otherHandler)
+	defer otherAPI.Close()
+	otherStream := func() *http.Response {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, "GET", otherAPI.URL+"/interactive/sessions/"+session.String()+"/executions/"+execution.String()+"/stream", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.AddCookie(cookie)
+		req.Header.Set("X-Delegrove-Team", scope.Team.String())
+		req.Header.Set("Accept", "text/event-stream")
+		res, err := otherAPI.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
 	outer := httptest.NewUnstartedServer(nil)
 	gateway, e := newDesktopSocketGateway(ctx, "https://"+outer.Listener.Addr().String(), binding, store, client, gate)
 	if e != nil {
@@ -193,8 +242,9 @@ func testDesktopSocketGateway(t *testing.T, db *gorm.DB, store, browser *desktop
 	}
 	// A browser SSE owner slot prevents the native chat from opening an
 	// additional private management stream, even after valid approval.
-	if !gate.acquire(scope.Owner) {
-		t.Fatal("fixture gate unavailable")
+	held, e := otherGate.reserve(ctx, scope.Owner)
+	if e != nil {
+		t.Fatal("fixture replica gate unavailable", e)
 	}
 	blocked, ch := start()
 	approve(ch)
@@ -202,7 +252,7 @@ func testDesktopSocketGateway(t *testing.T, db *gorm.DB, store, browser *desktop
 		t.Fatal("native stream bypassed shared owner capacity")
 	}
 	_ = blocked.CloseNow()
-	gate.release(scope.Owner)
+	held.release()
 	if calls.Load() != 0 {
 		t.Fatal("unapproved/capacity-blocked private replay")
 	}
@@ -240,6 +290,13 @@ func testDesktopSocketGateway(t *testing.T, db *gorm.DB, store, browser *desktop
 	var frame desktopwire.Replay
 	if e != nil || json.Unmarshal(raw, &frame) != nil || frame.Type != "replay" || frame.After != 0 || len(frame.Page.Items) != 1 || frame.Page.Items[0].Text != "private synthetic desktop reply" {
 		t.Fatal("native authorized replay missing")
+	}
+	// Native holds the owner slot in replica A; a real browser SSE request
+	// on replica B must be refused without a second private stream.
+	res := otherStream()
+	res.Body.Close()
+	if res.StatusCode != http.StatusTooManyRequests {
+		t.Fatal("other replica admitted browser SSE", res.StatusCode)
 	}
 	for range 9 {
 		_, raw, e = c.Read(ctx)
@@ -306,7 +363,97 @@ func testDesktopSocketGateway(t *testing.T, db *gorm.DB, store, browser *desktop
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Log("Native loopback TLS: browser approval, shared SSE capacity, signed owner replay, held response revocation and cleanup verified")
+	// Simulate capacity expiry while the private service holds a successful
+	// reply. The original owner is still authorized, but a second replica
+	// now owns the slot. The old response must not be sent or renew/delete it.
+	holdLease.Store(true)
+	c, ch = start()
+	approve(ch)
+	if _, _, e = c.Read(ctx); e != nil {
+		t.Fatal("lease-loss fixture approval missing", e)
+	}
+	if _, _, e = c.Read(ctx); e != nil {
+		t.Fatal("lease-loss fixture first replay missing", e)
+	}
+	select {
+	case <-leaseEntered:
+	case <-ctx.Done():
+		t.Fatal("lease-loss private response not held")
+	}
+	if e = db.Exec("UPDATE owner_stream_leases SET expires_at=clock_timestamp()-interval '1 second' WHERE owner_id=?", scope.Owner).Error; e != nil {
+		t.Fatal(e)
+	}
+	replacement, e := otherGate.reserve(ctx, scope.Owner)
+	if e != nil {
+		t.Fatal("expired capacity not replaced", e)
+	}
+	defer func() {
+		if replacement != nil {
+			replacement.release()
+		}
+	}()
+	close(leaseRelease)
+	if _, raw, e = c.Read(ctx); e == nil || ctx.Err() != nil || len(raw) != 0 {
+		t.Fatal("held response crossed replacement capacity")
+	}
+	_ = c.CloseNow()
+	untilReplacement := time.Now().Add(5 * time.Second)
+	for {
+		var n int64
+		if e = db.Model(&model.DesktopPairingAttempt{}).Where("id=?", ch.ChallengeID).Count(&n).Error; e != nil {
+			t.Fatal(e)
+		}
+		if n == 0 {
+			break
+		}
+		if time.Now().After(untilReplacement) {
+			t.Fatal("expired holder pairing not retired")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if e = replacement.renew(ctx); e != nil {
+		t.Fatal("old holder retired another replica", e)
+	}
+	replacement.release()
+	replacement = nil
+	holdLease.Store(false)
 	fullNative.Store(true)
+	res = otherStream()
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		res.Body.Close()
+		t.Fatal("other replica owner slot not returned", res.StatusCode)
+	}
+	firstLine, err := bufio.NewReader(res.Body).ReadString('\n')
+	if err != nil || firstLine != "id: 1\n" {
+		res.Body.Close()
+		t.Fatal("other replica signed SSE replay missing")
+	}
+	// Prove the reverse transport direction with an actual live SSE response,
+	// not simply a manually reserved slot in the other replica.
+	blocked, ch = start()
+	approve(ch)
+	if _, _, e = blocked.Read(ctx); e == nil {
+		res.Body.Close()
+		t.Fatal("native admitted while another replica had browser SSE")
+	}
+	_ = blocked.CloseNow()
+	res.Body.Close()
+	until := time.Now().Add(5 * time.Second)
+	for {
+		var n int64
+		if e = db.Model(&model.OwnerStreamLease{}).Where("owner_id=?", scope.Owner).Count(&n).Error; e != nil {
+			t.Fatal(e)
+		}
+		if n == 0 {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal("other replica owner capacity not returned")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Log("Independent PostgreSQL-backed API replica denied competing native/SSE in both directions, fenced a held reply after lease replacement and reacquired after cleanup")
 	// The full UI proof runs with normal poll cadence: the accelerated
 	// 50ms fixture poll would consume 120 pages before the headless
 	// snapshot and correctly end the conversation.

@@ -34,6 +34,7 @@ type ownerStreamGate struct {
 	mu             sync.Mutex
 	owners         map[uuid.UUID]struct{}
 	poll, lifetime time.Duration
+	store          *ownerStreamStore
 }
 
 func newOwnerStreamGate(poll, lifetime time.Duration) *ownerStreamGate {
@@ -55,6 +56,58 @@ func (g *ownerStreamGate) release(id uuid.UUID) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	delete(g.owners, id)
+}
+
+// Enforce local capacity in addition to the durable reservation. The shared
+// store is mandatory for the explicit Desktop qualification assembly; failure
+// to reserve does not fall back to local-only capacity.
+type ownerStreamReservation struct {
+	gate        *ownerStreamGate
+	owner       uuid.UUID
+	lease       *ownerStreamLease
+	releaseOnce sync.Once
+}
+
+func (g *ownerStreamGate) reserve(ctx context.Context, id uuid.UUID) (*ownerStreamReservation, error) {
+	if !g.acquire(id) {
+		return nil, interactive.ErrCapacity
+	}
+	r := &ownerStreamReservation{gate: g, owner: id}
+	if g.store != nil {
+		var e error
+		r.lease, e = g.store.acquire(ctx, id)
+		if e != nil {
+			g.release(id)
+			return nil, e
+		}
+	}
+	return r, nil
+}
+func (r *ownerStreamReservation) release() {
+	r.releaseOnce.Do(func() {
+		defer r.gate.release(r.owner)
+		r.lease.release()
+	})
+}
+func (r *ownerStreamReservation) renew(ctx context.Context) error {
+	if r.lease == nil {
+		return ctx.Err()
+	}
+	return r.lease.renew(ctx)
+}
+func (r *ownerStreamReservation) readContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline := time.Now().Add(ownerStreamReadBudget)
+	if r.lease != nil {
+		deadline = earlierOwnerDeadline(deadline, r.lease.until)
+	}
+	return context.WithDeadline(ctx, deadline)
+}
+func (r *ownerStreamReservation) writeDeadline() time.Time {
+	deadline := time.Now().Add(ownerStreamWriteBudget)
+	if r.lease != nil {
+		return earlierOwnerDeadline(deadline, r.lease.until)
+	}
+	return deadline
 }
 
 // Last-Event-ID is the Delegrove journal sequence, never a runtime identifier.
@@ -93,13 +146,17 @@ func ownerStreamCursor(r *http.Request) (int64, error) {
 // Each frame is either an authorized, bounded, typed replay page or a
 // non-sensitive heartbeat/end marker. JSON serialization prevents newline or
 // SSE field injection even when assistant text contains newlines.
-func ownerStreamFrame(w http.ResponseWriter, ctrl *http.ResponseController, event string, id *int64, payload any) error {
+func ownerStreamFrame(w http.ResponseWriter, ctrl *http.ResponseController, event string, id *int64, payload any, reservation *ownerStreamReservation) error {
 	raw, e := json.Marshal(payload)
 	defer clear(raw)
 	if e != nil || len(raw) > mw.MaxBody {
 		return interactive.ErrUnavailable
 	}
-	if e = ctrl.SetWriteDeadline(time.Now().Add(ownerStreamWriteBudget)); e != nil {
+	deadline := reservation.writeDeadline()
+	if !time.Now().Before(deadline) {
+		return interactive.ErrUnavailable
+	}
+	if e = ctrl.SetWriteDeadline(deadline); e != nil {
 		return e
 	}
 	if id != nil {
@@ -146,11 +203,12 @@ func (s *Service) managementStream(w http.ResponseWriter, r *http.Request, bindi
 		browserManagementFailure(w, e)
 		return
 	}
-	if !gate.acquire(scope.OwnerID) {
-		browserManagementFailure(w, interactive.ErrCapacity)
+	reservation, e := gate.reserve(ctx, scope.OwnerID)
+	if e != nil {
+		browserManagementFailure(w, e)
 		return
 	}
-	defer gate.release(scope.OwnerID)
+	defer reservation.release()
 	ctrl := http.NewResponseController(w)
 	started := false
 	// On revocation or uncertainty after headers, close without a final
@@ -161,7 +219,8 @@ func (s *Service) managementStream(w http.ResponseWriter, r *http.Request, bindi
 		}
 	}
 	for pages := 0; pages < ownerStreamMaxPages; pages++ {
-		if ctx.Err() != nil {
+		if err := reservation.renew(ctx); err != nil {
+			fail(err)
 			return
 		}
 		// Check the exact same current browser login and workspace before each
@@ -182,10 +241,19 @@ func (s *Service) managementStream(w http.ResponseWriter, r *http.Request, bindi
 			fail(interactive.ErrUnavailable)
 			return
 		}
-		batch, stop := context.WithTimeout(ctx, ownerStreamReadBudget)
+		batch, stop := reservation.readContext(ctx)
+		if batch.Err() != nil {
+			stop()
+			fail(interactive.ErrUnavailable)
+			return
+		}
 		page, err := c.Replay(batch, current, scope, after)
 		stop()
 		if err != nil {
+			fail(err)
+			return
+		}
+		if err = reservation.renew(ctx); err != nil {
 			fail(err)
 			return
 		}
@@ -212,22 +280,22 @@ func (s *Service) managementStream(w http.ResponseWriter, r *http.Request, bindi
 		if page.Gap {
 			// Never silently advance the client's cursor. It must explicitly
 			// acknowledge the gap, then request the new retained floor.
-			_ = ownerStreamFrame(w, ctrl, "gap", nil, page)
+			_ = ownerStreamFrame(w, ctrl, "gap", nil, page, reservation)
 			return
 		}
 		if len(page.Items) > 0 {
 			after = page.Items[len(page.Items)-1].Sequence
-			if ownerStreamFrame(w, ctrl, "replay", &after, page) != nil {
+			if ownerStreamFrame(w, ctrl, "replay", &after, page, reservation) != nil {
 				return
 			}
-		} else if ownerStreamFrame(w, ctrl, "heartbeat", nil, struct{}{}) != nil {
+		} else if ownerStreamFrame(w, ctrl, "heartbeat", nil, struct{}{}, reservation) != nil {
 			return
 		}
 		// A bounded connection ends normally only immediately after a valid
 		// authorization check. The next connection must authorize again.
 		deadline, _ := ctx.Deadline()
 		if pages+1 == ownerStreamMaxPages || time.Until(deadline) <= gate.poll+ownerStreamReadBudget {
-			_ = ownerStreamFrame(w, ctrl, "end", nil, struct{}{})
+			_ = ownerStreamFrame(w, ctrl, "end", nil, struct{}{}, reservation)
 			return
 		}
 		// Do not let the per-frame write deadline expire while waiting for the next authorized batch.

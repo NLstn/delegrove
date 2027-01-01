@@ -219,10 +219,14 @@ func (g *desktopSocketGateway) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	}
 	grant, e := g.store.claim(pending, p.id, p.proof)
 	stopPending()
-	if e != nil || grant.binding != g.binding || !g.ownerGate.acquire(grant.scope.OwnerID) {
+	if e != nil || grant.binding != g.binding {
 		return
 	}
-	defer g.ownerGate.release(grant.scope.OwnerID)
+	reservation, e := g.ownerGate.reserve(ctx, grant.scope.OwnerID)
+	if e != nil {
+		return
+	}
+	defer reservation.release()
 	// Native uses the same scarce owner slot, but no longer the SSE
 	// adapter's short cookie-based reconnect window. A separate bounded
 	// active lifetime uses the DB clock and exact original login expiry.
@@ -232,25 +236,38 @@ func (g *desktopSocketGateway) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	}
 	live, stopLive := context.WithTimeout(ctx, remaining)
 	defer stopLive()
+	if reservation.renew(live) != nil {
+		return
+	}
 	current, e := g.store.check(live, p.id, p.proof)
 	if e != nil || !sameDesktopGrant(current, grant) {
 		return
 	}
 	seconds := int(current.expiresAt.Sub(current.observedAt) / time.Second)
 	approval, e := desktopwire.EncodeApproval(grant.scope.SessionID, grant.scope.ExecutionID, seconds)
-	if e != nil || desktopWrite(live, conn, approval) != nil {
+	if e != nil || desktopReservedWrite(live, conn, approval, reservation) != nil {
 		return
 	}
 	after := grant.after
 	for i := 0; i < desktopLiveMaxPages; i++ {
+		if reservation.renew(live) != nil {
+			return
+		}
 		current, e = g.store.check(live, p.id, p.proof)
 		if e != nil || !sameDesktopGrant(current, grant) {
 			return
 		}
-		batch, cancel := context.WithTimeout(live, ownerStreamReadBudget)
+		batch, cancel := reservation.readContext(live)
+		if batch.Err() != nil {
+			cancel()
+			return
+		}
 		page, e := g.replay(batch, current.login, current.scope, after)
 		cancel()
 		if e != nil || !page.Valid(after) {
+			return
+		}
+		if reservation.renew(live) != nil {
 			return
 		}
 		current, e = g.store.check(live, p.id, p.proof)
@@ -263,7 +280,7 @@ func (g *desktopSocketGateway) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		} else {
 			frame, e = desktopwire.EncodeControl("heartbeat")
 		}
-		if e != nil || desktopWrite(live, conn, frame) != nil {
+		if e != nil || desktopReservedWrite(live, conn, frame, reservation) != nil {
 			return
 		}
 		if page.Gap {
@@ -280,6 +297,12 @@ func (g *desktopSocketGateway) ServeHTTP(w http.ResponseWriter, r *http.Request)
 
 func sameDesktopGrant(a, b desktopPairingGrant) bool {
 	return a.login.ID == b.login.ID && a.login.UserID == b.login.UserID && a.login.SessionVersion == b.login.SessionVersion && a.scope == b.scope && a.binding == b.binding && a.after == b.after && a.expiresAt.Equal(b.expiresAt)
+}
+
+func desktopReservedWrite(ctx context.Context, conn *websocket.Conn, raw []byte, reservation *ownerStreamReservation) error {
+	bounded, cancel := context.WithDeadline(ctx, reservation.writeDeadline())
+	defer cancel()
+	return desktopWrite(bounded, conn, raw)
 }
 
 func desktopWrite(ctx context.Context, conn *websocket.Conn, raw []byte) error {

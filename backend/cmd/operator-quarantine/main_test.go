@@ -113,6 +113,7 @@ func TestDisposableBackupRestoreQuarantine(t *testing.T) {
 	assertPayloadCopies(src2, 1)
 	pairing := model.DesktopPairingAttempt{ID: uuid.New(), SessionID: session, SocketDigest: strings.Repeat("d", 64), CodeDigest: strings.Repeat("e", 64), ExpiresAt: now.Add(time.Minute)}
 	must(src2.Create(&pairing).Error)
+	must(src2.Create(&model.OwnerStreamLease{OwnerID: u, HolderID: uuid.New(), ExpiresAt: now.Add(time.Minute)}).Error)
 
 	scope := model.Scope{Owner: u, Team: team}
 	oldEpoch, e := scope.AccessEpoch(src2)
@@ -193,7 +194,7 @@ func TestDisposableBackupRestoreQuarantine(t *testing.T) {
 	t.Logf("offline restore fence took %s", time.Since(start))
 	var counts model.RestoreQuarantineResult
 	must(json.Unmarshal(out.Bytes(), &counts))
-	if counts.AccountVersionsAdvanced != 1 || counts.BrowserSessionsRetired != 1 || counts.LoginAttemptsRetired != 1 || counts.DesktopPairingsRetired != 1 {
+	if counts.AccountVersionsAdvanced != 1 || counts.BrowserSessionsRetired != 1 || counts.LoginAttemptsRetired != 1 || counts.DesktopPairingsRetired != 1 || counts.OwnerStreamsRetired != 1 {
 		t.Fatal("login retirement incomplete", counts)
 	}
 	restored, closeRestored = open(cloneURL)
@@ -211,7 +212,7 @@ func TestDisposableBackupRestoreQuarantine(t *testing.T) {
 	if user.SessionVersion != 4 {
 		t.Fatal("old browser cookie generation survived")
 	}
-	for _, v := range []any{&model.BrowserSession{}, &model.LoginAttempt{}, &model.DesktopPairingAttempt{}} {
+	for _, v := range []any{&model.BrowserSession{}, &model.LoginAttempt{}, &model.DesktopPairingAttempt{}, &model.OwnerStreamLease{}} {
 		var n int64
 		must(restored.Model(v).Count(&n).Error)
 		if n != 0 {
@@ -237,6 +238,11 @@ func TestDisposableBackupRestoreQuarantine(t *testing.T) {
 	must(src2.Model(&model.DesktopPairingAttempt{}).Count(&sourcePairings).Error)
 	if sourcePairings != 1 {
 		t.Fatal("source pairing state touched")
+	}
+	var sourceStreams int64
+	must(src2.Model(&model.OwnerStreamLease{}).Count(&sourceStreams).Error)
+	if sourceStreams != 1 {
+		t.Fatal("source stream state touched")
 	}
 	var sourceUser model.User
 	must(src2.Take(&sourceUser, "id=?", u).Error)

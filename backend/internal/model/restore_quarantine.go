@@ -43,6 +43,7 @@ type RestoreQuarantineResult struct {
 	BrowserSessionsRetired  int64 `json:"browserSessionsRetired"`
 	LoginAttemptsRetired    int64 `json:"loginAttemptsRetired"`
 	DesktopPairingsRetired  int64 `json:"desktopPairingsRetired"`
+	OwnerStreamsRetired     int64 `json:"ownerStreamsRetired"`
 	AccountVersionsAdvanced int64 `json:"accountVersionsAdvanced"`
 }
 
@@ -94,6 +95,11 @@ func QuarantineRestoredClone(db *gorm.DB, database, schema string) (RestoreQuara
 			return denied
 		}
 		out.DesktopPairingsRetired = pairings.RowsAffected
+		streams := tx.Exec("DELETE FROM owner_stream_leases")
+		if streams.Error != nil {
+			return denied
+		}
+		out.OwnerStreamsRetired = streams.RowsAffected
 		if e := tx.Create(&AccessEvent{Actor: "operator:restore-quarantine", Kind: "restore_quarantined", Revocation: true}).Error; e != nil {
 			return denied
 		}

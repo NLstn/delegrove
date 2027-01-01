@@ -9,7 +9,7 @@ WITH gate AS MATERIALIZED (
     SELECT COALESCE(
         current_database() = current_setting('delegrove.retention_database', true)
         AND current_schema() = current_setting('delegrove.retention_schema', true)
-        AND EXISTS (SELECT 1 FROM schema_revisions WHERE id = 1 AND revision = 34)
+        AND EXISTS (SELECT 1 FROM schema_revisions WHERE id = 1 AND revision = 35)
         AND EXISTS (SELECT 1 FROM access_policies WHERE id = 1)
         , false) AS correct_target,
         COALESCE(current_setting('delegrove.retention_apply', true) = 'apply-30d', false) AS apply_requested

@@ -69,7 +69,7 @@ jobs:
       - name: Test dormant native desktop pairing and signed replay on PostgreSQL
         env:
           DELEGROVE_TEST_POSTGRES: postgres://delegrove_test:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/delegrove_test?sslmode=disable
-        run: go test -race ./internal/auth ./internal/desktopwire -run '^(TestDesktopPairingPostgreSQL|TestPairRequestStrict|TestReadOnlyServerFrames)$' -count=1
+        run: go test -race ./internal/auth ./internal/desktopwire -run '^(TestDesktopPairingPostgreSQL|TestOwnerStreamLeasePostgreSQL|TestPairRequestStrict|TestReadOnlyServerFrames)$' -count=1
       - name: Test operator operational snapshot and bounded audit export on PostgreSQL
         env:
           DELEGROVE_TEST_POSTGRES: postgres://delegrove_test:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/delegrove_test?sslmode=disable

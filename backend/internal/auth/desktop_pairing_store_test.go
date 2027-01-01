@@ -48,7 +48,7 @@ func desktopPairingReplica(t *testing.T, admin *gorm.DB) *desktopPairingStore {
 	must("GRANT USAGE ON SCHEMA " + schema + " TO " + role)
 	must("GRANT SELECT ON schema_revisions,access_policies,access_epochs,users,memberships,browser_sessions,sessions,executions,execution_workspaces TO " + role)
 	must("GRANT UPDATE(revision) ON access_policies TO " + role)
-	must("GRANT SELECT,INSERT,UPDATE,DELETE ON desktop_pairing_attempts TO " + role)
+	must("GRANT SELECT,INSERT,UPDATE,DELETE ON desktop_pairing_attempts,owner_stream_leases TO " + role)
 	dsn, e := url.Parse(os.Getenv("DELEGROVE_TEST_POSTGRES"))
 	if e != nil {
 		t.Fatal(e)
@@ -141,7 +141,7 @@ func TestDesktopPairingPostgreSQL(t *testing.T) {
 	// Pairing rows are not an OData entity or metadata surface.
 	apiHandler, e := api.NewShared(db)
 	must(e)
-	for _, path := range []string{"/odata/$metadata", "/odata/DesktopPairingAttempts", "/odata/desktop_pairing_attempts"} {
+	for _, path := range []string{"/odata/$metadata", "/odata/DesktopPairingAttempts", "/odata/desktop_pairing_attempts", "/odata/OwnerStreamLeases", "/odata/owner_stream_leases"} {
 		r := httptest.NewRequest("GET", path, nil)
 		r.Header.Set("X-Delegrove-Team", team.ID.String())
 		r.AddCookie(alice)
@@ -149,7 +149,7 @@ func TestDesktopPairingPostgreSQL(t *testing.T) {
 		service.Tasks(apiHandler).ServeHTTP(w, r)
 		if path == "/odata/$metadata" {
 			body := strings.ToLower(w.Body.String())
-			if w.Code != 200 || strings.Contains(body, "desktoppairing") || strings.Contains(body, "desktop_pairing") || strings.Contains(body, "socketdigest") || strings.Contains(body, "codedigest") {
+			if w.Code != 200 || strings.Contains(body, "desktoppairing") || strings.Contains(body, "desktop_pairing") || strings.Contains(body, "socketdigest") || strings.Contains(body, "codedigest") || strings.Contains(body, "ownerstreamlease") || strings.Contains(body, "owner_stream_lease") {
 				t.Fatal("pairing metadata exposed")
 			}
 		} else if w.Code != 404 && w.Code != 405 {

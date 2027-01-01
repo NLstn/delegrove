@@ -10,7 +10,7 @@ import (
 // ManagedSchemaRevision is the deployment schema contract. Bump it with every
 // incompatible or additive PostgreSQL model change after the pilot baseline.
 // A migration job owns DDL; the API only reads the committed revision.
-const ManagedSchemaRevision = 34
+const ManagedSchemaRevision = 35
 
 type schemaRevision struct {
 	ID       int `gorm:"primaryKey;autoIncrement:false"`
@@ -47,11 +47,12 @@ func MigrateManaged(db *gorm.DB) error {
 		if err := migrate(tx); err != nil {
 			return ErrManagedSchema
 		}
-		// Native pairing is managed PostgreSQL-only; it is not exposed by any route.
-		if err := tx.AutoMigrate(&DesktopPairingAttempt{}); err != nil {
+		// Native pairing and shared stream capacity are managed PostgreSQL-only;
+		// neither is exposed by OData.
+		if err := tx.AutoMigrate(&DesktopPairingAttempt{}, &OwnerStreamLease{}); err != nil {
 			return ErrManagedSchema
 		}
-		if err := tx.Exec("REVOKE ALL ON desktop_pairing_attempts FROM PUBLIC").Error; err != nil {
+		if err := tx.Exec("REVOKE ALL ON desktop_pairing_attempts, owner_stream_leases FROM PUBLIC").Error; err != nil {
 			return ErrManagedSchema
 		}
 		// The private checkpoint tables remain unavailable to PUBLIC. The control

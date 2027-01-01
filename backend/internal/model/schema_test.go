@@ -98,6 +98,30 @@ func TestManagedSchemaPostgreSQL(t *testing.T) {
 	if e := db.Raw("SELECT has_any_column_privilege(?, 'desktop_pairing_attempts', 'SELECT,INSERT,UPDATE,REFERENCES') OR has_table_privilege(?, 'desktop_pairing_attempts', 'DELETE,TRUNCATE,TRIGGER')", reader, reader).Scan(&pairingRead).Error; e != nil || pairingRead {
 		t.Fatal("pairing state exposed to reader", e)
 	}
+	// Revision 34 did not have the private shared owner-stream capacity table.
+	if e := db.Exec("DROP TABLE owner_stream_leases").Error; e != nil {
+		t.Fatal(e)
+	}
+	if e := db.Exec("UPDATE schema_revisions SET revision=34 WHERE id=1").Error; e != nil {
+		t.Fatal(e)
+	}
+	if RequireManagedSchema(db) == nil {
+		t.Fatal("revision 34 admitted")
+	}
+	if e := MigrateManaged(db); e != nil {
+		t.Fatal(e)
+	}
+	if e := MigrateManaged(db); e != nil {
+		t.Fatal(e)
+	}
+	var streams int64
+	if e := db.Model(&OwnerStreamLease{}).Count(&streams).Error; e != nil || streams != 0 {
+		t.Fatal("invalid stream lease migration", e)
+	}
+	var streamRead bool
+	if e := db.Raw("SELECT has_any_column_privilege(?, 'owner_stream_leases', 'SELECT,INSERT,UPDATE,REFERENCES') OR has_table_privilege(?, 'owner_stream_leases', 'DELETE,TRUNCATE,TRIGGER,MAINTAIN')", reader, reader).Scan(&streamRead).Error; e != nil || streamRead {
+		t.Fatal("stream state exposed to reader", e)
+	}
 	// Reconstruct the revision-32 operational view and missing optional
 	// timing columns. Upgrade must append fields to the view, preserve its
 	// explicit SELECT grant and leave older measurements unknown.
