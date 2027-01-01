@@ -38,19 +38,26 @@ func (w Worker) Run(ctx context.Context) {
 func (w Worker) step(ctx context.Context) error {
 	var s model.Session
 	var e model.Execution
-	// Single-worker MVP. Conditional status update also prevents double-claim.
+	// Single-worker loopback adapter. An empty queue is normal, not a
+	// failed SQL query. Explicit local scope also keeps an inconsistent
+	// owned row from being claimed merely because it has a local mode.
+	local := model.Scope{}
 	err := w.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("status = ? AND runner_mode = ?", model.Queued, w.Runner.Mode()).Order("created_at").First(&s).Error; err != nil {
-			return err
+		pending := local.Rows(tx).Where("status = ? AND runner_mode = ?", model.Queued, w.Runner.Mode()).Order("created_at, id").Limit(1).Find(&s)
+		if pending.Error != nil {
+			return pending.Error
 		}
-		result := tx.Model(&model.Session{}).Where("id = ? AND status = ?", s.ID, model.Queued).Update("status", model.Running)
+		if pending.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		result := local.Rows(tx.Model(&model.Session{})).Where("id = ? AND status = ? AND runner_mode = ?", s.ID, model.Queued, w.Runner.Mode()).Update("status", model.Running)
 		if result.Error != nil {
 			return result.Error
 		}
 		if result.RowsAffected != 1 {
 			return gorm.ErrRecordNotFound
 		}
-		if err := tx.Where("session_id = ? AND status = ?", s.ID, model.Queued).First(&e).Error; err != nil {
+		if err := local.Rows(tx).Where("session_id = ? AND status = ?", s.ID, model.Queued).First(&e).Error; err != nil {
 			return err
 		}
 		now := time.Now()
@@ -77,7 +84,7 @@ func (w Worker) step(ctx context.Context) error {
 				return
 			case <-ticker.C:
 				var current model.Session
-				if err := w.DB.Select("status").First(&current, "id = ?", s.ID).Error; err == nil && current.Status == model.CancelRequested {
+				if err := local.Rows(w.DB.Select("status")).First(&current, "id = ?", s.ID).Error; err == nil && current.Status == model.CancelRequested {
 					cancel()
 					return
 				}
@@ -104,14 +111,14 @@ func (w Worker) step(ctx context.Context) error {
 			message = "Execution failed or timed out"
 		}
 		// Serialize against cancellation by a conditional update.
-		result := tx.Model(&model.Session{}).Where("id = ? AND status = ?", s.ID, model.Running).Update("status", status)
+		result := local.Rows(tx.Model(&model.Session{})).Where("id = ? AND status = ? AND runner_mode = ?", s.ID, model.Running, w.Runner.Mode()).Update("status", status)
 		if result.Error != nil {
 			return result.Error
 		}
 		if result.RowsAffected == 0 {
 			status = model.Cancelled
 			message = "Execution cancelled"
-			result = tx.Model(&model.Session{}).Where("id = ? AND status = ?", s.ID, model.CancelRequested).Update("status", status)
+			result = local.Rows(tx.Model(&model.Session{})).Where("id = ? AND status = ? AND runner_mode = ?", s.ID, model.CancelRequested, w.Runner.Mode()).Update("status", status)
 			if result.Error != nil {
 				return result.Error
 			}
