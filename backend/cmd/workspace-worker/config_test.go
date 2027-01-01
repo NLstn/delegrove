@@ -136,7 +136,7 @@ func TestDisposableWorkspaceConfiguration(t *testing.T) {
 	must(t, e)
 	o, v, token, e := parsed.loadStartup()
 	must(t, e)
-	if token != "synthetic-storage-token" || v.ExpectedBinding != c.ExpectedBinding || o.StorageTemplate != c.StorageTemplate || o.Verification != nil || o.RuntimeClass != nil || !v.ConfirmDisposable {
+	if token != "synthetic-storage-token" || v.ExpectedBinding != c.ExpectedBinding || o.StorageTemplate != c.StorageTemplate || o.Verification != nil || o.RuntimeClass != nil || !v.ConfirmDisposable || v.APIBudget == nil || v.APIBudget != o.APIBudget {
 		t.Fatal("incorrect startup pin or claim enabled")
 	}
 	for _, bad := range []func(*config){

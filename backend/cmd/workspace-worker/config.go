@@ -312,7 +312,7 @@ func (c config) loadStartup() (leaseworker.DisposableWorkspaceOptions, verificat
 	}
 	client.Close()
 	v = verification.Options{Policy: c.Sandbox, Kubeconfig: c.ProbeKubeconfig, Context: c.ProbeContext, ConfirmDisposable: true, Allow: c.AllowCanaries, Deny: c.DenyCanaries,
-		HostObservations: c.HostObservations, ExpectedBinding: c.ExpectedBinding}
+		HostObservations: c.HostObservations, ExpectedBinding: c.ExpectedBinding, APIBudget: budget}
 	return o, v, token, nil
 }
 

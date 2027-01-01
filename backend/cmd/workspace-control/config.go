@@ -469,7 +469,7 @@ func (c config) load() (out startup, err error) {
 	if e != nil {
 		return out, invalid
 	}
-	out.verifier = verification.Options{Policy: c.Sandbox, Kubeconfig: c.ProbeKubeconfig, Context: c.ProbeContext, ConfirmDisposable: true, Allow: c.AllowCanaries, Deny: c.DenyCanaries, HostObservations: c.HostObservations, ExpectedBinding: c.ExpectedBinding}
+	out.verifier = verification.Options{Policy: c.Sandbox, Kubeconfig: c.ProbeKubeconfig, Context: c.ProbeContext, ConfirmDisposable: true, Allow: c.AllowCanaries, Deny: c.DenyCanaries, HostObservations: c.HostObservations, ExpectedBinding: c.ExpectedBinding, APIBudget: budget}
 	out.controllerCA, e = readIssuer(c.ControllerCAFile)
 	if e != nil {
 		return out, e

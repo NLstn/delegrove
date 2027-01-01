@@ -39,6 +39,9 @@ type Options struct {
 	Allow, Deny         []string
 	HostObservations    string
 	ExpectedBinding     string
+	// APIBudget optionally shares the already bounded runner API budget of a
+	// trusted worker/control process. Standalone probes retain client-go defaults.
+	APIBudget *sb.WorkspaceAPIBudget
 }
 
 // ReadPolicy reads an explicitly supplied bounded non-secret policy file.
@@ -105,6 +108,17 @@ func (v *Verified) WorkspaceLaunchGuard(p sb.Policy, namespaceUID, runtimeUID st
 	}, nil
 }
 
+// A single trusted process budget also covers the verification client that
+// supplies the later launch guard. Do not construct a fresh limiter per typed
+// client or silently replace an existing limiter. Standalone verification is
+// deliberately unchanged.
+func verificationAPIConfig(cfg *rest.Config, budget *sb.WorkspaceAPIBudget) (*rest.Config, error) {
+	if budget == nil {
+		return cfg, nil
+	}
+	return budget.Apply(cfg)
+}
+
 // Verify refuses missing prerequisites and creates only harmless fixed probes
 // in the explicitly confirmed disposable namespace. Verify from the trusted
 // controller network so both denied and allowed canaries are independently
@@ -138,6 +152,10 @@ func Verify(ctx context.Context, o Options, out io.Writer) (*Verified, error) {
 	}
 	if err = rest.LoadTLSFiles(cfg); err != nil || len(cfg.CAData) == 0 {
 		return nil, fmt.Errorf("explicit Kubernetes CA bundle required")
+	}
+	cfg, err = verificationAPIConfig(cfg, o.APIBudget)
+	if err != nil {
+		return nil, fmt.Errorf("invalid shared verification API budget")
 	}
 	cfg.Timeout = 10 * time.Second
 	// A verified runner API is reached directly, without ambient proxy
