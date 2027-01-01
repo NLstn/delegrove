@@ -509,3 +509,34 @@ controller fixture with the schema 5 report, including both parallel and
 interactive cases and all existing retirement/revocation proof. Retain the
 change only if the evidence supports it without regressing isolation,
 cleanup or progress under competing requests.
+
+### Observed result and deployment decision
+
+The [#166 main short and recovery job](https://github.com/NLstn/delegrove/actions/runs/53085818035/job/164385797376)
+confirmed that the same shared API budget cut activation-intent to
+confirmation to about 6.35 s and Secret request to observation to about
+2.93 s. Its installed successful cases reserved about 163.6 and 163.4 s,
+with observed stop-to-release 73.1 and 73.2 s, and all seven retirement
+witnesses. The [parallel job](https://github.com/NLstn/delegrove/actions/runs/53085818035/job/164385797353)
+reserved about 225.9 and 223.6 s with two workers. There was no consistent
+parallel speedup, and acquisition time grew under competition. The separate
+lower-budget, noninstalled worker-process case was slower (about 288 s
+versus 272 s in the preceding main). These are measured tradeoffs, not a
+reason to increase production API request limits.
+
+The later exact [#169 reviewed short job](https://github.com/NLstn/delegrove/actions/runs/53110485220/job/164463079940)
+again reserved about 163.6 and 161.4 s for 6 s of agent work, and observed
+stop-to-release 73.0 and 72.8 s. The successful cases had all seven
+retirement witnesses and zero timing anomalies or host-observation errors;
+active revocation and worker-loss recovery also passed. All reported
+complete CPU/peak-memory totals remained unknown. Its separate
+[parallel and two-API evidence](pilot-scale-evaluation.md) is not a
+representative production load benchmark.
+
+Retain the shared limiter so the configured process budget governs the
+verified installation reader as intended. No production budget was raised.
+A short synthetic task still occupies a slot for much longer than its
+agent runs. Before choosing limits or introducing additional batching,
+measure the intended installation, including mixed work and competing
+workers. Do not equate reserved slot time to CPU utilization or model
+spend, and do not trade away authorization and cleanup witnesses.

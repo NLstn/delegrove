@@ -267,22 +267,25 @@ would intentionally exhaust the 120-page bound before the native snapshot.
 The headless test does not launch an external OS browser; it opens the
 same fragment using disposable Chromium and the genuine fixture login.
 
-Before mounting normally, bring this test to an installed **synthetic**
-Helm qualification. The existing chart terminates public TLS at an ingress
-and forwards HTTP to port 8080. That is intentionally not accepted by the
-native gateway today. Do not trust a client-supplied forwarded-proto header
-or a namespace policy alone. First qualify a direct TLS API listener with
-operator-provisioned disposable certificate, explicit opt-in, exact host,
-shared SSE/native owner gate, real signal-driven shutdown and bounded
-header/upgrade rate. A deployed ingress can then use TLS passthrough or
+The installed **synthetic** Helm qualification below separates native
+host testing from the installed wire-protocol test. The ordinary optional
+chart ingress terminates public TLS and forwards HTTP to port 8080. That
+is intentionally not accepted by the native gateway today. Do not trust
+a client-supplied forwarded-proto header or a namespace policy alone.
+The qualified direct TLS listener has an independent disposable
+certificate, explicit opt-in, exact host, shared SSE/native owner gate,
+signal-driven shutdown and bounded header/upgrade rate. A representative
+ingress could use TLS passthrough or
 re-encrypt to an explicitly authenticated API hop (certificate and peer
 identity checked by the API); choose and test a specific ingress rather
 than claiming arbitrary proxy settings are secure. Prove the public TLS
 origin, WebSocket upgrade, origin/header rejection, source upgrade-rate
 limits, account/scope revocation and graceful drain without exposing
 a runner or enabling real provider dispatch. Normal production routes
-stay disabled pending those gates, ordinary plugin installation approval,
-and a reviewed reconnect/multi-replica capacity design.
+stay disabled pending a representative ingress, the organization's
+security review, and a reviewed reconnect design.
+The ordinary Linux package and shared owner capacity now have separate
+synthetic qualification evidence below.
 
 ## Disposable direct TLS assembly
 
@@ -310,9 +313,11 @@ and SIGINT closed both a pending challenge socket and an idle socket while
 retiring the exact private row. No real task or credential appeared.
 The installed Kubernetes interactive fixture is extended to use this
 same direct TLS assembly through loopback port-forward with a separate
-fixture CA, exact origin and signed owner replay; hosted actual
-qualification must be green before claiming that installed result.
-
+fixture CA, exact origin and signed owner replay. The actual hosted
+[#169 interactive job](https://github.com/NLstn/delegrove/actions/runs/53110485220/job/164463079653)
+passed this direct-TLS flow, including foreign-owner denial and source
+revocation, and the two-replica extension below. It does not use a public
+ingress.
 
 ## Shared capacity in the disposable multi-API qualification
 
@@ -339,6 +344,68 @@ mutual exclusion under arbitrary clock jumps or transport failure.
 The disposable test uses two independent restricted PostgreSQL API pools,
 separate process-local gates, real native TLS and the browser SSE route.
 It checks cross-replica contention, exact-holder expiry and replacement,
-reclamation and shared capacity without any real account or data. Installed
-multi-replica ingress, source upgrade-rate limits and reconnect remain
-separate gates before production enablement.
+reclamation and shared capacity without any real account or data.
+The [#169 installed interactive job](https://github.com/NLstn/delegrove/actions/runs/53110485220/job/164463079653)
+then passed with two independent chart-installed direct-TLS API
+processes, exact separate pod port-forwards, cross-replica browser
+approval, signed owner replay, both SSE/WSS contention directions,
+positive source revocation and reacquisition. The installed client is
+a Go implementation of the real native wire protocol. It does not prove
+a native Desktop executable connected to the Kubernetes installation or
+a real ingress/load balancer.
+
+## Ordinary Linux plugin discovery and restart
+
+The pinned OpenCode Desktop 2.7.0 host in
+[#167](https://github.com/NLstn/delegrove/pull/167) passed normal
+package discovery in its disposable Linux profile, without the
+developer-only plugin directory override. The
+[hosted main qualification](https://github.com/NLstn/delegrove/actions/runs/53094936624/job/164414681855)
+exercised the host's network consent: declining leaves the plugin inactive,
+explicit Enable permits exact TLS pairing, and a changed package requires
+fresh consent. The rooted headless write harness used the real bundled
+CLI, a disposable local session, and a fresh process restart. It retained
+only the approved server origin and content-bound plugin trust; no prior
+session, challenge, reply or automatic reconnect persisted. This is not
+a real-window macOS or Windows restart, nor a system browser launch.
+An ordinary plugin release/registry installation and production endpoint
+are not claimed.
+
+Remaining gates: representative TLS-preserving ingress (including upgrade
+capacity limits, origin rejection and drain), actual native-to-installed
+environment qualification, a reviewed reconnect flow and organization
+security sign-off. The browser remains the control interface for submit,
+follow-up, permission decisions and lifecycle commands.
+
+### Candidate private gateway
+
+For the next disposable ingress qualification, prefer the Kubernetes
+[Gateway API TLSRoute](https://gateway-api.sigs.k8s.io/reference/api-types/tlsroute/)
+with an explicit TLS Passthrough listener, a fixed exact hostname and
+Service destination. TLSRoute is GA in Gateway API v1.5.0. One candidate
+implementation is [Envoy Gateway TLS passthrough](https://gateway.envoyproxy.io/v1.10/tasks/security/tls-passthrough/).
+Use a pinned controller and proxy in an isolated test cluster, not a
+public load balancer or an arbitrary dynamic-forward-proxy route.
+The API keeps the TLS private key; the gateway does not get its value.
+
+The passthrough gateway sees a TCP/TLS connection, not the encrypted
+HTTP Upgrade operation. Its
+[listener connection cap](https://gateway.envoyproxy.io/v1.10/tasks/traffic/connection-limit/)
+is not a per-user or per-source HTTP upgrade rate limit. The current API
+has an additional process-wide pre-upgrade cap/rate and the shared
+authenticated-owner capacity described above. A real external boundary
+must also constrain source connections at a trusted network edge that
+actually sees source addresses (for example the organization's private
+access gateway/firewall); do not infer client identity from forwarding
+headers, or add unauthenticated PROXY protocol parsing. Account and
+source authorization must still be checked in Delegrove.
+
+Before enabling a route, qualify correct SNI and backend certificate,
+unknown SNI and wrong certificate rejection, no plaintext/forwarded-header
+bypass, reverse path and bounded connections, explicit network-policy
+allowance only from the selected gateway, cross-replica owner admission,
+source revocation, and loss/drain/reacquisition. A gateway exposing a
+TLSRoute or reporting Accepted/Programmed does not itself constitute
+that proof. Keep the existing direct-TLS disposable mode and production
+disabled until those checks and operator sign-off. This choice is a
+candidate for testing, not a supported ingress configuration.
