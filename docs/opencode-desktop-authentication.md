@@ -312,3 +312,33 @@ The installed Kubernetes interactive fixture is extended to use this
 same direct TLS assembly through loopback port-forward with a separate
 fixture CA, exact origin and signed owner replay; hosted actual
 qualification must be green before claiming that installed result.
+
+
+## Shared capacity in the disposable multi-API qualification
+
+Managed revision 35 adds an API-only `owner_stream_leases` table: one
+owner UUID, random holder UUID, DB-clock expiry. It is not authentication,
+a transcript, or a workload cleanup record. The process-local limit of two
+streams remains. The explicit direct-TLS assembly additionally reserves one
+owner slot across browser SSE and native WSS replicas, capped at 64 live
+owners for the pilot. Ordinary production native routes remain disabled.
+The API role needs SELECT/INSERT/UPDATE/DELETE on the new table, not DDL,
+and the other trusted services must not have any grant on it.
+
+Only short admission operations take a schema-scoped advisory transaction
+lock. A slot expires after 45 seconds unless the exact live holder renews
+it; renewal before and after each bounded private replay cannot revive an
+expired or replaced holder. Local monotonic deadlines with a one-second
+margin also bound private reads and writes. No stream holds a database lock while polling or
+writing. A failed DB call closes the stream, and exact-holder release cannot
+remove a replacement. Restore quarantine retires ephemeral slots, not
+runtime reservations. Current owner/login/source authorization still runs
+independently; capacity is not proof of authorization or strict distributed
+mutual exclusion under arbitrary clock jumps or transport failure.
+
+The disposable test uses two independent restricted PostgreSQL API pools,
+separate process-local gates, real native TLS and the browser SSE route.
+It checks cross-replica contention, exact-holder expiry and replacement,
+reclamation and shared capacity without any real account or data. Installed
+multi-replica ingress, source upgrade-rate limits and reconnect remain
+separate gates before production enablement.

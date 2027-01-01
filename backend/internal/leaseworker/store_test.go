@@ -544,7 +544,7 @@ func TestWorkerRoleBoundary(t *testing.T) {
 	if CheckPreviewWorkerRole(workerDB) != nil {
 		t.Fatal("preview role remained rejected after exact grant removal")
 	}
-	for _, grant := range []string{"SELECT (intent_json) ON publication_approvals", "INSERT ON publication_operations", "SELECT (socket_digest) ON desktop_pairing_attempts", "INSERT ON desktop_pairing_attempts", "DELETE ON desktop_pairing_attempts", "MAINTAIN ON desktop_pairing_attempts", "SELECT ON interactive_native_checkpoints", "SELECT ON interactive_suspend_intents", "SELECT ON interactive_workspace_checkpoints", "SELECT ON interactive_workspace_checkpoint_proofs", "SELECT ON interactive_suspend_stop_proofs", "INSERT ON interactive_native_checkpoints", "UPDATE (ciphertext) ON interactive_native_checkpoints"} {
+	for _, grant := range []string{"SELECT (intent_json) ON publication_approvals", "INSERT ON publication_operations", "SELECT (socket_digest) ON desktop_pairing_attempts", "INSERT ON desktop_pairing_attempts", "DELETE ON desktop_pairing_attempts", "MAINTAIN ON desktop_pairing_attempts", "SELECT (holder_id) ON owner_stream_leases", "DELETE ON owner_stream_leases", "MAINTAIN ON owner_stream_leases", "SELECT ON interactive_native_checkpoints", "SELECT ON interactive_suspend_intents", "SELECT ON interactive_workspace_checkpoints", "SELECT ON interactive_workspace_checkpoint_proofs", "SELECT ON interactive_suspend_stop_proofs", "INSERT ON interactive_native_checkpoints", "UPDATE (ciphertext) ON interactive_native_checkpoints"} {
 		if e := db.Exec("GRANT " + grant + " TO " + role).Error; e != nil {
 			t.Fatal(e)
 		}

@@ -6,7 +6,7 @@ WITH gate AS MATERIALIZED (
     SELECT COALESCE(
         current_database() = current_setting('delegrove.retention_database', true)
         AND current_schema() = current_setting('delegrove.retention_schema', true)
-        AND EXISTS (SELECT 1 FROM schema_revisions WHERE id = 1 AND revision = 34)
+        AND EXISTS (SELECT 1 FROM schema_revisions WHERE id = 1 AND revision = 35)
         AND current_setting('delegrove.retention_key_id', true) COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$'
         AND (SELECT array_agg(c.relname::text ORDER BY c.relname::text COLLATE "C")
              FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace

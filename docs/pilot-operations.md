@@ -28,7 +28,7 @@ per-replica toggle and requires no new database permission.
    requests must return 403 with `SubmissionDisabled`, or a stricter
    pre-existing policy denial. Verify the denied submissions create no
    session, execution or event rows. Existing reads and owner cancellations
-   remain available. On managed schema revision 34, the quota change does
+   remain available. On managed schema revision 35, the quota change does
    not invalidate otherwise authorized active execution credentials.
 3. Keep the matching worker and private control process running while the
    existing queue drains. If a team requests cancellation, use the normal
@@ -107,7 +107,7 @@ Database/WAL/backup copies and downloaded results have their own protected
 retention/deletion requirements. Application expiry is not a claim of
 physical secure erase of storage or backups.
 
-### Optional bounded event maintenance (schema revision 34)
+### Optional bounded event maintenance (schema revision 35)
 
 Use [pilot-expire-events.sql](../scripts/pilot-expire-events.sql) from the exact
 installed version. It processes no more than 500 old events per transaction.
@@ -170,7 +170,7 @@ restored backup.
 
 The [count-only key inventory](../scripts/pilot-key-inventory.sql) identifies
 remaining explicit references by a **key ID** (not key material) in the exact
-schema revision 34. Run as an authorized trusted operator in a drained preview
+schema revision 35. Run as an authorized trusted operator in a drained preview
 using a read-only PostgreSQL transaction:
 
 ```sh
@@ -213,7 +213,7 @@ procedure are still prerequisites for real-user operation.
 
 ## Platform operational snapshot
 
-Managed PostgreSQL schema revision 34 includes the security-barrier
+Managed PostgreSQL schema revision 35 includes the security-barrier
 `operator_operations` view. It is intentionally not an OData entity or a raw
 metrics endpoint. The schema owner creates it, revokes PUBLIC privileges, and
 may grant only SELECT to the existing dedicated browser API runtime role on
@@ -259,7 +259,7 @@ SLO is implied by these observations yet.
 ### Separate operator audit export
 
 The security audit projection is intentionally separate from the browser
-operations dashboard. On managed schema revision 34, provision a dedicated
+operations dashboard. On managed schema revision 35, provision a dedicated
 non-DDL PostgreSQL login with no inherited roles, no provider credentials,
 schema USAGE and SELECT only on `schema_revisions` and
 `operator_audit_events`. Never grant this view to the API, worker, broker

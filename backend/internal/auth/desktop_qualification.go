@@ -22,7 +22,12 @@ func (s *Service) DesktopQualificationHandlers(ctx context.Context, binding stri
 	if e != nil {
 		return nil, nil, nil, e
 	}
+	leases, e := newOwnerStreamStore(s.db)
+	if e != nil {
+		return nil, nil, nil, e
+	}
 	gate := newOwnerStreamGate(ownerStreamPoll, ownerStreamLifetime)
+	gate.store = leases
 	owner, e = s.interactiveOwnerHandlerWithResume(binding, client, gate, restorable)
 	if e != nil {
 		return nil, nil, nil, e

@@ -16,13 +16,15 @@ import (
 // Catch a stale operator schema pin even on test runs without PostgreSQL.
 // The PostgreSQL suite below still proves actual old/new revision rejection.
 func TestPilotRetentionScriptMatchesManagedSchema(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "scripts", "pilot-expire-events.sql"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	want := fmt.Sprintf("AND EXISTS (SELECT 1 FROM schema_revisions WHERE id = 1 AND revision = %d)", model.ManagedSchemaRevision)
-	if strings.Count(string(raw), want) != 1 {
-		t.Fatalf("operator retention script must pin exactly managed schema revision %d", model.ManagedSchemaRevision)
+	for _, script := range []string{"pilot-expire-events.sql", "pilot-key-inventory.sql"} {
+		raw, err := os.ReadFile(filepath.Join("..", "..", "..", "scripts", script))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Count(string(raw), want) != 1 {
+			t.Fatalf("%s must pin exactly managed schema revision %d", script, model.ManagedSchemaRevision)
+		}
 	}
 }
 
