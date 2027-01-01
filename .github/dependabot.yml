@@ -4,6 +4,14 @@ updates:
     directory: /backend
     schedule:
       interval: weekly
+    # Kubernetes client modules are released together; updating one
+    # independently may remove API types still imported by client-go.
+    groups:
+      kubernetes-client:
+        patterns:
+          - "k8s.io/api"
+          - "k8s.io/apimachinery"
+          - "k8s.io/client-go"
   - package-ecosystem: npm
     directory: /frontend
     schedule:
