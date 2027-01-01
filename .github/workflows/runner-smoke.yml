@@ -37,5 +37,6 @@ jobs:
               test "$(id -u)" -ne 0
               node -e "if (process.versions.node.split(\".\")[0] !== \"26\") process.exit(1); console.log(process.version)"
               git --version
-              opencode --version | grep -Ex "(opencode )?2[.]2[.]0"
+              version="$(opencode --version)"
+              printf "%s\n" "$version" | grep -Ex "(opencode )?v?2[.]2[.]0"
             '
