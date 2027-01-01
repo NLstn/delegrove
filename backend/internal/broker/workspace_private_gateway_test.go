@@ -198,27 +198,29 @@ func TestPrivateGatewayEnvoyProcess(t *testing.T) {
 	}
 	check()
 	for _, name := range []string{"wrong.example.test", ""} {
-		if c, e := connect(name, roots); e == nil {
-			c.Close()
-			t.Fatal("unexpected SNI accepted")
-		} else {
-			var certErr *tls.CertificateVerificationError
-			if errors.As(e, &certErr) {
-				t.Fatal("unknown SNI reached the TLS backend rather than being rejected at the gateway")
+		if c, e := connect(name, roots); !privateGatewayPeerClosed(e) {
+			if c != nil {
+				c.Close()
 			}
+			t.Fatalf("unexpected SNI rejection result: %T: %v", e, e)
 		}
 	}
 	if c, e := connect("delegrove.example.test", x509.NewCertPool()); e == nil {
 		c.Close()
 		t.Fatal("backend certificate accepted without the pinned CA")
+	} else {
+		var certErr *tls.CertificateVerificationError
+		if !errors.As(e, &certErr) {
+			t.Fatalf("untrusted CA did not reach certificate verification: %T: %v", e, e)
+		}
 	}
 	plain, e := net.DialTimeout("tcp", addr, 2*time.Second)
 	combinedMust(t, e)
 	_ = plain.SetDeadline(time.Now().Add(2 * time.Second))
 	_, _ = plain.Write([]byte("GET /healthz HTTP/1.1\r\nHost: delegrove.example.test\r\nX-Forwarded-Proto: https\r\n\r\n"))
 	var one [1]byte
-	if n, e := plain.Read(one[:]); e == nil || n != 0 {
-		t.Fatal("plaintext forwarding accepted")
+	if n, e := plain.Read(one[:]); !privateGatewayPeerClosed(e) || n != 0 {
+		t.Fatalf("plaintext was not positively rejected: %T: %v", e, e)
 	}
 	plain.Close()
 	if calls.Load() != 1 {
@@ -227,6 +229,7 @@ func TestPrivateGatewayEnvoyProcess(t *testing.T) {
 	// A bounded aggregate connection cap is not a per-source rate limit.
 	// Keep four genuine established TLS connections open, reject the fifth,
 	// then observe a fresh successful exact TLS request after closing them.
+	holdStart := time.Now()
 	held := make([]*tls.Conn, 0, 4)
 	defer func() {
 		for _, c := range held {
@@ -238,10 +241,13 @@ func TestPrivateGatewayEnvoyProcess(t *testing.T) {
 		combinedMust(t, e)
 		held = append(held, c)
 	}
-	if c, e := connect("delegrove.example.test", roots); e == nil {
-		c.Close()
-		t.Fatal("gateway admitted a fifth simultaneous matching TLS connection")
+	if c, e := connect("delegrove.example.test", roots); !privateGatewayPeerClosed(e) {
+		if c != nil {
+			c.Close()
+		}
+		t.Fatalf("gateway did not reject a fifth simultaneous matching TLS connection: %T: %v", e, e)
 	}
+	requirePrivateGatewayHeldReady(t, held, holdStart, "/healthz")
 	for _, c := range held {
 		_ = c.Close()
 	}
