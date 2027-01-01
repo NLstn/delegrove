@@ -4,10 +4,13 @@ package broker
 // service-account token in the gateway. The untrusted test pod can reach
 // only the same destination but is denied by the API ingress policy.
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -17,6 +20,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -296,75 +300,174 @@ func installedPrivateGateway(t *testing.T, ctx context.Context, admin *kubernete
 		}
 		return installedFixtureLoopbackForward(t, ctx, kubectl, kubeconfig, kubeContext, ns, "pod/"+name, 8443)
 	}
-	allowed := forward(privateGatewayAllowedPod)
-	denied := forward(privateGatewayDeniedPod)
-	connect := func(forward, server string, certs *x509.CertPool) error {
-		u, e := url.Parse(forward)
+	// kubectl's port-forward multiplexer can close its entire stream when
+	// a remote TCP rejection returns an error on one forwarded connection.
+	// Use independent *exact pod* forwards for rejection probes, and
+	// independently witness an established local TCP connection before
+	// classifying any TLS rejection. A refused local dial cannot pass a negative.
+	freshAllowed := func() string { return forward(privateGatewayAllowedPod) }
+	connect := func(endpoint, server string, certs *x509.CertPool) error {
+		u, e := url.Parse(endpoint)
 		combinedMust(t, e)
-		c, e := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", u.Host, &tls.Config{ServerName: server, RootCAs: certs, MinVersion: tls.VersionTLS12})
-		if c != nil {
-			_ = c.Close()
+		raw, e := net.DialTimeout("tcp", u.Host, 3*time.Second)
+		if e != nil {
+			t.Fatalf("private gateway TCP tunnel unavailable: %T: %v", e, e)
 		}
-		return e
-	}
-	combinedMust(t, connect(allowed, "delegrove.example.test", roots))
-	for _, name := range []string{"wrong.example.test", ""} {
-		e := connect(allowed, name, roots)
-		var certErr *tls.CertificateVerificationError
-		if e == nil || errors.As(e, &certErr) {
-			t.Fatal("wrong SNI not rejected before backend certificate")
+		defer raw.Close()
+		combinedMust(t, raw.SetDeadline(time.Now().Add(5*time.Second)))
+		if server == "" {
+			// A numeric IP deliberately emits no SNI, but still verifies
+			// certificates if the gateway unexpectedly forwards it.
+			server = "127.0.0.1"
 		}
+		client := tls.Client(raw, &tls.Config{ServerName: server, RootCAs: certs, MinVersion: tls.VersionTLS12})
+		defer client.Close()
+		return client.HandshakeContext(ctx)
 	}
-	if e := connect(allowed, "delegrove.example.test", x509.NewCertPool()); e == nil {
+	checkAllowed := func() {
+		combinedMust(t, connect(freshAllowed(), "delegrove.example.test", roots))
+	}
+	checkAllowed()
+	// Certificate rejection must be a real x509 verification failure,
+	// not a connection refusal, timeout, or an earlier SNI test's reset.
+	if e := connect(freshAllowed(), "delegrove.example.test", x509.NewCertPool()); e == nil {
 		t.Fatal("private gateway accepted untrusted TLS")
 	} else {
 		var certErr *tls.CertificateVerificationError
 		if !errors.As(e, &certErr) {
-			t.Fatal("untrusted CA test failed for a reason other than backend certificate verification")
+			t.Fatalf("untrusted CA test failed for a reason other than backend certificate verification: %T: %v", e, e)
 		}
 	}
+	for _, name := range []string{"wrong.example.test", ""} {
+		checkAllowed()
+		e := connect(freshAllowed(), name, roots)
+		if !privateGatewayPeerClosed(e) {
+			t.Fatalf("wrong SNI not rejected before backend certificate: %T: %v", e, e)
+		}
+	}
+	checkAllowed()
+	denied := forward(privateGatewayDeniedPod)
 	if e := connect(denied, "delegrove.example.test", roots); e == nil {
 		t.Fatal("foreign gateway reached installed API despite ingress restriction")
+	} else {
+		var timeout net.Error
+		if !privateGatewayPeerClosed(e) && !(errors.As(e, &timeout) && timeout.Timeout()) {
+			t.Fatalf("foreign gateway did not exhibit network denial: %T: %v", e, e)
+		}
 	}
-	combinedMust(t, connect(allowed, "delegrove.example.test", roots))
-	allowedURL, e := url.Parse(allowed)
+	checkAllowed()
+	plainURL, e := url.Parse(freshAllowed())
 	combinedMust(t, e)
-	plain, e := net.DialTimeout("tcp", allowedURL.Host, 3*time.Second)
+	plain, e := net.DialTimeout("tcp", plainURL.Host, 3*time.Second)
 	combinedMust(t, e)
 	_ = plain.SetDeadline(time.Now().Add(3 * time.Second))
-	_, _ = plain.Write([]byte("GET /readyz HTTP/1.1\r\nHost: delegrove.example.test\r\nX-Forwarded-Proto: https\r\n\r\n"))
+	_, e = plain.Write([]byte("GET /readyz HTTP/1.1\r\nHost: delegrove.example.test\r\nX-Forwarded-Proto: https\r\n\r\n"))
+	combinedMust(t, e)
 	var one [1]byte
 	nread, readErr := plain.Read(one[:])
 	_ = plain.Close()
-	if nread != 0 || readErr == nil {
-		t.Fatal("plaintext forwarded through installed private gateway")
+	if nread != 0 || !privateGatewayPeerClosed(readErr) {
+		t.Fatalf("plaintext not positively rejected by installed private gateway: %T: %v", readErr, readErr)
 	}
-	held := make([]*tls.Conn, 0, 16)
+	// The separate excess connection may be reset without tearing down the
+	// held allowed connections. Start the forwards before the handshakes
+	// and establish the held sockets concurrently (API header timeout 5s).
+	capURL, e := url.Parse(freshAllowed())
+	combinedMust(t, e)
+	excessForward := freshAllowed()
+	type dialResult struct {
+		conn *tls.Conn
+		err  error
+	}
+	dials := make(chan dialResult, 16)
+	holdStart := time.Now()
+	for i := 0; i < cap(dials); i++ {
+		go func() {
+			c, e := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", capURL.Host, &tls.Config{ServerName: "delegrove.example.test", RootCAs: roots, MinVersion: tls.VersionTLS12})
+			dials <- dialResult{c, e}
+		}()
+	}
+	held := make([]*tls.Conn, 0, cap(dials))
 	defer func() {
 		for _, c := range held {
 			_ = c.Close()
 		}
 	}()
-	for i := 0; i < 16; i++ {
-		c, e := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", allowedURL.Host, &tls.Config{ServerName: "delegrove.example.test", RootCAs: roots, MinVersion: tls.VersionTLS12})
-		combinedMust(t, e)
-		held = append(held, c)
+	var dialErr error
+	for i := 0; i < cap(dials); i++ {
+		r := <-dials
+		if r.err != nil {
+			dialErr = r.err
+		} else {
+			held = append(held, r.conn)
+		}
 	}
-	if e := connect(allowed, "delegrove.example.test", roots); e == nil {
-		t.Fatal("installed gateway exceeded aggregate TLS cap")
+	combinedMust(t, dialErr)
+	if e := connect(excessForward, "delegrove.example.test", roots); !privateGatewayPeerClosed(e) {
+		t.Fatalf("installed gateway did not reject the excess TLS connection: %T: %v", e, e)
 	}
+	// Positively prove those 16 established sockets survived the excess
+	// rejection; a stale or broken port-forward must not fake capacity.
+	requirePrivateGatewayHeldReady(t, held, holdStart, "/readyz")
 	for _, c := range held {
 		_ = c.Close()
 	}
 	held = nil
 	time.Sleep(100 * time.Millisecond)
-	combinedMust(t, connect(allowed, "delegrove.example.test", roots))
+	checkAllowed()
+	allowed := freshAllowed()
 	verify(ctx)
 	a := &installedAPI{base: installedPublicOrigin, directTLS: true, alice: original.alice, bob: original.bob, desktopIdentity: verify, client: &http.Client{Timeout: 100 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Transport: installedDesktopTransport(t, allowed, roots)}}
 	t.Cleanup(a.client.CloseIdleConnections)
 	a.request(t, "GET", "/readyz", nil, uuid.Nil, 204)
 	t.Log("Actual tokenless pinned private Envoy pod: exact backend TLS, wrong SNI, plaintext and foreign-pod denial, aggregate cap and reacquisition verified")
 	return a
+}
+
+// Verify existing TLS transports without dialing a replacement. The
+// loopback actual-Envoy test exercises the same positive witness.
+func requirePrivateGatewayHeldReady(t *testing.T, held []*tls.Conn, holdStart time.Time, healthPath string) {
+	t.Helper()
+	if time.Since(holdStart) >= 4*time.Second {
+		t.Fatal("capacity probe exceeded its bounded API header-timeout window")
+	}
+	results := make(chan error, len(held))
+	for _, c := range held {
+		go func(conn *tls.Conn) {
+			req, e := http.NewRequest("GET", installedPublicOrigin+healthPath, nil)
+			if e == nil {
+				e = conn.SetDeadline(holdStart.Add(5 * time.Second))
+			}
+			if e == nil {
+				e = req.Write(conn)
+			}
+			if e == nil {
+				var res *http.Response
+				res, e = http.ReadResponse(bufio.NewReader(conn), req)
+				if e == nil {
+					res.Body.Close()
+					if res.StatusCode != 204 {
+						e = fmt.Errorf("held TLS connection returned %d", res.StatusCode)
+					}
+				}
+			}
+			results <- e
+		}(c)
+	}
+	var heldErr error
+	for range held {
+		if e := <-results; e != nil {
+			heldErr = e
+		}
+	}
+	combinedMust(t, heldErr)
+}
+
+// A peer close/reset during an established TCP probe is an actual
+// transport rejection. Refused local connections, certificate errors and
+// arbitrary timeouts are not substitutes for the expected rejection.
+func privateGatewayPeerClosed(e error) bool {
+	return errors.Is(e, io.EOF) || errors.Is(e, io.ErrUnexpectedEOF) || errors.Is(e, syscall.ECONNRESET)
 }
 
 func validGatewayBackend(d *apps.Deployment, s *core.Service, uid types.UID, image string) bool {
