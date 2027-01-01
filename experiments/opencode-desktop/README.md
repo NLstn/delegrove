@@ -162,15 +162,31 @@ the actual native reply, and exit retires the pairing and returns capacity.
 
 `installed_probe.py` builds the same byte-identical GUI-only zip twice,
 checks the four runtime members against the reviewed sources, and extracts
-it only inside a fresh Linux XDG profile's `data/rune-opencode/plugins`
-directory. It runs the pinned native executable **without** `--plugin-dir`
-and confirms the actual host's installed-plugin consent screen lists only
-the network capability. Not now leaves the plugin inactive; explicit Enable
-allows the native panel, and its explicit Connect sends precisely one pairing
-frame over the synthetic TLS connection and displays a completed reply.
-The fixture then starts a new headless process and explicitly approves again:
-no private session id, comparison code, replay content, or automatic reconnect
-is restored. The pinned headless scene does not persist the app store or
-trust database; durable settings in an ordinary real-window restart and
-macOS/Windows installation are not claimed. No real profile, credential,
-server, marketplace or registry was used.
+it only inside a fresh Linux profile. It uses the official pinned host's
+[`RUNE_DIRS_ROOT` / `--harness-writes` facility](https://github.com/anomalyco/opencode/blob/v2.7.0/packages/desktop/apps/desktop/src/app.rs)
+so ordinary installed discovery and real consent persistence occur inside
+the test root, **without** `--plugin-dir` or manually writing trust records.
+The separately hash-verified CLI bundled in the same 2.7.0 package serves
+one empty native session on loopback with isolated HOME/XDG directories and
+an ephemeral local password. No prompt or provider request is submitted.
+The test uses the real native session view, not an actual user's app.
+
+The actual host's installed-plugin consent screen lists only network
+capability. Not now leaves the plugin inactive; explicit Enable saves the
+content-bound trust record, then a new process loads the approved package.
+An explicit Connect sends precisely one pairing frame over the synthetic
+TLS connection and displays a completed reply. Another new process opens
+the panel without a consent click: the exact HTTPS origin survives, but no
+private session ID, comparison code, replay content, or automatic reconnect
+is restored. A read-only query of only the disposable plugin's actual
+SQLite namespace confirms that its sole stored value is that origin. The
+separate content-bound trust record is present. Changing only a test copy's
+source causes a new consent prompt and no network request.
+
+This qualification requires the full extracted Linux release package (the
+CLI must remain at its packaged path next to the executable's `usr` tree).
+It uses the supported rooted headless write harness, not a real window or
+OS-browser launch. macOS/Windows ordinary installation, real GUI restart,
+and the actual native client connected to an installed Delegrove cluster
+remain unqualified. Never use the rooted write harness with a real profile
+or provider. No real credentials, marketplace or registry were used.
