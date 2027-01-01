@@ -1,0 +1,41 @@
+name: Legacy local runner image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - runner/**
+      - .github/workflows/runner-smoke.yml
+  pull_request:
+    paths:
+      - runner/**
+      - .github/workflows/runner-smoke.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: legacy-runner-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the experimental local runner
+        run: docker build --pull --tag delegrove-legacy-runner:smoke runner
+      - name: Verify the image without network, secrets or provider dispatch
+        run: |
+          docker run --rm --network none --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+            --tmpfs /home/node:rw,nosuid,nodev,size=64m,uid=1000,gid=1000,mode=0700 \
+            --entrypoint /bin/sh delegrove-legacy-runner:smoke -ec '
+              test "$(id -u)" -ne 0
+              node -e "if (process.versions.node.split(\".\")[0] !== \"26\") process.exit(1); console.log(process.version)"
+              git --version
+              opencode --version | grep -Ex "(opencode )?2[.]2[.]0"
+            '
