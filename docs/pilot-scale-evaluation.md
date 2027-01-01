@@ -73,19 +73,50 @@ duplicate usage receipt. It emits only fixed labels and aggregate durations,
 not user or provider identifiers. The separate one-shot and interactive
 jobs retain their existing cancellation, worker-loss and resume tests.
 
-The Helm manifests, typed worker-holder pins and atomic fixture
-assignment checks are locally testable. **Actual hosted parallel-runtime
-results are pending** until this exact change reaches the reviewed CI
-train. This minimal two-worker case does not determine sustained
-throughput, higher concurrency, cloud limits or a production SLO.
+The hosted parallel-runtime case is no longer pending. The reviewed
+[#169](https://github.com/NLstn/delegrove/pull/169)
+[multi-worker job](https://github.com/NLstn/delegrove/actions/runs/53110485220/job/164463079813)
+passed on head `e61342799ce1f38dfff2beff1ff5bb1b04fbe32e`. Its two
+simultaneously installed workers reserved 222.92 and 222.00 seconds,
+with 7 and 9 seconds of observed agent runtime, and 92.27 and 91.57
+seconds from observed agent stop to release. Each had all seven
+grant-retirement witnesses; reported timing anomalies and host-observation
+errors were zero. Full CPU and peak-memory totals were unknown.
+This minimal two-worker case does not determine sustained throughput,
+higher concurrency, cloud limits or a production SLO.
+
+## Installed multi-API live conversation qualification
+
+The same reviewed #169
+[interactive CSI job](https://github.com/NLstn/delegrove/actions/runs/53110485220/job/164463079653)
+scaled the exact disposable direct-TLS API deployment to two ready,
+independently identified processes. The test used separate pod
+port-forwards with the same reserved fixture origin and pinned CA.
+Browser approval on one replica authorized the read-only native protocol
+socket on the other; foreign access was denied. The shared owner slot
+prevented simultaneous SSE and WSS in both directions. Source revocation
+closed the socket, retired its pairing and lease, and permitted a new
+authorized stream to acquire the slot; the test rechecked both pod
+identities. The existing actual suspend/resume and cleanup qualification
+also passed. No normal chart replica count, privileges, production ingress
+or dispatch setting changed.
+
+The native client executable was qualified in a separate
+[Desktop job](https://github.com/NLstn/delegrove/actions/runs/53110485240/job/164463079935);
+the installed test uses the real wire protocol from a Go client, not the
+actual native Desktop executable against the cluster. These tests complement
+the local two-replica admission burst above; they do not prove a single
+combined many-team, multi-API/multi-worker load case, an ingress or failover
+SLO, or approved enterprise deployment.
 
 ## Remaining production envelope work
 
-- Repeat with independently provisioned control/worker identities and
-  multiple worker Pods on the intended **disposable** gVisor/CNI/CSI
-  installation. Compare short/long, build-heavy/model-heavy and suspended
-  successor cases. Evaluate host observations with exact scope and
-  measurement coverage, without substituting zero for missing metrics.
+- Extend the verified two-worker and two-API cases to a combined
+  representative burst with independently provisioned control/worker
+  identities on the intended **disposable** gVisor/CNI/CSI installation.
+  Compare short/long, build-heavy/model-heavy and suspended successor
+  cases. Evaluate host observations with exact scope and measurement
+  coverage, without substituting zero for missing metrics.
 - Measure queue delay, start/finish latency, allocation time, peak active
   reservations, cleanup tail latency, errors and recovery. Vary worker
   counts under the same team quota and verify actual provider evidence

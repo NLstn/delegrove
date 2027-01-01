@@ -231,6 +231,20 @@ the entire system.
 | Retained results and data handling | `backend/internal/artifact`, `backend/internal/auth/artifacts.go`, `scripts/pilot-expire-events.sql` | Can a result, log or metadata leak secrets or another owner's content; do expiry and revocation apply to downloads and retained copies? |
 | Trusted installation and recovery | `deploy/helm/delegrove`, `deploy/helm/delegrove-private`, `backend/internal/pilotpackage`, `scripts/workspace-control-grants.sql`, `scripts/workspace-worker-grants.sql` | Are operator pins, signing material, DB roles, config mounts, egress and artifact keys independently scoped; can backups/rollback preserve fences without replay? |
 
+## Later qualification evidence
+
+The frozen #116 report above remains a record of that candidate. It
+does not describe all subsequent capabilities. For actual installed
+interactive pause/resume and owner-scoped events, see
+[interactive qualification](interactive-qualification.md). For reviewed
+synthetic multi-worker and two-API direct-TLS results, see
+[pilot scale evaluation](pilot-scale-evaluation.md); for current
+instrumented startup and cleanup experiments, see
+[operator timings](pilot-operations.md#observed-result-and-deployment-decision).
+For separately qualified actual Linux Desktop and installed native
+wire protocol, see [Desktop authentication](opencode-desktop-authentication.md).
+All later evidence remains synthetic; none authorizes a production route.
+
 ## Remaining limits
 
 - No actual real-user workspace admission, production dispatch, provider
@@ -239,9 +253,11 @@ the entire system.
   credential issuer, operator permissions, backup/restore or approved
   retention. The generated fixture is single-node and disposable.
 - Normal shared admission remains demo-only. Interactive streaming,
-  follow-ups/permission decisions, checkpoint/resume and reviewed draft PR
-  publication are separate roadmap work. Arbitrary plugin execution is
-  unsupported.
+  follow-ups/permission decisions and checkpoint/resume have been qualified
+  in disposable scenarios. Draft PR publication has synthetic package
+  qualification only; real provider write scope, organizational approval,
+  and live reconciliation remain separate gates. Arbitrary plugin execution
+  is unsupported.
 - The organization must independently review the code and threat boundaries,
   qualify its actual installation, validate applicable key/credential and
   data-retention policies, test incident response and approve an explicit
