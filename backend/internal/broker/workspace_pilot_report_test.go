@@ -63,6 +63,10 @@ type pilotCaseMeasurement struct {
 	HostWorkspaceCPUUsec                  *int64                 `json:"host_workspace_cpu_us"`
 	HostWorkspacePeakBytes                *int64                 `json:"host_workspace_peak_bytes"`
 	HostObservationErrors                 int                    `json:"host_observation_errors"`
+	HostSampledCPUKnownPhases             int                    `json:"host_sampled_cpu_known_phases"`
+	HostSampledPeakKnownPhases            int                    `json:"host_sampled_peak_known_phases"`
+	HostSampledCPUUsecLowerBound          *int64                 `json:"host_sampled_cpu_lower_bound_us"`
+	HostSampledPeakBytesLowerBound        *int64                 `json:"host_sampled_peak_lower_bound_bytes"`
 }
 
 // A phase's journal timestamps use the database clock. Provider runtime
@@ -87,6 +91,8 @@ type pilotPhaseMeasurement struct {
 	ProviderRuntimeMicros                   *int64 `json:"provider_runtime_us"`
 	HostCPUUsec                             *int64 `json:"host_cpu_us"`
 	HostMemoryPeakBytes                     *int64 `json:"host_memory_peak_bytes"`
+	HostSampledCPUUsecLowerBound            *int64 `json:"host_sampled_cpu_lower_bound_us"`
+	HostSampledPeakBytesLowerBound          *int64 `json:"host_sampled_peak_lower_bound_bytes"`
 }
 
 func pilotElapsed(start, end time.Time) (*int64, error) {
@@ -322,13 +328,32 @@ func augmentPilotMeasurement(m *pilotCaseMeasurement, u model.ExecutionUsage, w 
 // Host measurements are separate fixture evidence, not the execution
 // ledger or a workload's own report. The optional journal is written on the
 // trusted disposable node and read by the fixture only. Each sample must fall
-// within the exact positively stopped Pod's terminal-to-absence interval.
+// within the exact positively stopped Pod's terminal-to-absence interval
+// to count as a final sample. A separate latest in-lifecycle sample is only
+// an observed lower bound, even if the cgroup disappeared before the
+// controller observed stop. It never fills the final measurements.
 func augmentPilotHostUsage(m *pilotCaseMeasurement, path string, stage, agent, collector *model.WorkspacePhase) {
 	if path == "" {
 		return
 	}
-	var total, peak int64
-	possibleTotal := true
+	// One Pod UID must not be counted for two separate phases, even if a
+	// malformed fixture journal claims that it was launched twice.
+	seen := map[string]bool{}
+	for _, p := range []*model.WorkspacePhase{stage, agent, collector} {
+		if p == nil {
+			continue
+		}
+		m.HostPhaseCount++
+		if p.PodUID != "" && seen[p.PodUID] {
+			m.HostObservationErrors++
+		}
+		seen[p.PodUID] = true
+	}
+	if m.HostObservationErrors != 0 {
+		return
+	}
+	var total, peak, sampledTotal, sampledPeak int64
+	possibleTotal, possibleSampledTotal := true, true
 	for _, pair := range []struct {
 		p      *model.WorkspacePhase
 		timing *pilotPhaseMeasurement
@@ -337,7 +362,6 @@ func augmentPilotHostUsage(m *pilotCaseMeasurement, path string, stage, agent, c
 		if p == nil {
 			continue
 		}
-		m.HostPhaseCount++
 		if v == nil || v.ProviderRuntimeMicros == nil || p.TerminalObservedAt == nil || p.AbsentAt == nil {
 			continue
 		}
@@ -348,6 +372,30 @@ func augmentPilotHostUsage(m *pilotCaseMeasurement, path string, stage, agent, c
 		after := *p.TerminalObservedAt
 		if stop.FinishedAt.After(after) {
 			after = stop.FinishedAt
+		}
+		// Exact UID/node and positively recorded lifecycle bounds. The
+		// observer is independent of the worker and retains cumulative
+		// cgroup counters; an in-flight sample is NOT final consumption.
+		if p.BoundAt != nil && !p.BoundAt.After(*p.AbsentAt) {
+			observed, e := hostlimits.FindUsageWithin(path, p.PodUID, stop.NodeName, *p.BoundAt, *p.AbsentAt)
+			if e == nil {
+				v.HostSampledCPUUsecLowerBound = observed.CPUUsec
+				v.HostSampledPeakBytesLowerBound = observed.MemoryPeakBytes
+				if observed.CPUUsec != nil {
+					m.HostSampledCPUKnownPhases++
+					if *observed.CPUUsec > math.MaxInt64-sampledTotal {
+						possibleSampledTotal = false
+					} else {
+						sampledTotal += *observed.CPUUsec
+					}
+				}
+				if observed.MemoryPeakBytes != nil {
+					m.HostSampledPeakKnownPhases++
+					sampledPeak = max(sampledPeak, *observed.MemoryPeakBytes)
+				}
+			} else if !errors.Is(e, hostlimits.ErrNoEvidence) {
+				m.HostObservationErrors++
+			}
 		}
 		sample, e := hostlimits.FindUsageWithin(path, p.PodUID, stop.NodeName, after, *p.AbsentAt)
 		if e != nil {
@@ -377,6 +425,15 @@ func augmentPilotHostUsage(m *pilotCaseMeasurement, path string, stage, agent, c
 	}
 	if m.HostPhaseCount > 0 && m.HostPeakKnownPhases == m.HostPhaseCount {
 		m.HostWorkspacePeakBytes = &peak
+	}
+	// The separate sampled lower bounds cover only measured phases;
+	// counts make incomplete coverage explicit. No claim of total CPU or
+	// peak even if every phase has an in-lifecycle observation.
+	if m.HostSampledCPUKnownPhases > 0 && possibleSampledTotal {
+		m.HostSampledCPUUsecLowerBound = &sampledTotal
+	}
+	if m.HostSampledPeakKnownPhases > 0 {
+		m.HostSampledPeakBytesLowerBound = &sampledPeak
 	}
 }
 
@@ -422,7 +479,7 @@ func logLivePilotMeasurements(t *testing.T, db *gorm.DB, cases []struct {
 	data, e := json.Marshal(struct {
 		Schema int                    `json:"schema"`
 		Cases  []pilotCaseMeasurement `json:"cases"`
-	}{5, result})
+	}{6, result})
 	combinedMust(t, e)
 	t.Logf("Synthetic workspace qualification measurements: %s", data)
 }
@@ -443,7 +500,7 @@ func TestPilotQualificationMeasurementsDoNotInventValues(t *testing.T) {
 	if e = json.Unmarshal(raw, &decoded); e != nil {
 		t.Fatal(e)
 	}
-	for _, k := range []string{"queue_wait_us", "agent_runtime_us", "agent_stop_observed_to_release_us", "storage_reclaimed_to_release_us", "measured_cpu_us", "peak_memory_bytes", "preflight_us", "storage_request_to_bound_us", "stage", "agent", "collector", "max_grant_retirement_us", "grant_acquisition_us", "grant_acquisition_interstep_us"} {
+	for _, k := range []string{"queue_wait_us", "agent_runtime_us", "agent_stop_observed_to_release_us", "storage_reclaimed_to_release_us", "measured_cpu_us", "peak_memory_bytes", "preflight_us", "storage_request_to_bound_us", "stage", "agent", "collector", "max_grant_retirement_us", "grant_acquisition_us", "grant_acquisition_interstep_us", "host_sampled_cpu_lower_bound_us", "host_sampled_peak_lower_bound_bytes"} {
 		if decoded[k] != nil {
 			t.Fatal("invented missing metric", k)
 		}
@@ -592,12 +649,22 @@ func TestPilotQualificationPhaseEvidenceAndPrivacy(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	write(a, b, late, wrong)
+	early := sample(collector, 74, 250, 1400)
+	beforeBound := sample(collector, 64, 900, 9000)
+	write(a, b, early, beforeBound, late, wrong)
 	augmentPilotHostUsage(&m2, file, stage, agent, collector)
 	if m2.HostCPUKnownPhases != 2 || m2.HostWorkspaceCPUUsec != nil || m2.HostWorkspacePeakBytes != nil {
 		t.Fatal("partial host observation fabricated a complete total")
 	}
-	match("agent sampled CPU", m2.Agent.HostCPUUsec, 200)
+	match("agent final CPU", m2.Agent.HostCPUUsec, 200)
+	match("collector lower bound CPU", m2.Collector.HostSampledCPUUsecLowerBound, 250)
+	match("collector lower bound memory", m2.Collector.HostSampledPeakBytesLowerBound, 1400)
+	match("sampled CPU lower bound", m2.HostSampledCPUUsecLowerBound, 550)
+	match("sampled peak lower bound", m2.HostSampledPeakBytesLowerBound, 2000)
+	if m2.HostSampledCPUKnownPhases != 3 || m2.HostSampledPeakKnownPhases != 3 ||
+		m2.Collector.HostCPUUsec != nil || m2.Collector.HostMemoryPeakBytes != nil {
+		t.Fatal("in-flight sample became final evidence")
+	}
 	write(a, b, c, late, wrong)
 	complete := pilotCaseMeasurement{Stage: pilotPhaseTimings(&pilotCaseMeasurement{}, stage), Agent: pilotPhaseTimings(&pilotCaseMeasurement{}, agent), Collector: pilotPhaseTimings(&pilotCaseMeasurement{}, collector)}
 	augmentPilotHostUsage(&complete, file, stage, agent, collector)
@@ -605,6 +672,39 @@ func TestPilotQualificationPhaseEvidenceAndPrivacy(t *testing.T) {
 	match("complete host peak", complete.HostWorkspacePeakBytes, 2000)
 	if complete.MeasuredCPUUsec != nil || complete.PeakMemoryBytes != nil {
 		t.Fatal("fixture sample changed ledger measurement")
+	}
+	// Missing phase coverage must remain explicit; wrong/late/before-bound
+	// samples cannot contribute even to the separate lower bounds.
+	write(early, beforeBound, late, wrong)
+	partialBounds := pilotCaseMeasurement{Stage: pilotPhaseTimings(&pilotCaseMeasurement{}, stage), Agent: pilotPhaseTimings(&pilotCaseMeasurement{}, agent), Collector: pilotPhaseTimings(&pilotCaseMeasurement{}, collector)}
+	augmentPilotHostUsage(&partialBounds, file, stage, agent, collector)
+	match("partial lower bound", partialBounds.HostSampledCPUUsecLowerBound, 250)
+	if partialBounds.HostSampledCPUKnownPhases != 1 || partialBounds.HostSampledPeakKnownPhases != 1 || partialBounds.HostPhaseCount != 3 ||
+		partialBounds.HostWorkspaceCPUUsec != nil || partialBounds.HostWorkspacePeakBytes != nil ||
+		partialBounds.Stage.HostSampledCPUUsecLowerBound != nil || partialBounds.Agent.HostSampledCPUUsecLowerBound != nil {
+		t.Fatal("partial sampled bounds were misrepresented")
+	}
+	write(beforeBound, late, wrong)
+	noBounds := pilotCaseMeasurement{Stage: pilotPhaseTimings(&pilotCaseMeasurement{}, stage), Agent: pilotPhaseTimings(&pilotCaseMeasurement{}, agent), Collector: pilotPhaseTimings(&pilotCaseMeasurement{}, collector)}
+	augmentPilotHostUsage(&noBounds, file, stage, agent, collector)
+	if noBounds.HostSampledCPUUsecLowerBound != nil || noBounds.HostSampledPeakBytesLowerBound != nil || noBounds.HostSampledCPUKnownPhases != 0 || noBounds.HostSampledPeakKnownPhases != 0 {
+		t.Fatal("out-of-scope samples returned a lower bound")
+	}
+	write(a, b, c)
+	duplicate := *collector
+	duplicate.PodUID = stage.PodUID
+	badBounds := pilotCaseMeasurement{Stage: pilotPhaseTimings(&pilotCaseMeasurement{}, stage), Agent: pilotPhaseTimings(&pilotCaseMeasurement{}, agent), Collector: pilotPhaseTimings(&pilotCaseMeasurement{}, collector)}
+	augmentPilotHostUsage(&badBounds, file, stage, agent, &duplicate)
+	if badBounds.HostPhaseCount != 3 || badBounds.HostObservationErrors != 1 || badBounds.HostSampledCPUUsecLowerBound != nil || badBounds.HostWorkspaceCPUUsec != nil {
+		t.Fatal("duplicate Pod identity counted across phases")
+	}
+	if err := os.WriteFile(file, []byte("not-a-sample\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	corrupt := pilotCaseMeasurement{Stage: pilotPhaseTimings(&pilotCaseMeasurement{}, stage), Agent: pilotPhaseTimings(&pilotCaseMeasurement{}, agent), Collector: pilotPhaseTimings(&pilotCaseMeasurement{}, collector)}
+	augmentPilotHostUsage(&corrupt, file, stage, agent, collector)
+	if corrupt.HostObservationErrors == 0 || corrupt.HostSampledCPUUsecLowerBound != nil || corrupt.HostWorkspaceCPUUsec != nil {
+		t.Fatal("invalid protected journal fabricated consumption")
 	}
 }
 
