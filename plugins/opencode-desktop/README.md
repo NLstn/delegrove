@@ -71,8 +71,11 @@ deployment separately passed the same native wire protocol with a Go
 WebSocket client, including signed replay, foreign-owner denial, shared
 browser stream capacity and revocation cleanup. Production ingress and a
 native Desktop application connected to a deployed cluster remain
-unqualified. The installed package probe verifies ordinary Linux host
-discovery, actual consent and
-synthetic WSS rendering without developer trust bypass. The headless scene
-does not persist the app trust/store database; durable settings across a real
-GUI restart and ordinary OS-browser launch remain unqualified.
+unqualified. The installed package probe verifies ordinary Linux host discovery, actual
+consent, and synthetic WSS rendering without developer trust bypass. The
+pinned host's rooted write harness and bundled local CLI also verify a fresh
+process loads only the content-approved plugin and saved HTTPS origin. A
+read-only SQLite check confirms no conversation/session/code is stored in
+its plugin namespace; altered package content requires new consent. This
+uses an empty disposable local session, not a real workstation. Ordinary
+real-window restart and OS-browser launch remain unqualified.
