@@ -54,6 +54,7 @@ type installedAPI struct {
 	alice, bob      *http.Cookie
 	directTLS       bool
 	desktopPair     func(context.Context) (*installedAPI, *installedAPI)
+	privateGateway  func(context.Context) *installedAPI
 	desktopIdentity func(context.Context)
 }
 
@@ -590,6 +591,9 @@ func startInstalledAPI(t *testing.T, ctx context.Context, admin *kubernetes.Clie
 		api.desktopPair = func(pairCtx context.Context) (*installedAPI, *installedAPI) {
 			return installedDesktopAPIPair(t, pairCtx, admin, ns, apiNS.UID, initialDeployment.UID, kubeconfig, kubeContext, kubectl, image, desktopRoots, api)
 		}
+		api.privateGateway = func(gatewayCtx context.Context) *installedAPI {
+			return installedPrivateGateway(t, gatewayCtx, admin, ns, apiNS.UID, initialDeployment.UID, kubeconfig, kubeContext, kubectl, image, desktopRoots, api)
+		}
 	}
 	t.Cleanup(api.client.CloseIdleConnections)
 	api.request(t, "GET", "/readyz", nil, uuid.Nil, 204)
@@ -613,11 +617,21 @@ func installedAPILoopbackForward(t *testing.T, ctx context.Context, kubectl, kub
 	if !filepath.IsAbs(kubectl) || !strings.HasPrefix(ns, "delegrove-api-installed-") || (target != "service/installed-api-delegrove-api" && !regexp.MustCompile(`^pod/installed-api-delegrove-api-[a-z0-9-]+$`).MatchString(target)) {
 		t.Fatal("wrong installed API port-forward target")
 	}
-	// Local port-forward represents the private gateway transport. No local
-	// listening address outside loopback and no production browser data.
+	return installedFixtureLoopbackForward(t, ctx, kubectl, kubeconfig, kubeContext, ns, target, 8080)
+}
+
+// Call only after verifying the exact fixture namespace and target.
+func installedFixtureLoopbackForward(t *testing.T, ctx context.Context, kubectl, kubeconfig, kubeContext, ns, target string, port int) string {
+	t.Helper()
+	apiTarget := port == 8080 && strings.HasPrefix(ns, "delegrove-api-installed-") && (target == "service/installed-api-delegrove-api" || regexp.MustCompile(`^pod/installed-api-delegrove-api-[a-z0-9-]+$`).MatchString(target))
+	gatewayTarget := port == 8443 && strings.HasPrefix(ns, "delegrove-gateway-installed-") && (target == "pod/"+privateGatewayAllowedPod || target == "pod/"+privateGatewayDeniedPod)
+	if !filepath.IsAbs(kubectl) || (!apiTarget && !gatewayTarget) {
+		t.Fatal("wrong fixture port-forward")
+	}
+	// No local listening address outside loopback and no production data.
 	forwardCtx, stop := context.WithCancel(ctx)
 	t.Cleanup(stop)
-	cmd := exec.CommandContext(forwardCtx, kubectl, "--kubeconfig", kubeconfig, "--context", kubeContext, "-n", ns, "port-forward", "--address=127.0.0.1", target, ":8080")
+	cmd := exec.CommandContext(forwardCtx, kubectl, "--kubeconfig", kubeconfig, "--context", kubeContext, "-n", ns, "port-forward", "--address=127.0.0.1", target, ":"+strconv.Itoa(port))
 	out, e := cmd.StdoutPipe()
 	combinedMust(t, e)
 	combinedMust(t, cmd.Start())
@@ -625,7 +639,7 @@ func installedAPILoopbackForward(t *testing.T, ctx context.Context, kubectl, kub
 	address := make(chan string, 1)
 	go func() {
 		scanner := bufio.NewScanner(out)
-		re := regexp.MustCompile(`^Forwarding from 127\.0\.0\.1:([0-9]+) -> 8080$`)
+		re := regexp.MustCompile(`^Forwarding from 127\.0\.0\.1:([0-9]+) -> ` + strconv.Itoa(port) + `$`)
 		for scanner.Scan() {
 			if m := re.FindStringSubmatch(scanner.Text()); len(m) == 2 {
 				select {

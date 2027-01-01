@@ -41,6 +41,7 @@ control="$cluster-control-plane"
 cleanup() {
   local result=$?
   trap - EXIT
+  if [[ -n ${envoy_fixture:-} ]]; then docker rm -f "$envoy_fixture" >/dev/null 2>&1 || true; fi
   if [[ -n ${observer:-} ]]; then kill "$observer" 2>/dev/null || true; wait "$observer" 2>/dev/null || true; fi
   if [[ -n ${usage_observer:-} ]]; then kill "$usage_observer" 2>/dev/null || true; wait "$usage_observer" 2>/dev/null || true; fi
   if [[ -n ${usage_retainer:-} ]]; then kill "$usage_retainer" 2>/dev/null || true; wait "$usage_retainer" 2>/dev/null || true; fi
@@ -77,7 +78,7 @@ tar -xzf "$tmp/helm.tgz" -C "$tmp" linux-amd64/helm
 mv "$tmp/linux-amd64/helm" "$tmp/helm"
 chmod +x "$tmp/helm"
 # Run the exact chart value generator before spending time on the cluster.
-(cd "$root/backend" && DELEGROVE_WORKSPACE_LIVE_HELM="$tmp/helm" go test -v ./internal/broker -run '^(TestInstalledAPIChartValues|TestInstalledManagementAPIChartValues|TestInstalledDesktopTransport|TestInstalledDesktopReplicaIdentity)$' -count=1 -timeout=2m)
+(cd "$root/backend" && DELEGROVE_WORKSPACE_LIVE_HELM="$tmp/helm" go test -v ./internal/broker -run '^(TestInstalledAPIChartValues|TestInstalledManagementAPIChartValues|TestInstalledDesktopTransport|TestInstalledDesktopReplicaIdentity|TestInstalledPrivateGatewayIdentity|TestPrivateGatewayConfig)$' -count=1 -timeout=2m)
 download https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 \
   aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d "$kind"
 download https://dl.k8s.io/release/v1.35.8/bin/linux/amd64/kubectl \
@@ -550,6 +551,17 @@ usage_observer=$!
 ) &
 observer=$!
 if [[ "$fixture_mode" == interactive ]]; then
+  # Use only the independently verified immutable public Envoy data-plane
+  # image. Copy its executable from an unstarted disposable container for
+  # the loopback transport preflight; never pass it any provider credential.
+  envoy_image='docker.io/envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded'
+  docker pull --platform linux/amd64 "$envoy_image"
+  envoy_fixture="$(docker create --network none "$envoy_image")"
+  docker cp "$envoy_fixture:/usr/local/bin/envoy" "$tmp/envoy"
+  docker rm "$envoy_fixture" >/dev/null
+  envoy_fixture=""
+  printf '%s  %s\n' 1d64506e25c1844f146162ddb2ece7010fa4e784faddb40a079021491f1f03cc "$tmp/envoy" | sha256sum --check
+  DELEGROVE_TEST_ENVOY="$tmp/envoy" go test -v ./internal/broker -run '^TestPrivateGatewayEnvoyProcess$' -count=1 -timeout=2m
   # Pin the official test browser archive and use a fully disposable profile;
   # the Go fixture provides only a synthetic OIDC cookie over a loopback TLS
   # gateway. No browser binary or browser capability enters the runner Pods.
