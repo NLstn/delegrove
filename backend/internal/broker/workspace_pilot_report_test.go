@@ -68,15 +68,25 @@ type pilotCaseMeasurement struct {
 // A phase's journal timestamps use the database clock. Provider runtime
 // is independently qualified and only compares the two provider timestamps.
 type pilotPhaseMeasurement struct {
-	RequestToBoundMicros           *int64 `json:"request_to_bound_us"`
-	BoundToActivationMicros        *int64 `json:"bound_to_activation_us"`
-	ActivationToStopObservedMicros *int64 `json:"activation_to_stop_observed_us"`
-	StopObservedToAbsentMicros     *int64 `json:"stop_observed_to_absent_us"`
-	RequestToAbsentMicros          *int64 `json:"request_to_absent_us"`
-	SecretRetirementMicros         *int64 `json:"secret_retirement_us"`
-	ProviderRuntimeMicros          *int64 `json:"provider_runtime_us"`
-	HostCPUUsec                    *int64 `json:"host_cpu_us"`
-	HostMemoryPeakBytes            *int64 `json:"host_memory_peak_bytes"`
+	RequestToBoundMicros                    *int64 `json:"request_to_bound_us"`
+	BoundToActivationMicros                 *int64 `json:"bound_to_activation_us"`
+	BoundToActivationRequestMicros          *int64 `json:"bound_to_activation_request_us"`
+	ActivationRequestToConfirmedMicros      *int64 `json:"activation_request_to_confirmed_us"`
+	BoundToCredentialIssuedMicros           *int64 `json:"bound_to_credential_issued_us"`
+	AgentCredentialRequestToIssuedMicros    *int64 `json:"agent_credential_request_to_issued_us"`
+	ActivationToSecretRequestMicros         *int64 `json:"activation_to_secret_request_us"`
+	CredentialIssuedToSecretRequestMicros   *int64 `json:"credential_issued_to_secret_request_us"`
+	SecretRequestToObservedMicros           *int64 `json:"secret_request_to_observed_us"`
+	SecretObservedToStopObservedMicros      *int64 `json:"secret_observed_to_stop_observed_us"`
+	StopObservedToSecretDeleteRequestMicros *int64 `json:"stop_observed_to_secret_delete_request_us"`
+	SecretRemovedToAbsentMicros             *int64 `json:"secret_removed_to_absent_us"`
+	ActivationToStopObservedMicros          *int64 `json:"activation_to_stop_observed_us"`
+	StopObservedToAbsentMicros              *int64 `json:"stop_observed_to_absent_us"`
+	RequestToAbsentMicros                   *int64 `json:"request_to_absent_us"`
+	SecretRetirementMicros                  *int64 `json:"secret_retirement_us"`
+	ProviderRuntimeMicros                   *int64 `json:"provider_runtime_us"`
+	HostCPUUsec                             *int64 `json:"host_cpu_us"`
+	HostMemoryPeakBytes                     *int64 `json:"host_memory_peak_bytes"`
 }
 
 func pilotElapsed(start, end time.Time) (*int64, error) {
@@ -173,12 +183,27 @@ func pilotPhaseTimings(m *pilotCaseMeasurement, p *model.WorkspacePhase) *pilotP
 		return nil
 	}
 	result := &pilotPhaseMeasurement{
-		RequestToBoundMicros:           pilotOptionalInterval(m, p.CreateRequestedAt, p.BoundAt),
-		BoundToActivationMicros:        pilotOptionalInterval(m, p.BoundAt, p.ActivatedAt),
-		ActivationToStopObservedMicros: pilotOptionalInterval(m, p.ActivatedAt, p.TerminalObservedAt),
-		StopObservedToAbsentMicros:     pilotOptionalInterval(m, p.TerminalObservedAt, p.AbsentAt),
-		RequestToAbsentMicros:          pilotOptionalInterval(m, p.CreateRequestedAt, p.AbsentAt),
-		SecretRetirementMicros:         pilotOptionalInterval(m, p.SecretDeleteRequestedAt, p.SecretRemovedAt),
+		RequestToBoundMicros:                    pilotOptionalInterval(m, p.CreateRequestedAt, p.BoundAt),
+		BoundToActivationMicros:                 pilotOptionalInterval(m, p.BoundAt, p.ActivatedAt),
+		BoundToActivationRequestMicros:          pilotOptionalInterval(m, p.BoundAt, p.ActivationRequestedAt),
+		ActivationRequestToConfirmedMicros:      pilotOptionalInterval(m, p.ActivationRequestedAt, p.ActivatedAt),
+		BoundToCredentialIssuedMicros:           pilotOptionalInterval(m, p.BoundAt, p.CredentialIssuedAt),
+		ActivationToSecretRequestMicros:         pilotOptionalInterval(m, p.ActivatedAt, p.SecretCreateRequestedAt),
+		CredentialIssuedToSecretRequestMicros:   pilotOptionalInterval(m, p.CredentialIssuedAt, p.SecretCreateRequestedAt),
+		SecretRequestToObservedMicros:           pilotOptionalInterval(m, p.SecretCreateRequestedAt, p.SecretObservedAt),
+		SecretObservedToStopObservedMicros:      pilotOptionalInterval(m, p.SecretObservedAt, p.TerminalObservedAt),
+		StopObservedToSecretDeleteRequestMicros: pilotOptionalInterval(m, p.TerminalObservedAt, p.SecretDeleteRequestedAt),
+		SecretRemovedToAbsentMicros:             pilotOptionalInterval(m, p.SecretRemovedAt, p.AbsentAt),
+		ActivationToStopObservedMicros:          pilotOptionalInterval(m, p.ActivatedAt, p.TerminalObservedAt),
+		StopObservedToAbsentMicros:              pilotOptionalInterval(m, p.TerminalObservedAt, p.AbsentAt),
+		RequestToAbsentMicros:                   pilotOptionalInterval(m, p.CreateRequestedAt, p.AbsentAt),
+		SecretRetirementMicros:                  pilotOptionalInterval(m, p.SecretDeleteRequestedAt, p.SecretRemovedAt),
+	}
+	// Transfer credentials are issued before activation; agent credentials
+	// are requested after activation. Never infer one path's order from
+	// another or use provider-clock timestamps for these DB intervals.
+	if p.Phase == workspace.Agent {
+		result.AgentCredentialRequestToIssuedMicros = pilotOptionalInterval(m, p.AgentCredentialRequestedAt, p.CredentialIssuedAt)
 	}
 	if p.ProviderStopJSON != "" && p.TerminalObservedAt != nil {
 		var stop kube.WorkspacePhaseStopReceipt
@@ -397,7 +422,7 @@ func logLivePilotMeasurements(t *testing.T, db *gorm.DB, cases []struct {
 	data, e := json.Marshal(struct {
 		Schema int                    `json:"schema"`
 		Cases  []pilotCaseMeasurement `json:"cases"`
-	}{4, result})
+	}{5, result})
 	combinedMust(t, e)
 	t.Logf("Synthetic workspace qualification measurements: %s", data)
 }
@@ -580,6 +605,60 @@ func TestPilotQualificationPhaseEvidenceAndPrivacy(t *testing.T) {
 	match("complete host peak", complete.HostWorkspacePeakBytes, 2000)
 	if complete.MeasuredCPUUsec != nil || complete.PeakMemoryBytes != nil {
 		t.Fatal("fixture sample changed ledger measurement")
+	}
+}
+
+func TestPilotQualificationPhaseStartupIntervals(t *testing.T) {
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	at := func(sec int) *time.Time { v := base.Add(time.Duration(sec) * time.Second); return &v }
+	check := func(m *pilotCaseMeasurement, phase *model.WorkspacePhase, want map[string]any) {
+		t.Helper()
+		raw, e := json.Marshal(pilotPhaseTimings(m, phase))
+		if e != nil {
+			t.Fatal(e)
+		}
+		var decoded map[string]any
+		if e = json.Unmarshal(raw, &decoded); e != nil {
+			t.Fatal(e)
+		}
+		for k, expected := range want {
+			actual, exists := decoded[k]
+			if !exists || actual != expected {
+				t.Fatalf("%s = %v, want %v", k, actual, expected)
+			}
+		}
+		if strings.Contains(string(raw), "private-canary") || strings.Contains(string(raw), "2026-01-01") {
+			t.Fatal("raw phase timestamps or identity emitted")
+		}
+	}
+	sec := func(n int) any { return float64(n * 1_000_000) }
+	transfer := &model.WorkspacePhase{Phase: workspace.Stage, PodName: "private-canary", BoundAt: at(1), CredentialIssuedAt: at(3), ActivationRequestedAt: at(5), ActivatedAt: at(10), SecretCreateRequestedAt: at(11), SecretObservedAt: at(14), TerminalObservedAt: at(20), SecretDeleteRequestedAt: at(21), SecretRemovedAt: at(23), AbsentAt: at(25)}
+	m := &pilotCaseMeasurement{}
+	check(m, transfer, map[string]any{
+		"bound_to_activation_us": sec(9), "bound_to_activation_request_us": sec(4), "activation_request_to_confirmed_us": sec(5),
+		"bound_to_credential_issued_us": sec(2), "agent_credential_request_to_issued_us": nil,
+		"activation_to_secret_request_us": sec(1), "credential_issued_to_secret_request_us": sec(8),
+		"secret_request_to_observed_us": sec(3), "secret_observed_to_stop_observed_us": sec(6),
+		"stop_observed_to_secret_delete_request_us": sec(1), "secret_removed_to_absent_us": sec(2),
+	})
+	agent := *transfer
+	agent.Phase = workspace.Agent
+	agent.AgentCredentialRequestedAt, agent.CredentialIssuedAt, agent.SecretCreateRequestedAt = at(11), at(13), at(14)
+	agent.SecretObservedAt = at(16)
+	check(m, &agent, map[string]any{
+		"bound_to_activation_request_us": sec(4), "activation_request_to_confirmed_us": sec(5),
+		"bound_to_credential_issued_us": sec(12), "agent_credential_request_to_issued_us": sec(2),
+		"activation_to_secret_request_us": sec(4), "credential_issued_to_secret_request_us": sec(1),
+		"secret_request_to_observed_us": sec(2), "secret_observed_to_stop_observed_us": sec(4),
+	})
+	if m.TimingOrderAnomalies != 0 {
+		t.Fatal("valid phase orders rejected")
+	}
+	partial := &model.WorkspacePhase{Phase: workspace.Agent, BoundAt: at(5), ActivationRequestedAt: at(4)}
+	m = &pilotCaseMeasurement{}
+	check(m, partial, map[string]any{"bound_to_activation_request_us": nil, "activation_request_to_confirmed_us": nil, "bound_to_credential_issued_us": nil, "agent_credential_request_to_issued_us": nil, "secret_request_to_observed_us": nil, "secret_removed_to_absent_us": nil})
+	if m.TimingOrderAnomalies != 1 {
+		t.Fatal("reversed observation not reported")
 	}
 }
 
