@@ -409,3 +409,31 @@ TLSRoute or reporting Accepted/Programmed does not itself constitute
 that proof. Keep the existing direct-TLS disposable mode and production
 disabled until those checks and operator sign-off. This choice is a
 candidate for testing, not a supported ingress configuration.
+
+### Restricted data-plane qualification before a Gateway API controller
+
+The default Envoy Gateway v1.10.1 installation includes a controller
+ClusterRole that can read Secrets across namespaces; see the upstream
+[threat model](https://gateway.envoyproxy.io/v1.10/tasks/security/threat-model/). A namespace watch
+selector is not itself a credential boundary. For the first private
+ingress qualification, use the actual pinned Envoy 1.40.2 data plane
+as a static, tokenless pod in a separate restricted disposable namespace,
+not that controller. Its generated immutable configuration contains only
+the reserved fixture SNI, a numeric private API Service address and a
+bounded connection policy. No TLS private key, provider credentials,
+Kubernetes token or admin/debug listener enters the proxy. The controlled
+API ingress policy selects only the named fixture gateway pod labels in
+that exact namespace; the gateway's egress is limited to the exact API
+pods/port. A second tokenless synthetic proxy with the same backend but
+different pod labels must fail to reach it.
+
+The locally exercised pinned executable passes the actual TLS inspector,
+TCP proxy, exact backend certificate, unknown/no SNI and plaintext
+rejection, aggregate connection cap and positive reacquisition tests.
+The hosted interactive test additionally must prove these guardrails
+against the installed API and authorized signed owner WSS/SSE replay,
+revocation and positive cleanup. It is not a Gateway API controller,
+production ingress, source-rate limiter, public LoadBalancer or actual
+native Desktop-to-cluster end-to-end claim. If a Gateway API controller
+is desired later, qualify its RBAC and namespace/Secret access
+independently rather than accepting its default broader authority.

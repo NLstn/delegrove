@@ -29,7 +29,22 @@ func (a *installedAPI) verifyInstalledDesktop(t *testing.T, ctx context.Context,
 	if primary == nil || browser == nil || primary.desktopIdentity == nil || browser.desktopIdentity == nil {
 		t.Fatal("missing exact installed replica pair")
 	}
-	a = primary
+	verifyInstalledDesktopRoute(t, ctx, db, f, owner, foreign, primary, browser)
+	t.Log("Actual two chart-installed API replica processes: cross-replica native pairing, both SSE/WSS capacity directions, source revocation and reacquisition verified")
+	t.Log("Actual chart-installed direct TLS Desktop pairing: foreign denied, signed owner replay, shared SSE capacity and source revocation cleanup verified")
+	if a.privateGateway == nil {
+		t.Fatal("missing disposable private gateway fixture")
+	}
+	gateway := a.privateGateway(ctx)
+	if gateway == nil || gateway.desktopIdentity == nil {
+		t.Fatal("missing verified private gateway identity")
+	}
+	verifyInstalledDesktopRoute(t, ctx, db, f, owner, foreign, gateway, gateway)
+	t.Log("Actual installed private Envoy TLS passthrough: owner-approved WSS/SSE replay, capacity, revocation and reacquisition verified")
+}
+
+func verifyInstalledDesktopRoute(t *testing.T, ctx context.Context, db *gorm.DB, f *githubBrokerFixture, owner, foreign liveTeamCase, a, browser *installedAPI) {
+	t.Helper()
 	live, cancel := context.WithTimeout(ctx, 75*time.Second)
 	defer cancel()
 	transport, ok := a.client.Transport.(*http.Transport)
@@ -125,7 +140,8 @@ func (a *installedAPI) verifyInstalledDesktop(t *testing.T, ctx context.Context,
 		return lease.HolderID
 	}
 	nativeHolder := ownerHolder()
-	// Replica A holds native, replica B must deny the competing browser SSE.
+	// The native route holds the owner slot; the competing browser route
+	// must deny SSE (separate pods in the direct replica test).
 	req, e := http.NewRequestWithContext(live, http.MethodGet, browser.base+managementBrowserPath(owner)+"/stream", nil)
 	combinedMust(t, e)
 	req.AddCookie(browser.ownerCookie(owner))
@@ -168,8 +184,9 @@ func (a *installedAPI) verifyInstalledDesktop(t *testing.T, ctx context.Context,
 	if len(page.Items) != 2 || page.Items[1].Text != interactivePilotFinished {
 		t.Fatal("fresh installed owner read after restore failed")
 	}
-	// Reverse the transports across the exact same two pods. Keep a real
-	// signed browser replay on B open while A receives a valid new pairing.
+	// Reverse the transports across the verified route endpoints: separate
+	// pods for the direct test, a common private gateway for the TLS route.
+	// Keep real signed browser replay open during a valid new pairing.
 	page, _, closeStream := browser.openInstalledManagementStream(t, live, owner, 0)
 	defer closeStream()
 	if len(page.Items) != 2 || page.Items[1].Text != interactivePilotFinished {
@@ -184,7 +201,7 @@ func (a *installedAPI) verifyInstalledDesktop(t *testing.T, ctx context.Context,
 	approve(&secondChallenge)
 	if _, raw, e = blocked.Read(live); e == nil || live.Err() != nil || len(raw) != 0 {
 		clear(raw)
-		t.Fatal("installed competing native socket admitted across replica")
+		t.Fatal("installed competing native socket admitted")
 	}
 	_ = blocked.CloseNow()
 	if ownerHolder() != browserHolder {
@@ -192,16 +209,14 @@ func (a *installedAPI) verifyInstalledDesktop(t *testing.T, ctx context.Context,
 	}
 	closeStream()
 	waitCleanup(secondChallenge.ChallengeID)
-	// Positive reacquisition on A after B relinquishes the shared slot.
+	// Positive reacquisition after the browser relinquishes the shared slot.
 	page, _, closeFinal := a.openInstalledManagementStream(t, live, owner, 1)
 	defer closeFinal()
 	if len(page.Items) != 1 || page.Items[0].Text != interactivePilotFinished {
-		t.Fatal("installed owner slot not returned across replica")
+		t.Fatal("installed owner slot not returned")
 	}
 	closeFinal()
 	waitCleanup(secondChallenge.ChallengeID)
 	a.desktopIdentity(live)
 	browser.desktopIdentity(live)
-	t.Log("Actual two chart-installed API replica processes: cross-replica native pairing, both SSE/WSS capacity directions, source revocation and reacquisition verified")
-	t.Log("Actual chart-installed direct TLS Desktop pairing: foreign denied, signed owner replay, shared SSE capacity and source revocation cleanup verified")
 }
