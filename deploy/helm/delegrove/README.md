@@ -51,3 +51,11 @@ ingress that terminates TLS and forwards plain HTTP cannot activate the
 native route. A future enterprise route requires qualified TLS passthrough
 or authenticated re-encryption, controlled origin, per-source upgrade
 limits, multi-replica capacity and normal plugin trust qualification.
+
+The disposable installed interactive test scales only its exact chart-created
+API deployment to two ready replicas after the earlier workspace timings.
+It checks the namespace, deployment and pod/replica-set identities and uses
+two separate loopback-only pod port-forwards at the same trusted fixture TLS
+origin. Browser approval can reach replica B for replica A's native socket;
+competing owner streams must be refused in both directions. The normal
+chart still declares one replica and no production ingress.
